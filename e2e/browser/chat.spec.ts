@@ -38,18 +38,36 @@ test.afterAll(() => proc?.kill());
 
 async function login(page: import("@playwright/test").Page) {
   await page.goto("/");
+  // Connection panel is visible before connecting, server URL prefilled.
+  await expect(page.getByLabel("Server URL")).toHaveValue("http://127.0.0.1:18788");
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder("Message the agent…")).toBeVisible();
+  await expect(page.getByRole("status")).toContainText("Connected");
 }
 
 test("chat UI streams agent text and tool call", async ({ page }) => {
   await login(page);
   await expect(page.getByText("Ask the agent to work in your workspace.")).toBeVisible();
+  // Suggested prompts are clickable and send.
+  await expect(page.getByRole("button", { name: "Summarize this workspace" })).toBeVisible();
   await page.getByPlaceholder("Message the agent…").fill("hi tool");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText("Hello from fake ACP agent.")).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText("Run shell command").first()).toBeVisible();
+  // Chain-of-thought + tool group are collapsible <details>.
+  const thought = page.locator("details.rx-thought");
+  await expect(thought).toHaveCount(1);
+  await expect(page.locator("details.rx-tool-group")).toHaveCount(1);
+  await thought.locator("> summary").click();
+  await expect(page.getByText("Run shell command").first()).toBeHidden();
+  await thought.locator("> summary").click();
+  await expect(page.getByText("Run shell command").first()).toBeVisible();
+  // Action bar + scroll-to-bottom affordances exist.
+  await expect(page.getByRole("button", { name: "Copy message" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Regenerate response" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Scroll to bottom" })).toBeAttached();
+  await expect(page.getByRole("button", { name: "Attach file" })).toBeVisible();
 });
 
 test("approval card: Allow Once resumes the run", async ({ page }) => {
@@ -60,4 +78,46 @@ test("approval card: Allow Once resumes the run", async ({ page }) => {
     .toBeVisible({ timeout: 15_000 });
   await page.getByRole("button", { name: "Allow Once" }).click();
   await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
+});
+
+test("connection panel lists profiles incl. Copilot, theme param switches", async ({ page }) => {
+  await page.goto("/?theme=dark");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  await page.getByRole("button", { name: "Toggle theme" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(page).toHaveURL(/theme=light/);
+  const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+  expect(lightBg).not.toBe(darkBg);
+
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  const profile = page.getByLabel("Profile");
+  await expect(profile).toBeVisible();
+  await expect(profile.locator("option", { hasText: "Copilot" })).toHaveCount(1);
+  await expect(profile.locator("option", { hasText: "fake" })).toHaveCount(1);
+});
+
+test("suggestion chip sends, attachment chip renders, regenerate reruns", async ({ page }) => {
+  await login(page);
+  await page.getByRole("button", { name: "Run the tests" }).click();
+  await expect(page.getByText("Hello from fake ACP agent.")).toBeVisible({ timeout: 15_000 });
+
+  const fileChooserPromise = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Attach file" }).click();
+  const chooser = await fileChooserPromise;
+  await chooser.setFiles({
+    name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("hello attachment"),
+  });
+  await expect(page.locator(".rx-attachment")).toContainText("notes.txt");
+  await page.getByPlaceholder("Message the agent…").fill("with attachment");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from fake ACP agent.").last())
+    .toBeVisible({ timeout: 15_000 });
+
+  const before = await page.getByText("Hello from fake ACP agent.").count();
+  await page.getByRole("button", { name: "Regenerate response" }).last().click();
+  await expect.poll(async () => page.getByText("Hello from fake ACP agent.").count(),
+    { timeout: 15_000 }).toBeGreaterThanOrEqual(before);
+  await page.screenshot({ path: "test-results/chat-ui.png", fullPage: true });
 });

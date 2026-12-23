@@ -4,8 +4,20 @@
   --rx-muted: #6b7280; --rx-border: #e2e4ea; --rx-accent: #4f46e5;
   --rx-on-accent: #ffffff; --rx-danger: #b91c1c; --rx-radius: 10px;
 }
+/* Explicit theme (data-theme on <html>, e.g. ?theme=dark) wins over the
+   media query below, which only applies when no theme is chosen. */
+:root[data-theme="light"] {
+  --rx-bg: #ffffff; --rx-surface: #f6f7f9; --rx-text: #16181d;
+  --rx-muted: #6b7280; --rx-border: #e2e4ea; --rx-accent: #4f46e5;
+  --rx-on-accent: #ffffff; --rx-danger: #b91c1c;
+}
+:root[data-theme="dark"] {
+  --rx-bg: #14161a; --rx-surface: #1d2026; --rx-text: #eceef2;
+  --rx-muted: #9aa1ad; --rx-border: #2c3038; --rx-accent: #818cf8;
+  --rx-on-accent: #10131a; --rx-danger: #f87171;
+}
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme]) {
     --rx-bg: #14161a; --rx-surface: #1d2026; --rx-text: #eceef2;
     --rx-muted: #9aa1ad; --rx-border: #2c3038; --rx-accent: #818cf8;
     --rx-on-accent: #10131a; --rx-danger: #f87171;

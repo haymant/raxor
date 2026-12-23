@@ -87,4 +87,34 @@ export class RaxorHttpAgent extends HttpAgent {
       ...extra,
     };
   }
+
+  /** Switch the ACP profile (agent) used by subsequent runs. */
+  setProfileId(profileId: string | undefined): void {
+    this.cfg = { ...this.cfg, profileId };
+  }
+
+  get profileId(): string | undefined {
+    return this.cfg.profileId;
+  }
+
+  /**
+   * Inject RAXOR forwardedProps defaults on every run, whichever runtime
+   * drives the agent (our provider, assistant-ui react-ag-ui, ...).
+   * Caller-supplied forwardedProps win per key.
+   */
+  override runAgent(
+    parameters: Parameters<HttpAgent["runAgent"]>[0] = {},
+    subscriber?: Parameters<HttpAgent["runAgent"]>[1],
+    ...rest: unknown[]
+  ): ReturnType<HttpAgent["runAgent"]> {
+    const merged = {
+      ...parameters,
+      forwardedProps: this.forwardedProps(
+        (parameters?.forwardedProps ?? {}) as Record<string, unknown>,
+      ),
+    };
+    return (super.runAgent as (...args: unknown[]) => ReturnType<HttpAgent["runAgent"]>)(
+      merged, subscriber, ...rest,
+    );
+  }
 }

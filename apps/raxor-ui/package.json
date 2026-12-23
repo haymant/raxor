@@ -11,10 +11,20 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --passWithNoTests"
   },
-  "dependencies": { "@raxor.ai/react": "workspace:*", "react": "19.3.1", "react-dom": "19.3.1" },
+  "dependencies": {
+    "@assistant-ui/react": "^0.15.45",
+    "@assistant-ui/react-ag-ui": "^0.1.18",
+    "@assistant-ui/react-markdown": "^0.14.29",
+    "@raxor.ai/react": "workspace:*",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
   "devDependencies": {
-    "@types/react": "19.3.0", "@types/react-dom": "19.3.0",
-    "@vitejs/plugin-react": "6.4.0", "typescript": "7.1.2",
-    "vite": "8.4.5", "vitest": "5.1.2"
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.4.0",
+    "typescript": "7.1.2",
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
   }
 }
