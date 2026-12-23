@@ -487,16 +487,46 @@ body {
   color: var(--rx-muted); cursor: pointer; padding: 2px; flex: none; }
 
 .rx-mode-selects { display: inline-flex; align-items: center; gap: 6px; }
-.rx-mode-select {
+/* Labelled composer selects: visible purpose label + value in one pill,
+   so "Mode Agent / Model Fake 1" never reads as mystery dropdowns. */
+.rx-select-wrap {
+  display: inline-flex; align-items: center; gap: 6px;
   border: 1px solid var(--rx-border); background: var(--rx-bg);
-  color: var(--rx-text); border-radius: 999px; padding: 4px 8px;
-  font: inherit; font-size: 12px; max-width: 150px; cursor: pointer;
+  border-radius: 999px; padding: 3px 6px 3px 10px;
+  font-size: 12px; color: var(--rx-text); cursor: pointer;
 }
+.rx-select-label {
+  color: var(--rx-muted); font-size: 10.5px; font-weight: 600;
+  letter-spacing: .04em; text-transform: uppercase; white-space: nowrap;
+}
+.rx-select-value { padding-right: 4px; }
+.rx-mode-select {
+  border: 0; background: transparent; color: var(--rx-text);
+  font: inherit; font-size: 12px; max-width: 150px; cursor: pointer;
+  padding: 1px 0;
+}
+.rx-mode-select:focus-visible { outline: 2px solid var(--rx-accent); border-radius: 6px; }
 .rx-mode-chip {
   display: inline-flex; align-items: center; gap: 5px;
   border: 1px solid var(--rx-border); border-radius: 999px;
   padding: 4px 10px; font-size: 12px; color: var(--rx-muted);
 }
+.rx-more-settings { position: relative; display: inline-flex; }
+.rx-more-settings-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid var(--rx-border); background: var(--rx-bg);
+  color: var(--rx-muted); border-radius: 999px; padding: 4px 10px;
+  font: inherit; font-size: 12px; cursor: pointer;
+}
+.rx-more-settings-btn:hover { color: var(--rx-text); }
+.rx-more-settings-pop {
+  position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 30;
+  display: flex; flex-direction: column; gap: 6px; min-width: 220px;
+  background: var(--rx-surface, var(--rx-bg)); border: 1px solid var(--rx-border);
+  border-radius: 14px; padding: 10px;
+  box-shadow: 0 12px 32px rgb(0 0 0 / .3);
+}
+.rx-more-settings-pop .rx-select-wrap { justify-content: space-between; }
 .rx-trigger-popover { max-height: 320px; overflow-y: auto; }
 
 .rx-trigger-popover { width: min(560px, calc(100vw - 48px)); }

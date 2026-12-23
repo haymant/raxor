@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Bot, Check, Circle, Info, ListTodo, Paperclip, ShieldCheck, ThumbsDown, X } from "lucide-react";
+import { AlertTriangle, Bot, Check, Circle, Info, ListTodo, Paperclip, ShieldCheck, SlidersHorizontal, ThumbsDown, X } from "lucide-react";
 import { useAgUiState } from "@assistant-ui/react-ag-ui";
 import {
   SelectionToolbarPrimitive,
@@ -598,60 +598,131 @@ export function NoticeToasts() {
   );
 }
 
-/** current_mode_update/config_option_update -> Selects in composer bar. */
+/** current_mode_update/config_option_update -> labelled Selects in the
+ *  composer bar (assistant-ui ModelSelector pattern). Every control
+ *  carries a VISIBLE label (Mode / Model / Permissions / …) — values
+ *  alone ("Agent / Agent / Manual", LI 2026-12-24) are mystery meat.
+ *  A config option that merely mirrors session modes (category or id
+ *  "mode", which agents send for clients without mode support) is
+ *  dropped when real modes exist, so mode never renders twice.
+ *  Inline budget is two labelled selects (mode + model first); the
+ *  rest go into a "More settings" popover to keep the composer compact. */
 export function ModeConfigSelects({ seed, onSetMode, onSetConfig }: {
   seed?: any;
   onSetMode: (modeId: string) => void;
   onSetConfig: (configId: string, value: any) => void;
 }) {
   const live = useAcpState();
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreRef = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (!moreRef.current?.contains(e.target as Node)) setMoreOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoreOpen(false);
+    };
+    document.addEventListener("mousedown", onDoc);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [moreOpen]);
   const acp = { ...(seed ?? {}), ...(live ?? {}) };
   const modes: any[] = Array.isArray(acp.modes) ? acp.modes : [];
-  const configs: any[] = Array.isArray(acp.configOptions) ? acp.configOptions : [];
+  const seen = new Set<string>();
+  const configs: any[] = (Array.isArray(acp.configOptions) ? acp.configOptions : [])
+    .filter((opt: any) => {
+      if (!opt?.id || seen.has(opt.id)) return false;
+      seen.add(opt.id);
+      // Mode mirror: same semantics as session modes, don't render twice.
+      if (modes.length && (opt.category === "mode" || opt.id === "mode"))
+        return false;
+      const kind = opt.kind ?? {};
+      const options = kind.options ?? opt.options ?? [];
+      const current = kind.currentValue ?? opt.currentValue;
+      return kind.type === "boolean" || typeof current === "boolean"
+        || options.length > 0;
+    })
+    // Model first (ModelSelector), then agent order.
+    .sort((a: any, b: any) =>
+      (a.category === "model" ? 0 : 1) - (b.category === "model" ? 0 : 1));
   if (!modes.length && !configs.length && !acp.currentModeId) return null;
+  const inlineBudget = Math.max(0, 2 - (modes.length || acp.currentModeId ? 1 : 0));
+  const inline = configs.slice(0, inlineBudget);
+  const overflow = configs.slice(inlineBudget);
+
+  const configControl = (opt: any) => {
+    const kind = opt.kind ?? {};
+    const options = kind.options ?? opt.options ?? [];
+    const current = kind.currentValue ?? opt.currentValue;
+    const label = opt.name ?? opt.id;
+    if (kind.type === "boolean" || typeof current === "boolean") {
+      return (
+        <label key={opt.id} className="rx-select-wrap" title={opt.description}>
+          <span className="rx-select-label">{label}</span>
+          <input type="checkbox" aria-label={label} checked={!!current}
+            onChange={(e) => onSetConfig(opt.id, e.target.checked)} />
+        </label>
+      );
+    }
+    const flat = options.flatMap((o: any) =>
+      Array.isArray(o.options) ? o.options : [o]);
+    return (
+      <label key={opt.id} className="rx-select-wrap" title={opt.description ?? label}>
+        <span className="rx-select-label">{label}</span>
+        <select className="rx-mode-select" aria-label={label}
+          value={current ?? flat[0]?.value}
+          onChange={(e) => onSetConfig(opt.id, e.target.value)}>
+          {flat.map((o: any) => (
+            <option key={o.value} value={o.value} title={o.description}>
+              {o.name ?? o.value}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  };
+
   return (
     <span className="rx-mode-selects">
       {modes.length ? (
-        <select className="rx-mode-select" aria-label="Agent mode" title="Agent mode"
-          value={acp.currentModeId ?? modes[0]?.id}
-          onChange={(e) => onSetMode(e.target.value)}>
-          {modes.map((m) => (
-            <option key={m.id} value={m.id} title={m.description}>{m.name ?? m.id}</option>
-          ))}
-        </select>
-      ) : acp.currentModeId ? (
-        <span className="rx-mode-chip" title="Agent mode">{acp.currentModeId}</span>
-      ) : null}
-      {configs.map((opt) => {
-        const kind = opt.kind ?? {};
-        const options = kind.options ?? opt.options ?? [];
-        const current = kind.currentValue ?? opt.currentValue;
-        if (kind.type === "boolean" || typeof current === "boolean") {
-          return (
-            <label key={opt.id} className="rx-mode-chip" title={opt.description}>
-              <input type="checkbox" aria-label={opt.name ?? opt.id}
-                checked={!!current}
-                onChange={(e) => onSetConfig(opt.id, e.target.checked)} />
-              {opt.name ?? opt.id}
-            </label>
-          );
-        }
-        if (!options.length) return null;
-        const flat = options.flatMap((o: any) =>
-          Array.isArray(o.options) ? o.options : [o]);
-        return (
-          <select key={opt.id} className="rx-mode-select"
-            aria-label={opt.name ?? opt.id} title={opt.description ?? opt.name}
-            value={current ?? flat[0]?.value}
-            onChange={(e) => onSetConfig(opt.id, e.target.value)}>
-            {flat.map((o: any) => (
-              <option key={o.value} value={o.value} title={o.description}>
-                {o.name ?? o.value}
-              </option>
+        <label className="rx-select-wrap" title="Agent mode">
+          <span className="rx-select-label">Mode</span>
+          <select className="rx-mode-select" aria-label="Agent mode"
+            value={acp.currentModeId ?? modes[0]?.id}
+            onChange={(e) => onSetMode(e.target.value)}>
+            {modes.map((m) => (
+              <option key={m.id} value={m.id} title={m.description}>{m.name ?? m.id}</option>
             ))}
           </select>
-        );
-      })}
+        </label>
+      ) : acp.currentModeId ? (
+        <span className="rx-select-wrap" title="Agent mode">
+          <span className="rx-select-label">Mode</span>
+          <span className="rx-select-value">{acp.currentModeId}</span>
+        </span>
+      ) : null}
+      {inline.map(configControl)}
+      {overflow.length ? (
+        <span className="rx-more-settings" ref={moreRef}>
+          <button type="button" className="rx-more-settings-btn"
+            aria-label="More session settings" aria-expanded={moreOpen}
+            title={overflow.map((o: any) => o.name ?? o.id).join(", ")}
+            onClick={() => setMoreOpen((v) => !v)}>
+            <SlidersHorizontal size={13} aria-hidden />
+            <span>{overflow.length} more</span>
+          </button>
+          {moreOpen ? (
+            <span className="rx-more-settings-pop" role="group"
+              aria-label="More session settings">
+              {overflow.map(configControl)}
+            </span>
+          ) : null}
+        </span>
+      ) : null}
     </span>
   );
 }

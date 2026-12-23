@@ -337,10 +337,34 @@ test("ACP mapping: plan/notice/subagent/usage/mode/slash/title, no spec-sheet", 
   await page.getByRole("button", { name: "+ New" }).click();
 
   // Mode + config selectors seeded from session/new before first prompt.
+  // Every composer select carries a VISIBLE purpose label; the fake
+  // agent's mode-mirror config option is deduped against session modes
+  // and Permissions overflows into "More settings" (LI: three mystery
+  // dropdowns "Agent/Agent/Manual").
   const mode = page.getByLabel("Agent mode");
   await expect(mode).toBeVisible({ timeout: 15_000 });
   await expect(mode).toHaveValue("agent");
   await expect(page.getByLabel("Model")).toBeVisible();
+  const selects = page.locator(".rx-mode-selects");
+  await expect(selects.locator(".rx-select-label")).toHaveText(["Mode", "Model"]);
+  await expect(selects.locator(":scope > .rx-select-wrap select")).toHaveCount(2);
+  await page.getByRole("button", { name: "More session settings" }).click();
+  const permissions = page.getByLabel("Permissions");
+  await expect(permissions).toBeVisible();
+  await expect(permissions).toHaveValue("manual");
+  await expect(page.locator(".rx-more-settings-pop .rx-select-label"))
+    .toHaveText(["Permissions"]);
+  const composerBox = await page.locator(".rx-composer").boundingBox();
+  if (composerBox) {
+    await page.screenshot({
+      path: "../../your_files/raxor-composer-selects-2026-12-24.png",
+      clip: { x: composerBox.x, y: composerBox.y - 72,
+        width: composerBox.width, height: composerBox.height + 72 } });
+  }
+  await permissions.selectOption("auto");
+  await expect(permissions).toHaveValue("auto", { timeout: 10_000 });
+  await page.keyboard.press("Escape");
+  await expect(permissions).toBeHidden();
   await mode.selectOption("ask");
   await expect(mode).toHaveValue("ask", { timeout: 10_000 });
   await mode.selectOption("agent");

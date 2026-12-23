@@ -30,12 +30,32 @@ fn chunk(out: &mut impl Write, session: &str, text: &str) {
     );
 }
 
-fn config_option(model: &str) -> Value {
-    json!({"id":"model","name":"Model","description":"Fake model selector",
-        "category":"model",
-        "kind":{"type":"select","currentValue":model,"options":[
-            {"value":"fake-1","name":"Fake 1"},
-            {"value":"fake-2","name":"Fake 2"}]}})
+/// Copilot-like config trio: model + a mode-mirror config option
+/// (category "mode", sent for clients without mode support — the UI
+/// must dedupe it against session modes) + permissions. Unlabelled
+/// these rendered as three mystery dropdowns "Agent/Agent/Manual"
+/// (LI 2026-12-24); labelled + deduped they are Mode/Model inline
+/// with Permissions in the overflow popover.
+fn config_options(model: &str, mode: &str, permissions: &str) -> Value {
+    json!([
+        {"id":"model","name":"Model","description":"Fake model selector",
+            "category":"model",
+            "kind":{"type":"select","currentValue":model,"options":[
+                {"value":"fake-1","name":"Fake 1"},
+                {"value":"fake-2","name":"Fake 2"}]}},
+        {"id":"mode","name":"Mode","description":"Mirror of session modes",
+            "category":"mode",
+            "kind":{"type":"select","currentValue":mode,"options":[
+                {"value":"agent","name":"Agent"},
+                {"value":"ask","name":"Ask"},
+                {"value":"plan","name":"Plan"}]}},
+        {"id":"permissions","name":"Permissions",
+            "description":"Tool approval posture",
+            "kind":{"type":"select","currentValue":permissions,"options":[
+                {"value":"manual","name":"Manual"},
+                {"value":"auto","name":"Auto"},
+                {"value":"allow-all","name":"Allow all"}]}},
+    ])
 }
 
 fn main() {
@@ -45,6 +65,7 @@ fn main() {
     let mut session_counter = 0u64;
     let mut current_mode = "agent".to_string();
     let mut model = "fake-1".to_string();
+    let mut permissions = "manual".to_string();
     while let Some(Ok(line)) = lines.next() {
         if line.trim().is_empty() {
             continue;
@@ -91,7 +112,7 @@ fn main() {
                                     {"id":"agent","name":"Agent","description":"Full tool access"},
                                     {"id":"ask","name":"Ask","description":"Read-only answers"},
                                     {"id":"plan","name":"Plan","description":"Plan before acting"}]},
-                            "configOptions": [config_option(&model)]}),
+                            "configOptions": config_options(&model, &current_mode, &permissions)}),
                     ),
                 );
             }
@@ -277,6 +298,12 @@ fn main() {
                     json!({"sessionUpdate":"current_mode_update",
                     "currentModeId": current_mode}),
                 );
+                update(
+                    &mut out,
+                    &session,
+                    json!({"sessionUpdate":"config_option_update",
+                    "configOptions": config_options(&model, &current_mode, &permissions)}),
+                );
                 send(&mut out, &result(&id, json!({})));
             }
             "session/set_config_option" => {
@@ -284,22 +311,21 @@ fn main() {
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                if msg["params"]["configId"] == "model" {
-                    model = msg["params"]["value"]
-                        .as_str()
-                        .unwrap_or("fake-1")
-                        .to_string();
+                let value = msg["params"]["value"].as_str().unwrap_or("").to_string();
+                match msg["params"]["configId"].as_str() {
+                    Some("model") => model = value,
+                    Some("permissions") => permissions = value,
+                    Some("mode") => current_mode = value,
+                    _ => {}
                 }
+                let options = config_options(&model, &current_mode, &permissions);
                 update(
                     &mut out,
                     &session,
                     json!({"sessionUpdate":"config_option_update",
-                    "configOptions":[config_option(&model)]}),
+                    "configOptions": options}),
                 );
-                send(
-                    &mut out,
-                    &result(&id, json!({"configOptions":[config_option(&model)]})),
-                );
+                send(&mut out, &result(&id, json!({"configOptions": options})));
             }
             "session/cancel" => { /* notification, no response */ }
             "" => { /* response to our request; ignore outside prompt */ }
