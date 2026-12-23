@@ -132,3 +132,7 @@ for a local/Tauri app, worth code-splitting before any hosted deployment.
   (server session continues). Next adapter to write.
 - **Frontend (Agent) tools**: bridge doesn't execute/return browser tool
   results yet.
+
+> Update 2026-12-24 (elements pass): see docs/ASSISTANT-UI-ELEMENTS.md for
+> the 151-element catalogue study; verdicts there supersede counts here
+> where they overlap.

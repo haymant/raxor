@@ -346,3 +346,7 @@ Tailwind/shadcn import; published package stays headless):
       server-side + client-side), never raw JSON box.
 - [x] Dark + light via `?theme=` and toggle; Playwright asserts
       composer radius/circular send/textarea and screenshots both.
+
+> Update 2026-12-24 (elements pass): docs/ASSISTANT-UI-ELEMENTS.md maps all
+> 151 /elements entries; capability-grants panel (gap #3) and approval
+> enrichment (part of #4) landed there. Resumable streams (#2) remain open.

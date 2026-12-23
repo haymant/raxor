@@ -218,3 +218,90 @@ body {
 }
 .rx-attachment { border-radius: 12px; }
 .rx-composer { max-width: 48rem; width: calc(100% - 32px); margin: 0 auto 16px; box-sizing: border-box; }
+
+/* ---- assistant-ui /elements exploitation (docs/ASSISTANT-UI-ELEMENTS.md) ---- */
+.rx-typing-dots { display: inline-flex; gap: 4px; align-items: center; }
+.rx-typing-dots i { width: 6px; height: 6px; border-radius: 50%; background: var(--rx-muted);
+  animation: rx-bounce 1.2s infinite ease-in-out; }
+.rx-typing-dots i:nth-child(2) { animation-delay: .15s; }
+.rx-typing-dots i:nth-child(3) { animation-delay: .3s; }
+@keyframes rx-bounce { 0%, 60%, 100% { transform: translateY(0); opacity: .4; }
+  30% { transform: translateY(-4px); opacity: 1; } }
+.rx-agent-status { align-self: center; display: inline-flex; gap: 8px; align-items: center;
+  border: 1px solid var(--rx-border); background: var(--rx-surface); color: var(--rx-muted);
+  border-radius: 999px; padding: 5px 14px; font-size: 13px; }
+.rx-context-ring { display: inline-flex; align-items: center; }
+.rx-ring-track { fill: none; stroke: var(--rx-border); stroke-width: 2.5; }
+.rx-ring-fill { fill: none; stroke: var(--rx-accent); stroke-width: 2.5;
+  transform: rotate(-90deg); transform-origin: center; stroke-linecap: round; }
+.rx-ring-warn { stroke: var(--rx-danger); }
+.rx-diff { overflow-x: auto; font-size: 12px; margin: 8px 0 0; border-radius: 8px;
+  border: 1px solid var(--rx-border); padding: 8px; background: var(--rx-bg); }
+.rx-diff-add { display: block; background: rgb(34 197 94 / .14); }
+.rx-diff-del { display: block; background: rgb(239 68 68 / .14); }
+.rx-diff-hunk { display: block; color: var(--rx-accent); }
+.rx-terminal { background: #0b0d10; color: #d6deeb; border-radius: 10px;
+  padding: 10px 12px; margin-top: 8px; }
+.rx-terminal pre { margin: 0; overflow-x: auto; font-size: 12px; white-space: pre-wrap; }
+.rx-terminal-status { margin-top: 6px; font-size: 11px; color: #8b98a9;
+  font-family: ui-monospace, monospace; }
+.rx-data-card { border: 1px solid var(--rx-border); border-radius: 12px;
+  padding: 12px 14px; margin: 8px 0; background: var(--rx-surface); overflow-x: auto; }
+.rx-data-title { font-weight: 600; font-size: 13px; margin-bottom: 8px; }
+.rx-table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.rx-table th { text-align: left; color: var(--rx-muted); font-weight: 600;
+  border-bottom: 1px solid var(--rx-border); padding: 6px 10px 6px 0; }
+.rx-table td { padding: 6px 10px 6px 0; }
+.rx-table tbody tr:hover { background: var(--rx-bg); }
+.rx-spec { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0; font-size: 13px; }
+.rx-spec dt { color: var(--rx-muted); font-family: ui-monospace, monospace; font-size: 12px; }
+.rx-spec dd { margin: 0; overflow-wrap: anywhere; }
+.rx-chart { display: flex; align-items: flex-end; gap: 4px; height: 96px; }
+.rx-bar { flex: 1; min-width: 6px; border-radius: 4px 4px 0 0; background: var(--rx-muted); opacity: .55; }
+.rx-bar-last { background: var(--rx-accent); opacity: 1; }
+.rx-quote-toolbar { background: var(--rx-text); color: var(--rx-bg); border-radius: 999px;
+  padding: 3px; box-shadow: 0 8px 24px rgb(0 0 0 / .3); z-index: 70; }
+.rx-quote-btn { border: 0; background: none; color: inherit; cursor: pointer;
+  font: inherit; font-size: 13px; padding: 4px 12px; border-radius: 999px; }
+.rx-dialog-backdrop { position: fixed; inset: 0; background: rgb(0 0 0 / .45); z-index: 80;
+  display: flex; align-items: flex-start; justify-content: center; padding-top: 12vh; }
+.rx-dialog, .rx-palette { background: var(--rx-bg); color: var(--rx-text);
+  border: 1px solid var(--rx-border); border-radius: 16px; padding: 18px;
+  width: min(440px, calc(100vw - 32px)); box-shadow: 0 16px 48px rgb(0 0 0 / .35);
+  display: flex; flex-direction: column; gap: 12px; }
+.rx-dialog-title { font-weight: 700; }
+.rx-chip-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.rx-chip { border: 1px solid var(--rx-border); background: transparent; color: inherit;
+  border-radius: 999px; padding: 5px 12px; cursor: pointer; font: inherit; font-size: 13px; }
+.rx-chip-active { background: var(--rx-text); color: var(--rx-bg); }
+.rx-dialog-input, .rx-palette-input, .rx-thread-search {
+  border: 1px solid var(--rx-border); border-radius: 10px; padding: 9px 12px;
+  background: var(--rx-surface); color: var(--rx-text); font: inherit; width: 100%;
+  box-sizing: border-box; }
+.rx-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.rx-palette-list { display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow-y: auto; }
+.rx-palette-item { text-align: left; border: 0; background: none; color: inherit;
+  padding: 9px 10px; border-radius: 8px; cursor: pointer; font: inherit; }
+.rx-palette-item:hover { background: var(--rx-surface); }
+.rx-thread-group { font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+  color: var(--rx-muted); margin: 8px 2px 2px; }
+.rx-thread-row { display: flex; align-items: center; gap: 2px; }
+.rx-thread-row .thread { flex: 1; }
+.rx-thread-archive { border: 0; background: none; cursor: pointer; opacity: 0;
+  font-size: 12px; padding: 4px; }
+.rx-thread-row:hover .rx-thread-archive { opacity: .7; }
+.rx-panel-row { display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; font-size: 13px; padding: 3px 0; overflow-wrap: anywhere; }
+.rx-status-chip { border: 1px solid var(--rx-border); border-radius: 999px;
+  padding: 1px 9px; font-size: 11px; text-transform: capitalize; }
+.rx-status-running { color: var(--rx-accent); border-color: var(--rx-accent); }
+.rx-status-failed, .rx-status-cancelled { color: var(--rx-danger); }
+.rx-status-completed, .rx-status-succeeded { color: #22c55e; }
+.rx-attachment-thumb { width: 28px; height: 28px; object-fit: cover; border-radius: 7px; }
+.rx-error-retry { margin-left: 10px; border: 1px solid currentColor; background: none;
+  color: inherit; border-radius: 999px; padding: 2px 12px; cursor: pointer; font: inherit; }
+/* Composer fidelity: textarea seamless inside container (no inner box). */
+.rx-composer .rx-composer-input { border: 0; background: transparent; outline: none;
+  box-shadow: none; padding: 6px 8px 2px; }
+.rx-composer [aria-label="Stop dictation"]:disabled,
+.rx-actions [aria-label="Stop reading"]:disabled { display: none; }

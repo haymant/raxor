@@ -10,6 +10,7 @@ import {
   MessagePrimitive,
   ThreadPrimitive,
   WebSpeechDictationAdapter,
+  WebSpeechSynthesisAdapter,
   groupPartByType,
   unstable_useMentionAdapter,
   unstable_useSlashCommandAdapter,
@@ -23,6 +24,11 @@ import {
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { RaxorHttpAgent } from "@raxor.ai/react";
 import "@raxor.ai/react/styles.css";
+import {
+  AgentStatusPill, ArtifactsPanel, CommandPalette, ContextRing, DataPartView,
+  DiffView, DraftRestore, FeedbackDialogButton, GrantsPanel, QuoteToolbar,
+  RunsPanel, TerminalView, looksLikeDiff,
+} from "./elements";
 
 /**
  * Minimal RAXOR app: an embedded chat (assistant-ui primitives over the
@@ -37,9 +43,9 @@ const DEFAULT_SERVER =
 type Theme = "dark" | "light";
 type ConnStatus = "disconnected" | "connecting" | "connected" | "error";
 
-interface Profile { id: string; name?: string; agent_id?: string }
+interface Profile { id: string; name?: string; agent_id?: string; model_id?: string; description?: string; revision?: number }
 interface AgentInfo { id: string; name?: string; transport?: string }
-interface ThreadInfo { id: string; title?: string; archived_at?: string | null }
+interface ThreadInfo { id: string; title?: string; archived_at?: string | null; created_at?: string; updated_at?: string }
 interface WorkspaceInfo { id: string; name?: string; root_path?: string; vcs_kind?: string }
 
 const items = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
@@ -61,12 +67,17 @@ function ToolCallView(props: any) {
         <span aria-hidden>⚙</span> {name}
         <span className="rx-tool-status">{status}</span>
       </div>
-      {props.argsText ? <pre className="rx-code">{props.argsText}</pre> : null}
-      {props.result !== undefined ? (
-        <pre className="rx-code">
-          {typeof props.result === "string" ? props.result : JSON.stringify(props.result, null, 2)}
-        </pre>
-      ) : null}
+      {props.argsText ? (looksLikeDiff(props.argsText)
+        ? <DiffView text={props.argsText} />
+        : <pre className="rx-code">{props.argsText}</pre>) : null}
+      {props.result !== undefined ? (() => {
+        const text = typeof props.result === "string" ? props.result
+          : JSON.stringify(props.result, null, 2);
+        if (looksLikeDiff(text)) return <DiffView text={text} />;
+        if (/shell|terminal|exec|command/i.test(name))
+          return <TerminalView text={text} status={status} />;
+        return <pre className="rx-code">{text}</pre>;
+      })() : null}
     </div>
   );
 }
@@ -80,7 +91,9 @@ function ReasoningView(props: any) {
   );
 }
 
+const MessageCtx = React.createContext<{ agent: RaxorHttpAgent; conversationId: string } | null>(null);
 function MessageView() {
+  const { agent, conversationId } = React.useContext(MessageCtx)!;
   return (
     <MessagePrimitive.Root className="rx-msg">
       <MessagePrimitive.If user>
@@ -136,14 +149,11 @@ function MessageView() {
                     </div>
                   );
                 case "data":
-                  return (
-                    <details className="rx-tool">
-                      <summary>{part.name ?? "data"}</summary>
-                      <pre className="rx-code">{JSON.stringify(part.data, null, 2)}</pre>
-                    </details>
-                  );
+                  return <DataPartView name={part.name} data={part.data} />;
                 case "indicator":
-                  return <div className="rx-typing" aria-label="Agent is working">•••</div>;
+                  return <div className="rx-typing" aria-label="Agent is working">
+                    <span className="rx-typing-dots" aria-hidden><i /><i /><i /></span>
+                  </div>;
                 default:
                   return null;
               }
@@ -152,6 +162,7 @@ function MessageView() {
           <MessagePrimitive.Error>
             <ErrorPrimitive.Root className="rx-error">
               <ErrorPrimitive.Message />
+              <ActionBarPrimitive.Reload className="rx-error-retry">Retry</ActionBarPrimitive.Reload>
             </ErrorPrimitive.Root>
           </MessagePrimitive.Error>
           <div className="rx-msg-footer">
@@ -162,9 +173,14 @@ function MessageView() {
               <ActionBarPrimitive.FeedbackPositive className="rx-action" aria-label="Good response" title="Good response">
                 👍
               </ActionBarPrimitive.FeedbackPositive>
-              <ActionBarPrimitive.FeedbackNegative className="rx-action" aria-label="Bad response" title="Bad response">
-                👎
-              </ActionBarPrimitive.FeedbackNegative>
+              <FeedbackDialogButton onSubmit={(comment, messageId) => {
+                void agent.rest(`/messages/${messageId}/feedback`, {
+                  method: "POST",
+                  body: JSON.stringify({ type: "negative", comment, conversation_id: conversationId }),
+                }).catch(() => undefined);
+              }} />
+              <ActionBarPrimitive.Speak className="rx-action" aria-label="Read aloud" title="Read aloud">🔊</ActionBarPrimitive.Speak>
+              <ActionBarPrimitive.StopSpeaking className="rx-action" aria-label="Stop reading" title="Stop reading">⏹</ActionBarPrimitive.StopSpeaking>
             </ActionBarPrimitive.Root>
             <BranchPickerPrimitive.Root className="rx-branch" hideWhenSingleBranch>
               <BranchPickerPrimitive.Previous className="rx-action" aria-label="Previous branch">‹</BranchPickerPrimitive.Previous>
@@ -359,6 +375,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
     adapters: {
       attachments: new ArtifactAttachmentAdapter(agent, ctx.conversationId) as any,
       dictation: new WebSpeechDictationAdapter(),
+      speech: new WebSpeechSynthesisAdapter(),
       feedback: {
         submit: ({ message, type }: any) => {
           void agent.rest(`/messages/${message.id}/feedback`, {
@@ -390,6 +407,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   });
   return (
     <AssistantRuntimeProvider runtime={runtime}>
+      <DraftRestore conversationId={ctx.conversationId} />
       <ThreadPrimitive.Root className="rx-thread">
         <ThreadPrimitive.Viewport className="rx-viewport">
           <ThreadPrimitive.Empty>
@@ -405,7 +423,11 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               </div>
             </div>
           </ThreadPrimitive.Empty>
-          <ThreadPrimitive.Messages components={{ Message: MessageView }} />
+          <MessageCtx.Provider value={{ agent, conversationId: ctx.conversationId }}>
+            <ThreadPrimitive.Messages components={{ Message: MessageView }} />
+          </MessageCtx.Provider>
+          <AgentStatusPill />
+          <QuoteToolbar />
           <ApprovalCards agent={agent} />
           <ThreadPrimitive.ScrollToBottom className="rx-scroll-bottom" aria-label="Scroll to bottom">
             ↓
@@ -445,6 +467,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           <ComposerPrimitive.Attachments>
             {() => (
               <span className="rx-attachment">
+                <AttachmentPrimitive.unstable_Thumb className="rx-attachment-thumb" />
                 <AttachmentPrimitive.Name />
                 <AttachmentPrimitive.Remove className="rx-attachment-remove" aria-label="Remove attachment">
                   ×
@@ -464,6 +487,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               +
             </ComposerPrimitive.AddAttachment>
             <span className="rx-composer-spacer" />
+            <ContextRing />
             <ComposerPrimitive.Dictate
               className="rx-icon-btn" aria-label="Dictate" title="Dictate (browser speech recognition)">
               🎙
@@ -506,6 +530,7 @@ export default function App() {
   const [conversationId, setConversationId] = useState(
     () => localStorage.getItem("raxor-conversation") ?? crypto.randomUUID());
   const [session, setSession] = useState(0); // bump to remount chat on reconnect
+  const [threadQuery, setThreadQuery] = useState("");
   const tokenRef = useRef(token);
   tokenRef.current = token;
 
@@ -689,6 +714,17 @@ export default function App() {
 
   return (
     <div className="app">
+      <CommandPalette actions={[
+        { id: "new", label: "New conversation", run: newConversation },
+        { id: "dark", label: "Dark theme", run: () => setTheme("dark") },
+        { id: "light", label: "Light theme", run: () => setTheme("light") },
+        { id: "refresh", label: "Refresh conversations", run: () => void refreshThreads() },
+        ...(status === "connected" ? [{ id: "disconnect", label: "Disconnect", run: disconnect }] : []),
+        ...threads.slice(0, 10).map((t) => ({
+          id: `conv-${t.id}`, label: `Open: ${t.title ?? t.id.slice(0, 8)}`,
+          run: () => selectConversation(t.id),
+        })),
+      ]} />
       <header className="topbar">
         <div className="brand">RAXOR</div>
         <div className="topbar-right">
@@ -769,16 +805,46 @@ export default function App() {
                 <h2>Conversations</h2>
                 <button className="ghost-btn" onClick={newConversation}>+ New</button>
               </div>
+              <input className="rx-thread-search" aria-label="Search conversations"
+                placeholder="Search conversations…" value={threadQuery}
+                onChange={(e) => setThreadQuery(e.target.value)} />
               <nav className="threads">
-                {threads.map((t) => (
-                  <button
-                    key={t.id}
-                    className={`thread ${t.id === conversationId ? "active" : ""}`}
-                    onClick={() => selectConversation(t.id)}
-                  >
-                    {t.title ?? t.id.slice(0, 8)}
-                  </button>
-                ))}
+                {(() => {
+                  const q = threadQuery.toLowerCase();
+                  const shown = threads.filter((t) =>
+                    !q || (t.title ?? t.id).toLowerCase().includes(q));
+                  const day = (t: ThreadInfo) => {
+                    const d = new Date(t.updated_at ?? t.created_at ?? 0);
+                    const today = new Date(); today.setHours(0, 0, 0, 0);
+                    const diff = Math.floor((today.getTime() - d.getTime()) / 86400000);
+                    return diff <= 0 ? "Today" : diff === 1 ? "Yesterday" : "Earlier";
+                  };
+                  let lastGroup = "";
+                  return shown.map((t) => {
+                    const g = day(t);
+                    const head = g !== lastGroup ? g : null;
+                    lastGroup = g;
+                    return (
+                      <React.Fragment key={t.id}>
+                        {head ? <div className="rx-thread-group">{head}</div> : null}
+                        <div className="rx-thread-row">
+                          <button
+                            className={`thread ${t.id === conversationId ? "active" : ""}`}
+                            onClick={() => selectConversation(t.id)}
+                          >
+                            {t.title ?? t.id.slice(0, 8)}
+                          </button>
+                          <button className="rx-thread-archive" aria-label="Archive conversation"
+                            title="Archive"
+                            onClick={() => void rest(`/conversations/${t.id}/archive`,
+                              { method: "POST", body: "{}" }).then(() => refreshThreads())}>
+                            🗄
+                          </button>
+                        </div>
+                      </React.Fragment>
+                    );
+                  });
+                })()}
                 {!threads.length ? <p className="hint">No conversations yet — send a message.</p> : null}
               </nav>
               <button className="ghost-btn" onClick={() => void refreshThreads()}>Refresh list</button>
@@ -816,6 +882,31 @@ export default function App() {
                 <p className="hint">{workspaceFiles.length} files available via @-mention.</p>
               ) : null}
             </section>
+          ) : null}
+
+          {status === "connected" ? (
+            <>
+              <section className="card" aria-label="Agent">
+                <h2>Agent</h2>
+                {(() => {
+                  const prof = profiles.find((p) => p.id === profileId);
+                  const ag = agents.find((a) => a.id === prof?.agent_id);
+                  return (
+                    <dl className="rx-spec">
+                      <dt>Profile</dt><dd>{prof?.name ?? profileId}
+                        {prof?.revision ? ` · rev ${prof.revision}` : ""}</dd>
+                      <dt>Agent</dt><dd>{ag?.name ?? prof?.agent_id ?? "—"}</dd>
+                      <dt>Transport</dt><dd>{ag?.transport ?? "stdio"}</dd>
+                      <dt>Model</dt><dd>{prof?.model_id ?? "(agent default)"}</dd>
+                    </dl>
+                  );
+                })()}
+                <p className="hint">⌘K opens the command palette.</p>
+              </section>
+              <GrantsPanel rest={rest} />
+              <RunsPanel rest={rest} conversationId={conversationId} />
+              <ArtifactsPanel rest={rest} conversationId={conversationId} />
+            </>
           ) : null}
         </aside>
 

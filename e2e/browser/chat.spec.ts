@@ -85,6 +85,10 @@ test("connection panel lists profiles incl. Copilot, theme param switches", asyn
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
+  // Self-contained: fresh browser context = fresh conversation, so send first
+  // (previously this relied on history from an earlier test).
+  await page.getByPlaceholder(/Send a message/).fill("theme probe");
+  await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText(/Hello from fake ACP agent/).first())
     .toBeVisible({ timeout: 15_000 });
   const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
@@ -94,8 +98,7 @@ test("connection panel lists profiles incl. Copilot, theme param switches", asyn
   const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
   expect(lightBg).not.toBe(darkBg);
 
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Still connected after theme toggle; profile select is in the panel.
   const profile = page.getByLabel("Profile");
   await expect(profile).toBeVisible();
   await expect(profile.locator("option", { hasText: "Copilot" })).toHaveCount(1);
@@ -216,4 +219,46 @@ test("assistant-ui default composer style, dark+light screenshots", async ({ pag
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
   await page.screenshot({ path: "test-results/composer-dark.png" });
+});
+
+test("elements: draft restore, command palette, feedback dialog, panels", async ({ page }) => {
+  await login(page);
+  await page.getByRole("button", { name: "+ New" }).click();
+  const input = page.getByPlaceholder(/Send a message/);
+  // Draft restore: type, reload, reconnect -> draft still waiting.
+  await input.fill("Add a regression test for draft restore");
+  await page.waitForTimeout(300);
+  await page.reload();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/))
+    .toHaveValue("Add a regression test for draft restore", { timeout: 15_000 });
+  await page.screenshot({ path: "test-results/elements-composer.png" });
+  // Context ring present in composer rail.
+  await expect(page.getByLabel(/Context approximately/)).toBeVisible();
+  // Command palette via Ctrl+K.
+  await page.keyboard.press("Control+k");
+  await expect(page.getByRole("dialog", { name: "Command palette" })).toBeVisible();
+  await page.getByLabel("Command search").fill("dark");
+  await page.getByRole("button", { name: "Dark theme" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  // Send, then feedback dialog asks why.
+  await page.getByPlaceholder(/Send a message/).fill("elements probe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/).last())
+    .toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Bad response" }).last().click();
+  await expect(page.getByRole("dialog", { name: "Feedback" })).toBeVisible();
+  await page.getByRole("button", { name: "Incomplete" }).click();
+  await page.getByRole("button", { name: "Send feedback" }).click();
+  // Sidebar panels: agent card, grants, thread search.
+  await expect(page.getByLabel("Agent", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Capability grants")).toBeVisible();
+  await expect(page.getByLabel("Search conversations")).toBeVisible();
+  await page.screenshot({ path: "test-results/elements-dark.png" });
+  await page.goto("/?theme=light");
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  await page.screenshot({ path: "test-results/elements-light.png" });
 });

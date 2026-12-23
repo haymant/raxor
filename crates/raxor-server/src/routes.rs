@@ -222,6 +222,8 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "target_path",
                 "policy_revision",
                 "expires_at",
+                "revoked_at",
+                "revoked_reason",
                 "created_by",
             ],
         },
