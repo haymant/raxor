@@ -199,3 +199,65 @@ async fn permission_interrupt_resume_and_grant() {
     assert_eq!(ev.last().unwrap()["outcome"]["type"], "success");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn relative_lake_dir_yields_absolute_acp_cwd() {
+    // Regression: Copilot rejects session/new with relative cwd
+    // ("Directory path must be absolute: .raxor-lake").
+    let rel = std::path::PathBuf::from(format!(".raxor-lake-test-{}", raxor_core::new_id()));
+    let cfg = Config {
+        database_url: format!("sqlite://{}/raxor.db", rel.display()),
+        lake_dir: rel.clone(),
+        admin_api_key: Some("test-admin".into()),
+        bootstrap_keys_env: None,
+        public_origin: None,
+        bind: "127.0.0.1:0".into(),
+        fake_agent_bin: fake_bin(),
+        acp_tunnel_token: None,
+        remote_acp_url: None,
+        max_artifact_bytes: 1024 * 1024,
+    };
+    let state = build_state(cfg).await.unwrap();
+    assert!(state.cfg.lake_dir.is_absolute(), "lake_dir must absolutize");
+    let token = std::fs::read_to_string(state.cfg.lake_dir.join("bootstrap-api-key.txt"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let app = router(state);
+    let (status, body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({
+            "threadId": "conv-rel", "runId": "run-rel",
+            "messages": [{"id": "m1", "role": "user", "content": "hi"}],
+            "tools": [], "context": [], "state": {}, "forwardedProps": {}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("cwd: /"),
+        "agent cwd must be absolute: {body}"
+    );
+    let _ = std::fs::remove_dir_all(&rel);
+}
+
+#[test]
+fn agent_command_resolves_exe_dir_sibling() {
+    use raxor_server::bridge::resolve_agent_command_in;
+    let dir = std::env::temp_dir().join(format!("raxor-exe-{}", raxor_core::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("raxor-fake-agent"), b"x").unwrap();
+    let exe = dir.join("raxor-server");
+    assert_eq!(
+        resolve_agent_command_in("raxor-fake-agent", Some(&exe)),
+        dir.join("raxor-fake-agent").to_string_lossy()
+    );
+    assert_eq!(resolve_agent_command_in("copilot", Some(&exe)), "copilot");
+    assert_eq!(
+        resolve_agent_command_in("/abs/agent", Some(&exe)),
+        "/abs/agent"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

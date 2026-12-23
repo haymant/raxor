@@ -48,3 +48,12 @@
 - Remote ACP (ws/http) implements the RFD/preview shape behind the stdio
   interface; live compatibility unverified until tunnel test runs.
 - Tauri desktop excluded from pnpm workspace (built via tauri CLI/CI only).
+- 2026-12-24 assistant-ui in app only (LI confirmed): @assistant-ui/react +
+  react-ag-ui + react-markdown live only in apps/raxor-ui; published
+  @raxor.ai/react stays headless (supersedes "no assistant-ui" above for the
+  app surface). Component-by-component ADR mapping: docs/ASSISTANT-UI-ADR-MAP.md.
+- PROPOSED (awaiting LI, not decided): ADR corrections from assistant-ui
+  surface — record dictation + feedback as product features, branching/edit
+  semantics, elicitation/option-list durable gates, generative-UI allowlist,
+  mention/slash semantics + command registry, i18n/RTL scope, message queue
+  vs steer, reasoning retention. See ASSISTANT-UI-ADR-MAP.md §3.

@@ -1098,3 +1098,112 @@ pub async fn readiness(State(st): State<AppState>) -> ApiResult {
 pub async fn openapi() -> Response {
     Json(crate::openapi::document()).into_response()
 }
+
+/// POST /api/v1/messages/{id}/feedback {type: positive|negative, comment?}
+/// Backs assistant-ui's FeedbackAdapter. One row per (message, caller);
+/// re-submitting updates it. Message need not exist yet (client ids for
+/// in-flight messages), conversation_id is resolved when it does.
+pub async fn message_feedback(
+    State(st): State<AppState>,
+    Path(message_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let kind = body["type"].as_str().unwrap_or("");
+    if !matches!(kind, "positive" | "negative") {
+        return Err(bad("type must be positive or negative"));
+    }
+    let msg = fetch_one(
+        &st.pool,
+        "SELECT * FROM messages WHERE id=?",
+        &[json!(message_id.clone())],
+    )
+    .await?;
+    let conv = msg
+        .as_ref()
+        .map(|m| m["conversation_id"].clone())
+        .unwrap_or_else(|| body["conversation_id"].clone());
+    let caller = body["created_by"].as_str().unwrap_or("api").to_string();
+    execute(&st.pool,
+        "INSERT INTO message_feedback (id,message_id,conversation_id,type,comment,created_by,created_at) \
+         VALUES (?,?,?,?,?,?,?) ON CONFLICT(message_id,created_by) \
+         DO UPDATE SET type=excluded.type, comment=excluded.comment, created_at=excluded.created_at",
+        &[json!(new_id()), json!(message_id.clone()), conv, json!(kind),
+          body["comment"].clone(), json!(caller), json!(now_rfc3339())]).await?;
+    let row = fetch_one(
+        &st.pool,
+        "SELECT * FROM message_feedback WHERE message_id=? AND created_by=?",
+        &[json!(message_id), json!(caller)],
+    )
+    .await?;
+    Ok(Json(row.unwrap_or(json!({}))).into_response())
+}
+
+/// GET /api/v1/workspaces/{id}/files?path=<rel>&limit=<n>
+/// Contained directory listing for @-mention completion (ADR §8: every
+/// workspace operation checked against the authorized root).
+pub async fn workspace_files(
+    State(st): State<AppState>,
+    Path(ws_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let ws = fetch_one(
+        &st.pool,
+        "SELECT * FROM workspaces WHERE id=?",
+        &[json!(ws_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("workspace"))?;
+    let root = canonicalize_existing(ws["root_path"].as_str().unwrap_or(""))
+        .map_err(|e| bad(e.to_string()))?;
+    let rel = q.get("path").cloned().unwrap_or_default();
+    let dir = if rel.is_empty() {
+        root.clone()
+    } else {
+        raxor_core::resolve_within(&root, &rel).map_err(|e| bad(e.to_string()))?
+    };
+    let limit: usize = q
+        .get("limit")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200)
+        .min(1000);
+    let mut items = Vec::new();
+    let mut stack = vec![dir];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if items.len() >= limit {
+                break;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name == "node_modules" || name == "target" {
+                continue;
+            }
+            let Ok(canon) = path.canonicalize() else {
+                continue;
+            };
+            if !canon.starts_with(&root) {
+                continue;
+            } // symlink escape
+            let is_dir = canon.is_dir();
+            let rel_path = canon
+                .strip_prefix(&root)
+                .unwrap_or(&canon)
+                .to_string_lossy()
+                .to_string();
+            items.push(
+                json!({"path": rel_path, "name": name, "kind": if is_dir {"dir"} else {"file"}}),
+            );
+            if is_dir {
+                stack.push(canon);
+            }
+        }
+        if items.len() >= limit {
+            break;
+        }
+    }
+    items.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    Ok(Json(json!({"items": items})).into_response())
+}

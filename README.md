@@ -11,7 +11,8 @@ See `docs/ADR.md`, `docs/DECISIONS.md`, `docs/PROGRESS.md`.
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"   # if Rust is rustup-managed
-cargo run -p raxor-server              # reads DATABASE_URL / RAXOR_LAKE_DIR
+cargo build -p raxor-server -p raxor-fake-agent   # fake agent sits beside server binary
+cargo run -p raxor-server              # reads DATABASE_URL / RAXOR_LAKE_DIR (relative ok)
 npx pnpm@12.30.1 install && npx pnpm@12.30.1 dev:ui
 ```
 

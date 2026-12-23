@@ -154,3 +154,67 @@ body {
   border-radius: 999px; padding: 4px 6px 4px 12px; font-size: 12px;
 }
 .rx-attachment-remove { border: 0; background: none; color: var(--rx-muted); cursor: pointer; font-size: 14px; }
+.rx-trigger-popover { position: absolute; bottom: 64px; left: 12px; z-index: 60; background: var(--rx-bg); border: 1px solid var(--rx-border); border-radius: 10px; padding: 6px; display: flex; flex-direction: column; min-width: 240px; box-shadow: 0 8px 28px rgba(0,0,0,.25); }
+.rx-trigger-item { text-align: left; background: none; border: 0; padding: 7px 10px; border-radius: 7px; cursor: pointer; color: var(--rx-text); font: inherit; }
+.rx-trigger-item:hover, .rx-trigger-item[data-highlighted] { background: var(--rx-surface); }
+.rx-composer { position: relative; }
+.rx-image-part { max-width: 100%; border-radius: 8px; }
+.rx-file-part { border: 1px solid var(--rx-border); border-radius: 8px; padding: 8px 10px; }
+
+/* assistant-ui default (shadcn registry) look, replicated with CSS vars:
+   rounded-3xl composer container, textarea on top, internal toolbar,
+   circular foreground send button; user bubble rounded-3xl muted,
+   assistant plain; suggestion chips rounded-full. No Tailwind import. */
+.rx-composer {
+  display: flex; flex-direction: column; gap: 4px; position: relative;
+  border: 1px solid var(--rx-border); border-radius: 24px;
+  background: var(--rx-surface); padding: 10px 12px 8px;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.05);
+}
+.rx-composer:focus-within { border-color: var(--rx-muted); }
+.rx-composer-input {
+  border: 0; background: transparent; color: inherit; font: inherit;
+  resize: none; min-height: 24px; max-height: 200px; padding: 4px 6px;
+  line-height: 1.5; width: 100%; box-sizing: border-box;
+}
+.rx-composer-input:focus { outline: none; }
+.rx-composer-toolbar { display: flex; align-items: center; gap: 6px; }
+.rx-composer-spacer { flex: 1; }
+.rx-icon-btn {
+  width: 32px; height: 32px; border-radius: 999px; border: 0;
+  background: transparent; color: var(--rx-muted); font-size: 18px;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+}
+.rx-icon-btn:hover:not(:disabled) { background: var(--rx-bg); color: inherit; }
+.rx-icon-btn:disabled { opacity: 0.4; cursor: default; }
+.rx-send, .rx-stop {
+  width: 32px; height: 32px; border-radius: 999px; border: 0; padding: 0;
+  background: var(--rx-text); color: var(--rx-bg); font-size: 16px; font-weight: 700;
+  cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+}
+.rx-send:disabled { opacity: 0.35; cursor: default; }
+.rx-bubble-user {
+  background: var(--rx-surface); color: inherit; border-radius: 24px;
+  padding: 10px 20px; max-width: 80%;
+}
+.rx-bubble-assistant { background: transparent; border: 0; padding: 4px 2px; }
+.rx-suggestion { border-radius: 999px; padding: 8px 16px; background: transparent; }
+.rx-tool, .rx-thought { border-radius: 12px; }
+
+/* Thread column + action bar + error, assistant-ui default patterns. */
+.rx-viewport, .rx-composer-wrap { max-width: 48rem; margin-inline: auto; width: 100%; }
+.rx-actions { display: flex; gap: 2px; opacity: 0; transition: opacity .15s; }
+.rx-msg:hover .rx-actions, .rx-actions:focus-within { opacity: 1; }
+.rx-action {
+  width: 28px; height: 28px; border-radius: 8px; border: 0; background: transparent;
+  color: var(--rx-muted); cursor: pointer; font-size: 14px;
+  display: inline-flex; align-items: center; justify-content: center; padding: 0;
+}
+.rx-action:hover { background: var(--rx-bg); color: inherit; }
+.rx-action[aria-pressed="true"] { color: var(--rx-accent); }
+.rx-error {
+  border: 1px solid var(--rx-danger); color: var(--rx-danger);
+  border-radius: 12px; padding: 10px 14px; font-size: 14px; overflow-wrap: anywhere;
+}
+.rx-attachment { border-radius: 12px; }
+.rx-composer { max-width: 48rem; width: calc(100% - 32px); margin: 0 auto 16px; box-sizing: border-box; }

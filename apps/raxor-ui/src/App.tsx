@@ -5,16 +5,17 @@ import {
   AttachmentPrimitive,
   BranchPickerPrimitive,
   ComposerPrimitive,
-  CompositeAttachmentAdapter,
   ErrorPrimitive,
+  ExportedMessageRepository,
   MessagePrimitive,
-  SimpleImageAttachmentAdapter,
-  SimpleTextAttachmentAdapter,
   ThreadPrimitive,
   WebSpeechDictationAdapter,
   groupPartByType,
+  unstable_useMentionAdapter,
+  unstable_useSlashCommandAdapter,
 } from "@assistant-ui/react";
 import {
+  fromAgUiMessages,
   useAgUiInterrupts,
   useAgUiRuntime,
   useAgUiSubmitInterruptResponses,
@@ -39,6 +40,7 @@ type ConnStatus = "disconnected" | "connecting" | "connected" | "error";
 interface Profile { id: string; name?: string; agent_id?: string }
 interface AgentInfo { id: string; name?: string; transport?: string }
 interface ThreadInfo { id: string; title?: string; archived_at?: string | null }
+interface WorkspaceInfo { id: string; name?: string; root_path?: string; vcs_kind?: string }
 
 const items = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
 
@@ -120,6 +122,26 @@ function MessageView() {
                   return <ReasoningView {...part} />;
                 case "tool-call":
                   return part.toolUI ?? <ToolCallView {...part} />;
+                case "image":
+                  return part.image ? (
+                    <img className="rx-image-part" src={part.image} alt={part.filename ?? "image"} />
+                  ) : null;
+                case "file":
+                  return (
+                    <div className="rx-file-part">
+                      📎 {part.filename ?? "file"}
+                      {part.data ? (
+                        <a href={part.data} download={part.filename ?? "file"}> download</a>
+                      ) : null}
+                    </div>
+                  );
+                case "data":
+                  return (
+                    <details className="rx-tool">
+                      <summary>{part.name ?? "data"}</summary>
+                      <pre className="rx-code">{JSON.stringify(part.data, null, 2)}</pre>
+                    </details>
+                  );
                 case "indicator":
                   return <div className="rx-typing" aria-label="Agent is working">•••</div>;
                 default:
@@ -134,15 +156,15 @@ function MessageView() {
           </MessagePrimitive.Error>
           <div className="rx-msg-footer">
             <ActionBarPrimitive.Root className="rx-actions" hideWhenRunning autohide="not-last">
-              <ActionBarPrimitive.Copy className="rx-action" aria-label="Copy message" title="Copy">
-                Copy
-              </ActionBarPrimitive.Copy>
-              <ActionBarPrimitive.Reload className="rx-action" aria-label="Regenerate response" title="Regenerate">
-                Regenerate
-              </ActionBarPrimitive.Reload>
-              <ActionBarPrimitive.ExportMarkdown className="rx-action" aria-label="Export as markdown" title="Export markdown">
-                Export
-              </ActionBarPrimitive.ExportMarkdown>
+              <ActionBarPrimitive.Copy className="rx-action" aria-label="Copy message" title="Copy">⧉</ActionBarPrimitive.Copy>
+              <ActionBarPrimitive.Reload className="rx-action" aria-label="Regenerate response" title="Regenerate">↻</ActionBarPrimitive.Reload>
+              <ActionBarPrimitive.ExportMarkdown className="rx-action" aria-label="Export as markdown" title="Export markdown">⬇</ActionBarPrimitive.ExportMarkdown>
+              <ActionBarPrimitive.FeedbackPositive className="rx-action" aria-label="Good response" title="Good response">
+                👍
+              </ActionBarPrimitive.FeedbackPositive>
+              <ActionBarPrimitive.FeedbackNegative className="rx-action" aria-label="Bad response" title="Bad response">
+                👎
+              </ActionBarPrimitive.FeedbackNegative>
             </ActionBarPrimitive.Root>
             <BranchPickerPrimitive.Root className="rx-branch" hideWhenSingleBranch>
               <BranchPickerPrimitive.Previous className="rx-action" aria-label="Previous branch">‹</BranchPickerPrimitive.Previous>
@@ -203,6 +225,18 @@ function ApprovalCards({ agent }: { agent: RaxorHttpAgent }) {
           <div className="rx-approval-title">Approval required</div>
           <div className="rx-approval-body">
             {i.message ?? "The agent is requesting permission to continue."}
+            {(i as any).metadata?.capability ? (
+              <div className="muted">
+                Capability: <code>{(i as any).metadata.capability}</code>
+                {(i as any).metadata.toolCall?.title
+                  ? <> · {(i as any).metadata.toolCall.title}</> : null}
+              </div>
+            ) : null}
+            {(i as any).metadata?.toolCall?.rawInput ? (
+              <pre className="rx-code">
+                {JSON.stringify((i as any).metadata.toolCall.rawInput, null, 2)}
+              </pre>
+            ) : null}
             {decisions[i.id] ? <div className="muted">Decided: {decisions[i.id]}</div> : null}
           </div>
           <div className="rx-approval-actions">
@@ -219,24 +253,139 @@ function ApprovalCards({ agent }: { agent: RaxorHttpAgent }) {
           </div>
         </div>
       ))}
-      {error ? <div className="rx-error" role="alert">{error}</div> : null}
+      {error ? <div className="rx-error" role="alert">{humanizeError(error)}</div> : null}
     </div>
   );
 }
 
-function Chat({ agent }: { agent: RaxorHttpAgent }) {
+function humanizeError(raw: string): string {
+  let msg = raw;
+  for (let i = 0; i < 3; i++) {
+    const m = msg.match(/\{[\s\S]*\}/);
+    if (!m) break;
+    try {
+      const parsed = JSON.parse(m[0]);
+      const inner = parsed.message ?? parsed.error;
+      if (typeof inner !== "string" || inner === msg) break;
+      msg = inner;
+    } catch { break; }
+  }
+  if (/Directory path must be absolute/.test(msg))
+    return "Agent session failed: workspace path must be absolute. " +
+      "Register an absolute workspace root, or restart the server (current builds absolutize the lake dir).";
+  return msg.replace(/^HTTP \d+:\s*/, "").replace(/^ACP [^:]+ error:\s*/, "Agent error: ");
+}
+
+interface ChatContext {
+  conversationId: string;
+  profiles: Profile[];
+  agents: AgentInfo[];
+  workspaceFiles: string[];
+  onNewConversation: () => void;
+  onTheme: (t: Theme) => void;
+}
+
+/** Attachment adapter backed by the artifact lake (ADR §8): files upload to
+ *  POST /api/v1/artifacts on send; the prompt carries the artifact reference
+ *  (plus inline text for small text files, data URL for images). */
+class ArtifactAttachmentAdapter {
+  accept = "*";
+  constructor(private agent: RaxorHttpAgent, private conversationId: string) {}
+  async add({ file }: { file: File }) {
+    return {
+      id: crypto.randomUUID(),
+      type: file.type.startsWith("image/") ? "image" : "file",
+      name: file.name,
+      contentType: file.type,
+      file,
+      status: { type: "requires-action", reason: "composer-send" } as const,
+    };
+  }
+  async remove() {}
+  async send(attachment: any) {
+    const file: File = attachment.file;
+    const form = new FormData();
+    form.append("file", file);
+    form.append("conversation_id", this.conversationId);
+    form.append("name", file.name);
+    const res = await this.agent.rest("/artifacts", { method: "POST", body: form });
+    if (!res.ok) throw new Error(`artifact upload failed (${res.status})`);
+    const artifact = await res.json();
+    const content: any[] = [{
+      type: "text",
+      text: `[attachment: ${file.name} -> artifact ${artifact.id} (${artifact.byte_size ?? file.size} bytes, ${file.type || "unknown type"})]`,
+    }];
+    if (file.type.startsWith("text/") && file.size < 65536) {
+      content.push({ type: "text", text: await file.text() });
+    }
+    if (file.type.startsWith("image/")) {
+      const dataUrl = await new Promise<string>((resolve) => {
+        const r = new FileReader();
+        r.onload = () => resolve(String(r.result));
+        r.readAsDataURL(file);
+      });
+      content.push({ type: "image", image: dataUrl });
+    }
+    return { ...attachment, status: { type: "complete" } as const, content };
+  }
+}
+
+function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
+  const slash = unstable_useSlashCommandAdapter({
+    removeOnExecute: true,
+    commands: [
+      { id: "new", label: "New conversation", description: "Start a fresh conversation",
+        execute: () => ctx.onNewConversation() },
+      { id: "dark", label: "Dark theme", execute: () => ctx.onTheme("dark") },
+      { id: "light", label: "Light theme", execute: () => ctx.onTheme("light") },
+    ],
+  });
+  const mention = unstable_useMentionAdapter({
+    includeModelContextTools: false,
+    categories: [
+      { id: "profiles", label: "Profiles", items: ctx.profiles.map((p) => ({
+        id: p.id, type: "profile", label: p.name ?? p.id,
+        description: p.agent_id ? `agent ${p.agent_id}` : undefined })) },
+      { id: "agents", label: "Agents", items: ctx.agents.map((a) => ({
+        id: a.id, type: "agent", label: a.name ?? a.id, description: a.transport })) },
+      ...(ctx.workspaceFiles.length ? [{ id: "files", label: "Workspace files",
+        items: ctx.workspaceFiles.slice(0, 100).map((f) => ({
+          id: f, type: "file", label: f })) }] : []),
+    ],
+  });
   const runtime = useAgUiRuntime({
     agent: agent as any,
     showThinking: true,
     adapters: {
-      // Local-only attachment adapters: text files inline as text content,
-      // images as data URLs. Server-side artifact upload is future work
-      // (see docs/ASSISTANT-UI-AUDIT.md).
-      attachments: new CompositeAttachmentAdapter([
-        new SimpleTextAttachmentAdapter(),
-        new SimpleImageAttachmentAdapter(),
-      ]),
+      attachments: new ArtifactAttachmentAdapter(agent, ctx.conversationId) as any,
       dictation: new WebSpeechDictationAdapter(),
+      feedback: {
+        submit: ({ message, type }: any) => {
+          void agent.rest(`/messages/${message.id}/feedback`, {
+            method: "POST",
+            body: JSON.stringify({ type, conversation_id: ctx.conversationId }),
+          }).catch(() => undefined);
+        },
+      },
+      history: {
+        // Server is authoritative (ADR §7): load persisted messages for
+        // this conversation; append is a no-op because the bridge already
+        // persists user + assistant messages as runs execute.
+        load: async () => {
+          const res = await agent.rest(
+            `/messages?conversation_id=${encodeURIComponent(ctx.conversationId)}`);
+          if (!res.ok) return ExportedMessageRepository.fromArray([]);
+          const rows = items(await res.json())
+            .sort((a: any, b: any) => (a.sequence ?? 0) - (b.sequence ?? 0)
+              || String(a.created_at).localeCompare(String(b.created_at)));
+          const messages = rows.map((r: any) => ({
+            id: r.id, role: r.role,
+            content: String((r.content_json ?? r.content)?.text ?? ""),
+          }));
+          return ExportedMessageRepository.fromArray(fromAgUiMessages(messages) as any);
+        },
+        append: async () => {},
+      } as any,
     },
   });
   return (
@@ -262,7 +411,37 @@ function Chat({ agent }: { agent: RaxorHttpAgent }) {
             ↓
           </ThreadPrimitive.ScrollToBottom>
         </ThreadPrimitive.Viewport>
+        <ComposerPrimitive.TriggerPopoverRoot>
         <ComposerPrimitive.Root className="rx-composer">
+            <ComposerPrimitive.TriggerPopover char="/" adapter={slash.adapter} className="rx-trigger-popover">
+              <ComposerPrimitive.TriggerPopover.Action {...slash.action} />
+              <ComposerPrimitive.TriggerPopoverItems>
+                {(items: readonly any[]) => items.map((item, i) => (
+                  <ComposerPrimitive.TriggerPopoverItem key={item.id} item={item} index={i} className="rx-trigger-item">
+                    /{item.label ?? item.id}
+                    {item.description ? <span className="muted"> — {item.description}</span> : null}
+                  </ComposerPrimitive.TriggerPopoverItem>
+                ))}
+              </ComposerPrimitive.TriggerPopoverItems>
+            </ComposerPrimitive.TriggerPopover>
+            <ComposerPrimitive.TriggerPopover char="@" adapter={mention.adapter} className="rx-trigger-popover">
+              <ComposerPrimitive.TriggerPopover.Directive {...mention.directive} />
+              <ComposerPrimitive.TriggerPopoverCategories>
+                {(cats: readonly any[]) => cats.map((c) => (
+                  <ComposerPrimitive.TriggerPopoverCategoryItem key={c.id} categoryId={c.id} className="rx-trigger-item">
+                    {c.label}
+                  </ComposerPrimitive.TriggerPopoverCategoryItem>
+                ))}
+              </ComposerPrimitive.TriggerPopoverCategories>
+              <ComposerPrimitive.TriggerPopoverItems>
+                {(items: readonly any[]) => items.map((item, i) => (
+                  <ComposerPrimitive.TriggerPopoverItem key={item.id} item={item} index={i} className="rx-trigger-item">
+                    @{item.label}
+                    {item.description ? <span className="muted"> — {item.description}</span> : null}
+                  </ComposerPrimitive.TriggerPopoverItem>
+                ))}
+              </ComposerPrimitive.TriggerPopoverItems>
+            </ComposerPrimitive.TriggerPopover>
           <ComposerPrimitive.Attachments>
             {() => (
               <span className="rx-attachment">
@@ -273,31 +452,35 @@ function Chat({ agent }: { agent: RaxorHttpAgent }) {
               </span>
             )}
           </ComposerPrimitive.Attachments>
-          <ComposerPrimitive.AddAttachment
-            className="rx-icon-btn" aria-label="Attach file" title="Attach file (text/image, local only)">
-            📎
-          </ComposerPrimitive.AddAttachment>
-          <ComposerPrimitive.Dictate
-            className="rx-icon-btn" aria-label="Dictate" title="Dictate (browser speech recognition)">
-            🎙
-          </ComposerPrimitive.Dictate>
-          <ComposerPrimitive.StopDictation
-            className="rx-icon-btn" aria-label="Stop dictation" title="Stop dictation">
-            ⏹
-          </ComposerPrimitive.StopDictation>
           <ComposerPrimitive.Input
             className="rx-composer-input"
-            placeholder="Message the agent…"
+            placeholder="Send a message…  (/ commands, @ mentions)"
             aria-label="Message"
             rows={1}
           />
-          <ThreadPrimitive.If running={false}>
-            <ComposerPrimitive.Send className="rx-send">Send</ComposerPrimitive.Send>
-          </ThreadPrimitive.If>
-          <ThreadPrimitive.If running>
-            <ComposerPrimitive.Cancel className="rx-stop">Stop</ComposerPrimitive.Cancel>
-          </ThreadPrimitive.If>
+          <div className="rx-composer-toolbar">
+            <ComposerPrimitive.AddAttachment
+              className="rx-icon-btn" aria-label="Attach file" title="Attach file (uploads to artifact lake)">
+              +
+            </ComposerPrimitive.AddAttachment>
+            <span className="rx-composer-spacer" />
+            <ComposerPrimitive.Dictate
+              className="rx-icon-btn" aria-label="Dictate" title="Dictate (browser speech recognition)">
+              🎙
+            </ComposerPrimitive.Dictate>
+            <ComposerPrimitive.StopDictation
+              className="rx-icon-btn" aria-label="Stop dictation" title="Stop dictation">
+              ⏹
+            </ComposerPrimitive.StopDictation>
+            <ThreadPrimitive.If running={false}>
+              <ComposerPrimitive.Send className="rx-send" aria-label="Send" title="Send">↑</ComposerPrimitive.Send>
+            </ThreadPrimitive.If>
+            <ThreadPrimitive.If running>
+              <ComposerPrimitive.Cancel className="rx-stop" aria-label="Stop" title="Stop">■</ComposerPrimitive.Cancel>
+            </ThreadPrimitive.If>
+          </div>
         </ComposerPrimitive.Root>
+        </ComposerPrimitive.TriggerPopoverRoot>
       </ThreadPrimitive.Root>
     </AssistantRuntimeProvider>
   );
@@ -316,6 +499,10 @@ export default function App() {
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [profileId, setProfileId] = useState("default");
   const [threads, setThreads] = useState<ThreadInfo[]>([]);
+  const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
+  const [workspaceId, setWorkspaceId] = useState("");
+  const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
+  const [newRoot, setNewRoot] = useState("");
   const [conversationId, setConversationId] = useState(
     () => localStorage.getItem("raxor-conversation") ?? crypto.randomUUID());
   const [session, setSession] = useState(0); // bump to remount chat on reconnect
@@ -389,6 +576,9 @@ export default function App() {
       setSession((s) => s + 1);
       setStatus("connected");
       void refreshThreads();
+      void rest("/workspaces").then(async (r) => {
+        if (r.ok) setWorkspaces(items(await r.json()));
+      }).catch(() => undefined);
     } catch (e: any) {
       setStatus("error");
       setError(e?.message ?? String(e));
@@ -431,6 +621,49 @@ export default function App() {
     }
     setProfileId(value);
     agent?.setProfileId(value);
+  };
+
+  const selectWorkspace = async (id: string) => {
+    setWorkspaceId(id);
+    setWorkspaceFiles([]);
+    if (!id) return;
+    // Bind as the conversation's primary workspace (ADR §8); agent cwd and
+    // approval containment follow it. @-mentions complete from its files.
+    await rest(`/conversations/${conversationId}`, {
+      method: "PATCH", body: JSON.stringify({ primary_workspace_id: id }),
+    }).catch(() => undefined);
+    const res = await rest(`/workspaces/${id}/files?limit=200`).catch(() => null);
+    if (res?.ok) {
+      setWorkspaceFiles(items(await res.json())
+        .filter((f: any) => f.kind === "file").map((f: any) => f.path));
+    }
+  };
+
+  const registerWorkspace = async () => {
+    const root = newRoot.trim();
+    if (!root) return;
+    const res = await rest("/workspaces", {
+      method: "POST",
+      body: JSON.stringify({
+        name: root.split("/").filter(Boolean).pop() ?? root,
+        root_path: root, host_id: "local", vcs_kind: "git",
+      }),
+    });
+    if (!res.ok) { setError(`Register workspace failed (${res.status})`); return; }
+    const ws = await res.json();
+    setWorkspaces((w) => [...w.filter((x) => x.id !== ws.id), ws]);
+    setNewRoot("");
+    void selectWorkspace(ws.id);
+  };
+
+  const createWorktree = async () => {
+    if (!workspaceId) return;
+    const branch = `raxor/${conversationId.slice(0, 8)}`;
+    const res = await rest(`/workspaces/${workspaceId}/worktrees`, {
+      method: "POST",
+      body: JSON.stringify({ branch, conversation_id: conversationId }),
+    });
+    if (!res.ok) setError(`Create worktree failed (${res.status})`);
   };
 
   const newConversation = () => {
@@ -527,7 +760,7 @@ export default function App() {
                 {status === "connecting" ? "Connecting…" : "Connect"}
               </button>
             )}
-            {error ? <p className="rx-error" role="alert">{error}</p> : null}
+            {error ? <p className="rx-error" role="alert">{humanizeError(error)}</p> : null}
           </section>
 
           {status === "connected" ? (
@@ -551,11 +784,47 @@ export default function App() {
               <button className="ghost-btn" onClick={() => void refreshThreads()}>Refresh list</button>
             </section>
           ) : null}
+
+          {status === "connected" ? (
+            <section className="card" aria-label="Workspace">
+              <h2>Workspace</h2>
+              <label className="field">
+                <span>Authorized root</span>
+                <select value={workspaceId} aria-label="Workspace"
+                  onChange={(e) => void selectWorkspace(e.target.value)}>
+                  <option value="">(none — server default)</option>
+                  {workspaces.map((w) => (
+                    <option key={w.id} value={w.id}>{w.name ?? w.id} · {w.root_path}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>Register root path</span>
+                <input value={newRoot} onChange={(e) => setNewRoot(e.target.value)}
+                  placeholder="/Users/you/git/project" aria-label="Workspace root path" />
+              </label>
+              <button className="btn btn-ghost" onClick={() => void registerWorkspace()}
+                disabled={!newRoot.trim()}>
+                Register workspace
+              </button>
+              {workspaceId ? (
+                <button className="btn btn-ghost" onClick={() => void createWorktree()}>
+                  Create worktree for this conversation
+                </button>
+              ) : null}
+              {workspaceFiles.length ? (
+                <p className="hint">{workspaceFiles.length} files available via @-mention.</p>
+              ) : null}
+            </section>
+          ) : null}
         </aside>
 
         <main className="centre">
           {agent ? (
-            <Chat key={`${session}:${conversationId}`} agent={agent} />
+            <Chat key={`${session}:${conversationId}`} agent={agent} ctx={{
+              conversationId, profiles, agents, workspaceFiles,
+              onNewConversation: newConversation, onTheme: setTheme,
+            }} />
           ) : (
             <div className="welcome">
               <h2>Connect to your ACP service</h2>

@@ -113,6 +113,29 @@ pub struct ParkedPermission {
     pub conversation_id: String,
 }
 
+/// Unwrap nested ACP JSON-RPC errors into a readable sentence.
+pub fn humanize_acp_error(raw: &str) -> String {
+    let mut msg = raw.to_string();
+    for _ in 0..3 {
+        let Some(start) = msg.find('{') else { break };
+        let Ok(v) = serde_json::from_str::<Value>(&msg[start..]) else {
+            break;
+        };
+        let inner = v["message"].as_str().or_else(|| v["error"].as_str());
+        match inner {
+            Some(i) if i != msg => msg = i.to_string(),
+            _ => break,
+        }
+    }
+    if msg.contains("Directory path must be absolute") {
+        return format!(
+            "Agent session failed: workspace path must be absolute ({msg}). \
+             Register an absolute workspace root or restart the server."
+        );
+    }
+    msg
+}
+
 #[derive(Default)]
 pub struct AcpRegistryInner {
     pub sessions: HashMap<String, Arc<AcpHandle>>,
@@ -121,19 +144,51 @@ pub struct AcpRegistryInner {
 }
 pub type AcpRegistry = Arc<Mutex<AcpRegistryInner>>;
 
+/// Resolve a bare agent command: sibling of current_exe first (cargo
+/// target/debug layout), then PATH. `cargo run -p raxor-server` alone
+/// does not put raxor-fake-agent on PATH.
+pub fn resolve_agent_command(command: &str) -> String {
+    resolve_agent_command_in(command, std::env::current_exe().ok().as_deref())
+}
+
+pub fn resolve_agent_command_in(command: &str, exe: Option<&std::path::Path>) -> String {
+    if command.contains('/') {
+        return command.to_string();
+    }
+    if let Some(dir) = exe.and_then(|e| e.parent()) {
+        let sibling = dir.join(command);
+        if sibling.is_file() {
+            return sibling.to_string_lossy().to_string();
+        }
+        let exe_sibling = dir.join(format!("{command}.exe"));
+        if exe_sibling.is_file() {
+            return exe_sibling.to_string_lossy().to_string();
+        }
+    }
+    command.to_string()
+}
+
 pub async fn spawn_stdio(
     command: &str,
     args: &[String],
     cwd: &str,
 ) -> anyhow::Result<Arc<AcpHandle>> {
-    let mut child = tokio::process::Command::new(command)
+    let resolved = resolve_agent_command(command);
+    let mut child = tokio::process::Command::new(&resolved)
         .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::inherit())
         .spawn()
-        .map_err(|e| anyhow::anyhow!("failed to spawn ACP agent '{command}': {e}"))?;
+        .map_err(|e| {
+            let hint = if command == "raxor-fake-agent" {
+                " — build it with: cargo build -p raxor-fake-agent (or set RAXOR_FAKE_AGENT_BIN)"
+            } else {
+                " — check the agent command is installed and on PATH"
+            };
+            anyhow::anyhow!("failed to spawn ACP agent '{command}': {e}{hint}")
+        })?;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (tx, mut rx) = mpsc::channel::<String>(256);
@@ -214,6 +269,10 @@ pub async fn ensure_session(
             }
         }
     }
+    // Legacy rows / relative env config must never reach ACP as relative cwd.
+    let cwd = crate::config::Config::absolutize(std::path::Path::new(&cwd))
+        .to_string_lossy()
+        .to_string();
     let transport = agent["transport"].as_str().unwrap_or("stdio").to_string();
     let handle = match transport.as_str() {
         "stdio" => {
@@ -404,16 +463,24 @@ async fn find_grant(st: &AppState, session_record_id: &str, capability: &str) ->
 }
 
 /// Translate one ACP session/update into AG-UI events. Returns text_started.
-async fn emit_update(emitter: &RunEmitter, upd: &Value, message_id: &str, text_started: &mut bool) {
+async fn emit_update(
+    emitter: &RunEmitter,
+    upd: &Value,
+    message_id: &str,
+    text_started: &mut bool,
+    text_acc: &mut String,
+) {
     match upd["sessionUpdate"].as_str().unwrap_or("") {
         "agent_message_chunk" => {
             if !*text_started {
                 *text_started = true;
                 emitter.emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"})).await;
             }
+            let delta = upd["content"]["text"].as_str().unwrap_or("");
+            text_acc.push_str(delta);
             emitter
                 .emit(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":message_id,
-                "delta": upd["content"]["text"].as_str().unwrap_or("")}))
+                "delta": delta}))
                 .await;
         }
         "agent_thought_chunk" => {
@@ -463,6 +530,27 @@ async fn emit_update(emitter: &RunEmitter, upd: &Value, message_id: &str, text_s
     }
 }
 
+/// Persist (or update) an assistant message so history hydration and
+/// feedback have a durable row keyed by the AG-UI message id.
+async fn persist_assistant_message(
+    st: &AppState,
+    conversation_id: &str,
+    run_id: &str,
+    message_id: &str,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let _ = execute(&st.pool,
+        "INSERT INTO messages (id,conversation_id,run_id,role,content_json,sequence,created_at) \
+         VALUES (?,?,?,'assistant',?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?) \
+         ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json",
+        &[json!(message_id), json!(conversation_id), json!(run_id),
+          json!(json!({"text": text}).to_string()), json!(conversation_id),
+          json!(now_rfc3339())]).await;
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_prompt(
     st: AppState,
@@ -499,6 +587,7 @@ async fn drive_prompt(
     }
     let message_id = new_id();
     let mut text_started = false;
+    let mut text_acc = String::new();
     let mut prompt_done: Option<anyhow::Result<Value>> = None;
     let mut parked = false;
     loop {
@@ -507,7 +596,7 @@ async fn drive_prompt(
                 let Ok(msg) = ev else { break };
                 let method = msg["method"].as_str().unwrap_or("");
                 if method == "session/update" {
-                    emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started).await;
+                    emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started, &mut text_acc).await;
                 } else if method == "session/request_permission" {
                     let params = &msg["params"];
                     let capability = capability_for_tool(params);
@@ -546,7 +635,10 @@ async fn drive_prompt(
                                  "toolCall":params["toolCall"],"options":params["options"]}})).await;
                     emitter.emit(json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
                         "outcome":{"type":"interrupt","interrupts":[
-                            {"id":approval_id,"reason":"approval","message":"Approval required"}]}})).await;
+                            {"id":approval_id,"reason":"approval","message":"Approval required",
+                             "toolCallId":params["toolCall"]["toolCallId"],
+                             "metadata":{"capability":capability,"toolCall":params["toolCall"],
+                                         "options":params["options"]}}]}})).await;
                     parked = true;
                     break;
                 }
@@ -555,13 +647,14 @@ async fn drive_prompt(
                 prompt_done = Some(done.unwrap_or_else(|_| Err(anyhow::anyhow!("prompt task lost"))));
                 while let Ok(msg) = events_rx.try_recv() {
                     if msg["method"] == "session/update" {
-                        emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started).await;
+                        emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started, &mut text_acc).await;
                     }
                 }
                 break;
             }
         }
     }
+    persist_assistant_message(&st, &conversation_id, &run_id, &message_id, &text_acc).await;
     if parked {
         return;
     }
@@ -611,24 +704,25 @@ async fn drive_prompt(
             )
             .await;
             emitter
-                .emit(json!({"type":"RUN_ERROR","message":e.to_string(),"code":"acp_error"}))
+                .emit(json!({"type":"RUN_ERROR","message":humanize_acp_error(&e.to_string()),"code":"acp_error"}))
                 .await;
         }
         None => {}
     }
 }
 
-fn extract_prompt(input: &Value) -> Option<String> {
+fn extract_prompt(input: &Value) -> Option<(Option<String>, String)> {
     let messages = input["messages"].as_array()?;
     for m in messages.iter().rev() {
         if m["role"] == "user" {
+            let id = m["id"].as_str().map(|s| s.to_string());
             if let Some(s) = m["content"].as_str() {
-                return Some(s.to_string());
+                return Some((id, s.to_string()));
             }
             if let Some(parts) = m["content"].as_array() {
                 let text: Vec<&str> = parts.iter().filter_map(|p| p["text"].as_str()).collect();
                 if !text.is_empty() {
-                    return Some(text.join("\n"));
+                    return Some((id, text.join("\n")));
                 }
             }
         }
@@ -758,8 +852,8 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     };
     let handle = ensure_session(&st, &session_record_id)
         .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let prompt_text = extract_prompt(&input).unwrap_or_default();
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
+    let (prompt_msg_id, prompt_text) = extract_prompt(&input).unwrap_or((None, String::new()));
     let now = now_rfc3339();
     execute(&st.pool,
         "INSERT INTO runs (id,conversation_id,acp_session_id,profile_id,profile_revision,workspace_id,worktree_id,status,created_at,started_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -777,9 +871,11 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     move_token(&st, &run_id, "running", "active").await;
     if !prompt_text.is_empty() {
         execute(&st.pool,
-            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,sequence,created_at) VALUES (?,?,?,'user',?,0,?)",
-            &[json!(new_id()), json!(conversation_id), json!(run_id),
-              json!(json!({"text": prompt_text}).to_string()), json!(now)]).await?;
+            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,sequence,created_at) \
+             VALUES (?,?,?,'user',?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?) \
+             ON CONFLICT(id) DO NOTHING",
+            &[json!(prompt_msg_id.unwrap_or_else(new_id)), json!(conversation_id), json!(run_id),
+              json!(json!({"text": prompt_text}).to_string()), json!(conversation_id), json!(now)]).await?;
     }
     st.acp
         .lock()
@@ -893,7 +989,7 @@ async fn resume_run(
         Some((_, parked)) => parked.handle.clone(),
         None => ensure_session(&st, &session_record_id)
             .await
-            .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?,
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?,
     };
     // Subscribe BEFORE answering so no updates are lost.
     let events_rx = handle.events.subscribe();
@@ -926,7 +1022,7 @@ async fn resume_run(
             "parentRunId": parent_run}),
             )
             .await;
-        drive_resume(st, emitter, events_rx, thread_id).await;
+        drive_resume(st, emitter, events_rx, thread_id, conversation_id).await;
     });
     Ok(sse_response(rx))
 }
@@ -937,10 +1033,12 @@ async fn drive_resume(
     emitter: RunEmitter,
     mut rx: broadcast::Receiver<Value>,
     thread_id: String,
+    conversation_id: String,
 ) {
     let run_id = emitter.run_id.clone();
     let message_id = new_id();
     let mut text_started = false;
+    let mut text_acc = String::new();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut idle = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
     loop {
@@ -949,7 +1047,7 @@ async fn drive_resume(
                 let Ok(msg) = ev else { break };
                 idle = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
                 if msg["method"] == "session/update" {
-                    emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started).await;
+                    emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started, &mut text_acc).await;
                 }
             }
             _ = tokio::time::sleep_until(idle.min(deadline)) => { break; }
@@ -963,6 +1061,7 @@ async fn drive_resume(
             .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
             .await;
     }
+    persist_assistant_message(&st, &conversation_id, &run_id, &message_id, &text_acc).await;
     move_token(&st, &run_id, "done", "completed").await;
     let _ = execute(
         &st.pool,

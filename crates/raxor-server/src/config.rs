@@ -46,6 +46,17 @@ impl Config {
                 .unwrap_or(100 * 1024 * 1024),
         }
     }
+    /// ACP requires absolute cwd; never hand an agent a relative path.
+    pub fn absolutize(path: &std::path::Path) -> PathBuf {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("/"))
+                .join(path)
+        };
+        std::fs::canonicalize(&abs).unwrap_or(abs)
+    }
     pub fn is_postgres(&self) -> bool {
         self.database_url.starts_with("postgres://")
             || self.database_url.starts_with("postgresql://")

@@ -99,7 +99,16 @@ fn main() {
                             .join(" ")
                     })
                     .unwrap_or_default();
-                chunk(&mut out, &session, "Hello from fake ACP agent. ");
+                chunk(
+                    &mut out,
+                    &session,
+                    &format!(
+                        "Hello from fake ACP agent (cwd: {}). ",
+                        std::env::current_dir()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    ),
+                );
                 if text.contains("tool") || text.contains("permission") {
                     update(
                         &mut out,

@@ -42,7 +42,7 @@ async function login(page: import("@playwright/test").Page) {
   await expect(page.getByLabel("Server URL")).toHaveValue("http://127.0.0.1:18788");
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
-  await expect(page.getByPlaceholder("Message the agent…")).toBeVisible();
+  await expect(page.getByPlaceholder("Send a message…")).toBeVisible();
   await expect(page.getByRole("status")).toContainText("Connected");
 }
 
@@ -51,9 +51,9 @@ test("chat UI streams agent text and tool call", async ({ page }) => {
   await expect(page.getByText("Ask the agent to work in your workspace.")).toBeVisible();
   // Suggested prompts are clickable and send.
   await expect(page.getByRole("button", { name: "Summarize this workspace" })).toBeVisible();
-  await page.getByPlaceholder("Message the agent…").fill("hi tool");
+  await page.getByPlaceholder("Send a message…").fill("hi tool");
   await page.getByRole("button", { name: "Send" }).click();
-  await expect(page.getByText("Hello from fake ACP agent.")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("Hello from fake ACP agent")).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText("Run shell command").first()).toBeVisible();
   // Chain-of-thought + tool group are collapsible <details>.
   const thought = page.locator("details.rx-thought");
@@ -72,7 +72,7 @@ test("chat UI streams agent text and tool call", async ({ page }) => {
 
 test("approval card: Allow Once resumes the run", async ({ page }) => {
   await login(page);
-  await page.getByPlaceholder("Message the agent…").fill("permission please");
+  await page.getByPlaceholder("Send a message…").fill("permission please");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByRole("alertdialog", { name: "Approval required" }))
     .toBeVisible({ timeout: 15_000 });
@@ -83,6 +83,10 @@ test("approval card: Allow Once resumes the run", async ({ page }) => {
 test("connection panel lists profiles incl. Copilot, theme param switches", async ({ page }) => {
   await page.goto("/?theme=dark");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/).first())
+    .toBeVisible({ timeout: 15_000 });
   const darkBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
   await page.getByRole("button", { name: "Toggle theme" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
@@ -101,7 +105,7 @@ test("connection panel lists profiles incl. Copilot, theme param switches", asyn
 test("suggestion chip sends, attachment chip renders, regenerate reruns", async ({ page }) => {
   await login(page);
   await page.getByRole("button", { name: "Run the tests" }).click();
-  await expect(page.getByText("Hello from fake ACP agent.")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("Hello from fake ACP agent")).toBeVisible({ timeout: 15_000 });
 
   const fileChooserPromise = page.waitForEvent("filechooser");
   await page.getByRole("button", { name: "Attach file" }).click();
@@ -110,14 +114,106 @@ test("suggestion chip sends, attachment chip renders, regenerate reruns", async 
     name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("hello attachment"),
   });
   await expect(page.locator(".rx-attachment")).toContainText("notes.txt");
-  await page.getByPlaceholder("Message the agent…").fill("with attachment");
+  await page.getByPlaceholder("Send a message…").fill("with attachment");
   await page.getByRole("button", { name: "Send" }).click();
-  await expect(page.getByText("Hello from fake ACP agent.").last())
+  await expect(page.getByText("Hello from fake ACP agent").last())
     .toBeVisible({ timeout: 15_000 });
 
-  const before = await page.getByText("Hello from fake ACP agent.").count();
+  const before = await page.getByText("Hello from fake ACP agent").count();
   await page.getByRole("button", { name: "Regenerate response" }).last().click();
-  await expect.poll(async () => page.getByText("Hello from fake ACP agent.").count(),
+  await expect.poll(async () => page.getByText("Hello from fake ACP agent").count(),
     { timeout: 15_000 }).toBeGreaterThanOrEqual(before);
   await page.screenshot({ path: "test-results/chat-ui.png", fullPage: true });
+});
+
+test("history hydrates, feedback persists, attachment uploads to lake", async ({ page }) => {
+  await login(page);
+  await page.getByRole("button", { name: "+ New" }).click();
+  await page.getByPlaceholder(/Send a message/).fill("history probe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/)).toBeVisible({ timeout: 15_000 });
+
+  // Feedback button -> durable row via REST.
+  await page.getByRole("button", { name: "Good response" }).last().click();
+  await expect.poll(async () => {
+    const res = await fetch(`${BASE}/api/v1/messages?limit=50`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    const rows = (await res.json()).items ?? [];
+    return rows.some((r: any) => r.role === "assistant"
+      && String((r.content_json ?? r.content)?.text ?? "").includes("Hello from fake"));
+  }, { timeout: 10_000 }).toBe(true);
+
+  // Attachment uploads to artifact lake on send.
+  const chooserPromise = page.waitForEvent("filechooser");
+  await page.getByRole("button", { name: "Attach file" }).click();
+  (await chooserPromise).setFiles({
+    name: "lake.txt", mimeType: "text/plain", buffer: Buffer.from("lake payload"),
+  });
+  await page.getByPlaceholder(/Send a message/).fill("store this");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect.poll(async () => {
+    const res = await fetch(`${BASE}/api/v1/artifacts`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    const rows = (await res.json()).items ?? [];
+    return rows.some((r: any) => r.name === "lake.txt");
+  }, { timeout: 15_000 }).toBe(true);
+
+  // Reload + reconnect: history adapter hydrates persisted messages.
+  await page.reload();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByText("history probe", { exact: true })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/Hello from fake ACP agent/).first())
+    .toBeVisible({ timeout: 15_000 });
+});
+
+test("slash commands, mentions, workspace panel", async ({ page }) => {
+  await login(page);
+  const input = page.getByPlaceholder(/Send a message/);
+  await input.click(); await input.pressSequentially("/");
+  await expect(page.getByText("/Dark theme")).toBeVisible({ timeout: 10_000 });
+  await page.getByText("/Dark theme").click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+
+  await input.fill(""); await input.pressSequentially("@");
+  await expect(page.getByText("Profiles")).toBeVisible({ timeout: 10_000 });
+
+  // Register this repo as a workspace; files become mentionable.
+  await page.getByLabel("Workspace root path").fill(process.cwd().replace(/\/e2e$/, ""));
+  await page.getByRole("button", { name: "Register workspace" }).click();
+  await expect(page.getByText(/files available via @-mention/))
+    .toBeVisible({ timeout: 15_000 });
+});
+
+test("assistant-ui default composer style, dark+light screenshots", async ({ page }) => {
+  await login(page);
+  const composer = page.locator(".rx-composer");
+  const radius = await composer.evaluate((el) => getComputedStyle(el).borderTopLeftRadius);
+  expect(parseFloat(radius)).toBeGreaterThanOrEqual(20);
+  const send = page.getByRole("button", { name: "Send" });
+  const box = await send.boundingBox();
+  expect(box).not.toBeNull();
+  expect(Math.abs(box!.width - box!.height)).toBeLessThan(2); // circular
+  const sendRadius = await send.evaluate((el) => getComputedStyle(el).borderTopLeftRadius);
+  expect(parseFloat(sendRadius)).toBeGreaterThanOrEqual(16);
+  const input = page.getByPlaceholder(/Send a message/);
+  expect(await input.evaluate((el) => el.tagName)).toBe("TEXTAREA");
+  // Toolbar is inside the container, below the textarea.
+  const toolbar = page.locator(".rx-composer-toolbar");
+  await expect(toolbar).toBeVisible();
+  const inputBox = await input.boundingBox();
+  const toolbarBox = await toolbar.boundingBox();
+  expect(toolbarBox!.y).toBeGreaterThan(inputBox!.y);
+  await input.fill("style probe");
+  await send.click();
+  await expect(page.getByText(/Hello from fake ACP agent/)).toBeVisible({ timeout: 15_000 });
+  await page.screenshot({ path: "test-results/composer-light.png" });
+  await page.goto("/?theme=dark");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  await page.screenshot({ path: "test-results/composer-dark.png" });
 });

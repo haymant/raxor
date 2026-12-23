@@ -67,7 +67,7 @@ export class RaxorHttpAgent extends HttpAgent {
     const token = await this.cfg.getAccessToken();
     const headers = new Headers(init.headers);
     headers.set("authorization", `Bearer ${token}`);
-    if (init.body) headers.set("content-type", "application/json");
+    if (init.body && !(init.body instanceof FormData)) headers.set("content-type", "application/json");
     return fetch(this.restBase() + path, { ...init, headers });
   }
 

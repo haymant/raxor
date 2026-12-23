@@ -25,7 +25,9 @@ pub struct AppState {
     pub acp: crate::bridge::AcpRegistry,
 }
 
-pub async fn build_state(cfg: Config) -> anyhow::Result<AppState> {
+pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
+    std::fs::create_dir_all(&cfg.lake_dir)?;
+    cfg.lake_dir = Config::absolutize(&cfg.lake_dir);
     let pool = db::connect(&cfg).await?;
     db::migrate(&pool, &cfg).await?;
     Ok(AppState {
@@ -78,6 +80,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/workspaces/{id}/worktrees",
             post(routes::create_worktree),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/files",
+            get(routes::workspace_files),
+        )
+        .route(
+            "/api/v1/messages/{id}/feedback",
+            post(routes::message_feedback),
         )
         .route(
             "/api/v1/artifacts",

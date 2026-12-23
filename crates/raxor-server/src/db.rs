@@ -5,8 +5,26 @@ use sqlx::{AnyPool, Column, Row};
 
 pub type Db = AnyPool;
 
-const SQLITE_MIGRATION: &str = include_str!("../../../migrations/sqlite/0001_init.sql");
-const POSTGRES_MIGRATION: &str = include_str!("../../../migrations/postgres/0001_init.sql");
+const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_init",
+        include_str!("../../../migrations/sqlite/0001_init.sql"),
+    ),
+    (
+        "0002_message_feedback",
+        include_str!("../../../migrations/sqlite/0002_message_feedback.sql"),
+    ),
+];
+const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_init",
+        include_str!("../../../migrations/postgres/0001_init.sql"),
+    ),
+    (
+        "0002_message_feedback",
+        include_str!("../../../migrations/postgres/0002_message_feedback.sql"),
+    ),
+];
 
 pub async fn connect(cfg: &Config) -> anyhow::Result<Db> {
     sqlx::any::install_default_drivers();
@@ -79,18 +97,20 @@ pub fn translate_for(sql: &str, postgres: bool) -> std::borrow::Cow<'_, str> {
 }
 
 pub async fn migrate(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
-    let sql = if cfg.is_postgres() {
-        POSTGRES_MIGRATION
+    let migrations = if cfg.is_postgres() {
+        POSTGRES_MIGRATIONS
     } else {
-        SQLITE_MIGRATION
+        SQLITE_MIGRATIONS
     };
-    sqlx::raw_sql(sql).execute(pool).await?;
-    sqlx::query(&translate(pool, "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?) ON CONFLICT(version) DO NOTHING"))
-        .bind("0001_init")
-        .bind(now_rfc3339())
-        .execute(pool)
-        .await
-        .ok();
+    for (version, sql) in migrations {
+        sqlx::raw_sql(sql).execute(pool).await?;
+        sqlx::query(&translate(pool, "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?) ON CONFLICT(version) DO NOTHING"))
+            .bind(version)
+            .bind(now_rfc3339())
+            .execute(pool)
+            .await
+            .ok();
+    }
     seed(pool, cfg).await?;
     Ok(())
 }
