@@ -108,9 +108,29 @@ pub fn router(state: AppState) -> Router {
 pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     let bind = cfg.bind.clone();
     let state = build_state(cfg).await?;
+    spawn_maintenance(state.clone());
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("raxor-server listening on {bind}");
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// In-process deterministic worker: expire pending approvals past deadline.
+/// (Hosted deployments run the same deterministic step statelessly.)
+pub fn spawn_maintenance(state: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            tick.tick().await;
+            let now = raxor_core::now_rfc3339();
+            let _ = db::execute(
+                &state.pool,
+                "UPDATE approvals SET status='expired' WHERE status='pending' \
+                 AND expires_at IS NOT NULL AND expires_at < ?",
+                &[serde_json::json!(now)],
+            )
+            .await;
+        }
+    });
 }

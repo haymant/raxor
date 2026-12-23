@@ -74,3 +74,16 @@ Counts are exact and only claim tests actually run on the build VM
   e2e deterministic (real server+fake agent) 1 passed. Playwright browser
   E2E could_not_run in VM (browser download) — harness documented in
   e2e/README.md. Live Copilot stdio test ignored/gated (no Copilot auth).
+
+## Wave 4 — Petri workflow — DONE (local)
+- crates/raxor-workflow: places/transitions/tokens, node classes
+  (deterministic/semantic), join policies all/any/quorum ceil(n/2)/
+  best_effort, failure policies, fan-out/merge with provenance, effect
+  ledger idempotency, leases with fencing_epoch + expiry reclaim +
+  heartbeat, retry bounded backoff with deterministic jitter, durable
+  cancellation, WorkflowStore/Clock traits + in-memory store, hosted
+  stateless deterministic handler (refuses semantic), worker_step,
+  run projection net (now used by server bridge graph_json).
+- Server maintenance worker expires pending approvals (30s tick).
+- Tests run: raxor-workflow 4 passed (joins, fan-out/cancel,
+  effect+lease fencing, retry/worker); raxor-server suite still green.

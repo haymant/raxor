@@ -332,8 +332,7 @@ async fn create_projection(st: &AppState, run_id: &str) -> anyhow::Result<String
         &[json!(wf_id), json!(run_id), json!(now), json!(now)]).await?;
     execute(&st.pool, "INSERT INTO workflow_revisions (id,workflow_id,revision,run_id,status,graph_json,created_at,created_by) VALUES (?,?,1,?,'active',?,?,?)",
         &[json!(rev_id), json!(wf_id), json!(run_id),
-          json!(json!({"places":["input","running","waiting_approval","done","failed","cancelled"],
-                       "transitions":["prompt","tool","approval"]}).to_string()),
+          json!(serde_json::to_string(&raxor_workflow::run_projection_net(&wf_id)).unwrap_or_default()),
           json!(now), json!("raxor-server")]).await?;
     for place in [
         "input",
