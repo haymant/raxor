@@ -1,0 +1,12 @@
+[package]
+name="raxor-fake-agent"
+version.workspace=true
+edition.workspace=true
+license.workspace=true
+repository.workspace=true
+description="RAXOR raxor-fake-agent"
+
+[dependencies]
+serde.workspace=true
+serde_json.workspace=true
+tokio.workspace=true

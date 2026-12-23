@@ -1,0 +1,29 @@
+# Decisions log
+
+- 2026-12-24 Workspace model: reusable registered workspaces (host-scoped
+  canonical root, UNIQUE(host_id, root_path)); conversations.primary_workspace_id
+  + primary_worktree_id; per-conversation worktree under
+  RAXOR_LAKE_DIR/worktrees/<workspace_id>/<worktree_id>; runs/approvals snapshot
+  workspace_id+worktree_id; extend capability_grants (no workspace_grants);
+  execution_hosts table; versioned policy_json v1.
+- 2026-12-24 UI Option C: @raxtor/react headless on @ag-ui/client/@ag-ui/core,
+  CopilotKit patterns/conventions for UI behavior unless they cannot fulfill
+  RAXOR requirements (deviations recorded here). No @copilotkit/*, no Copilot
+  Runtime, no assistant-ui.
+- 2026-12-24 License MIT OR Apache-2.0. Single-tenant, owner_id reserved,
+  scopes read/run/approve/admin, auth always on incl. local bootstrap.
+- 2026-12-24 First real ACP agent Copilot CLI stdio; deterministic fake agent
+  for CI; remote ACP behind same interface; live tunnel test env-gated.
+- 2026-12-24 Petri: schema+reducer+projection+deterministic execution first.
+- 2026-12-24 Approvals: durable before UI event; AG-UI interrupt+resume
+  validated against REST decision (REST authoritative).
+- 2026-12-24 AG-UI replay: same runId+eventCursor = attach/replay only.
+- Pins verified 2026-12-24: agent-client-protocol =5.10.0 (crates.io, ACP
+  stable v1, v2 behind unstable_protocol_v2 — not enabled), axum =0.8.9,
+  sqlx =0.8.6, tokio =1.54.1; @ag-ui/client 1.0.7, @ag-ui/core 1.0.7,
+  react 19.3.1, vite 8.4.5, typescript 7.1.2, pnpm 12.30.1 (via npx; pnpm not
+  installed on build VM, packageManager pins it for CI/corepack hosts).
+- ACP client capabilities: RAXOR advertises no fs/terminal client capabilities
+  in v1; it relies on agent session/request_permission for approval gates.
+  Containment binds RAXOR's own operations and permission requests the agent
+  sends; a local agent subprocess runs with user OS privileges (honesty note).

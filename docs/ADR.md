@@ -1,0 +1,518 @@
+# RAXOR Architecture Decision Record and Muse Agent Handoff
+
+**Status:** Accepted implementation baseline  
+**Repository:** `https://github.com/haymant/raxor` (empty baseline; Muse is authorized to push directly)  
+**Audience:** Muse implementation agent and maintainers  
+**Date:** 2026-12-24  
+**Scope:** First releasable RAXOR monorepo, server, UI packages, workflows, and macOS-first desktop target
+
+## 1. Executive decision
+
+RAXOR is a protocol-driven, thin-client agent workspace. `raxor-server` is the authoritative application backend and ACP client. It connects to coding agents using ACP v1 as the production baseline (with optional v2 Preview support gated behind `initialize` version negotiation and feature flags), pinned to an exact revision and official generated types. It translates ACP events and lifecycle into AG-UI events for browser and Tauri clients.
+
+The UI does not implement ACP and does not own execution state. `raxor-ui` and `@raxtor/react` consume the AG-UI `/ag-ui` stream and versioned REST side channels. `raxor-server` owns conversations, ACP sessions, runs, profiles, approvals, artifacts, workflow projections, authentication, persistence, reconnect, and policy enforcement.
+
+The workflow model is canonical Petri-net data from day one, primarily for observability and high-level planning. Full editable graph authoring and complete Petri execution semantics may be staged, but places, transitions, tokens, provenance, fan-out, merge, join, retry, failure, and cancellation cannot be postponed or replaced with an opaque custom DAG.
+
+Local/Tauri execution uses an in-process Rust/Tokio/Axum world with SQLx (SQLite + Postgres) and a persistent headless server/worker. Hosted execution uses Postgres plus an external durable queue and stateless transition handlers. Vercel may host the static SPA and stateless API facade; it must not host persistent ACP subprocesses, WebSocket daemons, or schedulers.
+
+## 2. Reviewed inputs and non-negotiable corrections
+
+This ADR reconciles the original `raxor-ui-handoff-spec.md`, Copilot review, the secondary architecture discussion, ACP/AG-UI references, RIGA repository conventions, and confirmed user decisions.
+
+The secondary discussion is useful for durable workflow design but contains terminology and boundary errors. ACP means **Agent Client Protocol**, not “Agent Communication Protocol,” and is authoritative for the server-to-coding-agent connection. AG-UI is the browser/Tauri-facing stream from `raxor-server`. MCP is for agent-to-tool/workflow-tool operations, not UI transport. A future A2A gateway is deferred and must use the same run, token, provenance, approval, and effect identities.
+
+## 3. System boundaries
+
+```text
+Browser / Tauri React UI / future TUI
+        │ AG-UI POST + SSE; REST /api/v1; local Tauri bridge where applicable
+        ▼
+raxor-server
+  auth • CRUD • policy • persistence • workflow projection/kernel • ACP↔AG-UI bridge
+        │ ACP v1 (v2 gated) over stdio (Tauri/local) or Streamable HTTP / WebSocket (remote/web)
+        ▼
+Coding agent service (Copilot CLI or compatible ACP agent)
+```
+
+`raxor-ui` is a thin React application shell. `@raxtor/react` is an embeddable runtime and component package. `@raxtor/ui` is the CLI/package entry point (`npx @raxtor/ui`), located in `packages/raxor-ui-cli/` with `package.json` `"name": "@raxtor/ui"`. `raxor-server` is the only component that speaks ACP in the first release. The server may expose MCP tooling to an agent, but that does not change the UI transport.
+
+## 4. ACP decision & transport recommendation
+
+ACP v1 is the authoritative production protocol. ACP v2 (Preview) may be supported only behind version negotiation at `initialize` and an explicit feature flag (treating v2’s removal of client-side `fs`/`terminal` capabilities as an additive negotiation concern rather than breaking v1). At implementation time Muse must determine the latest stable ACP v1 SDK/schema revision, pin the exact crate/package revision, record it in the repository, and use official schemas/generated types rather than inventing a custom protocol. If no published ACP v1 crate/schema is resolvable in the target environment, Muse must document the blocker and vendor a pinned schema fixture rather than silently inventing wire types.
+
+**Recommended transports by target:**
+- **Tauri / local desktop (`stdio` required):** Local agents run as subprocesses communicating via newline-delimited JSON-RPC 2.0 over `stdio`. This is mandatory for local Tauri desktop execution.
+- **Web / remote ACP (ACP transport RFD recommendation):** Per the ACP Streamable HTTP & WebSocket Transport RFD, clients supporting remote ACP over HTTP should support **both Streamable HTTP (HTTP/2 + `Acp-Connection-Id` / `Acp-Session-Id` headers, `200 OK` on `initialize`, `202 Accepted` on session POSTs, connection- and session-scoped `GET` SSE streams) and WebSocket upgrade (`GET` with `Upgrade: websocket`, text frames, cookie/session affinity)** so servers can deploy WebSocket-only for low-latency bidirectional streaming or Streamable HTTP where WebSocket is constrained. Implement WebSocket as the primary remote transport and Streamable HTTP as the companion HTTP profile under one server-side ACP client interface.
+
+The implementation must cover the ACP lifecycle needed by the product:
+
+- `initialize` with capability negotiation (and v1/v2 gating);
+- `session/new`, and capability-gated `session/load` or `session/resume`;
+- `session/prompt` and ACP update notifications;
+- `session/request_permission` mapped to durable RAXOR approval gates;
+- `session/cancel` with durable cancellation state;
+- JSON-RPC 2.0 correlation, errors (including rejecting JSON-RPC batch arrays with `-32600`), and request timeouts.
+
+Local stdio ACP may operate without network authentication. Remote ACP must authenticate. The expected test service resembles:
+
+```text
+wss://kx1vb4xv-3333.use.devtunnels.ms
+X-Tunnel-Authorization: tunnel <ACP_TUNNEL_TOKEN>
+```
+
+The successful `acp-ui.github.io` connection proves basic reachability and tunnel authentication only; it does not prove complete RAXOR ACP compatibility. Muse must provide a deterministic fake ACP agent for CI and a separately gated live Dev Tunnel test.
+
+The ACP client must support `stdio`, `remote-ws`, and `remote-http` through one server-side interface. Remote tunnel headers and tokens must be server-side environment configuration, never browser-bundled secrets or persisted in per-profile DB rows.
+
+## 5. AG-UI and HTTP contracts
+
+`raxor-server` implements the ACP-to-AG-UI bridge. The canonical agent endpoint is:
+
+```text
+POST /ag-ui
+Content-Type: application/json
+Accept: text/event-stream
+```
+
+`POST /ag-ui` is the run-start and stream entry point: it MUST be idempotent on `runId`, creating/attaching the `Run` record if not pre-created (and supporting `resume` payloads for interrupt/approval continuations). The request body is the AG-UI `RunAgentInput` shape, including the RAXOR conversation/session/run correlation fields through supported standard/custom fields. The response is an SSE stream using `id: <eventId>` and `event: <ag-ui-type>` framing with standard AG-UI lifecycle, text-message, tool-call, state snapshot/delta, and custom/raw events. Translation must preserve ACP request IDs, RAXOR event IDs, run IDs, and ordering metadata.
+
+Versioned REST side channels live under `/api/v1`, with an OpenAPI document generated or checked into the repository. REST covers health/readiness, API keys, conversations, sessions, runs, profiles, workflows, approvals, artifacts, workspace metadata, and event snapshot/replay. REST is not a replacement for AG-UI streaming.
+
+The server must retain a run after a client disconnects. A client reconnects with run ID and event cursor (opaque cursor encoding `(sequence, epoch/revision)`). If the cursor is valid, the server replays retained events and continues the stream. If it is missing, invalid, or outside the retention window, the server sends a current workflow/run snapshot and then live events. Event IDs are unique; per-run sequence numbers are monotonic.
+
+### Concrete handoff schemas
+
+These schemas are normative starting contracts for Muse. They may be represented as Rust structs plus generated TypeScript/OpenAPI types, but field meaning and identity relationships must remain compatible. The ACP wire types themselves must come from the pinned official ACP schema and are not redefined here.
+
+```ts
+type Id = string
+
+interface RaxorRunAgentInput {
+  threadId: Id                 // AG-UI conversation/thread identity
+  runId: Id
+  messages: unknown[]          // official AG-UI message shape
+  state?: unknown
+  tools?: unknown[]
+  resume?: unknown
+  forwardedProps?: {
+    conversationId: Id
+    acpSessionId?: Id
+    profileId?: Id
+    profileRevision?: number
+    workspaceId?: Id
+    eventCursor?: string
+  }
+}
+
+interface RaxorEventEnvelope<T = unknown> {
+  protocolVersion: "raxor.v1"
+  eventId: Id
+  conversationId: Id
+  runId: Id
+  acpSessionId?: Id
+  workflowId?: Id
+  sequence: number
+  timestamp: string       // RFC 3339 UTC
+  kind: string
+  payload: T
+  source: "acp" | "workflow" | "approval" | "artifact" | "server"
+}
+
+interface Conversation {
+  id: Id
+  title?: string
+  activeSessionId?: Id
+  workspaceId?: Id
+  status: "active" | "archived"
+  createdAt: string
+  updatedAt: string
+  archivedAt?: string
+}
+
+interface AcpSessionRecord {
+  id: Id
+  conversationId: Id
+  agentId: Id
+  transport: "stdio" | "remote-ws" | "remote-http"
+  protocolRevision: string
+  status: "new" | "active" | "closed" | "failed" | "archived"
+  remoteEndpoint?: string
+  createdAt: string
+  closedAt?: string
+}
+
+interface Run {
+  id: Id
+  conversationId: Id
+  acpSessionId: Id
+  profileId: Id
+  profileRevision: number
+  workflowId?: Id
+  status: "queued" | "running" | "waiting_approval" | "completed" | "failed" | "cancel_requested" | "cancelled"
+  eventSequence: number
+  createdAt: string
+  startedAt?: string
+  completedAt?: string
+}
+
+interface ScenarioProfile {
+  id: Id
+  revision: number
+  name: string
+  description?: string
+  agentId: Id
+  modelId?: string
+  instructions?: string
+  enabledTools: string[]
+  workflowTemplateId?: Id
+  approvalPolicyId: Id
+  layout: "chat" | "split" | "workspace"
+  createdAt: string
+  updatedAt: string
+}
+```
+
+The first OpenAPI contract must expose at least:
+
+```text
+GET    /api/v1/health
+GET    /api/v1/conversations
+POST   /api/v1/conversations
+GET    /api/v1/conversations/{conversationId}
+PATCH  /api/v1/conversations/{conversationId}
+POST   /api/v1/conversations/{conversationId}/archive
+POST   /api/v1/conversations/{conversationId}/restore
+GET    /api/v1/conversations/{conversationId}/sessions
+POST   /api/v1/conversations/{conversationId}/sessions
+POST   /api/v1/conversations/{conversationId}/sessions/{sessionId}/archive
+POST   /api/v1/conversations/{conversationId}/sessions/{sessionId}/restore
+GET    /api/v1/runs/{runId}
+POST   /api/v1/runs/{runId}/cancel
+POST   /api/v1/runs/{runId}/archive
+POST   /api/v1/runs/{runId}/restore
+GET    /api/v1/runs/{runId}/events?after=<cursor>
+GET    /api/v1/profiles
+POST   /api/v1/profiles
+GET    /api/v1/profiles/{profileId}/revisions
+PATCH  /api/v1/profiles/{profileId}
+GET    /api/v1/workflows/{workflowId}
+GET    /api/v1/workflows/{workflowId}/snapshot
+GET    /api/v1/approvals?status=pending
+POST   /api/v1/approvals/{approvalId}/decision
+GET    /api/v1/artifacts
+POST   /api/v1/artifacts
+GET    /api/v1/artifacts/{artifactId}
+GET    /api/v1/artifacts/{artifactId}/download
+PATCH  /api/v1/artifacts/{artifactId}
+DELETE /api/v1/artifacts/{artifactId}
+GET    /api/v1/api-keys
+POST   /api/v1/api-keys
+DELETE /api/v1/api-keys/{keyId}
+```
+
+The AG-UI endpoint accepts the official `RunAgentInput` plus the documented RAXOR correlation extension and emits standard AG-UI events. `RaxorEventEnvelope` is the persistence/replay envelope and may be carried in AG-UI custom/raw events; it is not a replacement for standard AG-UI event types.
+
+## 6. Authentication and trust
+
+**Auth is enabled by default for all deployments, including local/Tauri.** Clients (browser, Tauri UI, CLI) must send Bearer API-key authentication on all non-health endpoints and fail closed on missing, expired, revoked, or invalid tokens. Local dev and Tauri packaging may supply a documented default/bootstrap API key via configuration so out-of-the-box ergonomics remain smooth. Admin operations (create, list, revoke, rotate API keys) require `RAXOR_ADMIN_API_KEY` (checked via dedicated `X-Raxor-Admin-Key` header or scoped admin verification) and are never returned or stored in the browser.
+
+Required configuration is deliberately small. `GITHUB_TOKEN` is a Muse/GitHub Actions automation credential for pushing the implementation and configuring repository workflows; it is not a required RAXOR server runtime secret.
+
+```text
+DATABASE_URL                 # default SQLite; required in all deployments
+RAXOR_LAKE_DIR               # required artifact/conversation lake root
+ACP_TUNNEL_TOKEN             # required only for authenticated remote ACP (env-only)
+GITHUB_TOKEN                 # Muse/GitHub Actions only; not a RAXOR runtime secret
+RAXOR_ADMIN_API_KEY          # required for API-key administration endpoints
+RAXOR_API_KEYS               # JSON or CSV bootstrap list: {id,token_or_hash,scopes,expires_at}
+RAXOR_SERVER_PUBLIC_ORIGIN   # optional origin/CORS configuration
+```
+
+Use secure hashes for stored API keys, key IDs for audit, constant-time verification, expiry/revocation, scope enforcement, and last-used timestamps. Enforce origin/CORS policy, request size limits, rate limits, and SSRF protections for any configurable remote endpoint. Never log tokens, authorization headers, or full prompt secrets.
+
+The Dev Tunnel token is an ACP transport credential, not a RAXOR browser credential. Remote ACP authentication failure must be explicit and must not silently fall back to anonymous access.
+
+## 7. Persistence and identity
+
+`DATABASE_URL` is mandatory and defaults to a local SQLite URL for development/Tauri. PostgreSQL dialect support is mandatory for hosted/Vercel/Supabase deployment. Use SQLx migrations (or equivalent SQL-first migration runner) and run/test migrations against both SQLite and Postgres.
+
+Required identities:
+
+- **conversation:** user-visible thread; may contain multiple runs;
+- **ACP session:** provider/agent execution context; profile or agent changes create a new ACP session by default;
+- **run:** one execution attached to a conversation and ACP session;
+- **profile:** versioned editable runtime configuration;
+- **workflow:** canonical graph and execution revisions associated with a run;
+- **artifact:** lake-backed file/blob/metadata object;
+- **event:** immutable correlated update with event ID and sequence;
+- **approval:** durable permission request and response;
+- **capability grant:** durable, revocable, expiring session-scoped `Always Allow` record tied to policy revision;
+- **effect:** idempotent external side-effect record;
+- **workspace:** authorized absolute root and optional isolated worktree.
+
+Conversation/session/run mappings must survive reconnect and server restart. CRUD includes archive and restore where appropriate. Deletion must use explicit semantics: archive first for conversations/sessions/runs; hard deletion, if supported, must be an admin operation with artifact/reference checks.
+
+Profiles are editable and versioned in the first release. A profile captures provider/agent identity, model parameters, system/runtime behavior, tool policy, workspace policy, and metadata. Profile import/export may be deferred. Changing profile version for a new run must not mutate historical run behavior.
+
+## 8. Workspace, artifacts, and lake
+
+`RAXOR_LAKE_DIR` is mandatory and may point to local SSD, NAS, or another mounted durable filesystem. It stores conversation/run artifacts and attachment payloads through a stable layout, for example:
+
+```text
+<RAXOR_LAKE_DIR>/conversations/<conversation_id>/runs/<run_id>/artifacts/<artifact_id>/...
+```
+
+Artifact metadata is stored in the database; payloads use atomic writes, content hashes, size/type metadata, and path traversal protection. First release includes manual artifact CRUD, listing, download/stream, metadata update, and deletion with authorization checks. Automatic purge, backup, archival, deduplication policy, and lifecycle scheduling are deferred but must not invalidate the storage abstraction.
+
+A conversation has one absolute workspace root by default. Additional directories require explicit authorization. Coding scenarios may use a dedicated Git worktree under the authorized root. Every file, Git, shell, and workspace operation must be checked against the assigned root/worktree; symlink escapes and arbitrary path traversal are rejected.
+
+## 9. Approval model
+
+Approvals are backend-enforced durable gates, not UI-only cards. Support:
+
+- **Allow Once:** only the exact pending request;
+- **Always Allow:** an exact session-scoped capability grant with narrow operation class/workspace, expiration, revocation, audit identity, and policy revision;
+- **Deny:** records a denial and follows the transition’s configured denial/failure path.
+
+The persisted request includes request ID, conversation/session/run/workflow/token/transition IDs, capability, target, workspace, risk summary, creation/expiry, and policy revision. Persist the request before emitting the UI event. Approval responses are idempotent and cannot be applied to another run, session, token, or revision. Reconnect replays unresolved approval gates.
+
+Follow RIGA tool conventions: read-only tools may be allowed by profile policy; mutating/destructive tools such as write and shell require approval unless an exact session grant exists. Network access, arbitrary shell, and additional directories are separate capabilities. `Always Allow` must never mean “allow everything.”
+
+## 10. Canonical workflow/Petri model
+
+The schema is canonical from day one even if graph editing and full Petri execution are staged. At minimum include:
+
+- `workflow_places`: stable place ID, workflow/revision, kind, label, metadata;
+- `workflow_transitions`: stable transition ID, workflow/revision, kind, inputs, outputs, policy, metadata;
+- `workflow_tokens`: token ID, place, parent token, state, payload reference, provenance, timestamps;
+- `workflow_effects`: effect/idempotency key, intent/result, status, attempt, provider correlation, timestamps;
+- `capability_grants`: session-scoped `Always Allow` grants with policy revision, expiry, and revocation;
+- workflow revisions/snapshots, run mapping, event sequence, leases, and approval gates.
+
+ACP tasks and updates project into the graph: a pending ACP prompt/request is a token in an input or waiting place; a started model/tool operation is an enabled transition; streamed progress is an event associated with the transition/token; completion moves a token to its output place; permission requests create an approval place/gate; errors move tokens to failure places; cancellation moves tokens to cancelled places. The projection must retain raw ACP correlation data.
+
+Fan-out creates one child token per planned item with parent provenance and deterministic child key. Merge records each child result and preserves child identity. Join has an explicit policy: `all`, `any`, `quorum` (defaulting to `ceil(n / 2)` with explicit tie-break `fail` vs. `complete`), or `best_effort`, plus failure policy `fail_fast`, `wait_for_all`, or `continue_with_errors`. A join cannot fire until its policy is satisfied.
+
+A hybrid plan is supported: a macro skeleton may be persisted up front while a running transition creates a versioned micro-subgraph for dynamic fan-out. Expansion is append-only for an execution revision. Graph edits create a new revision and never rewrite historical events.
+
+The UI initially renders a read-only projection. Full editable workflow graphs and complete Petri execution semantics may be deferred, but schemas, reducer interfaces, projections, and deterministic tests are first-release requirements.
+
+### Migration-level schema baseline
+
+Muse must create migrations for the following logical records. Exact SQL types may differ between SQLite and Postgres, but IDs are opaque strings/UUIDs, timestamps are UTC, JSON fields are validated at the application boundary, and unique constraints must preserve idempotency.
+
+```sql
+workflow_revisions(
+  id, workflow_id, revision, run_id, status, graph_json,
+  created_at, created_by,
+  UNIQUE(workflow_id, revision)
+)
+
+workflow_places(
+  id, workflow_revision_id, place_key, kind, label, metadata_json,
+  UNIQUE(workflow_revision_id, place_key)
+)
+
+workflow_transitions(
+  id, workflow_revision_id, transition_key, node_class,
+  input_places_json, output_places_json, join_policy,
+  failure_policy, retry_policy_json, resource_policy_json, metadata_json,
+  UNIQUE(workflow_revision_id, transition_key)
+)
+
+workflow_tokens(
+  id, workflow_revision_id, run_id, token_key, parent_token_id,
+  place_id, state, branch_key, payload_ref, provenance_json,
+  created_at, updated_at
+)
+
+workflow_events(
+  event_id, run_id, workflow_id, sequence, previous_revision,
+  revision, kind, payload_json, source, created_at,
+  UNIQUE(run_id, sequence), UNIQUE(event_id)
+)
+
+workflow_effects(
+  id, idempotency_key, run_id, token_id, transition_id,
+  attempt, status, intent_json, result_json, provider_correlation_id,
+  lease_owner, started_at, completed_at,
+  UNIQUE(idempotency_key)
+)
+
+workflow_leases(
+  id, token_id, transition_id, owner_id, status,
+  lease_expires_at, heartbeat_at, attempt, retry_after,
+  fencing_epoch
+)
+
+capability_grants(
+  id, session_id, capability, target_pattern, workspace_id,
+  policy_revision, expires_at, revoked_at, revoked_reason,
+  created_at, created_by
+)
+```
+
+The relational records are the durable source for snapshots and replay. `graph_json` is a versioned convenience representation, not a substitute for normalized places, transitions, and tokens. A transition execution must update token state, event sequence, effect ledger, and lease state transactionally wherever the selected database permits. Enforce at most one active lease per `(token_id, transition_id)` and require `fencing_epoch` validation on writes.
+
+Approval and artifact records must include at least:
+
+```sql
+approvals(
+  id, conversation_id, session_id, run_id, workflow_id,
+  token_id, transition_id, tool_call_id, capability, target_json,
+  workspace_id, status, scope, policy_revision, expires_at,
+  created_at, decided_at, decided_by, revocation_reason
+)
+
+artifacts(
+  id, conversation_id, session_id, run_id, workflow_id,
+  storage_key, content_hash, mime_type, byte_size, metadata_json,
+  retention_class, created_at, deleted_at
+)
+```
+
+`approvals` must have an idempotent decision constraint or transaction path. `artifacts.storage_key` is never directly accepted from an untrusted client and must resolve beneath `RAXOR_LAKE_DIR`. These schemas are required even though automatic retention and full graph editing are deferred.
+
+## 11. Workflow kernel and runtime modes
+
+Create a dedicated Rust crate/module, initially `crates/raxor-workflow`. It owns the reducer, graph semantics, transition eligibility, token lifecycle, retry/cancellation policy, and execution-mode-neutral traits. It must not depend on React, AG-UI, or browser code.
+
+Expose interfaces equivalent to:
+
+```rust
+trait WorkflowStore { /* snapshots, tokens, effects, leases, events */ }
+trait WorkflowQueue { /* enqueue, claim, ack, retry */ }
+trait WorkflowClock { /* deterministic tests */ }
+trait WorkflowPolicy { /* approvals, retries, resources */ }
+trait WorkflowExecutor { /* deterministic and semantic nodes */ }
+```
+
+**In-process world:** local/Tauri `raxor-server` uses Axum + SQLx (SQLite), a Tokio worker pool, in-memory channels/snapshots, durable checkpoints, and a headless process that survives UI detachment. This is the default local and future offline mode.
+
+**Stateless hosted world:** hosted handlers use Postgres and an external durable queue. Each handler hydrates a token/transition, performs one idempotent step, records effect/result, updates the snapshot, and exits. The same reducer and policies apply in both worlds.
+
+The workflow engine must not assume Vercel Functions provide persistent workers. A separate persistent service is required for live ACP and long-running local/remote daemon behavior.
+
+## 12. Durable effects, leases, and recovery
+
+Every external effect has an idempotency key based on workflow ID, token ID, transition ID, attempt, and execution epoch. Record an effect-intent before invoking a model/tool/provider and record normalized result, status, provider correlation, and timestamps afterward. Queue redelivery or local retry must return the prior result or a recoverable in-progress state rather than invoke the external effect twice.
+
+Worker claims have owner ID, lease expiry, heartbeat, attempt count, retry-after, and monotonic `fencing_epoch`. Startup reconciliation reclaims expired leases and incomplete intents. Ambiguous external effects become `unknown` until an idempotent provider lookup or explicit operator decision resolves them; they must not silently become success.
+
+Cancellation is durable. It prevents new transitions, requests provider/tool cancellation where supported, and leaves `cancel_requested` or a terminal cancelled state with an audit trail.
+
+Scheduler policy includes priority lanes for interactive work, approvals, background work, and retry/reconciliation; per-workflow/conversation limits; worker/concurrency slots; bounded exponential retry with jitter; and maximum attempts. Deterministic validation, policy denial, unsupported capability, and other non-transient failures are non-retryable unless explicitly retried.
+
+Before executing a transition, perform resource preflight for concurrency, memory, and declared GPU/VRAM requirements. Telemetry may be advisory when unavailable, but the policy interface and deterministic fake are required. Exact Apple MLX/VRAM integration is optional for the first release.
+
+Classify nodes as deterministic (validation, mapping, joins, persistence, policy) or semantic (LLM generation, planning, extraction, classification). Deterministic nodes are replayable without model slots. Semantic nodes record provider/model/profile metadata and use the effect ledger.
+
+## 13. Headless daemon and reconnect
+
+The local server can run headless so a CLI/future TUI or Tauri UI can start a long workflow, detach, and reattach later. The database/lake is the source of truth. In-memory event buffering is an optimization only. A bounded ring buffer may serve recent replay, but durable event/snapshot storage handles restart and cursor gaps.
+
+A2A/multi-agent delegation is deferred. If introduced, each delegated child is a normal sub-run/token with parent run ID, profile/capability identity, provenance, approval context, and effects. No second untracked execution model is allowed.
+
+## 14. UI, packages, and embedding
+
+Use a single React + TypeScript application shell that can be served as a web SPA and packaged in Tauri v2. Use React 19 where compatible, assistant-ui integration, shadcn/Radix/Tailwind conventions where selected, and CSS isolation suitable for embedding. `@raxtor/react` must expose a provider/runtime, conversation components, workflow/approval/artifact views, and transport configuration without leaking server internals.
+
+`@raxtor/ui` must provide the CLI entry point (`packages/raxor-ui-cli/` with `"name": "@raxtor/ui"`) so `npx @raxtor/ui` works. Publishing to npm under `https://www.npmjs.com/settings/raxtor/packages` via GitHub Actions OIDC/trusted publishing is first-release scope. Do not invent a second incompatible protocol for embedding. Tauri-specific IPC may be defined using RIGA as a reference, but it is a local transport optimization to `raxor-server`, not ACP implemented in the React package.
+
+First desktop target is macOS. Windows/Linux builds are later. Offline mode means local-only stdio ACP + SQLite + local lake; the local architecture must permit it, but offline UX/sync/migration is deferred.
+
+## 15. Repository and toolchain
+
+Muse must implement and push source, configuration, migrations, documentation, and GitHub Actions directly to `https://github.com/haymant/raxor` (empty repository).
+
+Recommended monorepo shape:
+
+```text
+apps/raxor-ui/
+packages/raxor-react/
+packages/raxor-ui-cli/   # publishes as @raxtor/ui
+crates/raxor-server/
+crates/raxor-workflow/
+crates/raxor-core/
+crates/raxor-protocol/
+migrations/
+e2e/
+docs/
+.github/workflows/
+```
+
+Use pnpm for JS/TS unless the repository has a compelling existing convention. Use uv only if Python is selected for a bounded tool. Use stable Rust supported by the chosen Tauri release and deployment environment; do not encode “Rust 1.100+ or Vercel Rust” as one runtime requirement. Pin toolchain versions in `rust-toolchain.toml`, package manager metadata, and lockfiles.
+
+## 16. Scripts and CI
+
+Provide documented scripts equivalent to:
+
+```text
+pnpm dev
+pnpm dev:ui
+pnpm dev:server
+pnpm build
+pnpm lint
+pnpm typecheck
+pnpm test
+pnpm test:server
+pnpm test:protocol
+pnpm test:e2e
+pnpm test:e2e:live-acp
+pnpm db:migrate
+pnpm db:migrate:status
+pnpm build:macos
+pnpm release:dry-run
+```
+
+GitHub Actions must include pull-request checks, SQLite/Postgres migration tests, unit/protocol tests, deterministic Playwright E2E, crates.io and npm (`@raxtor/*`) build/publish on explicit version tags via GitHub Actions OIDC/trusted publishing (Muse does not run manual publishes), Vercel web deployment after checks, macOS Tauri build, and a separately gated live ACP workflow using `ACP_TUNNEL_TOKEN`. Prefer npm trusted publishing/OIDC and existing GitHub/Vercel integration so a separate Vercel token is not mandatory. Apple signing/notarization secrets are required only for signed public release; an unsigned draft macOS artifact may be produced otherwise.
+
+## 17. Muse execution order
+
+1. Inspect the empty repository and create monorepo/toolchain files.
+2. Add Rust workspace, protocol types, ACP v1 revision pin (with v2 feature gate), and deterministic ACP fixture.
+3. Add migrations (including `capability_grants` and lease fencing) and CRUD tests for SQLite and Postgres.
+4. Implement always-on auth, bootstrap/admin API-key CRUD, health/readiness, and security boundaries.
+5. Implement ACP `stdio` (mandatory for Tauri/local), `remote-ws`, and `remote-http` (Streamable HTTP) clients.
+6. Implement ACP-to-AG-UI bridge and REST/OpenAPI side channels.
+7. Implement conversations, sessions, runs, profiles, archive/restore, approvals, capability grants, artifacts, and lake CRUD.
+8. Implement Petri schema, reducer/projection, event cursor/snapshot replay, leases/fencing, effect ledger, retries, and cancellation.
+9. Implement local in-process (Axum/SQLx) and hosted stateless workflow adapters without weakening shared semantics.
+10. Implement `raxor-ui`, `@raxtor/react`, workflow/approval/artifact views, and `@raxtor/ui` CLI.
+11. Add deterministic server/UI E2E; add separately gated live Dev Tunnel E2E.
+12. Add npm (`@raxtor/*`), crates.io, Vercel, and macOS workflows; run release dry run.
+13. Commit and push all source/config/workflow changes directly to GitHub.
+
+At each step, document missing external contracts rather than silently inventing protocol behavior.
+
+## 18. Testing and acceptance criteria
+
+CI must prove ACP fixture conformance, JSON-RPC correlation/error behavior (including batch rejection), AG-UI SSE shape, REST CRUD, migrations on SQLite/Postgres, API-key authorization (including local bootstrap auth), archive/restore, profile versioning, workspace containment, artifact lake safety, approval idempotency and session-scoped `capability_grants`, event replay/cursor-gap snapshots, effect idempotency, lease recovery/fencing, retry/backoff, cancellation, fan-out/merge/join projection, deterministic workflow reduction, and UI rendering of text/tool/approval/workflow events.
+
+The live test, when `ACP_TUNNEL_TOKEN` and endpoint configuration exist, must verify authenticated remote ACP initialize/session/prompt/update/cancel behavior and end-to-end delivery through `raxor-server` to AG-UI. It must not be required for ordinary pull requests.
+
+First-release deliverables are `raxor-server` with `stdio` (mandatory Tauri/local) and authenticated remote ACP (`remote-ws` + `remote-http`); AG-UI `/ag-ui`; versioned REST/OpenAPI; SQLite/Postgres migrations; CRUD/archive/restore; editable profiles; Allow Once/Always Allow/Deny with `capability_grants`; lake-backed manual artifact CRUD; canonical Petri schema/projection; event replay; effect/lease/retry foundations; `raxor-ui`; `@raxtor/react`; `@raxtor/ui`; deterministic E2E; gated live ACP integration; CI-driven npm/crates.io publishing; Vercel web deployment; and macOS build automation.
+
+## 19. Secondary-review reconciliation checklist
+
+The following points are intentionally explicit because they were missing or ambiguous in earlier drafts:
+
+- dedicated `crates/raxor-workflow` boundary;
+- event/effect ledger and idempotency keys;
+- durable worker leases (`fencing_epoch`) and startup reconciliation;
+- priority lanes, concurrency limits, memory/VRAM preflight, and retry policy;
+- deterministic versus semantic node classification;
+- detached/reattachable headless daemon and ring-buffer/durable replay;
+- dynamic macro/micro fan-out, merge, and join policies;
+- durable approval replay and exact session-scoped `Always Allow` (`capability_grants`);
+- RIGA-style workspace/worktree containment and read-only versus mutating tool classes;
+- MCP limited to agent/tool/workflow operations;
+- ACP/AG-UI boundary corrected in favor of ACP server-to-agent and AG-UI UI-to-server;
+- A2A explicitly deferred but assigned the same provenance model;
+- Vercel persistent-process boundary retained;
+- `@raxtor` npm scope aligned and CI-owned publishing via GitHub Actions OIDC;
+- always-on auth with local bootstrap/admin keys;
+- ACP `stdio` for Tauri/local and Streamable HTTP + WebSocket for remote/web.
+
+These foundations do not require every advanced UI or scheduler optimization in the first milestone. They require stable schemas, interfaces, persistence fields, deterministic fakes, and conformance tests now so future implementation does not require a protocol or database redesign.

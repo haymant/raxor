@@ -1,0 +1,24 @@
+{
+  "name": "raxor-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "packageManager": "pnpm@12.30.1",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "pnpm --filter @raxor/ui-app dev",
+    "dev:ui": "pnpm --filter @raxor/ui-app dev",
+    "dev:server": "cargo run -p raxor-server",
+    "build": "pnpm -r build && cargo build --workspace",
+    "lint": "pnpm -r lint",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test && cargo test --workspace",
+    "test:server": "cargo test -p raxor-server",
+    "test:protocol": "cargo test -p raxor-protocol -p raxor-workflow",
+    "test:e2e": "pnpm --filter @raxor/e2e test",
+    "test:e2e:live-acp": "cargo test -p raxor-server --test live_acp -- --ignored",
+    "db:migrate": "cargo run -p raxor-server -- migrate",
+    "db:migrate:status": "cargo run -p raxor-server -- migrate-status",
+    "build:macos": "echo 'macOS build runs in CI (macos runner); see .github/workflows/macos.yml'",
+    "release:dry-run": "bash scripts/release-dry-run.sh"
+  }
+}

@@ -1,0 +1,16 @@
+target/
+node_modules/
+dist/
+.raxor-lake/
+*.db
+*.db-journal
+*.db-wal
+.env
+.env.*
+!.env.example
+.DS_Store
+coverage/
+playwright-report/
+test-results/
+apps/raxor-desktop/src-tauri/target/
+apps/raxor-desktop/src-tauri/gen/
