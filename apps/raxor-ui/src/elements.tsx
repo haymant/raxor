@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { Paperclip, ThumbsDown } from "lucide-react";
 import {
   SelectionToolbarPrimitive,
   useAui,
@@ -190,7 +191,7 @@ export function FeedbackDialogButton({ onSubmit }: {
   return (
     <>
       <button type="button" className="rx-action" aria-label="Bad response" title="Bad response"
-        onClick={() => setOpen(true)}>👎</button>
+        onClick={() => setOpen(true)}><ThumbsDown size={14} /></button>
       {open ? (
         <div className="rx-dialog-backdrop" onClick={() => setOpen(false)}>
           <div className="rx-dialog" role="dialog" aria-label="Feedback" onClick={(e) => e.stopPropagation()}>
@@ -357,7 +358,7 @@ export function ArtifactsPanel({ rest, conversationId }: { rest: RestFn; convers
       <h2>Artifacts</h2>
       {artifacts.map((a) => (
         <div key={a.id} className="rx-panel-row">
-          <span>📎 {a.name ?? a.id.slice(0, 8)}
+          <span><Paperclip size={12} aria-hidden /> {a.name ?? a.id.slice(0, 8)}
             <span className="muted"> · {a.byte_size ?? 0} B</span></span>
           <button type="button" className="ghost-btn" onClick={() => void download(a)}
             aria-label={`Download ${a.name ?? "artifact"}`}>Download</button>

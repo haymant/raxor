@@ -55,14 +55,22 @@ test("chat UI streams agent text and tool call", async ({ page }) => {
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText("Hello from fake ACP agent")).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText("Run shell command").first()).toBeVisible();
-  // Chain-of-thought + tool group are collapsible <details>.
-  const thought = page.locator("details.rx-thought");
-  await expect(thought).toHaveCount(1);
-  await expect(page.locator("details.rx-tool-group")).toHaveCount(1);
-  await thought.locator("> summary").click();
-  await expect(page.getByText("Run shell command").first()).toBeHidden();
-  await thought.locator("> summary").click();
-  await expect(page.getByText("Run shell command").first()).toBeVisible();
+  // Regression: ACP metadata updates never render as tool cards.
+  await expect(page.getByText("acp.session_update")).toHaveCount(0);
+  // Tool timeline: 2 steps, one-line disclosures expanding to detail.
+  await expect(page.locator(".rx-tool-timeline")).toHaveCount(1);
+  await expect(page.locator(".rx-tool-timeline-head")).toContainText("2 steps");
+  const steps = page.locator("details.rx-tool-step");
+  await expect(steps).toHaveCount(2);
+  await expect(steps.first()).toHaveAttribute("data-status", "complete");
+  // Primary-arg chip is on the summary line; detail stays collapsed.
+  await expect(steps.first().locator(".rx-tool-chip")).toContainText("echo hello");
+  await expect(steps.first()).not.toHaveAttribute("open", "");
+  await steps.first().locator("> summary").click();
+  await expect(steps.first().locator(".rx-tool-detail")).toContainText("hello");
+  await steps.first().locator("> summary").click();
+  // Reasoning is a quiet collapsible.
+  await expect(page.locator("details.rx-reasoning-group")).toHaveCount(1);
   // Action bar + scroll-to-bottom affordances exist.
   await expect(page.getByRole("button", { name: "Copy message" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Regenerate response" })).toBeVisible();
@@ -261,4 +269,61 @@ test("elements: draft restore, command palette, feedback dialog, panels", async 
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
   await page.screenshot({ path: "test-results/elements-light.png" });
+});
+
+test("narrow viewport: panel is a header-menu drawer, chat full width", async ({ page }) => {
+  await page.setViewportSize({ width: 480, height: 800 });
+  await page.goto("/?theme=dark");
+  // Panel hidden by default; menu button in header opens the drawer.
+  const sidebar = page.locator(".sidebar");
+  await expect(sidebar).not.toHaveClass(/drawer-open/);
+  const menu = page.getByRole("button", { name: "Open panel" });
+  await expect(menu).toBeVisible();
+  await menu.click();
+  await expect(sidebar).toHaveClass(/drawer-open/);
+  await expect(page.locator(".rx-scrim")).toBeVisible();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  // Esc closes; chat body is full-width and usable.
+  await page.keyboard.press("Escape");
+  await expect(sidebar).not.toHaveClass(/drawer-open/);
+  const input = page.getByPlaceholder(/Send a message/);
+  await input.fill("hi tool");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("acp.session_update")).toHaveCount(0);
+  await expect(page.locator("details.rx-tool-step")).toHaveCount(2);
+  await page.screenshot({ path: "../../your_files/raxor-messages-narrow-dark-2026-12-24.png" });
+  // Selecting a conversation from the drawer closes it.
+  await menu.click();
+  await expect(sidebar).toHaveClass(/drawer-open/);
+  await page.locator(".sidebar").getByRole("button", { name: "+ New" }).click();
+  await expect(sidebar).not.toHaveClass(/drawer-open/);
+});
+
+test("desktop conversation: message pair, actions, timeline screenshot", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.goto("/?theme=dark");
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  // Desktop: no menu button, sidebar in flow.
+  await expect(page.getByRole("button", { name: "Open panel" })).toBeHidden();
+  await page.getByPlaceholder(/Send a message/).fill("hi tool");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Tool finished/)).toBeVisible({ timeout: 15_000 });
+  // Action icons are SVG (Lucide), not emoji/glyphs.
+  const copy = page.getByRole("button", { name: "Copy message" }).last();
+  await expect(copy.locator("svg")).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Good response" }).last()
+    .locator("svg")).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "More response actions" }).last())
+    .toBeAttached();
+  // User bubble: rounded-2xl (16px), right-aligned within the column.
+  const bubble = page.locator(".rx-bubble-user").last();
+  const radius = await bubble.evaluate((el) => getComputedStyle(el).borderTopLeftRadius);
+  expect(parseFloat(radius)).toBe(16);
+  await page.locator(".rx-msg").last().hover();
+  await page.screenshot({ path: "../../your_files/raxor-messages-desktop-dark-2026-12-24.png" });
 });

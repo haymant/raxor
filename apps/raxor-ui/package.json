@@ -16,6 +16,7 @@
     "@assistant-ui/react-ag-ui": "^0.1.18",
     "@assistant-ui/react-markdown": "^0.14.29",
     "@raxor.ai/react": "workspace:*",
+    "lucide-react": "^1.95.0",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

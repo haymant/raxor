@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActionBarPrimitive,
+  AuiIf,
   AssistantRuntimeProvider,
   AttachmentPrimitive,
   BranchPickerPrimitive,
@@ -22,6 +23,12 @@ import {
   useAgUiSubmitInterruptResponses,
 } from "@assistant-ui/react-ag-ui";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
+import {
+  Archive, ArrowDown, ArrowUp, Brain, Check, ChevronDown, ChevronLeft,
+  ChevronRight, Copy, Download, Ellipsis, FileSearch, FolderInput, Globe,
+  Menu, Mic, Moon, Paperclip, PenLine, Plus, RefreshCw, Search, Square,
+  Sun, Terminal, ThumbsUp, Trash2, Volume2, Wrench, X,
+} from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
 import "@raxor.ai/react/styles.css";
 import {
@@ -58,36 +65,95 @@ function initialTheme(): Theme {
 
 // ---------- chat pieces (assistant-ui primitives, hand-styled) ----------
 
+const KIND_ICONS: Record<string, any> = {
+  execute: Terminal, read: FileSearch, edit: PenLine, search: Search,
+  fetch: Globe, delete: Trash2, move: FolderInput, think: Brain,
+};
+
+function toolMeta(props: any) {
+  let args = props.args;
+  if (!args && props.argsText) {
+    try { args = JSON.parse(props.argsText); } catch { args = undefined; }
+  }
+  const title = args?.title ?? props.toolName ?? "Tool call";
+  const kind = args?.kind ?? "other";
+  const input = args?.input ?? args;
+  const chip = [input?.command, input?.path, input?.query, input?.url,
+    input?.file, args?.locations?.[0]?.path]
+    .find((v) => typeof v === "string" && v) as string | undefined;
+  const failed = props.isError === true
+    || (props.status?.type === "incomplete" && props.status?.reason === "error");
+  const running = !failed && props.result === undefined
+    && props.status?.type !== "complete";
+  return { args, title, kind, chip, failed, running };
+}
+
+/** One timeline step: status dot on the rail, kind icon, verb/title,
+ *  primary-argument chip, check/cross when settled; one-line disclosure
+ *  expanding to request + result (elements 19/21). */
 function ToolCallView(props: any) {
-  const name = props.toolName ?? props.toolCallId ?? "tool";
-  const status = props.status?.type ?? (props.result !== undefined ? "complete" : "running");
+  const { args, title, kind, chip, failed, running } = toolMeta(props);
+  const Icon = KIND_ICONS[kind] ?? Wrench;
+  const status = failed ? "failed" : running ? "running" : "complete";
+  const request = args?.input !== undefined
+    ? JSON.stringify(args.input, null, 2) : props.argsText;
   return (
-    <div className="rx-tool" data-status={status}>
-      <div className="rx-tool-head">
-        <span aria-hidden>⚙</span> {name}
-        <span className="rx-tool-status">{status}</span>
+    <details className="rx-tool-step" data-status={status}>
+      <summary className="rx-tool-summary">
+        <span className={`rx-tool-dot rx-tool-dot-${status}`} aria-hidden />
+        <Icon className="rx-tool-kind" size={14} aria-hidden />
+        <span className={`rx-tool-title${running ? " rx-shimmer" : ""}`}>{title}</span>
+        {chip ? <code className="rx-tool-chip">{chip}</code> : null}
+        <span className="rx-tool-state" aria-label={status}>
+          {failed ? <X size={14} /> : running ? null : <Check size={14} />}
+        </span>
+        <ChevronDown className="rx-tool-chevron" size={14} aria-hidden />
+      </summary>
+      <div className="rx-tool-detail">
+        {request ? (looksLikeDiff(request)
+          ? <DiffView text={request} />
+          : <pre className="rx-code">{request}</pre>) : null}
+        {props.result !== undefined ? (() => {
+          const text = typeof props.result === "string" ? props.result
+            : JSON.stringify(props.result, null, 2);
+          if (!text) return null;
+          if (looksLikeDiff(text)) return <DiffView text={text} />;
+          if (kind === "execute") return <TerminalView text={text} status={status} />;
+          return <pre className="rx-code">{text}</pre>;
+        })() : null}
       </div>
-      {props.argsText ? (looksLikeDiff(props.argsText)
-        ? <DiffView text={props.argsText} />
-        : <pre className="rx-code">{props.argsText}</pre>) : null}
-      {props.result !== undefined ? (() => {
-        const text = typeof props.result === "string" ? props.result
-          : JSON.stringify(props.result, null, 2);
-        if (looksLikeDiff(text)) return <DiffView text={text} />;
-        if (/shell|terminal|exec|command/i.test(name))
-          return <TerminalView text={text} status={status} />;
-        return <pre className="rx-code">{text}</pre>;
-      })() : null}
-    </div>
+    </details>
   );
 }
 
 function ReasoningView(props: any) {
+  return <div className="rx-reasoning-text">{props.text}</div>;
+}
+
+/** Element 09 catch-all: Ellipsis trigger, rounded-xl menu. */
+function MoreActions() {
+  const [open, setOpen] = useState(false);
   return (
-    <details className="rx-reasoning">
-      <summary>Reasoning</summary>
-      <div>{props.text}</div>
-    </details>
+    <span className="rx-more">
+      <button type="button" className="rx-action" aria-label="More response actions"
+        title="More" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Ellipsis size={14} />
+      </button>
+      {open ? (
+        <span className="rx-more-menu" role="menu">
+          <ActionBarPrimitive.ExportMarkdown className="rx-more-item"
+            aria-label="Export as markdown" onClick={() => setOpen(false)}>
+            <Download size={16} /> Export as Markdown
+          </ActionBarPrimitive.ExportMarkdown>
+          <ActionBarPrimitive.Speak className="rx-more-item" aria-label="Read aloud">
+            <Volume2 size={16} /> Read aloud
+          </ActionBarPrimitive.Speak>
+          <ActionBarPrimitive.StopSpeaking className="rx-more-item" aria-label="Stop reading">
+            <Square size={16} /> Stop reading
+          </ActionBarPrimitive.StopSpeaking>
+        </span>
+      ) : null}
+    </span>
   );
 }
 
@@ -105,29 +171,27 @@ function MessageView() {
         <div className="rx-bubble rx-bubble-assistant">
           <MessagePrimitive.GroupedParts
             groupBy={groupPartByType({
-              reasoning: ["group-thought", "group-reasoning"],
-              "tool-call": ["group-thought", "group-tool"],
+              reasoning: ["group-reasoning"],
+              "tool-call": ["group-tool"],
             })}
           >
             {({ part, children }: any) => {
               switch (part.type) {
-                case "group-thought":
+                case "group-reasoning":
                   return (
-                    <details className="rx-thought" open>
-                      <summary>
-                        Chain of thought · {part.indices.length} step{part.indices.length === 1 ? "" : "s"}
-                      </summary>
+                    <details className="rx-reasoning-group">
+                      <summary>Reasoning</summary>
                       {children}
                     </details>
                   );
-                case "group-reasoning":
-                  return <div className="rx-reasoning-group">{children}</div>;
                 case "group-tool":
                   return (
-                    <details className="rx-tool-group" open>
-                      <summary>Tool calls · {part.indices.length}</summary>
+                    <div className="rx-tool-timeline" aria-label="Tool timeline">
+                      <div className="rx-tool-timeline-head">
+                        {part.indices.length} step{part.indices.length === 1 ? "" : "s"}
+                      </div>
                       {children}
-                    </details>
+                    </div>
                   );
                 case "text":
                   return <MarkdownTextPrimitive className="rx-md" />;
@@ -142,7 +206,7 @@ function MessageView() {
                 case "file":
                   return (
                     <div className="rx-file-part">
-                      📎 {part.filename ?? "file"}
+                      <Paperclip size={14} aria-hidden /> {part.filename ?? "file"}
                       {part.data ? (
                         <a href={part.data} download={part.filename ?? "file"}> download</a>
                       ) : null}
@@ -167,11 +231,16 @@ function MessageView() {
           </MessagePrimitive.Error>
           <div className="rx-msg-footer">
             <ActionBarPrimitive.Root className="rx-actions" hideWhenRunning autohide="not-last">
-              <ActionBarPrimitive.Copy className="rx-action" aria-label="Copy message" title="Copy">⧉</ActionBarPrimitive.Copy>
-              <ActionBarPrimitive.Reload className="rx-action" aria-label="Regenerate response" title="Regenerate">↻</ActionBarPrimitive.Reload>
-              <ActionBarPrimitive.ExportMarkdown className="rx-action" aria-label="Export as markdown" title="Export markdown">⬇</ActionBarPrimitive.ExportMarkdown>
+              <ActionBarPrimitive.Copy className="rx-action" aria-label="Copy message" title="Copy">
+                <AuiIf condition={(st: any) => st.message.isCopied}>
+                  <Check size={14} className="rx-copied" />
+                </AuiIf>
+                <AuiIf condition={(st: any) => !st.message.isCopied}>
+                  <Copy size={14} />
+                </AuiIf>
+              </ActionBarPrimitive.Copy>
               <ActionBarPrimitive.FeedbackPositive className="rx-action" aria-label="Good response" title="Good response">
-                👍
+                <ThumbsUp size={14} />
               </ActionBarPrimitive.FeedbackPositive>
               <FeedbackDialogButton onSubmit={(comment, messageId) => {
                 void agent.rest(`/messages/${messageId}/feedback`, {
@@ -179,13 +248,15 @@ function MessageView() {
                   body: JSON.stringify({ type: "negative", comment, conversation_id: conversationId }),
                 }).catch(() => undefined);
               }} />
-              <ActionBarPrimitive.Speak className="rx-action" aria-label="Read aloud" title="Read aloud">🔊</ActionBarPrimitive.Speak>
-              <ActionBarPrimitive.StopSpeaking className="rx-action" aria-label="Stop reading" title="Stop reading">⏹</ActionBarPrimitive.StopSpeaking>
+              <ActionBarPrimitive.Reload className="rx-action" aria-label="Regenerate response" title="Regenerate">
+                <RefreshCw size={14} />
+              </ActionBarPrimitive.Reload>
+              <MoreActions />
             </ActionBarPrimitive.Root>
             <BranchPickerPrimitive.Root className="rx-branch" hideWhenSingleBranch>
-              <BranchPickerPrimitive.Previous className="rx-action" aria-label="Previous branch">‹</BranchPickerPrimitive.Previous>
+              <BranchPickerPrimitive.Previous className="rx-action" aria-label="Previous branch"><ChevronLeft size={14} /></BranchPickerPrimitive.Previous>
               <BranchPickerPrimitive.Number />/<BranchPickerPrimitive.Count />
-              <BranchPickerPrimitive.Next className="rx-action" aria-label="Next branch">›</BranchPickerPrimitive.Next>
+              <BranchPickerPrimitive.Next className="rx-action" aria-label="Next branch"><ChevronRight size={14} /></BranchPickerPrimitive.Next>
             </BranchPickerPrimitive.Root>
           </div>
         </div>
@@ -430,7 +501,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           <QuoteToolbar />
           <ApprovalCards agent={agent} />
           <ThreadPrimitive.ScrollToBottom className="rx-scroll-bottom" aria-label="Scroll to bottom">
-            ↓
+            <ArrowDown size={16} />
           </ThreadPrimitive.ScrollToBottom>
         </ThreadPrimitive.Viewport>
         <ComposerPrimitive.TriggerPopoverRoot>
@@ -464,17 +535,19 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                 ))}
               </ComposerPrimitive.TriggerPopoverItems>
             </ComposerPrimitive.TriggerPopover>
+          <div className="rx-attachments">
           <ComposerPrimitive.Attachments>
             {() => (
               <span className="rx-attachment">
                 <AttachmentPrimitive.unstable_Thumb className="rx-attachment-thumb" />
                 <AttachmentPrimitive.Name />
                 <AttachmentPrimitive.Remove className="rx-attachment-remove" aria-label="Remove attachment">
-                  ×
+                  <X size={12} />
                 </AttachmentPrimitive.Remove>
               </span>
             )}
           </ComposerPrimitive.Attachments>
+          </div>
           <ComposerPrimitive.Input
             className="rx-composer-input"
             placeholder="Send a message…  (/ commands, @ mentions)"
@@ -484,23 +557,23 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           <div className="rx-composer-toolbar">
             <ComposerPrimitive.AddAttachment
               className="rx-icon-btn" aria-label="Attach file" title="Attach file (uploads to artifact lake)">
-              +
+              <Plus size={18} />
             </ComposerPrimitive.AddAttachment>
             <span className="rx-composer-spacer" />
             <ContextRing />
             <ComposerPrimitive.Dictate
               className="rx-icon-btn" aria-label="Dictate" title="Dictate (browser speech recognition)">
-              🎙
+              <Mic size={16} />
             </ComposerPrimitive.Dictate>
             <ComposerPrimitive.StopDictation
               className="rx-icon-btn" aria-label="Stop dictation" title="Stop dictation">
-              ⏹
+              <Square size={14} />
             </ComposerPrimitive.StopDictation>
             <ThreadPrimitive.If running={false}>
-              <ComposerPrimitive.Send className="rx-send" aria-label="Send" title="Send">↑</ComposerPrimitive.Send>
+              <ComposerPrimitive.Send className="rx-send" aria-label="Send" title="Send"><ArrowUp size={16} /></ComposerPrimitive.Send>
             </ThreadPrimitive.If>
             <ThreadPrimitive.If running>
-              <ComposerPrimitive.Cancel className="rx-stop" aria-label="Stop" title="Stop">■</ComposerPrimitive.Cancel>
+              <ComposerPrimitive.Cancel className="rx-stop" aria-label="Stop" title="Stop"><Square size={14} /></ComposerPrimitive.Cancel>
             </ThreadPrimitive.If>
           </div>
         </ComposerPrimitive.Root>
@@ -531,6 +604,13 @@ export default function App() {
     () => localStorage.getItem("raxor-conversation") ?? crypto.randomUUID());
   const [session, setSession] = useState(0); // bump to remount chat on reconnect
   const [threadQuery, setThreadQuery] = useState("");
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setDrawerOpen(false); };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, [drawerOpen]);
   const tokenRef = useRef(token);
   tokenRef.current = token;
 
@@ -692,12 +772,14 @@ export default function App() {
   };
 
   const newConversation = () => {
+    setDrawerOpen(false);
     const id = crypto.randomUUID();
     localStorage.setItem("raxor-conversation", id);
     setConversationId(id);
   };
 
   const selectConversation = (id: string) => {
+    setDrawerOpen(false);
     localStorage.setItem("raxor-conversation", id);
     setConversationId(id);
   };
@@ -726,6 +808,10 @@ export default function App() {
         })),
       ]} />
       <header className="topbar">
+        <button className="rx-menu-btn" aria-label="Open panel" aria-expanded={drawerOpen}
+          onClick={() => setDrawerOpen(true)}>
+          <Menu size={18} />
+        </button>
         <div className="brand">RAXOR</div>
         <div className="topbar-right">
           <span className={`dot dot-${status}`} aria-hidden />
@@ -737,13 +823,17 @@ export default function App() {
             aria-label="Toggle theme"
             onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
           >
-            {theme === "dark" ? "☀ Light" : "☾ Dark"}
+            {theme === "dark" ? <><Sun size={14} /> Light</> : <><Moon size={14} /> Dark</>}
           </button>
         </div>
       </header>
 
       <div className="layout">
-        <aside className="sidebar">
+        {drawerOpen ? (
+          <div className="rx-scrim" aria-hidden onClick={() => setDrawerOpen(false)} />
+        ) : null}
+        <aside className={`sidebar${drawerOpen ? " drawer-open" : ""}`}
+          aria-label="Control panel">
           <section className="card" aria-label="ACP service connection">
             <h2>ACP service</h2>
             <label className="field">
@@ -838,7 +928,7 @@ export default function App() {
                             title="Archive"
                             onClick={() => void rest(`/conversations/${t.id}/archive`,
                               { method: "POST", body: "{}" }).then(() => refreshThreads())}>
-                            🗄
+                            <Archive size={14} />
                           </button>
                         </div>
                       </React.Fragment>

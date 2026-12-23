@@ -462,71 +462,242 @@ async fn find_grant(st: &AppState, session_record_id: &str, capability: &str) ->
         .await.ok().flatten()
 }
 
-/// Translate one ACP session/update into AG-UI events. Returns text_started.
-async fn emit_update(
-    emitter: &RunEmitter,
-    upd: &Value,
-    message_id: &str,
-    text_started: &mut bool,
-    text_acc: &mut String,
-) {
+/// Per-run translation state for ACP session/update -> AG-UI.
+#[derive(Default)]
+pub struct UpdateState {
+    pub text_started: bool,
+    pub reasoning_started: bool,
+    pub text_acc: String,
+    /// toolCallId -> (title, kind, result already emitted)
+    tools: HashMap<String, (String, String, bool)>,
+}
+
+impl UpdateState {
+    /// Close open text/reasoning streams; returns events to emit.
+    pub fn finish(&mut self, message_id: &str) -> Vec<Value> {
+        let mut ev = Vec::new();
+        if self.reasoning_started {
+            self.reasoning_started = false;
+            ev.push(json!({"type":"REASONING_MESSAGE_END","messageId":message_id}));
+            ev.push(json!({"type":"REASONING_END","messageId":message_id}));
+        }
+        if self.text_started {
+            self.text_started = false;
+            ev.push(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}));
+        }
+        ev
+    }
+}
+
+fn content_text(block: &Value) -> String {
+    match block["type"].as_str().unwrap_or("") {
+        "text" => block["text"].as_str().unwrap_or("").to_string(),
+        "resource_link" => block["uri"].as_str().unwrap_or("").to_string(),
+        "resource" => block["resource"]["text"].as_str().unwrap_or("").to_string(),
+        "image" | "audio" => format!("[{} content]", block["type"].as_str().unwrap_or("media")),
+        _ => block["text"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+/// Flatten ACP ToolCallContent[] (content/diff/terminal/session) to text.
+fn tool_content_text(content: &Value) -> String {
+    let Some(items) = content.as_array() else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in items {
+        match item["type"].as_str().unwrap_or("") {
+            "content" => parts.push(content_text(&item["content"])),
+            "diff" => {
+                let path = item["path"].as_str().unwrap_or("file");
+                let mut d = format!("--- {path}\n+++ {path}\n");
+                if let Some(old) = item["oldText"].as_str() {
+                    for l in old.lines() {
+                        d.push_str(&format!("-{l}\n"));
+                    }
+                }
+                if let Some(new) = item["newText"].as_str() {
+                    for l in new.lines() {
+                        d.push_str(&format!("+{l}\n"));
+                    }
+                }
+                parts.push(d);
+            }
+            "terminal" => parts.push(format!(
+                "[terminal {}]",
+                item["terminalId"].as_str().unwrap_or("")
+            )),
+            "session" => parts.push("[subagent session]".to_string()),
+            _ => {}
+        }
+    }
+    parts
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn state_delta(path: &str, value: Value) -> Value {
+    json!({"type":"STATE_DELTA","delta":[{"op":"add","path":path,"value":value}]})
+}
+
+/// Translate one ACP v1 `session/update` (schema: agent-client-protocol
+/// 5.10 / schema 1.26.1 `SessionUpdate`, tagged `sessionUpdate`) into
+/// AG-UI events. Only message/thought/tool variants enter the message
+/// stream; plan/commands/mode/config/info/usage/notice/compaction and
+/// unknown variants become STATE_DELTA under /acp (never fake tool
+/// cards — that was the "acp.session_update" spam bug: CUSTOM events
+/// render as tool-call parts in @assistant-ui/react-ag-ui).
+pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> Vec<Value> {
+    let mut ev = Vec::new();
     match upd["sessionUpdate"].as_str().unwrap_or("") {
         "agent_message_chunk" => {
-            if !*text_started {
-                *text_started = true;
-                emitter.emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"})).await;
+            let delta = content_text(&upd["content"]);
+            if delta.is_empty() {
+                return ev;
             }
-            let delta = upd["content"]["text"].as_str().unwrap_or("");
-            text_acc.push_str(delta);
-            emitter
-                .emit(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":message_id,
-                "delta": delta}))
-                .await;
+            if st.reasoning_started {
+                st.reasoning_started = false;
+                ev.push(json!({"type":"REASONING_MESSAGE_END","messageId":message_id}));
+                ev.push(json!({"type":"REASONING_END","messageId":message_id}));
+            }
+            if !st.text_started {
+                st.text_started = true;
+                ev.push(
+                    json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}),
+                );
+            }
+            st.text_acc.push_str(&delta);
+            ev.push(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":message_id,"delta":delta}));
         }
         "agent_thought_chunk" => {
-            emitter
-                .emit(
-                    json!({"type":"REASONING_MESSAGE_CONTENT","messageId":message_id,
-                "delta": upd["content"]["text"].as_str().unwrap_or("")}),
-                )
-                .await;
+            let delta = content_text(&upd["content"]);
+            if delta.is_empty() {
+                return ev;
+            }
+            if !st.reasoning_started {
+                st.reasoning_started = true;
+                ev.push(json!({"type":"REASONING_START","messageId":message_id}));
+                ev.push(json!({"type":"REASONING_MESSAGE_START","messageId":message_id,"role":"reasoning"}));
+            }
+            ev.push(
+                json!({"type":"REASONING_MESSAGE_CONTENT","messageId":message_id,"delta":delta}),
+            );
         }
         "tool_call" => {
-            let tc = upd["toolCallId"].as_str().unwrap_or("");
-            emitter
-                .emit(json!({"type":"TOOL_CALL_START","toolCallId":tc,
-                "toolCallName": upd["title"].as_str().unwrap_or("tool"),
-                "parentMessageId": message_id}))
-                .await;
-            emitter
-                .emit(json!({"type":"TOOL_CALL_ARGS","toolCallId":tc,
-                "delta": upd["rawInput"].to_string()}))
-                .await;
-            emitter
-                .emit(json!({"type":"TOOL_CALL_END","toolCallId":tc}))
-                .await;
-        }
-        "tool_call_update" => {
+            let tc = upd["toolCallId"].as_str().unwrap_or("").to_string();
+            let title = upd["title"].as_str().unwrap_or("Tool call").to_string();
+            let kind = upd["kind"].as_str().unwrap_or("other").to_string();
+            let name = upd["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&title)
+                .to_string();
+            st.tools
+                .insert(tc.clone(), (title.clone(), kind.clone(), false));
+            // Args carry title/kind/status so the UI timeline can label
+            // the step without a second channel.
+            let mut args = json!({"title":title,"kind":kind,
+                "status":upd["status"].as_str().unwrap_or("pending")});
+            if !upd["rawInput"].is_null() {
+                args["input"] = upd["rawInput"].clone();
+            }
+            if let Some(locs) = upd["locations"].as_array() {
+                if !locs.is_empty() {
+                    args["locations"] = json!(locs);
+                }
+            }
+            ev.push(json!({"type":"TOOL_CALL_START","toolCallId":tc,
+                "toolCallName":name,"parentMessageId":message_id}));
+            ev.push(json!({"type":"TOOL_CALL_ARGS","toolCallId":tc,"delta":args.to_string()}));
+            ev.push(json!({"type":"TOOL_CALL_END","toolCallId":tc}));
+            // A tool_call may already be terminal with content.
             if matches!(upd["status"].as_str(), Some("completed" | "failed")) {
-                emitter
-                    .emit(json!({"type":"TOOL_CALL_RESULT","messageId":new_id(),
-                    "toolCallId": upd["toolCallId"],
-                    "content": upd["content"][0]["content"]["text"].as_str().unwrap_or(""),
-                    "role":"tool"}))
-                    .await;
+                if let Some(t) = st.tools.get_mut(&tc) {
+                    t.2 = true;
+                }
+                ev.push(json!({"type":"TOOL_CALL_RESULT","messageId":new_id(),
+                    "toolCallId":tc,"content":tool_content_text(&upd["content"]),
+                    "role":"tool"}));
             }
         }
-        "plan" => {
-            emitter
-                .emit(json!({"type":"STATE_DELTA","delta":[
-                {"op":"replace","path":"/plan","value": upd["entries"]}]}))
-                .await;
+        "tool_call_update" => {
+            let tc = upd["toolCallId"].as_str().unwrap_or("").to_string();
+            // Update for a call we never saw start (e.g. resumed run):
+            // synthesize the start so the UI has a labelled step.
+            if !st.tools.contains_key(&tc) {
+                let title = upd["title"].as_str().unwrap_or("Tool call").to_string();
+                let kind = upd["kind"].as_str().unwrap_or("other").to_string();
+                st.tools
+                    .insert(tc.clone(), (title.clone(), kind.clone(), false));
+                ev.push(json!({"type":"TOOL_CALL_START","toolCallId":tc,
+                    "toolCallName":title,"parentMessageId":message_id}));
+                ev.push(json!({"type":"TOOL_CALL_ARGS","toolCallId":tc,
+                    "delta":json!({"title":title,"kind":kind,
+                        "status":upd["status"].as_str().unwrap_or("in_progress")}).to_string()}));
+                ev.push(json!({"type":"TOOL_CALL_END","toolCallId":tc}));
+            }
+            if matches!(upd["status"].as_str(), Some("completed" | "failed")) {
+                let already = st.tools.get(&tc).map(|t| t.2).unwrap_or(false);
+                if !already {
+                    if let Some(t) = st.tools.get_mut(&tc) {
+                        t.2 = true;
+                    }
+                    let mut content = tool_content_text(&upd["content"]);
+                    if content.is_empty() && !upd["rawOutput"].is_null() {
+                        content = match &upd["rawOutput"] {
+                            Value::String(s) => s.clone(),
+                            v => v.to_string(),
+                        };
+                    }
+                    if upd["status"] == "failed" && content.is_empty() {
+                        content = "Tool call failed.".to_string();
+                    }
+                    ev.push(json!({"type":"TOOL_CALL_RESULT","messageId":new_id(),
+                        "toolCallId":tc,"content":content,"role":"tool"}));
+                }
+            }
+            // Non-terminal updates (pending/in_progress, title/content
+            // refresh) need no AG-UI event; the step stays "running"
+            // until its result lands.
         }
-        _ => {
-            emitter
-                .emit(json!({"type":"CUSTOM","name":"acp.session_update","value":upd}))
-                .await;
+        "plan" => ev.push(state_delta("/plan", upd["entries"].clone())),
+        "plan_update" => ev.push(state_delta("/acp/planUpdate", upd.clone())),
+        "plan_removed" => ev.push(state_delta("/plan", json!([]))),
+        "available_commands_update" => ev.push(state_delta(
+            "/acp/availableCommands",
+            upd["availableCommands"].clone(),
+        )),
+        "current_mode_update" => ev.push(state_delta(
+            "/acp/currentModeId",
+            upd["currentModeId"].clone(),
+        )),
+        "config_option_update" => ev.push(state_delta(
+            "/acp/configOptions",
+            upd["configOptions"].clone(),
+        )),
+        "session_info_update" => ev.push(state_delta("/acp/sessionInfo", upd.clone())),
+        "usage_update" => ev.push(state_delta(
+            "/acp/usage",
+            json!({
+            "used": upd["used"], "size": upd["size"], "cost": upd["cost"]}),
+        )),
+        "notice" => ev.push(state_delta("/acp/notice", upd.clone())),
+        "user_message_chunk" => {} // echo of our own prompt; already shown
+        other => {
+            // compaction_*, subagent_update, session_message*, future
+            // variants: state only, logged, never a message-stream card.
+            eprintln!("raxor: unmapped ACP session/update variant {other:?} -> state");
+            ev.push(state_delta("/acp/lastUpdate", upd.clone()));
         }
+    }
+    ev
+}
+
+async fn emit_update(emitter: &RunEmitter, upd: &Value, message_id: &str, st: &mut UpdateState) {
+    for event in translate_update(upd, message_id, st) {
+        emitter.emit(event).await;
     }
 }
 
@@ -586,8 +757,7 @@ async fn drive_prompt(
         });
     }
     let message_id = new_id();
-    let mut text_started = false;
-    let mut text_acc = String::new();
+    let mut upd_state = UpdateState::default();
     let mut prompt_done: Option<anyhow::Result<Value>> = None;
     let mut parked = false;
     loop {
@@ -596,7 +766,7 @@ async fn drive_prompt(
                 let Ok(msg) = ev else { break };
                 let method = msg["method"].as_str().unwrap_or("");
                 if method == "session/update" {
-                    emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started, &mut text_acc).await;
+                    emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
                 } else if method == "session/request_permission" {
                     let params = &msg["params"];
                     let capability = capability_for_tool(params);
@@ -626,9 +796,8 @@ async fn drive_prompt(
                     move_token(&st, &run_id, "waiting_approval", "waiting").await;
                     let _ = execute(&st.pool, "UPDATE runs SET status='waiting_approval' WHERE id=?",
                         &[json!(run_id)]).await;
-                    if text_started {
-                        emitter.emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id})).await;
-                        text_started = false;
+                    for event in upd_state.finish(&message_id) {
+                        emitter.emit(event).await;
                     }
                     emitter.emit(json!({"type":"CUSTOM","name":"raxor.approval.requested",
                         "value":{"approvalId":approval_id,"capability":capability,
@@ -647,21 +816,26 @@ async fn drive_prompt(
                 prompt_done = Some(done.unwrap_or_else(|_| Err(anyhow::anyhow!("prompt task lost"))));
                 while let Ok(msg) = events_rx.try_recv() {
                     if msg["method"] == "session/update" {
-                        emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started, &mut text_acc).await;
+                        emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
                     }
                 }
                 break;
             }
         }
     }
-    persist_assistant_message(&st, &conversation_id, &run_id, &message_id, &text_acc).await;
+    persist_assistant_message(
+        &st,
+        &conversation_id,
+        &run_id,
+        &message_id,
+        &upd_state.text_acc.clone(),
+    )
+    .await;
     if parked {
         return;
     }
-    if text_started {
-        emitter
-            .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
-            .await;
+    for event in upd_state.finish(&message_id) {
+        emitter.emit(event).await;
     }
     match prompt_done {
         Some(Ok(result)) => {
@@ -892,7 +1066,7 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     };
     let snapshot = json!({
         "conversationId": conversation_id, "workspaceId": conv["primary_workspace_id"],
-        "worktreeId": conv["primary_worktree_id"], "plan": [], "artifacts": []
+        "worktreeId": conv["primary_worktree_id"], "plan": [], "artifacts": [], "acp": {}
     });
     tokio::spawn(async move {
         emitter
@@ -1037,8 +1211,7 @@ async fn drive_resume(
 ) {
     let run_id = emitter.run_id.clone();
     let message_id = new_id();
-    let mut text_started = false;
-    let mut text_acc = String::new();
+    let mut upd_state = UpdateState::default();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut idle = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
     loop {
@@ -1047,7 +1220,7 @@ async fn drive_resume(
                 let Ok(msg) = ev else { break };
                 idle = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
                 if msg["method"] == "session/update" {
-                    emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started, &mut text_acc).await;
+                    emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
                 }
             }
             _ = tokio::time::sleep_until(idle.min(deadline)) => { break; }
@@ -1056,12 +1229,17 @@ async fn drive_resume(
             break;
         }
     }
-    if text_started {
-        emitter
-            .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
-            .await;
+    for event in upd_state.finish(&message_id) {
+        emitter.emit(event).await;
     }
-    persist_assistant_message(&st, &conversation_id, &run_id, &message_id, &text_acc).await;
+    persist_assistant_message(
+        &st,
+        &conversation_id,
+        &run_id,
+        &message_id,
+        &upd_state.text_acc.clone(),
+    )
+    .await;
     move_token(&st, &run_id, "done", "completed").await;
     let _ = execute(
         &st.pool,
@@ -1139,5 +1317,118 @@ mod tests {
             super::capability_for_tool(&serde_json::json!({"toolCall":{"kind":"edit"}})),
             "fs.write"
         );
+    }
+
+    #[test]
+    fn session_update_variants_never_become_tool_cards() {
+        // Regression: Copilot sends available_commands_update /
+        // current_mode_update / usage_update / session_info_update on
+        // every prompt; these used to emit CUSTOM acp.session_update,
+        // which @assistant-ui/react-ag-ui renders as tool-call cards.
+        let mut st = super::UpdateState::default();
+        let variants = [
+            serde_json::json!({"sessionUpdate":"available_commands_update",
+                "availableCommands":[{"name":"help","description":"Help"}]}),
+            serde_json::json!({"sessionUpdate":"current_mode_update","currentModeId":"agent"}),
+            serde_json::json!({"sessionUpdate":"usage_update","used":10,"size":1000}),
+            serde_json::json!({"sessionUpdate":"session_info_update","title":"Hi"}),
+            serde_json::json!({"sessionUpdate":"config_option_update","configOptions":[]}),
+            serde_json::json!({"sessionUpdate":"plan","entries":[]}),
+            serde_json::json!({"sessionUpdate":"user_message_chunk",
+                "content":{"type":"text","text":"hi"}}),
+            serde_json::json!({"sessionUpdate":"some_future_variant","x":1}),
+        ];
+        for v in &variants {
+            let ev = super::translate_update(v, "m1", &mut st);
+            for e in &ev {
+                assert_ne!(e["type"], "CUSTOM", "{v} -> {e}");
+                assert_ne!(e["type"], "TOOL_CALL_START", "{v} -> {e}");
+                assert!(!e.to_string().contains("acp.session_update"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn message_thought_and_tool_mapping() {
+        let mut st = super::UpdateState::default();
+        let ev = super::translate_update(
+            &serde_json::json!(
+            {"sessionUpdate":"agent_thought_chunk",
+             "content":{"type":"text","text":"thinking"}}),
+            "m1",
+            &mut st,
+        );
+        assert_eq!(ev[0]["type"], "REASONING_START");
+        assert_eq!(ev[2]["delta"], "thinking");
+        let ev = super::translate_update(
+            &serde_json::json!(
+            {"sessionUpdate":"tool_call","toolCallId":"tc1","title":"Run tests",
+             "kind":"execute","status":"in_progress",
+             "rawInput":{"command":"cargo test"}}),
+            "m1",
+            &mut st,
+        );
+        assert_eq!(ev[0]["type"], "TOOL_CALL_START");
+        assert_eq!(ev[0]["toolCallName"], "Run tests");
+        let args: serde_json::Value =
+            serde_json::from_str(ev[1]["delta"].as_str().unwrap()).unwrap();
+        assert_eq!(args["kind"], "execute");
+        assert_eq!(args["input"]["command"], "cargo test");
+        // Non-terminal update: no event, step stays running.
+        let ev = super::translate_update(
+            &serde_json::json!(
+            {"sessionUpdate":"tool_call_update","toolCallId":"tc1",
+             "status":"in_progress"}),
+            "m1",
+            &mut st,
+        );
+        assert!(ev.is_empty());
+        let ev = super::translate_update(
+            &serde_json::json!(
+            {"sessionUpdate":"tool_call_update","toolCallId":"tc1",
+             "status":"completed","content":[{"type":"content",
+             "content":{"type":"text","text":"ok\n"}}]}),
+            "m1",
+            &mut st,
+        );
+        assert_eq!(ev[0]["type"], "TOOL_CALL_RESULT");
+        assert_eq!(ev[0]["content"], "ok\n");
+        // Duplicate terminal update does not re-emit a result.
+        let ev = super::translate_update(
+            &serde_json::json!(
+            {"sessionUpdate":"tool_call_update","toolCallId":"tc1",
+             "status":"completed","content":[]}),
+            "m1",
+            &mut st,
+        );
+        assert!(ev.is_empty());
+        let ev = super::translate_update(
+            &serde_json::json!(
+            {"sessionUpdate":"agent_message_chunk",
+             "content":{"type":"text","text":"done"}}),
+            "m1",
+            &mut st,
+        );
+        assert_eq!(ev[0]["type"], "REASONING_MESSAGE_END");
+        assert_eq!(ev[2]["type"], "TEXT_MESSAGE_START");
+        assert_eq!(st.text_acc, "done");
+        let ev = st.finish("m1");
+        assert_eq!(ev[0]["type"], "TEXT_MESSAGE_END");
+    }
+
+    #[test]
+    fn orphan_tool_update_synthesizes_labelled_start() {
+        let mut st = super::UpdateState::default();
+        let ev = super::translate_update(
+            &serde_json::json!(
+            {"sessionUpdate":"tool_call_update","toolCallId":"tc9",
+             "title":"Read file","kind":"read","status":"completed",
+             "content":[{"type":"diff","path":"a.rs","oldText":"x","newText":"y"}]}),
+            "m1",
+            &mut st,
+        );
+        assert_eq!(ev[0]["toolCallName"], "Read file");
+        assert_eq!(ev[3]["type"], "TOOL_CALL_RESULT");
+        assert!(ev[3]["content"].as_str().unwrap().contains("+y"));
     }
 }

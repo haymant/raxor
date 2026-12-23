@@ -99,6 +99,25 @@ fn main() {
                             .join(" ")
                     })
                     .unwrap_or_default();
+                // Like real agents (Copilot): session metadata updates
+                // around every prompt. These must NOT render as tool cards.
+                for upd in [
+                    json!({"sessionUpdate":"available_commands_update",
+                        "availableCommands":[{"name":"help","description":"Show help"}]}),
+                    json!({"sessionUpdate":"current_mode_update","currentModeId":"agent"}),
+                    json!({"sessionUpdate":"usage_update","used":128,"size":200000}),
+                    json!({"sessionUpdate":"session_info_update","title":"Fake session"}),
+                ] {
+                    update(&mut out, &session, upd);
+                }
+                if text.contains("tool") {
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"agent_thought_chunk",
+                        "content":{"type":"text","text":"Planning the tool calls."}}),
+                    );
+                }
                 chunk(
                     &mut out,
                     &session,
@@ -170,6 +189,16 @@ fn main() {
                         json!({"sessionUpdate":"tool_call_update",
                         "toolCallId":"tc-1","status":"completed",
                         "content":[{"type":"content","content":{"type":"text","text":"hello\n"}}]}),
+                    );
+                    // Second step so the tool timeline has >1 entry.
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"tool_call",
+                        "toolCallId":"tc-2","title":"Read README.md","kind":"read",
+                        "status":"completed","rawInput":{"path":"README.md"},
+                        "content":[{"type":"content","content":{"type":"text",
+                            "text":"# RAXOR\n"}}]}),
                     );
                     chunk(&mut out, &session, "Tool finished.");
                 } else {

@@ -277,3 +277,82 @@ equivalent, tool cards always-open vs one-line disclosure, no shimmer
 labels, no streaming word tint. Exact `paper/field` token values remain
 unevidenced (see Evidence limits) — pixel parity cannot be claimed.
 
+
+## Addendum 2026-12-24: Messages 07/09 + Tool timeline 21 (LI live-test alignment)
+
+Studied from the live element pages (fetched 2026-12-23): numbering is
+global across categories — Reasoning 01–06, **Messages 07–18** (07
+Message pair, 09 Message actions), Tool use 19–31 (19 Tool call, 20
+Chain of thought, **21 Tool timeline**). Previews are live JS; design
+facts below are from page prose + the published composition code.
+
+### 07 Message pair (`/elements/message-pair`)
+One turn = sent message + reply beneath. User: `paper` surface,
+`max-w-[85%] self-end rounded-2xl px-3.5 py-2 text-sm` (or `flat`:
+plain right-aligned text). Assistant: plain, `text-sm leading-relaxed`,
+no bubble. Action row `ActionBarPrimitive.Root hideWhenRunning
+autohide="always"` (Thread element uses `autohide="not-last"` — newest
+reply always shows actions), `flex items-center gap-1 pt-1`, ghost
+`size-7` buttons with `size-3.5` Lucide icons (Copy, RefreshCw).
+Streaming: per-word fade, newest words tinted blue settling over
+700 ms, blinking trailing cursor (standalone only; runtime shows "●"
+via `MessagePartPrimitive.InProgress`).
+**RAXOR now:** bubble rounded-2xl/14px padding/text-sm/max-85%,
+assistant plain 14px/1.625, actions hover + not-last. Not adopted:
+per-word tint/cursor (runtime lane doesn't provide it).
+
+### 09 Message actions (`/elements/message-actions`)
+Row: Copy, ThumbsUp, ThumbsDown, RefreshCw, Ellipsis (more). All
+Lucide, `size-3.5` in ghost `size-7` buttons, `gap-1`. Each action
+confirms in place: copy swaps Copy→Check (`data-copied`, 3 s, emerald
+tint standalone), rating fills (`data-submitted`, aria-pressed,
+mutually exclusive), regenerate spins while running. More menu:
+Radix dropdown, `bg-popover rounded-xl border p-1.5`, items
+`rounded-lg px-2.5 py-1.5 text-sm` with `size-4` Download icon +
+"Export as Markdown".
+**RAXOR now:** exactly this set/order/icons via `lucide-react`
+(app-only dep, documented here per boundary rule); copy→Check swap
+via `AuiIf s.message.isCopied`; submitted feedback fills; more menu
+(Export as Markdown, Read aloud, Stop reading) hand-rolled rounded-xl
+(no Radix). ThumbsDown opens the feedback-reason dialog (element:
+feedback dialog) instead of submitting bare negative. Emoji/glyph
+icons (👍👎⧉↻⬇🔊) removed everywhere incl. composer (Plus/Mic/
+Square/ArrowUp), branch picker, archive, theme, scroll-to-bottom.
+
+### 19 Tool call + 21 Tool timeline (`/elements/tool-call`, `/elements/tool-timeline`)
+Tool call collapses to **one line**: chevron, shimmering label while
+running, primary argument as a mono chip, checkmark once settled, red
+cross when failed; click reveals Request block, divider, Result block
+(height-animated, controlled open). Timeline: a whole session as
+steps — verb + target chip + Lucide kind icon per step
+(`read_file`→Read/FileSearch, `run_command`→Ran/Terminal,
+`edit_file`→Edited/PenLine), resting label "N steps · M files
+changed", active label "Working", file stats (+added/−removed).
+**RAXOR now:** consecutive tool calls render as a timeline: rail with
+status dots (blue pulsing running, green complete, red failed),
+kind icon from ACP `kind` (execute Terminal, read FileSearch, edit
+PenLine, search Search, fetch Globe, delete Trash2, move FolderInput,
+think Brain, else Wrench), title, primary-arg chip
+(command/path/query/url), check/cross, chevron disclosure to
+request/result (diff/terminal renderers kept). Header "N steps".
+Bridge now sends title/kind/status/input in tool args. Gaps: no
+file-stats (+/−) summary (needs diff aggregation), no height
+animation, verb is the ACP title rather than a mapped verb.
+
+### Responsive shell (not an element; LI requirement)
+≤900 px: sidebar becomes an overlay drawer (header Menu button,
+scrim, Esc/scrim/select closes), chat full-width. Previously it
+stacked above the chat and made it unusable.
+
+### ACP session/update mapping (bridge)
+Verified against agent-client-protocol 5.10.0 / schema 1.26.1
+`SessionUpdate` (v1, tagged `sessionUpdate`): agent_message_chunk→
+text, agent_thought_chunk→reasoning (REASONING_* lifecycle),
+tool_call/tool_call_update→tool events (real title/kind/status;
+orphan updates synthesize a labelled start; duplicate terminal
+updates suppressed), plan/plan_update/plan_removed→/plan state,
+available_commands_update/current_mode_update/config_option_update/
+session_info_update/usage_update/notice→STATE_DELTA under /acp,
+user_message_chunk dropped (own echo), unknown→state + log. Never
+CUSTOM: react-ag-ui renders CUSTOM as tool-call parts, which was the
+"▶ acp.session_update" spam in LI's Copilot screenshots.
