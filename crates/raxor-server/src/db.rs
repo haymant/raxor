@@ -33,6 +33,51 @@ pub async fn connect(cfg: &Config) -> anyhow::Result<Db> {
     Ok(pool)
 }
 
+/// True when the pool talks to Postgres (vs SQLite).
+pub fn is_postgres(pool: &Db) -> bool {
+    matches!(
+        pool.connect_options().database_url.scheme(),
+        "postgres" | "postgresql"
+    )
+}
+
+/// Translate `?` bind placeholders to Postgres `$n` form. SQL in this crate is
+/// written once with `?` placeholders; sqlx's Any driver does not translate
+/// them, and Postgres rejects `?` with a syntax error. `?` inside single-quoted
+/// string literals is left alone.
+pub fn translate<'a>(pool: &Db, sql: &'a str) -> std::borrow::Cow<'a, str> {
+    translate_for(sql, is_postgres(pool))
+}
+
+pub fn translate_for(sql: &str, postgres: bool) -> std::borrow::Cow<'_, str> {
+    if !postgres || !sql.contains('?') {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut n = 0usize;
+    let mut in_str = false;
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                out.push(c);
+                if in_str && chars.peek() == Some(&'\'') {
+                    out.push(chars.next().unwrap());
+                } else {
+                    in_str = !in_str;
+                }
+            }
+            '?' if !in_str => {
+                n += 1;
+                out.push('$');
+                out.push_str(&n.to_string());
+            }
+            _ => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 pub async fn migrate(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
     let sql = if cfg.is_postgres() {
         POSTGRES_MIGRATION
@@ -40,7 +85,7 @@ pub async fn migrate(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
         SQLITE_MIGRATION
     };
     sqlx::raw_sql(sql).execute(pool).await?;
-    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?) ON CONFLICT(version) DO NOTHING")
+    sqlx::query(&translate(pool, "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?) ON CONFLICT(version) DO NOTHING"))
         .bind("0001_init")
         .bind(now_rfc3339())
         .execute(pool)
@@ -89,9 +134,10 @@ async fn seed(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
             new_id().replace('-', ""),
             new_id().replace('-', "")
         );
-        sqlx::query(
+        sqlx::query(&translate(
+            pool,
             "INSERT INTO api_keys (id,name,token_hash,scopes_json,created_at) VALUES (?,?,?,?,?)",
-        )
+        ))
         .bind("bootstrap")
         .bind("bootstrap")
         .bind(hash_token(&token))
@@ -112,7 +158,8 @@ async fn seed(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
 }
 
 pub async fn exec_ignore(pool: &Db, sql: &str, binds: &[Value]) {
-    let mut q = sqlx::query(sql);
+    let sql = translate(pool, sql);
+    let mut q = sqlx::query(&sql);
     for b in binds {
         q = bind_value(q, b);
     }
@@ -164,7 +211,8 @@ pub fn row_to_json(row: &sqlx::any::AnyRow) -> Value {
 }
 
 pub async fn fetch_all(pool: &Db, sql: &str, binds: &[Value]) -> anyhow::Result<Vec<Value>> {
-    let mut q = sqlx::query(sql);
+    let sql = translate(pool, sql);
+    let mut q = sqlx::query(&sql);
     for b in binds {
         q = bind_value(q, b);
     }
@@ -173,7 +221,8 @@ pub async fn fetch_all(pool: &Db, sql: &str, binds: &[Value]) -> anyhow::Result<
 }
 
 pub async fn fetch_one(pool: &Db, sql: &str, binds: &[Value]) -> anyhow::Result<Option<Value>> {
-    let mut q = sqlx::query(sql);
+    let sql = translate(pool, sql);
+    let mut q = sqlx::query(&sql);
     for b in binds {
         q = bind_value(q, b);
     }
@@ -182,9 +231,28 @@ pub async fn fetch_one(pool: &Db, sql: &str, binds: &[Value]) -> anyhow::Result<
 }
 
 pub async fn execute(pool: &Db, sql: &str, binds: &[Value]) -> anyhow::Result<u64> {
-    let mut q = sqlx::query(sql);
+    let sql = translate(pool, sql);
+    let mut q = sqlx::query(&sql);
     for b in binds {
         q = bind_value(q, b);
     }
     Ok(q.execute(pool).await?.rows_affected())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::translate_for;
+
+    #[test]
+    fn postgres_placeholders_numbered() {
+        assert_eq!(
+            translate_for("INSERT INTO t (a,b) VALUES (?,?)", true),
+            "INSERT INTO t (a,b) VALUES ($1,$2)"
+        );
+        assert_eq!(
+            translate_for("SELECT * FROM t WHERE x='?' AND y=? AND z='it''s ?'", true),
+            "SELECT * FROM t WHERE x='?' AND y=$1 AND z='it''s ?'"
+        );
+        assert_eq!(translate_for("SELECT ?", false), "SELECT ?");
+    }
 }

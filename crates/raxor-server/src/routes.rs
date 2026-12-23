@@ -402,9 +402,12 @@ pub async fn create_entity(
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(new_id);
-            let next: i64 = sqlx::query_scalar(&format!(
-                "SELECT COALESCE(MAX(revision),0)+1 FROM {} WHERE id = ?",
-                e.table
+            let next: i64 = sqlx::query_scalar(&crate::db::translate(
+                &st.pool,
+                &format!(
+                    "SELECT COALESCE(MAX(revision),0)+1 FROM {} WHERE id = ?",
+                    e.table
+                ),
             ))
             .bind(&id)
             .fetch_one(&st.pool)
