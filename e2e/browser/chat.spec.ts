@@ -546,3 +546,77 @@ test("approval resumes same prompt automatically, single user message", async ({
     .toBeVisible({ timeout: 20_000 });
   await expect(page.locator(".rx-bubble-user")).toHaveCount(1);
 });
+
+test("agents 57-65: plan/subagent/task, option+question flow, recommendation, artifact, workflow diagram", async ({ page }) => {
+  await login(page);
+  const send = async (text: string) => {
+    await page.getByPlaceholder(/Send a message/).fill(text);
+    await page.getByRole("button", { name: "Send" }).click();
+  };
+  // 57 plan + 58 subagent list + 59 task card transcript
+  await send("hi tool agents");
+  await expect(page.getByText(/Tool finished/)).toBeVisible({ timeout: 15_000 });
+  const plan = page.locator('[data-slot="agent-plan"]');
+  await expect(plan).toBeVisible();
+  await expect(plan.getByRole("progressbar")).toBeVisible();
+  await expect(plan).toContainText("1 of 3");
+  const task = page.locator('[data-slot="task-card"]');
+  await expect(task).toContainText("Research helper");
+  await task.locator(".rx-task-head").click();
+  await expect(task).toContainText("Child: scanned 3 files");
+
+  // 62 Option list via ACP elicitation/create, resumes same prompt
+  await send("question please");
+  const dialog = page.getByRole("alertdialog", { name: "Agent question" });
+  await expect(dialog).toBeVisible({ timeout: 15_000 });
+  await expect(dialog.locator('[data-slot="option-list"]')).toBeVisible();
+  await dialog.getByRole("button", { name: /Changed files only/ }).click();
+  await expect(page.getByText(/proceeding with accept/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/"scope":"changed"/).first()).toBeVisible();
+
+  // 63 Question flow: two steps, back preserves, submit together
+  await send("question flow please");
+  await expect(dialog).toBeVisible({ timeout: 15_000 });
+  await expect(dialog.locator('[data-slot="question-flow"]')).toContainText("1 of 2");
+  await dialog.getByRole("button", { name: /Whole workspace/ }).click();
+  await expect(dialog).toContainText("2 of 2");
+  await dialog.getByRole("button", { name: /Back/ }).click();
+  await expect(dialog).toContainText("1 of 2");
+  await dialog.getByRole("button", { name: /Whole workspace/ }).click();
+  await dialog.getByRole("button", { name: "Detailed" }).click();
+  await expect(page.getByText(/"format":"detailed"/).first()).toBeVisible({ timeout: 15_000 });
+
+  // 64 Recommendation card from prompt_suggestions_update
+  await send("recommend next");
+  const rec = page.locator('[data-slot="recommendation-card"]').first();
+  await expect(rec).toBeVisible({ timeout: 15_000 });
+  await expect(rec).toContainText("Run the test suite");
+  await expect(rec).toContainText("high confidence");
+
+  // 65 Artifact card from tool diff captured into the lake
+  await send("artifact please");
+  const card = page.locator('[data-slot="artifact-card"]');
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await expect(card).toContainText("summary.md");
+  await expect(card.getByRole("button", { name: /Download/ })).toBeVisible();
+
+  await page.getByRole("button", { name: "Toggle theme" }).click();
+  await page.screenshot({ path: "test-results/agents-dark.png", fullPage: true });
+
+  // Workflow diagram: Petri + DAG from latest run snapshot
+  await page.getByRole("button", { name: "Show diagram" }).click();
+  const diagram = page.locator('[data-slot="workflow-diagram"]');
+  await expect(diagram).toBeVisible({ timeout: 15_000 });
+  await expect(diagram.locator('[data-node="p:done"]')).toBeVisible();
+  await expect(diagram.locator('[data-node="t:prompt"]')).toBeVisible();
+  await diagram.locator('[data-node="t:prompt"]').click();
+  await expect(diagram).toContainText("Transition prompt");
+  await page.getByRole("button", { name: "DAG", exact: true }).click();
+  await expect(diagram).toContainText("DAG");
+  await expect(diagram.locator('[data-node="t:complete"]')).toBeVisible();
+  await page.getByRole("button", { name: "Petri net" }).click();
+  await page.getByRole("button", { name: "Expand diagram" }).click();
+  await expect(page.getByRole("dialog", { name: "Workflow diagram expanded" }))
+    .toBeVisible();
+  await page.screenshot({ path: "test-results/agents-workflow.png", fullPage: true });
+});

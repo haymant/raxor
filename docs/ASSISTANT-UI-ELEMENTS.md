@@ -436,3 +436,68 @@ design, not text-only:
   Unknown `raxor.*` data parts are state-only in the renderer.
   (`raxor.suggestions` is handled in the headless store but never
   emitted.)
+
+### Agents 57–65 + DAG/Petri extension (LI, 2026-12-24)
+
+Studied live pages 2026-12-24 (all fetched; numbering is LI's —
+pages show no catalog numbers, only demo `fig.` labels; design
+evidence is semantic structure + `data-slot` + shared surface
+tokens, class lists are partial). Verdict: **yes, all nine are
+usable** — each maps to a real RAXOR/ACP feature:
+
+| # | Element | RAXOR binding | Status |
+|---|---|---|---|
+| 57 | Agent plan | ACP `plan` → checklist, progress bar, collapse when done, active-step description | done (`elements.tsx` PlanList) |
+| 58 | Subagent list | `subagent_update` patch-merged cards, status/model, done tally | done |
+| 59 | Task card | Subagent card expands to child transcript (`session_message` folded into `subagents[id].transcript`, bounded 50) | done (display; nested approval answering inside transcript not supported — approvals surface in main thread) |
+| 60 | Agent status | Pill: pulsing dot + tool/thinking label + mono elapsed while running | done (waiting/done/failed states exist in CSS/design; bound pill shows working only) |
+| 61 | Approval card | `session/request_permission` → icon tile, capability/target details, raw input, Allow Once/Always/Deny, keyboard A/Esc, destructive variant for shell/fs.write, receipt | done (`agents.tsx` ApprovalCard) |
+| 62 | Option list | ACP `elicitation/create` single enum property → selectable rows, receipt | done |
+| 63 | Question flow | Multi-property elicitation schema → one step at a time, counter/progress, Back preserves answers, focus moves to first option | done |
+| 64 | Recommendation card | `prompt_suggestions_update` → title/description/confidence bars, Accept sends prompt, Alternatives dismisses | done |
+| 65 | Artifact card | Completed tool diff → captured into artifact lake (`raxor.artifact` data part), inline card with words/size, Preview/Download | done |
+
+Elicitation is a durable gate exactly like approvals: ACP schema
+1.26.1 `elicitation/create` (form mode; client advertises
+`elicitation: {form: {}}`), row in `elicitations` (migration 0005)
+persists before the AG-UI interrupt, `POST
+/api/v1/elicitations/{id}/answer` is authoritative, resume payload
+validated against it, agent answered `{action, content?}` and the
+same prompt continues — no rerun. Non-enum schemas fall back to a
+typed form (string/number/boolean); URL mode shows the link +
+confirm. Agent-side gap: real agents must actually send
+`elicitation/create` (Copilot live-unverified); fake agent drives
+it in CI (`question` / `question flow` prompts).
+
+**DAG / Petri extension: yes.** Precedent in catalog: Flow graph
+(caller-owned column/row layout, curved SVG edges, done/active/
+pending states) + Diagram (zoom chrome around caller graphic).
+RAXOR ships `apps/raxor-ui/src/workflow.tsx`: sidebar Workflow
+panel + expand dialog, Petri mode (places = circles with token
+dots, transitions = rects, semantic solid / deterministic dashed,
+arcs with arrowheads) and DAG mode (transitions as nodes, edges via
+shared places), layered longest-path layout, pan (drag), zoom
+buttons + fit, legend, click node → detail (join policy, attempts,
+token state), dark/light via `--rx-*` vars, 4s poll while open so
+the marking moves live. Data is existing API: latest run →
+`GET /workflows/{id}/snapshot` (revision `graph_json` =
+raxor-workflow `WorkflowNet`, tokens = marking). Each run projects
+onto the canonical net (input→prompt→running→approval→
+waiting_approval, running→complete→done; failed/cancelled places).
+Extension architecture for custom elements generally: (1) server
+emits typed CUSTOM/data parts (`raxor.*`) or folded state under
+`/acp`; (2) app registers a renderer in the message data-part
+switch / state components (`agents.tsx`, `workflow.tsx` are the
+pattern); (3) `@raxor.ai/react` stays headless — custom elements
+live in the app until a second consumer exists. Limits: layout is
+layered, not force-directed (no overlap avoidance beyond layers);
+diagram is read-only (no firing transitions from UI — execution
+stays with agent/worker); richer nets need workflow definitions
+beyond the run projection (API accepts them via revisions, no
+authoring UI yet).
+Note: `session_message` fold accepts the real schema shape
+(`{messageId, senderSessionId, content:[blocks]}`) and
+`prompt_suggestions_update` normalization accepts the unstable
+real shape (`suggestions:[{prompt:[ContentBlock]}]`) in addition to
+the richer private dialect the fake agent emits (title/confidence).
+Elicitation answers require the `approve` scope, like decisions.

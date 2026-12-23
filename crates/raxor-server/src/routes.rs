@@ -799,6 +799,47 @@ pub async fn approval_decision(
     Ok(Json(row.unwrap_or(json!({}))).into_response())
 }
 
+/// Elicitation answer — REST is authoritative and idempotent, like
+/// approvals. Body: {action: accept|decline|cancel, content?: object}.
+pub async fn elicitation_answer(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let action = body["action"]
+        .as_str()
+        .ok_or_else(|| bad("action required"))?;
+    if !matches!(action, "accept" | "decline" | "cancel") {
+        return Err(bad("action must be accept|decline|cancel"));
+    }
+    let row = fetch_one(
+        &st.pool,
+        "SELECT * FROM elicitations WHERE id = ?",
+        &[json!(id.clone())],
+    )
+    .await?
+    .ok_or_else(|| not_found("elicitation"))?;
+    if row["status"] != "pending" {
+        if row["action"].as_str() == Some(action) {
+            return Ok(Json(row).into_response());
+        }
+        return Err(err(StatusCode::CONFLICT, "elicitation already answered"));
+    }
+    let now = now_rfc3339();
+    execute(&st.pool,
+        "UPDATE elicitations SET status='answered', action=?, answer_json=?, answered_at=? WHERE id=? AND status='pending'",
+        &[json!(action),
+          json!(body.get("content").cloned().unwrap_or(json!({})).to_string()),
+          json!(now), json!(id.clone())]).await?;
+    let row = fetch_one(
+        &st.pool,
+        "SELECT * FROM elicitations WHERE id = ?",
+        &[json!(id)],
+    )
+    .await?;
+    Ok(Json(row.unwrap_or(json!({}))).into_response())
+}
+
 pub async fn create_worktree(
     State(st): State<AppState>,
     Path(ws_id): Path<String>,

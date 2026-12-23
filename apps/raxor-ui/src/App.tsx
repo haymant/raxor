@@ -39,6 +39,10 @@ import {
   SessionActivity, mergeAcpState, mergeSessionState,
   RunsPanel, SessionStatusStrip, SubagentList, TerminalView, looksLikeDiff,
 } from "./elements";
+import {
+  ApprovalCard, ArtifactCard, ElicitationCards, RecommendationCards,
+} from "./agents";
+import { WorkflowPanel } from "./workflow";
 
 /**
  * Minimal RAXOR app: an embedded chat (assistant-ui primitives over the
@@ -254,6 +258,18 @@ function MessageView() {
                   // a spec-sheet card; unknown raxor.* stays state-only.
                   if (String(part.name ?? "").startsWith("raxor.approval."))
                     return <ApprovalNote name={part.name} data={part.data} />;
+                  if (part.name === "raxor.artifact")
+                    return <ArtifactCard data={part.data}
+                      onDownload={(id, name) => void downloadArtifact(agent, id, name)}
+                      onPreview={(id, name) => void previewArtifact(agent, id, name)} />;
+                  if (String(part.name ?? "").startsWith("raxor.elicitation."))
+                    return <div className="rx-approval-note" role="note">
+                      Agent question{part.data?.action
+                        ? `: ${part.data.action}` : " asked"}
+                      {part.data?.content
+                        ? <span className="muted"> · {JSON.stringify(part.data.content)}</span>
+                        : null}
+                    </div>;
                   if (String(part.name ?? "").startsWith("raxor.")) return null;
                   return <DataPartView name={part.name} data={part.data} />;
                 case "indicator":
@@ -309,8 +325,24 @@ function MessageView() {
 
 const SUGGESTIONS = ["Summarize this workspace", "Run the tests", "Explain the workflow"];
 
+async function downloadArtifact(agent: RaxorHttpAgent, id: string, name: string) {
+  const r = await agent.rest(`/artifacts/${id}/download`);
+  if (!r.ok) return;
+  const url = URL.createObjectURL(await r.blob());
+  const link = document.createElement("a");
+  link.href = url; link.download = name; link.click();
+  URL.revokeObjectURL(url);
+}
+async function previewArtifact(agent: RaxorHttpAgent, id: string, _name: string) {
+  const r = await agent.rest(`/artifacts/${id}/download`);
+  if (!r.ok) return;
+  const url = URL.createObjectURL(await r.blob());
+  window.open(url, "_blank", "noopener");
+}
+
 function ApprovalCards({ agent }: { agent: RaxorHttpAgent }) {
-  const interrupts = useAgUiInterrupts();
+  const interrupts = useAgUiInterrupts()
+    .filter((i: any) => i.reason !== "elicitation" && !i.metadata?.elicitationId);
   const submit = useAgUiSubmitInterruptResponses();
   const [decisions, setDecisions] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
@@ -349,48 +381,25 @@ function ApprovalCards({ agent }: { agent: RaxorHttpAgent }) {
 
   return (
     <div className="rx-approvals">
-      {interrupts.map((i) => (
-        <div key={i.id} className="rx-approval" role="alertdialog" aria-label="Approval required">
-          <div className="rx-approval-title">Approval required</div>
-          <div className="rx-approval-body">
-            {i.message ?? "The agent is requesting permission to continue."}
-            {(i as any).metadata?.capability ? (
-              <div className="muted">
-                Capability: <code>{(i as any).metadata.capability}</code>
-                {(i as any).metadata.toolCall?.title
-                  ? <> · {(i as any).metadata.toolCall.title}</> : null}
-              </div>
-            ) : null}
-            {((i as any).metadata?.targetPath
-              ?? (i as any).metadata?.toolCall?.locations?.[0]?.path
-              ?? (i as any).metadata?.toolCall?.rawInput?.path) ? (
-              <div className="muted">
-                Target: <code>{(i as any).metadata?.targetPath
-                  ?? (i as any).metadata.toolCall.locations[0].path
-                  ?? (i as any).metadata.toolCall.rawInput.path}</code>
-              </div>
-            ) : null}
-            {(i as any).metadata?.toolCall?.rawInput ? (
-              <pre className="rx-code">
-                {JSON.stringify((i as any).metadata.toolCall.rawInput, null, 2)}
-              </pre>
-            ) : null}
-            {decisions[i.id] ? <div className="muted">Decided: {decisions[i.id]}</div> : null}
-          </div>
-          <div className="rx-approval-actions">
-            <button disabled={busy || !!decisions[i.id]} onClick={() => void decide(i.id, "allow_once")}>
-              Allow Once
-            </button>
-            <button disabled={busy || !!decisions[i.id]} onClick={() => void decide(i.id, "always_allow")}>
-              Always Allow
-            </button>
-            <button className="rx-danger" disabled={busy || !!decisions[i.id]}
-              onClick={() => void decide(i.id, "deny")}>
-              Deny
-            </button>
-          </div>
-        </div>
-      ))}
+      {interrupts.map((i) => {
+        const meta = (i as any).metadata ?? {};
+        const capability = meta.capability as string | undefined;
+        return (
+          <ApprovalCard key={i.id}
+            title="Approval required"
+            subtitle={meta.toolCall?.title ?? i.message
+              ?? "The agent is requesting permission to continue."}
+            capability={capability}
+            targetPath={meta.targetPath
+              ?? meta.toolCall?.locations?.[0]?.path
+              ?? meta.toolCall?.rawInput?.path}
+            rawInput={meta.toolCall?.rawInput}
+            destructive={capability === "shell.exec" || capability === "fs.write"}
+            decided={decisions[i.id]}
+            busy={busy}
+            onDecide={(d) => void decide(i.id, d)} />
+        );
+      })}
       {error ? <div className="rx-error" role="alert">{humanizeError(error)}</div> : null}
     </div>
   );
@@ -651,6 +660,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           <AgentStatusPill />
           <QuoteToolbar />
           <ApprovalCards agent={agent} />
+          <ElicitationCards agent={agent} />
+          <RecommendationCards />
           <ThreadPrimitive.ScrollToBottom className="rx-scroll-bottom" aria-label="Scroll to bottom">
             <ArrowDown size={16} />
           </ThreadPrimitive.ScrollToBottom>
@@ -1213,6 +1224,7 @@ export default function App() {
               </section>
               <GrantsPanel rest={rest} />
               <RunsPanel rest={rest} conversationId={conversationId} />
+              <WorkflowPanel rest={rest} conversationId={conversationId} />
               <ArtifactsPanel rest={rest} conversationId={conversationId} />
             </>
           ) : null}

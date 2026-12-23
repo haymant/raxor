@@ -210,6 +210,7 @@ pub fn humanize_acp_error(raw: &str) -> String {
 pub struct AcpRegistryInner {
     pub sessions: HashMap<String, Arc<AcpHandle>>,
     pub parked: HashMap<String, ParkedPermission>,
+    pub parked_elicitations: HashMap<String, ParkedPermission>,
     pub run_sessions: HashMap<String, String>,
     /// session_record_id -> session/prompt completion, parked while a
     /// permission approval is outstanding so resume can wait for the
@@ -659,7 +660,8 @@ pub async fn ensure_session(
                     "terminal": false,
                     "session": {"notices": {}, "compaction": {}, "configOptions": {}},
                     "subagents": {},
-                    "plan": {}
+                    "plan": {},
+                    "elicitation": {"form": {}}
                 },
                 "clientInfo": {"name": "raxor-server", "version": env!("CARGO_PKG_VERSION")}
             }),
@@ -772,8 +774,8 @@ async fn create_projection(st: &AppState, run_id: &str) -> anyhow::Result<String
     }
     for (key, class) in [
         ("prompt", "semantic"),
-        ("tool", "semantic"),
         ("approval", "deterministic"),
+        ("complete", "semantic"),
     ] {
         execute(&st.pool, "INSERT INTO workflow_transitions (id,workflow_revision_id,transition_key,node_class) VALUES (?,?,?,?)",
             &[json!(new_id()), json!(rev_id), json!(key), json!(class)]).await?;
@@ -942,6 +944,18 @@ impl UpdateState {
     }
 }
 
+trait IfEmptyThen {
+    fn if_empty_then(self, f: impl FnOnce() -> String) -> String;
+}
+impl IfEmptyThen for String {
+    fn if_empty_then(self, f: impl FnOnce() -> String) -> String {
+        if self.is_empty() {
+            f()
+        } else {
+            self
+        }
+    }
+}
 fn content_text(block: &Value) -> String {
     match block["type"].as_str().unwrap_or("") {
         "text" => block["text"].as_str().unwrap_or("").to_string(),
@@ -1026,6 +1040,45 @@ fn fmt_tokens(n: i64) -> String {
     } else {
         n.to_string()
     }
+}
+
+/// prompt_suggestions_update -> plain [{title?,prompt,description?,
+/// confidence?}] for Recommendation card / suggestion chips.
+pub fn normalize_suggestions(upd: &Value) -> Vec<Value> {
+    let raw = upd["suggestions"]
+        .as_array()
+        .cloned()
+        .or_else(|| upd["promptSuggestions"].as_array().cloned())
+        .unwrap_or_default();
+    raw.iter()
+        .filter_map(|it| {
+            if let Some(t) = it.as_str() {
+                Some(json!({"prompt": t}))
+            } else {
+                // Real (unstable) shape: prompt is a ContentBlock list.
+                let prompt_owned;
+                let prompt = match it["prompt"].as_str().or(it["text"].as_str()) {
+                    Some(p) => p,
+                    None => {
+                        prompt_owned = it["prompt"].as_array().map(|blocks| {
+                            blocks
+                                .iter()
+                                .map(content_text)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })?;
+                        if prompt_owned.is_empty() {
+                            return None;
+                        }
+                        &prompt_owned
+                    }
+                };
+                Some(json!({"title": it["title"], "prompt": prompt,
+                        "description": it["description"],
+                        "confidence": it["confidence"]}))
+            }
+        })
+        .collect()
 }
 
 pub fn fold_session_update(state: &mut Value, upd: &Value) {
@@ -1180,7 +1233,49 @@ pub fn fold_session_update(state: &mut Value, upd: &Value) {
                 state["acp"]["subagents"][&id] = merged;
             }
         }
-        "prompt_suggestions_update" => state["acp"]["promptSuggestions"] = upd.clone(),
+        "prompt_suggestions_update" => {
+            // Normalize to a plain list of {title?, prompt} for the
+            // Recommendation card / suggestion chips.
+            let list = normalize_suggestions(upd);
+            if !list.is_empty() {
+                state["acp"]["promptSuggestions"] = json!(list);
+            }
+        }
+        "session_message" | "session_message_chunk" => {
+            // Child transcript for Task card: append extracted text to
+            // the subagent's transcript (bounded). Shape-tolerant: ACP
+            // session_message carries sessionId + message/content.
+            let id = upd["sessionId"]
+                .as_str()
+                .or(upd["message"]["sessionId"].as_str())
+                .unwrap_or("");
+            let text = content_text(&upd["content"])
+                .if_empty_then(|| content_text(&upd["message"]["content"]))
+                .if_empty_then(|| upd["message"]["text"].as_str().unwrap_or("").to_string())
+                .if_empty_then(|| upd["text"].as_str().unwrap_or("").to_string());
+            if !id.is_empty() && !text.is_empty() {
+                if !state["acp"]["subagents"].is_object() {
+                    state["acp"]["subagents"] = json!({});
+                }
+                let role = upd["message"]["role"]
+                    .as_str()
+                    .or(upd["role"].as_str())
+                    .unwrap_or("assistant");
+                let sub = &mut state["acp"]["subagents"][id];
+                if !sub.is_object() {
+                    *sub = json!({"sessionId": id});
+                }
+                if !sub["transcript"].is_array() {
+                    sub["transcript"] = json!([]);
+                }
+                let tr = sub["transcript"].as_array_mut().unwrap();
+                tr.push(json!({"role": role, "text": text}));
+                if tr.len() > 50 {
+                    let d = tr.len() - 50;
+                    tr.drain(..d);
+                }
+            }
+        }
         "agent_message_chunk"
         | "agent_thought_chunk"
         | "user_message_chunk"
@@ -1387,7 +1482,10 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
         "session_message" | "session_message_chunk" => {
             ev.push(state_delta("/acp/sessionMessage", upd.clone()))
         }
-        "prompt_suggestions_update" => ev.push(state_delta("/acp/promptSuggestions", upd.clone())),
+        "prompt_suggestions_update" => ev.push(state_delta(
+            "/acp/promptSuggestions",
+            json!(normalize_suggestions(upd)),
+        )),
         "user_message_chunk" => {} // echo of our own prompt; already shown
         other => {
             // compaction_*, subagent_update, session_message*, future
@@ -1480,6 +1578,73 @@ async fn persist_assistant_message(
           json!(Value::Array(parts).to_string()),
           json!(conversation_id),
           json!(now_rfc3339())]).await;
+}
+
+/// Artifact card source: a completed tool call carrying ACP diff
+/// content means the agent produced a file — store newText in the
+/// artifact lake and surface a raxor.artifact data part (inline
+/// Artifact card with download/preview), not just diff text.
+async fn maybe_capture_artifact(
+    st: &AppState,
+    emitter: &RunEmitter,
+    conversation_id: &str,
+    upd: &Value,
+    upd_state: &mut UpdateState,
+) {
+    if upd["sessionUpdate"] != "tool_call_update" || upd["status"] != "completed" {
+        return;
+    }
+    let Some(items) = upd["content"].as_array() else {
+        return;
+    };
+    for item in items {
+        if item["type"] != "diff" {
+            continue;
+        }
+        let Some(new_text) = item["newText"].as_str() else {
+            continue;
+        };
+        let path = item["path"].as_str().unwrap_or("artifact.txt");
+        let filename = path
+            .rsplit('/')
+            .next()
+            .unwrap_or("artifact.txt")
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect::<String>();
+        let filename = if filename.is_empty() {
+            "artifact.txt".to_string()
+        } else {
+            filename
+        };
+        let id = new_id();
+        let storage_key = format!(
+            "conversations/{conversation_id}/runs/{}/artifacts/{id}/{filename}",
+            emitter.run_id
+        );
+        let dest = st.cfg.lake_dir.join(&storage_key);
+        if std::fs::create_dir_all(dest.parent().unwrap()).is_err()
+            || std::fs::write(&dest, new_text).is_err()
+        {
+            continue;
+        }
+        let now = now_rfc3339();
+        let _ = execute(&st.pool,
+            "INSERT INTO artifacts (id,conversation_id,run_id,name,storage_key,content_hash,mime_type,byte_size,metadata_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            &[json!(id), json!(conversation_id), json!(emitter.run_id),
+              json!(filename), json!(storage_key),
+              json!(raxor_core::sha256_hex(new_text.as_bytes())),
+              json!("text/plain"), json!(new_text.len() as i64),
+              json!(json!({"source":"tool_diff","path":path}).to_string()),
+              json!(now), json!(now)]).await;
+        let words = new_text.split_whitespace().count();
+        let note = json!({"artifactId": id, "name": filename, "path": path,
+                          "byteSize": new_text.len(), "words": words});
+        upd_state.push_data_part("raxor.artifact", note.clone());
+        emitter
+            .emit(json!({"type":"CUSTOM","name":"raxor.artifact","value":note}))
+            .await;
+    }
 }
 
 /// Handle one ACP session/request_permission. Returns true when the
@@ -1601,6 +1766,78 @@ async fn handle_permission_request(
     true
 }
 
+/// Handle one ACP elicitation/create (Option list / Question flow).
+/// Durable gate exactly like approvals: row persists before the
+/// interrupt, REST answer is authoritative, resume validated against
+/// it, agent answered with {action, content?} per schema 1.26.1.
+#[allow(clippy::too_many_arguments)]
+async fn handle_elicitation_request(
+    st: &AppState,
+    emitter: &RunEmitter,
+    handle: &Arc<AcpHandle>,
+    session_record_id: &str,
+    conversation_id: &str,
+    thread_id: &str,
+    msg: &Value,
+    message_id: &str,
+    upd_state: &mut UpdateState,
+) -> bool {
+    let run_id = emitter.run_id.clone();
+    let params = &msg["params"];
+    let message = params["message"]
+        .as_str()
+        .unwrap_or("The agent has a question.")
+        .to_string();
+    let mode = params["mode"].as_str().unwrap_or("form").to_string();
+    let schema = params["requestedSchema"].clone();
+    let elicitation_id = new_id();
+    let _ = execute(&st.pool,
+        "INSERT INTO elicitations (id,conversation_id,session_id,run_id,message,mode,schema_json,status,created_at) VALUES (?,?,?,?,?,?,?,'pending',?)",
+        &[json!(elicitation_id), json!(conversation_id), json!(session_record_id),
+          json!(run_id), json!(message), json!(mode),
+          json!(schema.to_string()), json!(now_rfc3339())]).await;
+    st.acp.lock().await.parked_elicitations.insert(
+        elicitation_id.clone(),
+        ParkedPermission {
+            handle: handle.clone(),
+            request_id: msg["id"].clone(),
+            run_id: run_id.clone(),
+            session_record_id: session_record_id.to_string(),
+            conversation_id: conversation_id.to_string(),
+            message_id: message_id.to_string(),
+        },
+    );
+    move_token(st, &run_id, "waiting_approval", "waiting").await;
+    let _ = execute(
+        &st.pool,
+        "UPDATE runs SET status='waiting_approval' WHERE id=?",
+        &[json!(run_id)],
+    )
+    .await;
+    for event in upd_state.finish(message_id) {
+        emitter.emit(event).await;
+    }
+    upd_state.push_data_part(
+        "raxor.elicitation.requested",
+        json!({"elicitationId": elicitation_id, "message": message}),
+    );
+    emitter
+        .emit(json!({"type":"CUSTOM","name":"raxor.elicitation.requested",
+        "value":{"elicitationId": elicitation_id, "message": message}}))
+        .await;
+    emitter
+        .emit(
+            json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
+        "outcome":{"type":"interrupt","interrupts":[
+            {"id":elicitation_id,"reason":"elicitation","message":message,
+             "metadata":{"elicitationId":elicitation_id,"mode":mode,
+                         "requestedSchema":schema,
+                         "url":params["url"]}}]}}),
+        )
+        .await;
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_prompt(
     st: AppState,
@@ -1656,11 +1893,16 @@ async fn drive_prompt(
                         }
                     }
                     emit_update(&emitter, upd, &message_id, &mut upd_state).await;
+                    maybe_capture_artifact(&st, &emitter, &conversation_id, upd, &mut upd_state).await;
                     emit_activity(&emitter, &handle).await;
-                } else if method == "session/request_permission"
+                } else if (method == "session/request_permission"
                     && handle_permission_request(&st, &emitter, &handle,
                         &session_record_id, &conversation_id, &thread_id,
-                        &msg, &message_id, &mut upd_state).await
+                        &msg, &message_id, &mut upd_state).await)
+                    || (method == "elicitation/create"
+                        && handle_elicitation_request(&st, &emitter, &handle,
+                            &session_record_id, &conversation_id, &thread_id,
+                            &msg, &message_id, &mut upd_state).await)
                 {
                     parked = true;
                     break;
@@ -1671,6 +1913,7 @@ async fn drive_prompt(
                 while let Ok(msg) = events_rx.try_recv() {
                     if msg["method"] == "session/update" {
                         emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
+                        maybe_capture_artifact(&st, &emitter, &conversation_id, &msg["params"]["update"], &mut upd_state).await;
                     }
                 }
                 break;
@@ -1950,8 +2193,59 @@ async fn resume_run(
     conversation_id: String,
     resume: Vec<Value>,
 ) -> ApiResult {
-    let mut entries = Vec::new();
+    // Each entry is a durable gate: approval (permission) or
+    // elicitation (option list / question flow). REST record is
+    // authoritative; resume payload must agree with it.
+    struct Gate {
+        kind: &'static str,
+        id: String,
+        row: Value,
+        response: Value,
+        note_name: &'static str,
+        note: Value,
+    }
+    let mut entries: Vec<Gate> = Vec::new();
     for entry in &resume {
+        if let Some(elicitation_id) = entry["payload"]["elicitationId"].as_str() {
+            let row = fetch_one(
+                &st.pool,
+                "SELECT * FROM elicitations WHERE id=?",
+                &[json!(elicitation_id)],
+            )
+            .await?
+            .ok_or_else(|| not_found("elicitation"))?;
+            if row["status"] == "pending" {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "elicitation not answered; POST /api/v1/elicitations/{id}/answer first",
+                ));
+            }
+            let action = row["action"].as_str().unwrap_or("cancel").to_string();
+            if let Some(claimed) = entry["payload"]["action"].as_str() {
+                if claimed != action {
+                    return Err(err(
+                        StatusCode::CONFLICT,
+                        "resume action disagrees with durable elicitation record",
+                    ));
+                }
+            }
+            let content = row["answer_json"].clone();
+            let response = if action == "accept" {
+                json!({"action": "accept", "content": content})
+            } else {
+                json!({"action": action})
+            };
+            entries.push(Gate {
+                kind: "elicitation",
+                id: elicitation_id.to_string(),
+                note_name: "raxor.elicitation.answered",
+                note: json!({"elicitationId": elicitation_id, "action": action,
+                             "message": row["message"], "content": content}),
+                row,
+                response,
+            });
+            continue;
+        }
         let approval_id = entry["payload"]["approvalId"]
             .as_str()
             .or(entry["interruptId"].as_str())
@@ -1979,10 +2273,29 @@ async fn resume_run(
                 ));
             }
         }
-        entries.push((approval_id, decision, approval));
+        // Answer with an option the agent actually offered (by kind);
+        // an invented optionId is treated by Copilot as a host-policy
+        // rejection with no HITL (LI 2026-12-24).
+        let options = &approval["target_json"]["options"];
+        let outcome = match choose_permission_option(options, &decision) {
+            Some(option) => json!({"outcome":"selected","optionId":option}),
+            None => json!({"outcome":"cancelled"}),
+        };
+        entries.push(Gate {
+            kind: "approval",
+            id: approval_id.clone(),
+            note_name: "raxor.approval.decided",
+            note: json!({"approvalId":approval_id,"decision":decision,
+                   "capability":approval["capability"],
+                   "toolCallId":approval["tool_call_id"],
+                   "toolTitle":approval["target_json"]["toolCall"]["title"],
+                   "toolKind":approval["target_json"]["toolCall"]["kind"]}),
+            row: approval,
+            response: json!({"outcome": outcome}),
+        });
     }
-    let parent_run = entries[0].2["run_id"].as_str().unwrap_or("").to_string();
-    let session_record_id = entries[0].2["session_id"]
+    let parent_run = entries[0].row["run_id"].as_str().unwrap_or("").to_string();
+    let session_record_id = entries[0].row["session_id"]
         .as_str()
         .unwrap_or("")
         .to_string();
@@ -2007,35 +2320,35 @@ async fn resume_run(
     )
     .await?;
     move_token(&st, &run_id, "running", "active").await;
-    let mut parked_list = Vec::new();
-    for (approval_id, decision, approval) in &entries {
-        if let Some(parked) = st.acp.lock().await.parked.remove(approval_id) {
-            parked_list.push((decision.clone(), parked, approval.clone()));
+    let mut parked_list: Vec<(Value, ParkedPermission)> = Vec::new();
+    for gate in &entries {
+        let parked = {
+            let mut reg = st.acp.lock().await;
+            if gate.kind == "elicitation" {
+                reg.parked_elicitations.remove(&gate.id)
+            } else {
+                reg.parked.remove(&gate.id)
+            }
+        };
+        if let Some(parked) = parked {
+            parked_list.push((gate.response.clone(), parked));
         }
     }
     let resume_message_id = parked_list
         .first()
-        .map(|(_, parked, _)| parked.message_id.clone());
+        .map(|(_, parked)| parked.message_id.clone());
     let handle = match parked_list.first() {
-        Some((_, parked, _)) => parked.handle.clone(),
+        Some((_, parked)) => parked.handle.clone(),
         None => ensure_session(&st, &session_record_id)
             .await
             .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?,
     };
     // Subscribe BEFORE answering so no updates are lost.
     let events_rx = handle.events.subscribe();
-    for (decision, parked, approval) in &parked_list {
-        // Answer with an option the agent actually offered (by kind);
-        // an invented optionId is treated by Copilot as a host-policy
-        // rejection with no HITL (LI 2026-12-24).
-        let options = &approval["target_json"]["options"];
-        let outcome = match choose_permission_option(options, decision) {
-            Some(option) => json!({"outcome":"selected","optionId":option}),
-            None => json!({"outcome":"cancelled"}),
-        };
+    for (response, parked) in &parked_list {
         parked
             .handle
-            .respond(&parked.request_id, json!({"outcome": outcome}))
+            .respond(&parked.request_id, response.clone())
             .await;
     }
     let (tx, rx) = mpsc::channel::<Event>(256);
@@ -2046,15 +2359,9 @@ async fn resume_run(
         tx,
         sequence: Arc::new(AtomicI64::new(0)),
     };
-    let decision_notes: Vec<Value> = entries
+    let decision_notes: Vec<(String, Value)> = entries
         .iter()
-        .map(|(approval_id, decision, approval)| {
-            json!({"approvalId":approval_id,"decision":decision,
-                   "capability":approval["capability"],
-                   "toolCallId":approval["tool_call_id"],
-                   "toolTitle":approval["target_json"]["toolCall"]["title"],
-                   "toolKind":approval["target_json"]["toolCall"]["kind"]})
-        })
+        .map(|g| (g.note_name.to_string(), g.note.clone()))
         .collect();
     tokio::spawn(async move {
         emitter
@@ -2089,7 +2396,7 @@ async fn drive_resume(
     mut rx: broadcast::Receiver<Value>,
     thread_id: String,
     conversation_id: String,
-    decision_notes: Vec<Value>,
+    decision_notes: Vec<(String, Value)>,
     resume_message_id: Option<String>,
 ) {
     let run_id = emitter.run_id.clone();
@@ -2102,7 +2409,7 @@ async fn drive_resume(
     let mut upd_state = UpdateState::default();
     // The decision itself is part of the durable record (muted note in
     // the timeline, live and after reload).
-    for note in decision_notes {
+    for (note_name, note) in decision_notes {
         if let (Some(tc), Some(title)) = (note["toolCallId"].as_str(), note["toolTitle"].as_str()) {
             upd_state.known_tools.insert(
                 tc.to_string(),
@@ -2112,9 +2419,9 @@ async fn drive_resume(
                 ),
             );
         }
-        upd_state.push_data_part("raxor.approval.decided", note.clone());
+        upd_state.push_data_part(&note_name, note.clone());
         emitter
-            .emit(json!({"type":"CUSTOM","name":"raxor.approval.decided","value":note}))
+            .emit(json!({"type":"CUSTOM","name":note_name,"value":note}))
             .await;
     }
     // Wait for the agent to finish the SAME session/prompt. The old
@@ -2134,6 +2441,7 @@ async fn drive_resume(
                 idle = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
                 if msg["method"] == "session/update" {
                     emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
+                    maybe_capture_artifact(&st, &emitter, &conversation_id, &msg["params"]["update"], &mut upd_state).await;
                     emit_activity(&emitter, &handle).await;
                 } else if msg["method"] == "session/request_permission" {
                     // A follow-up permission during resume must surface
@@ -2144,6 +2452,13 @@ async fn drive_resume(
                         parked = true;
                         break;
                     }
+                } else if msg["method"] == "elicitation/create"
+                    && handle_elicitation_request(&st, &emitter, &handle,
+                        &session_record_id, &conversation_id, &thread_id,
+                        &msg, &message_id, &mut upd_state).await
+                {
+                    parked = true;
+                    break;
                 }
             }
             done = async {
@@ -2157,6 +2472,7 @@ async fn drive_resume(
                 while let Ok(msg) = rx.try_recv() {
                     if msg["method"] == "session/update" {
                         emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
+                        maybe_capture_artifact(&st, &emitter, &conversation_id, &msg["params"]["update"], &mut upd_state).await;
                     }
                 }
                 break;
@@ -2763,5 +3079,49 @@ mod tests {
             Some("/abs/b")
         );
         assert_eq!(super::extract_target_path(&serde_json::json!({})), None);
+    }
+    #[test]
+    fn fold_suggestions_and_child_transcript() {
+        let mut state = serde_json::json!({"plan": [], "acp": {}});
+        super::fold_session_update(
+            &mut state,
+            &serde_json::json!({
+            "sessionUpdate": "prompt_suggestions_update",
+            "suggestions": [{"title": "Run tests", "prompt": "Run the tests",
+                             "confidence": "high"}, "Summarize"]}),
+        );
+        assert_eq!(
+            state["acp"]["promptSuggestions"][0]["prompt"],
+            "Run the tests"
+        );
+        assert_eq!(state["acp"]["promptSuggestions"][1]["prompt"], "Summarize");
+        super::fold_session_update(
+            &mut state,
+            &serde_json::json!({
+            "sessionUpdate": "subagent_update", "sessionId": "child-1",
+            "title": "Helper", "state": {"status": "working"}}),
+        );
+        super::fold_session_update(
+            &mut state,
+            &serde_json::json!({
+            "sessionUpdate": "session_message", "sessionId": "child-1",
+            "message": {"role": "assistant",
+                        "content": {"type": "text", "text": "child result"}}}),
+        );
+        assert_eq!(
+            state["acp"]["subagents"]["child-1"]["transcript"][0]["text"],
+            "child result"
+        );
+        // Transcript survives a later patch update.
+        super::fold_session_update(
+            &mut state,
+            &serde_json::json!({
+            "sessionUpdate": "subagent_update", "sessionId": "child-1",
+            "state": {"status": "completed"}}),
+        );
+        assert_eq!(
+            state["acp"]["subagents"]["child-1"]["transcript"][0]["text"],
+            "child result"
+        );
     }
 }

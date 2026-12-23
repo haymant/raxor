@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Bot, Check, Circle, Info, ListTodo, Paperclip, ShieldCheck, SlidersHorizontal, ThumbsDown, X } from "lucide-react";
+import { AlertTriangle, Bot, Check, ChevronDown, Circle, Info, ListTodo, Paperclip, ShieldCheck, SlidersHorizontal, ThumbsDown, X } from "lucide-react";
 import { useAgUiState } from "@assistant-ui/react-ag-ui";
 import {
   SelectionToolbarPrimitive,
@@ -138,10 +138,14 @@ export function AgentStatusPill() {
     return () => clearInterval(t);
   }, [isRunning]);
   if (!isRunning) return null;
+  // 60 Agent status: one pill answering what + how long; blue pulsing
+  // dot while working (shape/motion, not color alone), mono elapsed.
   return (
-    <div className="rx-agent-status" role="status" aria-label="Agent status">
-      <span className="rx-typing-dots" aria-hidden><i /><i /><i /></span>
-      {toolName ? `Running ${toolName}` : "Thinking"} · {elapsed}s
+    <div className="rx-agent-status" role="status" aria-label="Agent status"
+      data-slot="agent-status" data-state="working">
+      <span className="rx-status-dot rx-status-dot-working" aria-hidden />
+      <span>{toolName ? `Running ${toolName}` : "Thinking"}</span>
+      <span className="rx-agent-elapsed">{elapsed}s</span>
     </div>
   );
 }
@@ -557,38 +561,60 @@ export function SessionStatusStrip({ fallbackTitle }: { fallbackTitle?: string }
   );
 }
 
-/** plan -> AgentPlan/TodoList with per-step states. */
+/** 57 Agent plan: checklist with progress bar; collapses to the
+ *  header once every step is done. Only the active step expands. */
 export function PlanList() {
   const plan = usePlanState();
+  const [open, setOpen] = useState<boolean | null>(null);
   if (!plan.length) return null;
   const done = plan.filter((e) => e.status === "completed").length;
+  const allDone = done === plan.length;
+  const expanded = open ?? !allDone;
+  const pct = Math.round((done / plan.length) * 100);
   return (
-    <section className="rx-plan" aria-label="Agent plan">
-      <div className="rx-plan-head">
+    <section className="rx-plan" aria-label="Agent plan" data-slot="agent-plan">
+      <button type="button" className="rx-plan-head" aria-expanded={expanded}
+        onClick={() => setOpen(!expanded)}>
         <ListTodo size={14} aria-hidden /> Plan
-        <span className="muted">{done}/{plan.length}</span>
+        <span className="muted">{done} of {plan.length}</span>
+        <ChevronDown size={14} aria-hidden
+          className={expanded ? "rx-chevron-open" : undefined} />
+      </button>
+      <div className="rx-progress" role="progressbar" aria-valuenow={pct}
+        aria-valuemin={0} aria-valuemax={100}
+        aria-label={`Plan ${pct}% complete, ${done} of ${plan.length} steps`}>
+        <i style={{ width: `${pct}%` }} />
       </div>
-      <ol className="rx-plan-list">
-        {plan.map((e, i) => (
-          <li key={i} className="rx-plan-step" data-status={e.status ?? "pending"}>
-            {e.status === "completed"
-              ? <Check size={14} className="rx-plan-done" aria-hidden />
-              : e.status === "in_progress"
-                ? <span className="rx-tool-dot rx-tool-dot-running rx-plan-dot" aria-hidden />
-                : <Circle size={12} className="rx-plan-pending" aria-hidden />}
-            <span className={e.status === "completed" ? "rx-plan-text-done" : undefined}>
-              {e.content}
-            </span>
-            {e.priority && e.priority !== "medium"
-              ? <span className="rx-tool-chip">{e.priority}</span> : null}
-          </li>
-        ))}
-      </ol>
+      {expanded ? (
+        <ol className="rx-plan-list">
+          {plan.map((e, i) => (
+            <li key={i} className="rx-plan-step" data-status={e.status ?? "pending"}>
+              {e.status === "completed"
+                ? <Check size={14} className="rx-plan-done" aria-hidden />
+                : e.status === "in_progress"
+                  ? <span className="rx-tool-dot rx-tool-dot-running rx-plan-dot" aria-hidden />
+                  : <Circle size={12} className="rx-plan-pending" aria-hidden />}
+              <span className={e.status === "completed" ? "rx-plan-text-done" : undefined}>
+                {e.content}
+                <span className="rx-sr-only">
+                  {e.status === "completed" ? " (done)"
+                    : e.status === "in_progress" ? " (active)" : " (upcoming)"}
+                </span>
+                {e.status === "in_progress" && e.description
+                  ? <span className="muted"> — {e.description}</span> : null}
+              </span>
+              {e.priority && e.priority !== "medium"
+                ? <span className="rx-tool-chip">{e.priority}</span> : null}
+            </li>
+          ))}
+        </ol>
+      ) : null}
     </section>
   );
 }
 
-/** subagent_update -> SubagentList/TaskCard, nested under the thread. */
+/** 58 Subagent list + 59 Task card: worker cards with status/model,
+ *  expandable to the child transcript (session_message) when present. */
 export function SubagentList() {
   const acp = useAcpState();
   const map: Record<string, any> = { ...(acp?.subagents ?? {}) };
@@ -596,19 +622,70 @@ export function SubagentList() {
   if (latest?.sessionId) {
     map[latest.sessionId] = { ...(map[latest.sessionId] ?? {}), ...latest };
   }
+  const msg = acp?.sessionMessage;
+  const msgSession = msg?.senderSessionId ?? msg?.sessionId;
+  if (msgSession && map[msgSession]) {
+    const text = Array.isArray(msg.content)
+      ? msg.content.map((b: any) => b?.text ?? "").join("")
+      : msg.message?.content?.text ?? msg.content?.text ?? msg.text;
+    const tr = map[msgSession].transcript ?? [];
+    if (text && !tr.some((t: any) => t.text === text)) {
+      map[msgSession] = { ...map[msgSession],
+        transcript: [...tr, { role: msg.message?.role ?? "assistant", text }] };
+    }
+  }
   const subs = Object.values(map);
+  const [openId, setOpenId] = useState<string>("");
   if (!subs.length) return null;
+  const doneCount = subs.filter((x: any) =>
+    ["done", "completed", "complete"].includes(String(x.state?.status ?? ""))).length;
   return (
-    <section className="rx-subagents" aria-label="Subagents">
-      {subs.map((sub: any) => (
-        <div key={sub.sessionId} className="rx-subagent-card">
-          <Bot size={14} aria-hidden />
-          <span className="rx-subagent-title">{sub.title ?? sub.sessionId}</span>
-          {sub.description ? <span className="muted">{sub.description}</span> : null}
-          {sub.state?.status
-            ? <span className="rx-status-chip">{String(sub.state.status)}</span> : null}
-        </div>
-      ))}
+    <section className="rx-subagents" aria-label="Subagents"
+      data-slot="subagent-list">
+      <div className="rx-subagents-head muted">
+        {subs.length} subagent{subs.length === 1 ? "" : "s"}
+        {doneCount ? ` · ${doneCount} done` : ""}
+      </div>
+      {subs.map((sub: any) => {
+        const status = String(sub.state?.status ?? "working");
+        const isDone = ["done", "completed", "complete"].includes(status);
+        const isFailed = ["failed", "error", "cancelled"].includes(status);
+        const transcript: any[] = Array.isArray(sub.transcript) ? sub.transcript : [];
+        const open = openId === sub.sessionId;
+        return (
+          <div key={sub.sessionId} className="rx-subagent-card"
+            data-slot="task-card" data-state={status}>
+            <button type="button" className="rx-task-head"
+              aria-expanded={transcript.length ? open : undefined}
+              disabled={!transcript.length}
+              onClick={() => setOpenId(open ? "" : sub.sessionId)}>
+              {isDone
+                ? <Check size={14} className="rx-plan-done" aria-hidden />
+                : isFailed
+                  ? <X size={14} className="rx-task-failed" aria-hidden />
+                  : <span className="rx-status-dot rx-status-dot-working" aria-hidden />}
+              <Bot size={14} aria-hidden />
+              <span className="rx-subagent-title">{sub.title ?? sub.sessionId}</span>
+              {sub.model ? <span className="rx-tool-chip">{sub.model}</span> : null}
+              {sub.description ? <span className="muted">{sub.description}</span> : null}
+              <span className="rx-status-chip">{status}</span>
+              {transcript.length
+                ? <ChevronDown size={14} aria-hidden
+                    className={open ? "rx-chevron-open" : undefined} /> : null}
+            </button>
+            {open && transcript.length ? (
+              <div className="rx-task-transcript" aria-label="Subagent transcript">
+                {transcript.map((t: any, i: number) => (
+                  <div key={i} className="rx-task-msg">
+                    <span className="muted">{t.role ?? "assistant"}</span>
+                    <span>{t.text}</span>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
     </section>
   );
 }

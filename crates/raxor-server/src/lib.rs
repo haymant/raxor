@@ -90,6 +90,10 @@ pub fn router(state: AppState) -> Router {
             post(routes::approval_decision),
         )
         .route(
+            "/api/v1/elicitations/{id}/answer",
+            post(routes::elicitation_answer),
+        )
+        .route(
             "/api/v1/workspaces/{id}/worktrees",
             post(routes::create_worktree),
         )
