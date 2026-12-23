@@ -1,0 +1,13 @@
+body { margin: 0; font-family: system-ui, sans-serif; }
+.layout { display: grid; grid-template-columns: 240px 1fr 300px; height: 100vh; }
+.rail { border-right: 1px solid var(--rx-border); padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+.thread { display: flex; gap: 4px; }
+.thread-main { flex: 1; text-align: left; background: none; border: 0; padding: 8px; border-radius: 8px; cursor: pointer; color: inherit; }
+.thread.active .thread-main { background: var(--rx-surface); }
+.centre { min-width: 0; }
+.panel { border-left: 1px solid var(--rx-border); padding: 12px; overflow-y: auto; }
+.panel .row { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; font-size: 13px; }
+.muted { color: var(--rx-muted); }
+.login { max-width: 420px; margin: 15vh auto; display: flex; flex-direction: column; gap: 12px; padding: 24px; }
+.welcome { text-align: center; color: var(--rx-muted); margin-top: 10vh; }
+@media (max-width: 900px) { .layout { grid-template-columns: 1fr; } .rail, .panel { display: none; } }

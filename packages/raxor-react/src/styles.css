@@ -1,1 +1,34 @@
-/* @raxor.ai/react theme — filled in Wave 3 */
+/* @raxor.ai/react theme: --rx-* variables, rx- prefixed classes, no resets. */
+:root {
+  --rx-bg: #ffffff; --rx-surface: #f6f7f9; --rx-text: #16181d;
+  --rx-muted: #6b7280; --rx-border: #e2e4ea; --rx-accent: #4f46e5;
+  --rx-on-accent: #ffffff; --rx-danger: #b91c1c; --rx-radius: 10px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --rx-bg: #14161a; --rx-surface: #1d2026; --rx-text: #eceef2;
+    --rx-muted: #9aa1ad; --rx-border: #2c3038; --rx-accent: #818cf8;
+    --rx-on-accent: #10131a; --rx-danger: #f87171;
+  }
+}
+.rx-chat { display: flex; flex-direction: column; height: 100%; background: var(--rx-bg); color: var(--rx-text); }
+.rx-scroll { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+.rx-message { max-width: 85%; padding: 10px 14px; border-radius: var(--rx-radius); background: var(--rx-surface); }
+.rx-message-user { align-self: flex-end; background: var(--rx-accent); color: var(--rx-on-accent); }
+.rx-message-assistant { align-self: flex-start; }
+.rx-composer { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--rx-border); }
+.rx-composer textarea { flex: 1; resize: vertical; border: 1px solid var(--rx-border); border-radius: var(--rx-radius); padding: 8px; background: var(--rx-bg); color: var(--rx-text); }
+.rx-send, .rx-stop { border: 0; border-radius: var(--rx-radius); padding: 8px 16px; background: var(--rx-accent); color: var(--rx-on-accent); cursor: pointer; }
+.rx-stop { background: var(--rx-danger); color: #fff; }
+.rx-tool, .rx-approval { border: 1px solid var(--rx-border); border-radius: var(--rx-radius); padding: 10px 14px; background: var(--rx-surface); }
+.rx-approval-actions { display: flex; gap: 8px; margin-top: 10px; }
+.rx-approval-actions button { border: 1px solid var(--rx-border); border-radius: 8px; padding: 6px 12px; background: var(--rx-bg); color: var(--rx-text); cursor: pointer; }
+.rx-approval-actions .rx-danger { color: var(--rx-danger); }
+.rx-code { overflow-x: auto; background: var(--rx-bg); border: 1px solid var(--rx-border); border-radius: 8px; padding: 8px; font-size: 12px; }
+.rx-suggestions { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px 8px; }
+.rx-suggestions button { border: 1px solid var(--rx-border); background: var(--rx-surface); color: var(--rx-text); border-radius: 999px; padding: 4px 12px; cursor: pointer; }
+.rx-error { color: var(--rx-danger); }
+.rx-sidebar { position: fixed; right: 0; top: 0; bottom: 0; width: min(420px, 100vw); border-left: 1px solid var(--rx-border); background: var(--rx-bg); z-index: 50; }
+.rx-popup { position: fixed; right: 16px; bottom: 72px; width: min(400px, calc(100vw - 32px)); height: min(560px, calc(100vh - 96px)); border: 1px solid var(--rx-border); border-radius: 14px; overflow: hidden; background: var(--rx-bg); z-index: 50; box-shadow: 0 12px 40px rgba(0,0,0,.25); }
+.rx-popup-launcher { position: fixed; right: 16px; bottom: 16px; z-index: 51; border: 0; border-radius: 999px; padding: 10px 18px; background: var(--rx-accent); color: var(--rx-on-accent); cursor: pointer; }
+.rx-reasoning { color: var(--rx-muted); font-size: 13px; }

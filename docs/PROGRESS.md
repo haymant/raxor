@@ -57,3 +57,20 @@ Counts are exact and only claim tests actually run on the build VM
   PG gated-skip, wave2 2: text+tool stream+replay, permission
   interrupt/resume/grant). Live Copilot/tunnel tests present but ignored
   (external auth) — could_not_run here.
+
+## Wave 3 — UI — DONE (local; live Copilot gated)
+- @raxor.ai/react: RaxorHttpAgent (per-request Bearer, SSE cursor capture,
+  durable cancel), event-reducer store (messages/toolCalls/sharedState
+  JSON-Patch/activities/interrupts/suggestions), RaxorProvider + hooks
+  (useRaxorAgent, frontend tools with pending-tool-call loop, render tools,
+  static generative components, context, suggestions, HITL, interrupt,
+  REST threads), RaxorChat/Sidebar/Popup with CopilotKit-pattern slots +
+  approval/tool slots, approval card Allow Once/Always Allow/Deny
+  (REST decision then AG-UI resume), sanitized markdown, --rx-* theme.
+- apps/raxor-ui: threads rail · chat · workflow/plan/approvals/artifacts
+  panel; bootstrap-key entry (sessionStorage only). Vite build passes
+  (575 kB chunk warning noted).
+- Tests run: vitest @raxor.ai/react 5 passed; typecheck clean; ui build ok;
+  e2e deterministic (real server+fake agent) 1 passed. Playwright browser
+  E2E could_not_run in VM (browser download) — harness documented in
+  e2e/README.md. Live Copilot stdio test ignored/gated (no Copilot auth).
