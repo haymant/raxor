@@ -1,0 +1,1102 @@
+use crate::db::{execute, fetch_all, fetch_one};
+use crate::AppState;
+use axum::{
+    extract::{Multipart, Path, Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use raxor_core::{
+    canonicalize_existing, hash_token, new_id, now_rfc3339, valid_scopes, validate_policy_json,
+};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+pub type ApiResult = Result<Response, ApiError>;
+
+#[derive(Debug)]
+pub struct ApiError(pub StatusCode, pub String);
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+pub fn err(code: StatusCode, msg: impl Into<String>) -> ApiError {
+    ApiError(code, msg.into())
+}
+pub fn bad(msg: impl Into<String>) -> ApiError {
+    err(StatusCode::BAD_REQUEST, msg)
+}
+pub fn not_found(what: &str) -> ApiError {
+    err(StatusCode::NOT_FOUND, format!("{what} not found"))
+}
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        let msg = e.to_string();
+        if msg.contains("UNIQUE") || msg.contains("unique") || msg.contains("duplicate") {
+            err(StatusCode::CONFLICT, msg)
+        } else if msg.contains("FOREIGN KEY") || msg.contains("foreign key") {
+            err(StatusCode::BAD_REQUEST, msg)
+        } else {
+            err(StatusCode::INTERNAL_SERVER_ERROR, msg)
+        }
+    }
+}
+impl From<sqlx::Error> for ApiError {
+    fn from(e: sqlx::Error) -> Self {
+        // Unique/FK violations surface as 409, others 500.
+        let msg = e.to_string();
+        if msg.contains("UNIQUE") || msg.contains("unique") || msg.contains("duplicate") {
+            err(StatusCode::CONFLICT, msg)
+        } else if msg.contains("FOREIGN KEY") || msg.contains("foreign key") {
+            err(StatusCode::BAD_REQUEST, msg)
+        } else {
+            err(StatusCode::INTERNAL_SERVER_ERROR, msg)
+        }
+    }
+}
+
+pub struct Entity {
+    pub table: &'static str,
+    pub columns: &'static [&'static str],
+    pub required: &'static [&'static str],
+}
+
+pub fn entity(name: &str) -> Option<Entity> {
+    Some(match name {
+        "conversations" => Entity {
+            table: "conversations",
+            required: &[],
+            columns: &[
+                "id",
+                "title",
+                "active_session_id",
+                "primary_workspace_id",
+                "primary_worktree_id",
+                "status",
+                "owner_id",
+            ],
+        },
+        "sessions" => Entity {
+            table: "acp_sessions",
+            required: &["conversation_id"],
+            columns: &[
+                "id",
+                "conversation_id",
+                "agent_id",
+                "transport",
+                "protocol_revision",
+                "acp_session_id",
+                "status",
+                "remote_endpoint",
+            ],
+        },
+        "runs" => Entity {
+            table: "runs",
+            required: &["conversation_id"],
+            columns: &[
+                "id",
+                "conversation_id",
+                "acp_session_id",
+                "profile_id",
+                "profile_revision",
+                "workflow_id",
+                "workspace_id",
+                "worktree_id",
+                "parent_run_id",
+                "status",
+            ],
+        },
+        "profiles" => Entity {
+            table: "profiles",
+            required: &["name", "agent_id"],
+            columns: &[
+                "id",
+                "revision",
+                "name",
+                "description",
+                "agent_id",
+                "model_id",
+                "instructions",
+                "enabled_tools_json",
+                "workflow_template_id",
+                "approval_policy_id",
+                "workspace_policy_json",
+                "status",
+                "owner_id",
+            ],
+        },
+        "approval-policies" => Entity {
+            table: "approval_policies",
+            required: &["name"],
+            columns: &["id", "revision", "name", "rules_json"],
+        },
+        "workspaces" => Entity {
+            table: "workspaces",
+            required: &["name", "root_path"],
+            columns: &[
+                "id",
+                "host_id",
+                "name",
+                "root_path",
+                "vcs_kind",
+                "status",
+                "policy_version",
+                "policy_json",
+                "owner_id",
+            ],
+        },
+        "hosts" => Entity {
+            table: "execution_hosts",
+            required: &["kind", "name"],
+            columns: &[
+                "id",
+                "kind",
+                "name",
+                "platform",
+                "endpoint_ref",
+                "status",
+                "owner_id",
+            ],
+        },
+        "agents" => Entity {
+            table: "agents",
+            required: &["name"],
+            columns: &[
+                "id",
+                "name",
+                "transport",
+                "command",
+                "args_json",
+                "endpoint_ref",
+                "env_refs_json",
+                "enabled",
+                "owner_id",
+            ],
+        },
+        "worktrees" => Entity {
+            table: "workspace_worktrees",
+            required: &["workspace_id", "branch"],
+            columns: &[
+                "id",
+                "workspace_id",
+                "conversation_id",
+                "root_path",
+                "branch",
+                "base_ref",
+                "base_commit",
+                "status",
+            ],
+        },
+        "approvals" => Entity {
+            table: "approvals",
+            required: &["capability"],
+            columns: &[
+                "id",
+                "conversation_id",
+                "session_id",
+                "run_id",
+                "workflow_id",
+                "tool_call_id",
+                "capability",
+                "target_json",
+                "workspace_id",
+                "worktree_id",
+                "status",
+                "scope",
+                "policy_revision",
+                "expires_at",
+            ],
+        },
+        "capability-grants" => Entity {
+            table: "capability_grants",
+            required: &["capability"],
+            columns: &[
+                "id",
+                "session_id",
+                "conversation_id",
+                "workspace_id",
+                "worktree_id",
+                "capability",
+                "target_pattern",
+                "target_path",
+                "policy_revision",
+                "expires_at",
+                "created_by",
+            ],
+        },
+        "workflows" => Entity {
+            table: "workflows",
+            required: &[],
+            columns: &["id", "run_id", "status", "current_revision"],
+        },
+        "messages" => Entity {
+            table: "messages",
+            required: &["conversation_id", "role"],
+            columns: &[
+                "id",
+                "conversation_id",
+                "run_id",
+                "role",
+                "content_json",
+                "sequence",
+            ],
+        },
+        _ => return None,
+    })
+}
+
+fn body_obj(body: &Value) -> Result<&serde_json::Map<String, Value>, ApiError> {
+    body.as_object()
+        .ok_or_else(|| bad("JSON object body required"))
+}
+
+/// Map API field aliases (camelCase / unsuffixed json) to column names.
+fn normalize(entity: &Entity, body: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = body.as_object() {
+        for (k, v) in obj {
+            let snake = camel_to_snake(k);
+            let col = if entity.columns.contains(&snake.as_str()) {
+                snake
+            } else if entity.columns.contains(&format!("{snake}_json").as_str()) {
+                format!("{snake}_json")
+            } else {
+                continue;
+            };
+            out.insert(col, v.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn camel_to_snake(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('_');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub async fn list_entity(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let e = entity(&name).ok_or_else(|| not_found("entity"))?;
+    let mut sql = format!("SELECT * FROM {}", e.table);
+    let mut binds: Vec<Value> = Vec::new();
+    let mut clauses = Vec::new();
+    for (k, v) in &q {
+        let col = camel_to_snake(k);
+        if e.columns.contains(&col.as_str()) {
+            clauses.push(format!("{col} = ?"));
+            binds.push(Value::String(v.clone()));
+        }
+    }
+    if !clauses.is_empty() {
+        sql.push_str(&format!(" WHERE {}", clauses.join(" AND ")));
+    }
+    if e.table == "profiles" || e.table == "approval_policies" {
+        sql.push_str(" ORDER BY id, revision DESC");
+    } else if e.columns.contains(&"id") {
+        sql.push_str(" ORDER BY created_at DESC");
+    }
+    sql.push_str(" LIMIT 500");
+    let rows = fetch_all(&st.pool, &sql, &binds).await?;
+    // For versioned entities, list only latest revision per id unless ?all=1.
+    let rows =
+        if (e.table == "profiles" || e.table == "approval_policies") && q.get("all").is_none() {
+            let mut seen = std::collections::HashSet::new();
+            rows.into_iter()
+                .filter(|r| seen.insert(r["id"].as_str().unwrap_or("").to_string()))
+                .collect()
+        } else {
+            rows
+        };
+    Ok(Json(json!({ "items": rows })).into_response())
+}
+
+pub async fn get_entity(
+    State(st): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+) -> ApiResult {
+    let e = entity(&name).ok_or_else(|| not_found("entity"))?;
+    let sql = if e.table == "profiles" || e.table == "approval_policies" {
+        format!(
+            "SELECT * FROM {} WHERE id = ? ORDER BY revision DESC LIMIT 1",
+            e.table
+        )
+    } else {
+        format!("SELECT * FROM {} WHERE id = ?", e.table)
+    };
+    let row = fetch_one(&st.pool, &sql, &[Value::String(id)]).await?;
+    match row {
+        Some(r) => Ok(Json(r).into_response()),
+        None => Err(not_found(&name)),
+    }
+}
+
+pub async fn create_entity(
+    State(st): State<AppState>,
+    Path(name): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let e = entity(&name).ok_or_else(|| not_found("entity"))?;
+    let mut data = normalize(&e, &body);
+    let obj = data.as_object_mut().unwrap();
+    for req in e.required {
+        if obj.get(*req).is_none() || obj.get(*req) == Some(&Value::Null) {
+            return Err(bad(format!("{req} is required")));
+        }
+    }
+    // Entity-specific validation / defaults.
+    match name.as_str() {
+        "workspaces" => {
+            let root = obj["root_path"]
+                .as_str()
+                .ok_or_else(|| bad("root_path must be a string"))?;
+            let canon = canonicalize_existing(root).map_err(|e| bad(e.to_string()))?;
+            if !canon.is_dir() {
+                return Err(bad("root_path must be a directory"));
+            }
+            let vcs = if canon.join(".git").exists() {
+                "git"
+            } else {
+                "none"
+            };
+            obj.insert("root_path".into(), json!(canon.to_string_lossy()));
+            obj.entry("host_id".to_string()).or_insert(json!("local"));
+            obj.entry("vcs_kind".to_string()).or_insert(json!(vcs));
+            if let Some(p) = obj.get("policy_json").cloned() {
+                let pv = if p.is_string() {
+                    serde_json::from_str(p.as_str().unwrap())
+                        .map_err(|_| bad("policy_json invalid JSON"))?
+                } else {
+                    p
+                };
+                validate_policy_json(&pv).map_err(bad)?;
+                obj.insert("policy_json".into(), pv);
+            }
+        }
+        "conversations" => {
+            if let Some(ws) = obj.get("primary_workspace_id").and_then(|v| v.as_str()) {
+                let row = fetch_one(
+                    &st.pool,
+                    "SELECT status FROM workspaces WHERE id = ?",
+                    &[json!(ws)],
+                )
+                .await?;
+                match row {
+                    None => return Err(bad("primary_workspace_id not found")),
+                    Some(r) if r["status"] == "archived" => {
+                        return Err(bad("workspace is archived"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "profiles" | "approval-policies" => {
+            let id = obj
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(new_id);
+            let next: i64 = sqlx::query_scalar(&format!(
+                "SELECT COALESCE(MAX(revision),0)+1 FROM {} WHERE id = ?",
+                e.table
+            ))
+            .bind(&id)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap_or(1);
+            obj.insert("id".into(), json!(id));
+            obj.insert("revision".into(), json!(next));
+        }
+        "capability-grants" => {
+            obj.entry("created_by".to_string()).or_insert(json!("api"));
+        }
+        _ => {}
+    }
+    let row = insert_row(&st, &e, data).await?;
+    Ok((StatusCode::CREATED, Json(row)).into_response())
+}
+
+pub async fn insert_row(st: &AppState, e: &Entity, data: Value) -> Result<Value, ApiError> {
+    let mut obj = data.as_object().cloned().unwrap_or_default();
+    let now = now_rfc3339();
+    if e.table != "profiles" && e.table != "approval_policies" {
+        obj.entry("id".to_string())
+            .or_insert_with(|| json!(new_id()));
+    }
+    // created_at/updated_at exist on most tables; messages/approvals/grants
+    // have created_at only, workflows both, tokens handled elsewhere.
+    let has_created = !matches!(e.table, "run_snapshots");
+    let has_updated = matches!(
+        e.table,
+        "conversations"
+            | "acp_sessions"
+            | "runs"
+            | "profiles"
+            | "workspaces"
+            | "execution_hosts"
+            | "agents"
+            | "workspace_worktrees"
+            | "workflows"
+            | "artifacts"
+    );
+    if has_created {
+        obj.entry("created_at".to_string())
+            .or_insert(json!(now.clone()));
+    }
+    if has_updated {
+        obj.entry("updated_at".to_string()).or_insert(json!(now));
+    }
+    let cols: Vec<String> = obj.keys().cloned().collect();
+    let placeholders = cols.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!(
+        "INSERT INTO {} ({}) VALUES ({})",
+        e.table,
+        cols.join(","),
+        placeholders
+    );
+    let binds: Vec<Value> = cols.iter().map(|c| obj[c].clone()).collect();
+    execute(&st.pool, &sql, &binds).await?;
+    let id = obj["id"].as_str().unwrap_or("").to_string();
+    let row = fetch_one(
+        &st.pool,
+        &format!(
+            "SELECT * FROM {} WHERE id = ? ORDER BY {} DESC LIMIT 1",
+            e.table,
+            if e.table == "profiles" || e.table == "approval_policies" {
+                "revision"
+            } else {
+                "created_at"
+            }
+        ),
+        &[json!(id)],
+    )
+    .await?;
+    Ok(row.unwrap_or(Value::Object(obj)))
+}
+
+pub async fn patch_entity(
+    State(st): State<AppState>,
+    Path((name, id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let e = entity(&name).ok_or_else(|| not_found("entity"))?;
+    if e.table == "profiles" || e.table == "approval_policies" {
+        // Patch = new revision copying current row.
+        let cur = fetch_one(
+            &st.pool,
+            &format!(
+                "SELECT * FROM {} WHERE id = ? ORDER BY revision DESC LIMIT 1",
+                e.table
+            ),
+            &[json!(id.clone())],
+        )
+        .await?
+        .ok_or_else(|| not_found(&name))?;
+        let mut merged = cur.as_object().cloned().unwrap_or_default();
+        merged.remove("created_at");
+        merged.remove("updated_at");
+        if let Some(patch) = normalize(&e, &body).as_object() {
+            for (k, v) in patch {
+                if k != "id" && k != "revision" {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let next = cur["revision"].as_i64().unwrap_or(1) + 1;
+        merged.insert("revision".into(), json!(next));
+        let row = insert_row(&st, &e, Value::Object(merged)).await?;
+        return Ok(Json(row).into_response());
+    }
+    let data = normalize(&e, &body);
+    let obj = data.as_object().cloned().unwrap_or_default();
+    let mut sets = Vec::new();
+    let mut binds = Vec::new();
+    for (k, v) in &obj {
+        if k == "id" {
+            continue;
+        }
+        sets.push(format!("{k} = ?"));
+        binds.push(v.clone());
+    }
+    if sets.is_empty() {
+        return Err(bad("no updatable fields"));
+    }
+    if matches!(
+        e.table,
+        "conversations"
+            | "acp_sessions"
+            | "runs"
+            | "workspaces"
+            | "execution_hosts"
+            | "agents"
+            | "workspace_worktrees"
+            | "workflows"
+    ) {
+        sets.push("updated_at = ?".into());
+        binds.push(json!(now_rfc3339()));
+    }
+    binds.push(json!(id.clone()));
+    let n = execute(
+        &st.pool,
+        &format!("UPDATE {} SET {} WHERE id = ?", e.table, sets.join(",")),
+        &binds,
+    )
+    .await?;
+    if n == 0 {
+        return Err(not_found(&name));
+    }
+    let row = fetch_one(
+        &st.pool,
+        &format!("SELECT * FROM {} WHERE id = ?", e.table),
+        &[json!(id)],
+    )
+    .await?;
+    Ok(Json(row.unwrap_or(json!({}))).into_response())
+}
+
+pub async fn archive_restore(
+    State(st): State<AppState>,
+    Path((name, id, action)): Path<(String, String, String)>,
+) -> ApiResult {
+    let e = entity(&name).ok_or_else(|| not_found("entity"))?;
+    let archive = action == "archive";
+    if !archive && action != "restore" {
+        return Err(not_found("action"));
+    }
+    let now = now_rfc3339();
+    let (status, archived_at): (&str, Value) = if archive {
+        ("archived", json!(now))
+    } else {
+        ("active", Value::Null)
+    };
+    // Runs/sessions restore to a neutral status.
+    let status = if !archive && e.table == "runs" {
+        "completed"
+    } else if !archive && e.table == "acp_sessions" {
+        "closed"
+    } else {
+        status
+    };
+    let has_archived_at = matches!(
+        e.table,
+        "conversations" | "acp_sessions" | "runs" | "workspaces"
+    );
+    let sql = if has_archived_at {
+        format!(
+            "UPDATE {} SET status = ?, archived_at = ? WHERE id = ?",
+            e.table
+        )
+    } else {
+        format!("UPDATE {} SET status = ? WHERE id = ?", e.table)
+    };
+    let binds = if has_archived_at {
+        vec![json!(status), archived_at, json!(id.clone())]
+    } else {
+        vec![json!(status), json!(id.clone())]
+    };
+    let n = execute(&st.pool, &sql, &binds).await?;
+    if n == 0 {
+        return Err(not_found(&name));
+    }
+    let row = fetch_one(
+        &st.pool,
+        &format!("SELECT * FROM {} WHERE id = ?", e.table),
+        &[json!(id)],
+    )
+    .await?;
+    Ok(Json(row.unwrap_or(json!({}))).into_response())
+}
+
+pub async fn list_sessions(State(st): State<AppState>, Path(conv_id): Path<String>) -> ApiResult {
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT * FROM acp_sessions WHERE conversation_id = ? ORDER BY created_at DESC",
+        &[json!(conv_id)],
+    )
+    .await?;
+    Ok(Json(json!({"items": rows})).into_response())
+}
+
+pub async fn create_session(
+    State(st): State<AppState>,
+    Path(conv_id): Path<String>,
+    Json(mut body): Json<Value>,
+) -> ApiResult {
+    if let Some(o) = body.as_object_mut() {
+        o.insert("conversation_id".into(), json!(conv_id));
+        o.entry("agent_id".to_string()).or_insert(json!("fake"));
+    }
+    create_entity(State(st), Path("sessions".into()), Json(body)).await
+}
+
+pub async fn profile_revisions(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT * FROM profiles WHERE id = ? ORDER BY revision DESC",
+        &[json!(id)],
+    )
+    .await?;
+    Ok(Json(json!({"items": rows})).into_response())
+}
+
+pub async fn run_events(
+    State(st): State<AppState>,
+    Path(run_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let after: i64 = q
+        .get("after")
+        .and_then(|s| crate::bridge::parse_cursor(s))
+        .unwrap_or(0);
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT * FROM workflow_events WHERE run_id = ? AND sequence > ? ORDER BY sequence",
+        &[json!(run_id), json!(after)],
+    )
+    .await?;
+    Ok(Json(json!({"items": rows})).into_response())
+}
+
+pub async fn workflow_snapshot(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let wf = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflows WHERE id = ?",
+        &[json!(id.clone())],
+    )
+    .await?
+    .ok_or_else(|| not_found("workflow"))?;
+    let rev = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_revisions WHERE workflow_id = ? ORDER BY revision DESC LIMIT 1",
+        &[json!(id)],
+    )
+    .await?;
+    let (places, transitions, tokens) = if let Some(r) = &rev {
+        let rid = r["id"].clone();
+        (
+            fetch_all(
+                &st.pool,
+                "SELECT * FROM workflow_places WHERE workflow_revision_id = ?",
+                &[rid.clone()],
+            )
+            .await?,
+            fetch_all(
+                &st.pool,
+                "SELECT * FROM workflow_transitions WHERE workflow_revision_id = ?",
+                &[rid.clone()],
+            )
+            .await?,
+            fetch_all(
+                &st.pool,
+                "SELECT * FROM workflow_tokens WHERE workflow_revision_id = ?",
+                &[rid],
+            )
+            .await?,
+        )
+    } else {
+        (vec![], vec![], vec![])
+    };
+    Ok(
+        Json(json!({"workflow": wf, "revision": rev, "places": places,
+        "transitions": transitions, "tokens": tokens}))
+        .into_response(),
+    )
+}
+
+/// Approval decision — REST is authoritative and idempotent.
+pub async fn approval_decision(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let decision = body["decision"]
+        .as_str()
+        .ok_or_else(|| bad("decision required"))?;
+    if !matches!(decision, "allow_once" | "always_allow" | "deny") {
+        return Err(bad("decision must be allow_once|always_allow|deny"));
+    }
+    let approval = fetch_one(
+        &st.pool,
+        "SELECT * FROM approvals WHERE id = ?",
+        &[json!(id.clone())],
+    )
+    .await?
+    .ok_or_else(|| not_found("approval"))?;
+    if approval["status"] != "pending" {
+        // Idempotent replay of the same decision; conflict otherwise.
+        let existing = approval["scope"].as_str().unwrap_or("");
+        if existing == decision {
+            return Ok(Json(approval).into_response());
+        }
+        return Err(err(StatusCode::CONFLICT, "approval already decided"));
+    }
+    if let Some(exp) = approval["expires_at"].as_str() {
+        if exp < now_rfc3339().as_str() {
+            execute(
+                &st.pool,
+                "UPDATE approvals SET status='expired' WHERE id=?",
+                &[json!(id)],
+            )
+            .await?;
+            return Err(err(StatusCode::GONE, "approval expired"));
+        }
+    }
+    let status = if decision == "deny" {
+        "denied"
+    } else {
+        "approved"
+    };
+    let now = now_rfc3339();
+    execute(&st.pool,
+        "UPDATE approvals SET status=?, scope=?, decided_at=?, decided_by=? WHERE id=? AND status='pending'",
+        &[json!(status), json!(decision), json!(now), json!(body["decided_by"].as_str().unwrap_or("api")), json!(id.clone())]).await?;
+    if decision == "always_allow" {
+        let grant = json!({
+            "id": new_id(),
+            "session_id": approval["session_id"],
+            "conversation_id": approval["conversation_id"],
+            "workspace_id": approval["workspace_id"],
+            "worktree_id": approval["worktree_id"],
+            "capability": approval["capability"],
+            "target_pattern": approval["target_json"].get("pattern").cloned().unwrap_or(Value::Null),
+            "target_path": approval["target_json"].get("path").cloned().unwrap_or(Value::Null),
+            "policy_revision": approval["policy_revision"],
+            "created_by": body["decided_by"].as_str().unwrap_or("api"),
+        });
+        let e = entity("capability-grants").unwrap();
+        insert_row(&st, &e, grant).await?;
+    }
+    let row = fetch_one(
+        &st.pool,
+        "SELECT * FROM approvals WHERE id = ?",
+        &[json!(id)],
+    )
+    .await?;
+    Ok(Json(row.unwrap_or(json!({}))).into_response())
+}
+
+pub async fn create_worktree(
+    State(st): State<AppState>,
+    Path(ws_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let ws = fetch_one(
+        &st.pool,
+        "SELECT * FROM workspaces WHERE id = ?",
+        &[json!(ws_id.clone())],
+    )
+    .await?
+    .ok_or_else(|| not_found("workspace"))?;
+    let branch = body["branch"]
+        .as_str()
+        .ok_or_else(|| bad("branch required"))?
+        .to_string();
+    let base_ref = body["base_ref"]
+        .as_str()
+        .or(body["baseRef"].as_str())
+        .unwrap_or("HEAD")
+        .to_string();
+    let wt_id = new_id();
+    let root = st.cfg.lake_dir.join("worktrees").join(&ws_id).join(&wt_id);
+    std::fs::create_dir_all(root.parent().unwrap())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let mut base_commit: Option<String> = None;
+    if ws["vcs_kind"] == "git" {
+        let out = std::process::Command::new("git")
+            .args([
+                "-C",
+                ws["root_path"].as_str().unwrap_or(""),
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                root.to_str().unwrap_or(""),
+                &base_ref,
+            ])
+            .output()
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if !out.status.success() {
+            return Err(bad(format!(
+                "git worktree add failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        let rev = std::process::Command::new("git")
+            .args(["-C", root.to_str().unwrap_or(""), "rev-parse", "HEAD"])
+            .output()
+            .ok();
+        if let Some(rev) = rev {
+            base_commit = Some(String::from_utf8_lossy(&rev.stdout).trim().to_string());
+        }
+    } else {
+        std::fs::create_dir_all(&root)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    let canon =
+        canonicalize_existing(root.to_str().unwrap_or("")).map_err(|e| bad(e.to_string()))?;
+    let e = entity("worktrees").unwrap();
+    let row = insert_row(
+        &st,
+        &e,
+        json!({
+            "id": wt_id, "workspace_id": ws_id,
+            "conversation_id": body["conversation_id"].clone(),
+            "root_path": canon.to_string_lossy(), "branch": branch,
+            "base_ref": base_ref, "base_commit": base_commit, "status": "active",
+        }),
+    )
+    .await?;
+    // Bind conversation if given.
+    if let Some(conv) = body["conversation_id"].as_str() {
+        execute(&st.pool,
+            "UPDATE conversations SET primary_workspace_id=?, primary_worktree_id=?, updated_at=? WHERE id=?",
+            &[json!(ws_id), json!(wt_id), json!(now_rfc3339()), json!(conv)]).await?;
+    }
+    Ok((StatusCode::CREATED, Json(row)).into_response())
+}
+
+// ---- API keys (admin) ----
+pub async fn list_api_keys(State(st): State<AppState>) -> ApiResult {
+    let rows = fetch_all(&st.pool,
+        "SELECT id,name,scopes_json,expires_at,revoked_at,last_used_at,created_at FROM api_keys ORDER BY created_at DESC",
+        &[]).await?;
+    Ok(Json(json!({"items": rows})).into_response())
+}
+
+pub async fn create_api_key(State(st): State<AppState>, Json(body): Json<Value>) -> ApiResult {
+    let scopes: Vec<String> = body["scopes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["read".into()]);
+    if !valid_scopes(&scopes) {
+        return Err(bad("invalid scopes"));
+    }
+    let token = format!(
+        "rx_{}{}",
+        new_id().replace('-', ""),
+        new_id().replace('-', "")
+    );
+    let id = new_id();
+    execute(&st.pool,
+        "INSERT INTO api_keys (id,name,token_hash,scopes_json,expires_at,created_at) VALUES (?,?,?,?,?,?)",
+        &[json!(id), json!(body["name"].as_str().unwrap_or("key")), json!(hash_token(&token)),
+          json!(serde_json::to_string(&scopes).unwrap()), body["expires_at"].clone(), json!(now_rfc3339())]).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"id": id, "token": token, "scopes": scopes,
+        "note": "token shown once; only its hash is stored"})),
+    )
+        .into_response())
+}
+
+pub async fn delete_api_key(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let n = execute(
+        &st.pool,
+        "UPDATE api_keys SET revoked_at=? WHERE id=? AND revoked_at IS NULL",
+        &[json!(now_rfc3339()), json!(id)],
+    )
+    .await?;
+    if n == 0 {
+        return Err(not_found("api key"));
+    }
+    Ok(Json(json!({"revoked": true})).into_response())
+}
+
+// ---- Artifacts (lake-backed) ----
+fn sanitize_filename(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect::<String>()
+        .trim_start_matches('.')
+        .to_string()
+}
+
+pub async fn upload_artifact(State(st): State<AppState>, mut mp: Multipart) -> ApiResult {
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut filename = "artifact.bin".to_string();
+    let mut mime = "application/octet-stream".to_string();
+    let mut fields: HashMap<String, String> = HashMap::new();
+    while let Some(field) = mp.next_field().await.map_err(|e| bad(e.to_string()))? {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "file" {
+            filename = sanitize_filename(field.file_name().unwrap_or("artifact.bin"));
+            if filename.is_empty() {
+                filename = "artifact.bin".into();
+            }
+            mime = field
+                .content_type()
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            file_bytes = Some(
+                field
+                    .bytes()
+                    .await
+                    .map_err(|e| bad(e.to_string()))?
+                    .to_vec(),
+            );
+        } else {
+            fields.insert(name, field.text().await.unwrap_or_default());
+        }
+    }
+    let bytes = file_bytes.ok_or_else(|| bad("multipart field 'file' required"))?;
+    if bytes.len() > st.cfg.max_artifact_bytes {
+        return Err(err(StatusCode::PAYLOAD_TOO_LARGE, "artifact too large"));
+    }
+    let id = new_id();
+    let conv = fields
+        .get("conversation_id")
+        .cloned()
+        .unwrap_or_else(|| "_".into());
+    let run = fields.get("run_id").cloned().unwrap_or_else(|| "_".into());
+    for part in [&conv, &run] {
+        if part.contains('/') || part.contains("..") {
+            return Err(bad("invalid id"));
+        }
+    }
+    let storage_key = format!("conversations/{conv}/runs/{run}/artifacts/{id}/{filename}");
+    let dest = st.cfg.lake_dir.join(&storage_key);
+    std::fs::create_dir_all(dest.parent().unwrap())
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Atomic write via temp + rename.
+    let tmp = dest.with_extension("tmp");
+    std::fs::write(&tmp, &bytes)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    std::fs::rename(&tmp, &dest)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let now = now_rfc3339();
+    execute(&st.pool,
+        "INSERT INTO artifacts (id,conversation_id,session_id,run_id,workflow_id,name,storage_key,content_hash,mime_type,byte_size,metadata_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        &[json!(id), fields.get("conversation_id").map(|s| json!(s)).unwrap_or(Value::Null),
+          fields.get("session_id").map(|s| json!(s)).unwrap_or(Value::Null),
+          fields.get("run_id").map(|s| json!(s)).unwrap_or(Value::Null),
+          fields.get("workflow_id").map(|s| json!(s)).unwrap_or(Value::Null),
+          json!(fields.get("name").cloned().unwrap_or(filename)), json!(storage_key),
+          json!(raxor_core::sha256_hex(&bytes)), json!(mime), json!(bytes.len() as i64),
+          json!("{}"), json!(now), json!(now)]).await?;
+    let row = fetch_one(
+        &st.pool,
+        "SELECT * FROM artifacts WHERE id = ?",
+        &[json!(id)],
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(row.unwrap_or(json!({})))).into_response())
+}
+
+pub async fn list_artifacts(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let mut sql = "SELECT * FROM artifacts WHERE deleted_at IS NULL".to_string();
+    let mut binds = Vec::new();
+    for col in ["conversation_id", "run_id", "session_id"] {
+        if let Some(v) = q.get(col) {
+            sql.push_str(&format!(" AND {col} = ?"));
+            binds.push(json!(v));
+        }
+    }
+    sql.push_str(" ORDER BY created_at DESC LIMIT 500");
+    let rows = fetch_all(&st.pool, &sql, &binds).await?;
+    Ok(Json(json!({"items": rows})).into_response())
+}
+
+async fn artifact_row(st: &AppState, id: &str) -> Result<Value, ApiError> {
+    fetch_one(
+        &st.pool,
+        "SELECT * FROM artifacts WHERE id = ? AND deleted_at IS NULL",
+        &[json!(id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("artifact"))
+}
+
+pub async fn get_artifact(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    Ok(Json(artifact_row(&st, &id).await?).into_response())
+}
+
+pub async fn download_artifact(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let row = artifact_row(&st, &id).await?;
+    let key = row["storage_key"].as_str().unwrap_or("");
+    // storage_key is server-generated; still verify containment under lake.
+    let path = raxor_core::resolve_within(&st.cfg.lake_dir, key).map_err(|e| bad(e.to_string()))?;
+    let bytes = std::fs::read(&path).map_err(|_| not_found("artifact payload"))?;
+    let mime = row["mime_type"]
+        .as_str()
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
+}
+
+pub async fn patch_artifact(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    artifact_row(&st, &id).await?;
+    let mut sets = Vec::new();
+    let mut binds = Vec::new();
+    if let Some(n) = body["name"].as_str() {
+        sets.push("name = ?".to_string());
+        binds.push(json!(n));
+    }
+    if !body["metadata"].is_null() {
+        sets.push("metadata_json = ?".to_string());
+        binds.push(json!(body["metadata"].to_string()));
+    }
+    if sets.is_empty() {
+        return Err(bad("nothing to update"));
+    }
+    sets.push("updated_at = ?".into());
+    binds.push(json!(now_rfc3339()));
+    binds.push(json!(id.clone()));
+    execute(
+        &st.pool,
+        &format!("UPDATE artifacts SET {} WHERE id = ?", sets.join(",")),
+        &binds,
+    )
+    .await?;
+    Ok(Json(artifact_row(&st, &id).await?).into_response())
+}
+
+pub async fn delete_artifact(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let row = artifact_row(&st, &id).await?;
+    execute(
+        &st.pool,
+        "UPDATE artifacts SET deleted_at = ? WHERE id = ?",
+        &[json!(now_rfc3339()), json!(id)],
+    )
+    .await?;
+    if let Ok(path) =
+        raxor_core::resolve_within(&st.cfg.lake_dir, row["storage_key"].as_str().unwrap_or(""))
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(Json(json!({"deleted": true})).into_response())
+}
+
+pub async fn health() -> Response {
+    Json(json!({"status": "ok", "service": "raxor-server"})).into_response()
+}
+
+pub async fn readiness(State(st): State<AppState>) -> ApiResult {
+    sqlx::query("SELECT 1").execute(&st.pool).await?;
+    Ok(Json(json!({"status": "ready"})).into_response())
+}
+
+pub async fn openapi() -> Response {
+    Json(crate::openapi::document()).into_response()
+}

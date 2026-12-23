@@ -1,3 +1,37 @@
-fn main() {
-    println!("raxor-server scaffold");
+use raxor_server::config::Config;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let cfg = Config::from_env();
+    match std::env::args().nth(1).as_deref() {
+        Some("migrate") => {
+            let pool = raxor_server::db::connect(&cfg).await?;
+            raxor_server::db::migrate(&pool, &cfg).await?;
+            println!("migrations applied");
+        }
+        Some("migrate-status") => {
+            let pool = raxor_server::db::connect(&cfg).await?;
+            let rows = raxor_server::db::fetch_all(
+                &pool,
+                "SELECT * FROM schema_migrations ORDER BY version",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+            for r in rows {
+                println!(
+                    "{} {}",
+                    r["version"].as_str().unwrap_or("?"),
+                    r["applied_at"].as_str().unwrap_or("")
+                );
+            }
+        }
+        _ => raxor_server::serve(cfg).await?,
+    }
+    Ok(())
 }

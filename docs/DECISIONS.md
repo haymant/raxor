@@ -27,3 +27,9 @@
   in v1; it relies on agent session/request_permission for approval gates.
   Containment binds RAXOR's own operations and permission requests the agent
   sends; a local agent subprocess runs with user OS privileges (honesty note).
+- Postgres dialect: TEXT/INTEGER logical types identical to SQLite (no
+  JSONB/TIMESTAMPTZ) so one sqlx Any-pool code path binds both dialects;
+  JSON validated at app boundary. Revisit if PG-native querying is needed.
+- RAXOR_LAKE_DIR/DATABASE_URL default to ./.raxor-lake for local first-run
+  ergonomics (ADR said required; env overrides, hosted must set explicitly).
+- Artifacts upload is multipart/form-data field `file` (100MiB default cap).

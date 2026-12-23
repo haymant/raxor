@@ -1,0 +1,190 @@
+use crate::config::Config;
+use raxor_core::{hash_token, new_id, now_rfc3339};
+use serde_json::{json, Value};
+use sqlx::{AnyPool, Column, Row};
+
+pub type Db = AnyPool;
+
+const SQLITE_MIGRATION: &str = include_str!("../../../migrations/sqlite/0001_init.sql");
+const POSTGRES_MIGRATION: &str = include_str!("../../../migrations/postgres/0001_init.sql");
+
+pub async fn connect(cfg: &Config) -> anyhow::Result<Db> {
+    sqlx::any::install_default_drivers();
+    std::fs::create_dir_all(&cfg.lake_dir)?;
+    let mut url = cfg.database_url.clone();
+    if url.starts_with("sqlite://") && !url.contains("mode=") {
+        // Ensure parent dir exists for file DBs.
+        let path = url
+            .trim_start_matches("sqlite://")
+            .split('?')
+            .next()
+            .unwrap_or("");
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        url = format!("{url}?mode=rwc");
+    }
+    let pool = sqlx::any::AnyPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await?;
+    Ok(pool)
+}
+
+pub async fn migrate(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
+    let sql = if cfg.is_postgres() {
+        POSTGRES_MIGRATION
+    } else {
+        SQLITE_MIGRATION
+    };
+    sqlx::raw_sql(sql).execute(pool).await?;
+    sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?) ON CONFLICT(version) DO NOTHING")
+        .bind("0001_init")
+        .bind(now_rfc3339())
+        .execute(pool)
+        .await
+        .ok();
+    seed(pool, cfg).await?;
+    Ok(())
+}
+
+async fn seed(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
+    let now = now_rfc3339();
+    let platform = if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    };
+    exec_ignore(pool, "INSERT INTO execution_hosts (id, kind, name, platform, status, created_at, updated_at) VALUES ('local','local','Local host',?,'active',?,?)", &[platform.into(), now.clone().into(), now.clone().into()]).await;
+    exec_ignore(pool, "INSERT INTO agents (id,name,transport,command,args_json,enabled,created_at,updated_at) VALUES ('fake','Fake ACP agent (deterministic)','stdio',?,'[]',1,?,?)", &[cfg.fake_agent_bin.clone().into(), now.clone().into(), now.clone().into()]).await;
+    exec_ignore(pool, "INSERT INTO agents (id,name,transport,command,args_json,enabled,created_at,updated_at) VALUES ('copilot','GitHub Copilot CLI','stdio','copilot','[\"--acp\",\"--stdio\"]',1,?,?)", &[now.clone().into(), now.clone().into()]).await;
+    exec_ignore(pool, "INSERT INTO approval_policies (id,revision,name,rules_json,created_at) VALUES ('default',1,'Default','{\"readOnly\":\"allow\",\"mutating\":\"approval\",\"shell\":\"approval\",\"network\":\"approval\",\"extraDir\":\"approval\"}',?)", &[now.clone().into()]).await;
+    exec_ignore(pool, "INSERT INTO profiles (id,revision,name,agent_id,approval_policy_id,created_at,updated_at) VALUES ('default',1,'Default (fake agent)','fake','default',?,?)", &[now.clone().into(), now.clone().into()]).await;
+    // Env bootstrap keys: id:sha256hex:scope+scope[:expires_at], comma-separated.
+    if let Some(spec) = &cfg.bootstrap_keys_env {
+        for entry in spec.split(',').filter(|s| !s.trim().is_empty()) {
+            let parts: Vec<&str> = entry.trim().split(':').collect();
+            if parts.len() >= 3 {
+                let scopes: Vec<&str> = parts[2].split('+').collect();
+                exec_ignore(pool, "INSERT INTO api_keys (id,name,token_hash,scopes_json,expires_at,created_at) VALUES (?,?,?,?,?,?)",
+                    &[parts[0].into(), "env-bootstrap".into(), parts[1].into(),
+                      serde_json::to_string(&scopes)?.into(),
+                      parts.get(3).map(|s| Value::String(s.to_string())).unwrap_or(Value::Null),
+                      now.clone().into()]).await;
+            }
+        }
+    }
+    // First-run bootstrap key if no keys exist at all.
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM api_keys")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+    if count == 0 {
+        let token = format!(
+            "rx_{}{}",
+            new_id().replace('-', ""),
+            new_id().replace('-', "")
+        );
+        sqlx::query(
+            "INSERT INTO api_keys (id,name,token_hash,scopes_json,created_at) VALUES (?,?,?,?,?)",
+        )
+        .bind("bootstrap")
+        .bind("bootstrap")
+        .bind(hash_token(&token))
+        .bind("[\"read\",\"run\",\"approve\",\"admin\"]")
+        .bind(&now)
+        .execute(pool)
+        .await?;
+        let path = cfg.lake_dir.join("bootstrap-api-key.txt");
+        std::fs::write(&path, format!("{token}\n"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        tracing::info!("bootstrap API key written to {}", path.display());
+    }
+    Ok(())
+}
+
+pub async fn exec_ignore(pool: &Db, sql: &str, binds: &[Value]) {
+    let mut q = sqlx::query(sql);
+    for b in binds {
+        q = bind_value(q, b);
+    }
+    let _ = q.execute(pool).await;
+}
+
+pub fn bind_value<'q>(
+    q: sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>,
+    v: &'q Value,
+) -> sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>> {
+    match v {
+        Value::Null => q.bind(Option::<String>::None),
+        Value::Bool(b) => q.bind(if *b { 1i64 } else { 0i64 }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                q.bind(i)
+            } else {
+                q.bind(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(s) => q.bind(s.clone()),
+        other => q.bind(other.to_string()),
+    }
+}
+
+pub fn row_to_json(row: &sqlx::any::AnyRow) -> Value {
+    let mut map = serde_json::Map::new();
+    for col in row.columns() {
+        let name = col.name();
+        let v: Value = if let Ok(Some(s)) = row.try_get::<Option<String>, &str>(name) {
+            // Expand *_json / policy_json columns back into JSON values.
+            if name.ends_with("_json") {
+                serde_json::from_str(&s).unwrap_or(Value::String(s))
+            } else {
+                Value::String(s)
+            }
+        } else if let Ok(Some(i)) = row.try_get::<Option<i64>, &str>(name) {
+            json!(i)
+        } else if let Ok(Some(f)) = row.try_get::<Option<f64>, &str>(name) {
+            json!(f)
+        } else {
+            Value::Null
+        };
+        // Present *_json columns without the suffix in API JSON, except keep
+        // original too for round-tripping.
+        map.insert(name.to_string(), v);
+    }
+    Value::Object(map)
+}
+
+pub async fn fetch_all(pool: &Db, sql: &str, binds: &[Value]) -> anyhow::Result<Vec<Value>> {
+    let mut q = sqlx::query(sql);
+    for b in binds {
+        q = bind_value(q, b);
+    }
+    let rows = q.fetch_all(pool).await?;
+    Ok(rows.iter().map(row_to_json).collect())
+}
+
+pub async fn fetch_one(pool: &Db, sql: &str, binds: &[Value]) -> anyhow::Result<Option<Value>> {
+    let mut q = sqlx::query(sql);
+    for b in binds {
+        q = bind_value(q, b);
+    }
+    let row = q.fetch_optional(pool).await?;
+    Ok(row.as_ref().map(row_to_json))
+}
+
+pub async fn execute(pool: &Db, sql: &str, binds: &[Value]) -> anyhow::Result<u64> {
+    let mut q = sqlx::query(sql);
+    for b in binds {
+        q = bind_value(q, b);
+    }
+    Ok(q.execute(pool).await?.rows_affected())
+}

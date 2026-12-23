@@ -24,3 +24,6 @@ tower-http.workspace=true
 sqlx.workspace=true
 tokio-tungstenite.workspace=true
 futures-util.workspace=true
+
+[dev-dependencies]
+tower.workspace=true
