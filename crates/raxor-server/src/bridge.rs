@@ -44,6 +44,12 @@ pub struct AcpHandle {
     /// into each run's STATE_SNAPSHOT so commands/mode/usage/plan survive
     /// across runs instead of resetting to {}.
     pub session_state: Mutex<Value>,
+    /// (pool, session_record_id, conversation_id) once ensure_session
+    /// binds this handle: every fold then persists to
+    /// acp_sessions.state_json (and session_info titles to
+    /// conversations) so reload/restart restores title/usage/commands/
+    /// mode/config/plan/notices.
+    persist: Mutex<Option<(crate::db::Db, String, String)>>,
 }
 
 impl AcpHandle {
@@ -57,7 +63,49 @@ impl AcpHandle {
             acp_session_id: Mutex::new(None),
             capabilities: Mutex::new(json!({})),
             session_state: Mutex::new(json!({"plan": [], "acp": {}})),
+            persist: Mutex::new(None),
         })
+    }
+    pub async fn bind_persistence(
+        &self,
+        pool: crate::db::Db,
+        session_record_id: String,
+        conversation_id: String,
+        persisted_state: Value,
+    ) {
+        if persisted_state.is_object() && !persisted_state.as_object().unwrap().is_empty() {
+            *self.session_state.lock().await = persisted_state;
+        }
+        *self.persist.lock().await = Some((pool, session_record_id, conversation_id));
+    }
+    /// Write folded state (+ session_info title) to the DB. Best-effort.
+    pub async fn persist_state(&self) {
+        let ctx = self.persist.lock().await.clone();
+        let Some((pool, session_record_id, conversation_id)) = ctx else {
+            return;
+        };
+        let state = self.session_state.lock().await.clone();
+        let _ = execute(
+            &pool,
+            "UPDATE acp_sessions SET state_json=?, updated_at=? WHERE id=?",
+            &[
+                json!(state.to_string()),
+                json!(now_rfc3339()),
+                json!(session_record_id),
+            ],
+        )
+        .await;
+        if let Some(title) = state["acp"]["sessionInfo"]["title"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+        {
+            let _ = execute(
+                &pool,
+                "UPDATE conversations SET title=?, updated_at=? WHERE id=?",
+                &[json!(title), json!(now_rfc3339()), json!(conversation_id)],
+            )
+            .await;
+        }
     }
     pub async fn ingest(&self, line: &str) {
         let Ok(msg) = serde_json::from_str::<Value>(line) else {
@@ -80,8 +128,11 @@ impl AcpHandle {
             }
         }
         if msg["method"] == "session/update" {
-            let mut state = self.session_state.lock().await;
-            fold_session_update(&mut state, &msg["params"]["update"]);
+            {
+                let mut state = self.session_state.lock().await;
+                fold_session_update(&mut state, &msg["params"]["update"]);
+            }
+            self.persist_state().await;
         }
         let _ = self.events.send(msg);
     }
@@ -316,6 +367,16 @@ pub async fn ensure_session(
         }
         other => anyhow::bail!("unknown ACP transport {other}"),
     };
+    // Seed folded state from the durable row (reload/restart) and bind
+    // persistence before initialize so early updates are captured.
+    handle
+        .bind_persistence(
+            st.pool.clone(),
+            session_record_id.to_string(),
+            sess["conversation_id"].as_str().unwrap_or("").to_string(),
+            sess["state_json"].clone(),
+        )
+        .await;
     let init = handle
         .request(
             "initialize",
@@ -359,6 +420,7 @@ pub async fn ensure_session(
             state["acp"]["configOptions"] = new_sess["configOptions"].clone();
         }
     }
+    handle.persist_state().await;
     execute(&st.pool,
         "UPDATE acp_sessions SET acp_session_id=?, status='active', protocol_revision=?, updated_at=? WHERE id=?",
         &[json!(acp_id), json!(version.to_string()), json!(now_rfc3339()), json!(session_record_id)]).await?;
@@ -497,8 +559,65 @@ pub struct UpdateState {
     pub text_started: bool,
     pub reasoning_started: bool,
     pub text_acc: String,
+    /// Ordered assistant-ui-shaped parts ({type:text|reasoning|tool-call|
+    /// data,...}) accumulated for durable persistence in
+    /// messages.parts_json, so reload hydrates reasoning/tool/approval
+    /// rendering exactly as streamed (LI 2026-12-24).
+    pub parts: Vec<Value>,
     /// toolCallId -> (title, kind, result already emitted)
     tools: HashMap<String, (String, String, bool)>,
+    /// toolCallId -> (title, kind) known from a parked approval, so a
+    /// resume run's orphan tool_call_update keeps its real label.
+    pub known_tools: HashMap<String, (String, String)>,
+}
+
+impl UpdateState {
+    fn push_text_part(&mut self, kind: &str, delta: &str) {
+        if let Some(last) = self.parts.last_mut() {
+            if last["type"] == kind {
+                if let Some(t) = last["text"].as_str().map(|s| s.to_string()) {
+                    last["text"] = json!(format!("{t}{delta}"));
+                    return;
+                }
+            }
+        }
+        self.parts.push(json!({"type": kind, "text": delta}));
+    }
+
+    fn upsert_tool_part(&mut self, tc: &str, name: &str, args: &Value) {
+        if let Some(part) = self
+            .parts
+            .iter_mut()
+            .find(|p| p["type"] == "tool-call" && p["toolCallId"] == tc)
+        {
+            part["toolName"] = json!(name);
+            part["args"] = args.clone();
+            part["argsText"] = json!(args.to_string());
+            return;
+        }
+        self.parts.push(json!({"type":"tool-call","toolCallId":tc,
+            "toolName":name,"args":args,"argsText":args.to_string()}));
+    }
+
+    fn set_tool_result(&mut self, tc: &str, content: &str, failed: bool) {
+        if let Some(part) = self
+            .parts
+            .iter_mut()
+            .find(|p| p["type"] == "tool-call" && p["toolCallId"] == tc)
+        {
+            part["result"] = json!(content);
+            if failed {
+                part["isError"] = json!(true);
+            }
+        }
+    }
+
+    /// Record a CUSTOM/data part (approval notes) for persistence; the
+    /// live CUSTOM event is emitted by the caller.
+    pub fn push_data_part(&mut self, name: &str, data: Value) {
+        self.parts
+            .push(json!({"type":"data","name":name,"data":data}));
+    }
 }
 
 impl UpdateState {
@@ -670,6 +789,7 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
                 );
             }
             st.text_acc.push_str(&delta);
+            st.push_text_part("text", &delta);
             ev.push(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":message_id,"delta":delta}));
         }
         "agent_thought_chunk" => {
@@ -682,6 +802,7 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
                 ev.push(json!({"type":"REASONING_START","messageId":message_id}));
                 ev.push(json!({"type":"REASONING_MESSAGE_START","messageId":message_id,"role":"reasoning"}));
             }
+            st.push_text_part("reasoning", &delta);
             ev.push(
                 json!({"type":"REASONING_MESSAGE_CONTENT","messageId":message_id,"delta":delta}),
             );
@@ -709,6 +830,7 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
                     args["locations"] = json!(locs);
                 }
             }
+            st.upsert_tool_part(&tc, &name, &args);
             ev.push(json!({"type":"TOOL_CALL_START","toolCallId":tc,
                 "toolCallName":name,"parentMessageId":message_id}));
             ev.push(json!({"type":"TOOL_CALL_ARGS","toolCallId":tc,"delta":args.to_string()}));
@@ -718,8 +840,10 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
                 if let Some(t) = st.tools.get_mut(&tc) {
                     t.2 = true;
                 }
+                let content = tool_content_text(&upd["content"]);
+                st.set_tool_result(&tc, &content, upd["status"] == "failed");
                 ev.push(json!({"type":"TOOL_CALL_RESULT","messageId":new_id(),
-                    "toolCallId":tc,"content":tool_content_text(&upd["content"]),
+                    "toolCallId":tc,"content":content,
                     "role":"tool"}));
             }
         }
@@ -728,15 +852,26 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
             // Update for a call we never saw start (e.g. resumed run):
             // synthesize the start so the UI has a labelled step.
             if !st.tools.contains_key(&tc) {
-                let title = upd["title"].as_str().unwrap_or("Tool call").to_string();
-                let kind = upd["kind"].as_str().unwrap_or("other").to_string();
+                let known = st.known_tools.get(&tc);
+                let title = upd["title"]
+                    .as_str()
+                    .map(|t| t.to_string())
+                    .or_else(|| known.map(|k| k.0.clone()))
+                    .unwrap_or_else(|| "Tool call".to_string());
+                let kind = upd["kind"]
+                    .as_str()
+                    .map(|t| t.to_string())
+                    .or_else(|| known.map(|k| k.1.clone()))
+                    .unwrap_or_else(|| "other".to_string());
                 st.tools
                     .insert(tc.clone(), (title.clone(), kind.clone(), false));
+                let args = json!({"title":title,"kind":kind,
+                    "status":upd["status"].as_str().unwrap_or("in_progress")});
+                st.upsert_tool_part(&tc, &title, &args);
                 ev.push(json!({"type":"TOOL_CALL_START","toolCallId":tc,
                     "toolCallName":title,"parentMessageId":message_id}));
                 ev.push(json!({"type":"TOOL_CALL_ARGS","toolCallId":tc,
-                    "delta":json!({"title":title,"kind":kind,
-                        "status":upd["status"].as_str().unwrap_or("in_progress")}).to_string()}));
+                    "delta":args.to_string()}));
                 ev.push(json!({"type":"TOOL_CALL_END","toolCallId":tc}));
             }
             if matches!(upd["status"].as_str(), Some("completed" | "failed")) {
@@ -755,6 +890,7 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
                     if upd["status"] == "failed" && content.is_empty() {
                         content = "Tool call failed.".to_string();
                     }
+                    st.set_tool_result(&tc, &content, upd["status"] == "failed");
                     ev.push(json!({"type":"TOOL_CALL_RESULT","messageId":new_id(),
                         "toolCallId":tc,"content":content,"role":"tool"}));
                 }
@@ -830,23 +966,28 @@ async fn emit_update(emitter: &RunEmitter, upd: &Value, message_id: &str, st: &m
 }
 
 /// Persist (or update) an assistant message so history hydration and
-/// feedback have a durable row keyed by the AG-UI message id.
+/// feedback have a durable row keyed by the AG-UI message id. Parts
+/// (reasoning/tool/data) persist alongside text: reload restores the
+/// full rendered conversation, not just the prose.
 async fn persist_assistant_message(
     st: &AppState,
     conversation_id: &str,
     run_id: &str,
     message_id: &str,
     text: &str,
+    parts: &[Value],
 ) {
-    if text.is_empty() {
+    if text.is_empty() && parts.is_empty() {
         return;
     }
     let _ = execute(&st.pool,
-        "INSERT INTO messages (id,conversation_id,run_id,role,content_json,sequence,created_at) \
-         VALUES (?,?,?,'assistant',?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?) \
-         ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json",
+        "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,created_at) \
+         VALUES (?,?,?,'assistant',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?) \
+         ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json, parts_json=excluded.parts_json",
         &[json!(message_id), json!(conversation_id), json!(run_id),
-          json!(json!({"text": text}).to_string()), json!(conversation_id),
+          json!(json!({"text": text}).to_string()),
+          json!(Value::Array(parts.to_vec()).to_string()),
+          json!(conversation_id),
           json!(now_rfc3339())]).await;
 }
 
@@ -910,8 +1051,16 @@ async fn drive_prompt(
                     let capability = capability_for_tool(params);
                     if find_grant(&st, &session_record_id, &capability).await.is_some() {
                         handle.respond(&msg["id"], json!({"outcome":{"outcome":"selected","optionId":"allow-once"}})).await;
+                        // CUSTOM -> data part; UI renders a muted shield
+                        // note in the timeline, never a spec-sheet card.
+                        upd_state.push_data_part(
+                            "raxor.approval.auto_granted",
+                            json!({"capability":capability,
+                                   "toolTitle":params["toolCall"]["title"]}),
+                        );
                         emitter.emit(json!({"type":"CUSTOM","name":"raxor.approval.auto_granted",
-                            "value":{"capability":capability}})).await;
+                            "value":{"capability":capability,
+                                     "toolTitle":params["toolCall"]["title"]}})).await;
                         continue;
                     }
                     let approval_id = new_id();
@@ -937,6 +1086,11 @@ async fn drive_prompt(
                     for event in upd_state.finish(&message_id) {
                         emitter.emit(event).await;
                     }
+                    upd_state.push_data_part(
+                        "raxor.approval.requested",
+                        json!({"approvalId":approval_id,"capability":capability,
+                               "toolTitle":params["toolCall"]["title"]}),
+                    );
                     emitter.emit(json!({"type":"CUSTOM","name":"raxor.approval.requested",
                         "value":{"approvalId":approval_id,"capability":capability,
                                  "toolCall":params["toolCall"],"options":params["options"]}})).await;
@@ -967,6 +1121,7 @@ async fn drive_prompt(
         &run_id,
         &message_id,
         &upd_state.text_acc.clone(),
+        &upd_state.parts.clone(),
     )
     .await;
     if parked {
@@ -1330,6 +1485,16 @@ async fn resume_run(
         tx,
         sequence: Arc::new(AtomicI64::new(0)),
     };
+    let decision_notes: Vec<Value> = entries
+        .iter()
+        .map(|(approval_id, decision, approval)| {
+            json!({"approvalId":approval_id,"decision":decision,
+                   "capability":approval["capability"],
+                   "toolCallId":approval["tool_call_id"],
+                   "toolTitle":approval["target_json"]["toolCall"]["title"],
+                   "toolKind":approval["target_json"]["toolCall"]["kind"]})
+        })
+        .collect();
     tokio::spawn(async move {
         emitter
             .emit(
@@ -1337,7 +1502,15 @@ async fn resume_run(
             "parentRunId": parent_run}),
             )
             .await;
-        drive_resume(st, emitter, events_rx, thread_id, conversation_id).await;
+        drive_resume(
+            st,
+            emitter,
+            events_rx,
+            thread_id,
+            conversation_id,
+            decision_notes,
+        )
+        .await;
     });
     Ok(sse_response(rx))
 }
@@ -1349,10 +1522,28 @@ async fn drive_resume(
     mut rx: broadcast::Receiver<Value>,
     thread_id: String,
     conversation_id: String,
+    decision_notes: Vec<Value>,
 ) {
     let run_id = emitter.run_id.clone();
     let message_id = new_id();
     let mut upd_state = UpdateState::default();
+    // The decision itself is part of the durable record (muted note in
+    // the timeline, live and after reload).
+    for note in decision_notes {
+        if let (Some(tc), Some(title)) = (note["toolCallId"].as_str(), note["toolTitle"].as_str()) {
+            upd_state.known_tools.insert(
+                tc.to_string(),
+                (
+                    title.to_string(),
+                    note["toolKind"].as_str().unwrap_or("other").to_string(),
+                ),
+            );
+        }
+        upd_state.push_data_part("raxor.approval.decided", note.clone());
+        emitter
+            .emit(json!({"type":"CUSTOM","name":"raxor.approval.decided","value":note}))
+            .await;
+    }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut idle = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
     loop {
@@ -1379,8 +1570,10 @@ async fn drive_resume(
         &run_id,
         &message_id,
         &upd_state.text_acc.clone(),
+        &upd_state.parts.clone(),
     )
     .await;
+    backfill_tool_results(&st, &conversation_id, &message_id, &upd_state.parts).await;
     move_token(&st, &run_id, "done", "completed").await;
     let _ = execute(
         &st.pool,
@@ -1394,6 +1587,67 @@ async fn drive_resume(
         "outcome":{"type":"success"}}),
         )
         .await;
+}
+
+/// Copy tool results from a resume message into earlier messages of the
+/// same conversation whose matching tool-call part has no result yet
+/// (the parked approval message), so hydration shows it settled.
+async fn backfill_tool_results(
+    st: &AppState,
+    conversation_id: &str,
+    exclude_message_id: &str,
+    parts: &[Value],
+) {
+    let results: Vec<(&str, &Value, bool)> = parts
+        .iter()
+        .filter(|p| p["type"] == "tool-call" && !p["result"].is_null())
+        .filter_map(|p| {
+            p["toolCallId"]
+                .as_str()
+                .map(|tc| (tc, &p["result"], p["isError"] == true))
+        })
+        .collect();
+    if results.is_empty() {
+        return;
+    }
+    let Ok(rows) = fetch_all(
+        &st.pool,
+        "SELECT id, parts_json FROM messages WHERE conversation_id=? AND id<>? AND parts_json IS NOT NULL",
+        &[json!(conversation_id), json!(exclude_message_id)],
+    )
+    .await
+    else {
+        return;
+    };
+    for row in rows {
+        let Some(mut old) = row["parts_json"].as_array().cloned() else {
+            continue;
+        };
+        let mut changed = false;
+        for part in old.iter_mut() {
+            if part["type"] != "tool-call" || !part["result"].is_null() {
+                continue;
+            }
+            if let Some((_, result, failed)) = results
+                .iter()
+                .find(|(tc, _, _)| Some(*tc) == part["toolCallId"].as_str())
+            {
+                part["result"] = (*result).clone();
+                if *failed {
+                    part["isError"] = json!(true);
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = execute(
+                &st.pool,
+                "UPDATE messages SET parts_json=? WHERE id=?",
+                &[json!(Value::Array(old).to_string()), row["id"].clone()],
+            )
+            .await;
+        }
+    }
 }
 
 pub async fn cancel_run(State(st): State<AppState>, Path(run_id): Path<String>) -> ApiResult {
@@ -1553,6 +1807,7 @@ pub async fn acp_set_mode(
         &mut *handle.session_state.lock().await,
         &json!({"sessionUpdate":"current_mode_update","currentModeId":mode_id}),
     );
+    handle.persist_state().await;
     let state = handle.session_state.lock().await.clone();
     Ok(Json(json!({"state": state})).into_response())
 }
@@ -1586,6 +1841,7 @@ pub async fn acp_set_config(
             &json!({"sessionUpdate":"config_option_update",
                     "configOptions": result["configOptions"]}),
         );
+        handle.persist_state().await;
     }
     let state = handle.session_state.lock().await.clone();
     Ok(Json(json!({"state": state})).into_response())
@@ -1745,6 +2001,44 @@ mod tests {
             state["acp"]["subagents"]["child-1"]["state"]["status"],
             "idle"
         );
+    }
+
+    #[test]
+    fn parts_accumulate_for_durable_hydration() {
+        // Reload must restore reasoning + tool + approval note + text
+        // in stream order (messages.parts_json).
+        let mut st = super::UpdateState::default();
+        for upd in [
+            serde_json::json!({"sessionUpdate":"agent_thought_chunk",
+                "content":{"type":"text","text":"think "}}),
+            serde_json::json!({"sessionUpdate":"agent_thought_chunk",
+                "content":{"type":"text","text":"more"}}),
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":"tc1",
+                "title":"Run shell command","kind":"execute","status":"pending",
+                "rawInput":{"command":"echo hello"}}),
+            serde_json::json!({"sessionUpdate":"tool_call_update","toolCallId":"tc1",
+                "status":"completed","content":[{"type":"content",
+                "content":{"type":"text","text":"hello\n"}}]}),
+            serde_json::json!({"sessionUpdate":"agent_message_chunk",
+                "content":{"type":"text","text":"done"}}),
+        ] {
+            super::translate_update(&upd, "m1", &mut st);
+        }
+        st.push_data_part(
+            "raxor.approval.auto_granted",
+            serde_json::json!({"capability":"fs.read"}),
+        );
+        let kinds: Vec<&str> = st
+            .parts
+            .iter()
+            .map(|p| p["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["reasoning", "tool-call", "text", "data"]);
+        assert_eq!(st.parts[0]["text"], "think more");
+        assert_eq!(st.parts[1]["toolName"], "Run shell command");
+        assert_eq!(st.parts[1]["args"]["input"]["command"], "echo hello");
+        assert_eq!(st.parts[1]["result"], "hello\n");
+        assert_eq!(st.parts[3]["name"], "raxor.approval.auto_granted");
     }
 
     #[test]

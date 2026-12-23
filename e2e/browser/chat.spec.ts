@@ -390,3 +390,71 @@ test("ACP mapping: plan/notice/subagent/usage/mode/slash/title, no spec-sheet", 
   await page.getByText("/compact").click();
   await expect(input).toHaveValue("/compact ", { timeout: 10_000 });
 });
+
+test("reload + switch restore reasoning/tools/plan/approval/title/usage", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto("/?theme=dark");
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "+ New" }).click();
+
+  // Thought + tools + plan + notice + approval in one run.
+  await page.getByPlaceholder(/Send a message/).fill("tool permission persist probe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByRole("alertdialog", { name: "Approval required" }))
+    .toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Always Allow" }).click();
+  await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
+  // Approval renders as muted notes, never spec-sheet cards.
+  await expect(page.locator(".rx-approval-note").first()).toBeVisible();
+  await expect(page.locator(".rx-data-card")).toHaveCount(0);
+  await expect(page.getByText("raxor.approval")).toHaveCount(0);
+
+  // Second run: grant auto-approves -> shield note, no card.
+  await page.getByPlaceholder(/Send a message/).fill("permission again");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/auto-granted by policy/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator(".rx-data-card")).toHaveCount(0);
+
+  const assertRestored = async () => {
+    // Reasoning + tool timeline from persisted parts.
+    await expect(page.locator("details.rx-reasoning-group").first())
+      .toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("Planning the tool calls.")).toBeAttached();
+    await expect(page.locator("details.rx-tool-step").first()).toBeVisible();
+    await expect(page.getByText("Run shell command").first()).toBeVisible();
+    // Approval notes persisted.
+    await expect(page.locator(".rx-approval-note").first()).toBeVisible();
+    await expect(page.getByText(/auto-granted by policy/)).toBeVisible();
+    await expect(page.locator(".rx-data-card")).toHaveCount(0);
+    // Plan + subagent + notice from durable folded session state.
+    await expect(page.getByLabel("Agent plan")).toContainText("Inspect workspace");
+    await expect(page.getByLabel("Subagents")).toContainText("Research helper");
+    await expect(page.locator(".rx-toast")).toContainText("Fake agent notice");
+    // session_info title in sidebar + status strip; usage visible.
+    await expect(page.locator(".sidebar").getByText(/Fake: permission again/))
+      .toBeVisible({ timeout: 10_000 });
+    const strip = page.getByLabel("Session status");
+    await expect(strip).toBeVisible();
+    await expect(strip).toContainText("21%");
+    await expect(strip).toContainText("42k/200k");
+    await expect(page.getByLabel(/Context 42000 of 200000 tokens/)).toBeVisible();
+    await expect(page.locator(".rx-context-label")).toContainText("21%");
+  };
+
+  // Reload + reconnect: everything restored without a new run.
+  await page.reload();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  await assertRestored();
+  await page.screenshot({
+    path: "../../your_files/raxor-persist-after-reload-dark-2026-12-24.png" });
+
+  // Switch away and back: same restoration.
+  await page.getByRole("button", { name: "+ New" }).click();
+  await expect(page.locator("details.rx-tool-step")).toHaveCount(0);
+  await page.locator(".sidebar").getByText(/Fake: permission again/).click();
+  await assertRestored();
+});

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Bot, Check, Circle, Info, ListTodo, Paperclip, ThumbsDown, X } from "lucide-react";
+import { AlertTriangle, Bot, Check, Circle, Info, ListTodo, Paperclip, ShieldCheck, ThumbsDown, X } from "lucide-react";
 import { useAgUiState } from "@assistant-ui/react-ag-ui";
 import {
   SelectionToolbarPrimitive,
@@ -43,8 +43,31 @@ export function TerminalView({ text, status }: { text: string; status?: string }
   );
 }
 
+/** Approval CUSTOM/data parts -> muted shield note in the timeline
+ *  (auto-granted / requested / decided), never a spec-sheet card. */
+export function ApprovalNote({ name, data }: { name?: string; data: any }) {
+  const capability = data?.capability ? <code>{data.capability}</code> : null;
+  const label = name === "raxor.approval.auto_granted"
+    ? <>{capability} auto-granted by policy</>
+    : name === "raxor.approval.decided"
+      ? <>Approval {String(data?.decision ?? "decided").replace("_", " ")}
+          {capability ? <> · {capability}</> : null}</>
+      : <>Approval requested{capability ? <> · {capability}</> : null}</>;
+  return (
+    <div className="rx-approval-note" role="note"
+      aria-label={`Approval note: ${name ?? ""}`}>
+      <ShieldCheck size={13} aria-hidden />
+      <span>{label}
+        {data?.toolTitle ? <span className="muted"> · {data.toolTitle}</span> : null}
+      </span>
+    </div>
+  );
+}
+
 // ---------- structured output: data table / spec sheet / chart ----------
 export function DataPartView({ name, data }: { name?: string; data: any }) {
+  if (String(name ?? "").startsWith("raxor.approval."))
+    return <ApprovalNote name={name} data={data} />;
   if (Array.isArray(data) && data.length && data.every((r) => r && typeof r === "object")) {
     const cols = [...new Set(data.flatMap((r) => Object.keys(r)))];
     return (
@@ -123,10 +146,13 @@ export function AgentStatusPill() {
   );
 }
 
-// ---------- composer: context ring (approximate, labelled as such) ----------
+// ---------- composer: ContextDisplay (usage_update -> ring + label) ----------
+const fmtTokens = (n: number) =>
+  n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
 export function ContextRing() {
   const acp = useAcpState();
   const usage = acp?.usage;
+  const [open, setOpen] = useState(false);
   const chars = useAuiState((s: any) => {
     let n = String(s.thread?.composer?.text ?? "").length;
     for (const m of s.thread?.messages ?? []) {
@@ -139,22 +165,39 @@ export function ContextRing() {
   const tokens = real ? usage.used : Math.round(chars / 4);
   const limit = real ? usage.size : 128_000;
   const frac = Math.min(1, tokens / limit);
+  const pct = Math.round(frac * 100);
   const cost = usage?.cost
-    ? ` · ${usage.cost.currency ?? ""} ${Number(usage.cost.amount ?? 0).toFixed(4)}` : "";
+    ? `${usage.cost.currency ?? ""} ${Number(usage.cost.amount ?? 0).toFixed(4)}` : "";
   const r = 9, c = 2 * Math.PI * r;
+  const label = real
+    ? `Context ${tokens} of ${limit} tokens (${pct}%)`
+    : `Context approximately ${tokens} tokens`;
   return (
-    <span className="rx-context-ring" role="img"
-      aria-label={real
-        ? `Context ${tokens} of ${limit} tokens`
-        : `Context approximately ${tokens} tokens`}
-      title={real
-        ? `${tokens.toLocaleString()} / ${limit.toLocaleString()} context tokens (agent-reported)${cost}`
-        : `~${tokens.toLocaleString()} tokens in thread (estimate; agent owns the real context window)`}>
-      <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden>
-        <circle cx="11" cy="11" r={r} className="rx-ring-track" />
-        <circle cx="11" cy="11" r={r} className={frac > 0.8 ? "rx-ring-fill rx-ring-warn" : "rx-ring-fill"}
-          strokeDasharray={c} strokeDashoffset={c * (1 - frac)} />
-      </svg>
+    <span className="rx-context-wrap">
+      <button type="button" className="rx-context-ring" aria-label={label}
+        aria-expanded={open} onClick={() => setOpen(!open)}
+        title={real
+          ? `${tokens.toLocaleString()} / ${limit.toLocaleString()} context tokens (agent-reported)${cost ? ` · ${cost}` : ""} — click for breakdown`
+          : `~${tokens.toLocaleString()} tokens in thread (estimate; agent owns the real context window)`}>
+        <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden>
+          <circle cx="11" cy="11" r={r} className="rx-ring-track" />
+          <circle cx="11" cy="11" r={r} className={frac > 0.8 ? "rx-ring-fill rx-ring-warn" : "rx-ring-fill"}
+            strokeDasharray={c} strokeDashoffset={c * (1 - frac)} />
+        </svg>
+        <span className="rx-context-label">
+          {real ? `${pct}% · ${fmtTokens(tokens)}/${fmtTokens(limit)}` : `~${fmtTokens(tokens)}`}
+        </span>
+      </button>
+      {open ? (
+        <span className="rx-context-breakdown" role="dialog" aria-label="Context breakdown">
+          <strong>Context window</strong>
+          <span>{tokens.toLocaleString()} / {limit.toLocaleString()} tokens ({pct}%)</span>
+          <span className="muted">{real
+            ? "Agent-reported via usage_update."
+            : "Estimate from thread text; the agent owns the real window."}</span>
+          {cost ? <span>Session cost: {cost}</span> : null}
+        </span>
+      ) : null}
     </span>
   );
 }
@@ -381,14 +424,70 @@ export function ArtifactsPanel({ rest, conversationId }: { rest: RestFn; convers
 
 // ---------- ACP session/update -> elements (docs/ASSISTANT-UI-ELEMENTS.md) ----------
 
-/** Folded ACP state from AG-UI STATE_SNAPSHOT/STATE_DELTA (/acp). */
+/** Folded ACP state seeded via REST (durable acp_sessions.state_json)
+ *  before the first run of a page load. Without this merge, plan /
+ *  usage / subagents / notices vanished on reload until the next run's
+ *  STATE_SNAPSHOT — session updates must stay visible (LI mapping). */
+export const AcpSeedContext = React.createContext<any>(undefined);
+
+function useSeedState(): any {
+  const seed = React.useContext(AcpSeedContext);
+  return seed?.state ?? seed ?? undefined;
+}
+
+/** Folded ACP state: REST seed merged under live AG-UI state (/acp). */
 export function useAcpState(): any {
   const state = useAgUiState<any>();
-  return state?.acp ?? undefined;
+  const seed = useSeedState();
+  const merged = { ...(seed?.acp ?? {}), ...(state?.acp ?? {}) };
+  return Object.keys(merged).length ? merged : undefined;
 }
 export function usePlanState(): any[] {
   const state = useAgUiState<any>();
-  return Array.isArray(state?.plan) ? state.plan : [];
+  const seed = useSeedState();
+  if (Array.isArray(state?.plan) && state.plan.length) return state.plan;
+  return Array.isArray(seed?.plan) ? seed.plan : [];
+}
+
+/** Compact session status strip: session_info title, mode, model,
+ *  usage and plan progress — the mapped session updates, visible at a
+ *  glance above the composer (not a debug dump). */
+export function SessionStatusStrip({ fallbackTitle }: { fallbackTitle?: string }) {
+  const acp = useAcpState();
+  const plan = usePlanState();
+  const title = acp?.sessionInfo?.title ?? fallbackTitle;
+  const modes: any[] = Array.isArray(acp?.modes) ? acp.modes : [];
+  const modeName = modes.find((m) => m.id === acp?.currentModeId)?.name
+    ?? acp?.currentModeId;
+  const configs: any[] = Array.isArray(acp?.configOptions) ? acp.configOptions : [];
+  const modelOpt = configs.find((o) => o.id === "model" || o.category === "model");
+  const modelValue = modelOpt?.kind?.currentValue ?? modelOpt?.currentValue;
+  const modelName = (modelOpt?.kind?.options ?? modelOpt?.options ?? [])
+    .flatMap((o: any) => Array.isArray(o.options) ? o.options : [o])
+    .find((o: any) => o.value === modelValue)?.name ?? modelValue;
+  const usage = acp?.usage;
+  const hasUsage = usage && typeof usage.used === "number" && usage.size > 0;
+  const planDone = plan.filter((e) => e.status === "completed").length;
+  if (!title && !modeName && !hasUsage && !plan.length) return null;
+  return (
+    <div className="rx-session-strip" aria-label="Session status">
+      {title ? <span className="rx-session-title" title={title}>{title}</span> : null}
+      {modeName ? <span className="rx-session-item">Mode <strong>{modeName}</strong></span> : null}
+      {modelName ? <span className="rx-session-item">Model <strong>{modelName}</strong></span> : null}
+      {hasUsage ? (
+        <span className="rx-session-item">
+          Context <strong>{Math.round((usage.used / usage.size) * 100)}%</strong>
+          {" "}{fmtTokens(usage.used)}/{fmtTokens(usage.size)}
+          {usage.cost
+            ? <> · {usage.cost.currency ?? ""} {Number(usage.cost.amount ?? 0).toFixed(4)}</>
+            : null}
+        </span>
+      ) : null}
+      {plan.length ? (
+        <span className="rx-session-item">Plan <strong>{planDone}/{plan.length}</strong></span>
+      ) : null}
+    </div>
+  );
 }
 
 /** plan -> AgentPlan/TodoList with per-step states. */
@@ -448,19 +547,23 @@ export function SubagentList() {
 }
 
 /** notice/compaction -> Callout/Toast outside the message flow.
- *  Only live deltas toast (they carry `key`); snapshot notices don't. */
+ *  Live deltas toast (they carry `key`); the persisted last notice
+ *  reappears as a dismissible callout after reload. */
 export function NoticeToasts() {
   const acp = useAcpState();
   const notice = acp?.notice;
   const compaction = acp?.compaction;
   const [dismissed, setDismissed] = useState<string>("");
-  const key = notice?.key ?? "";
+  const key = notice?.key ?? (notice?.title
+    ? `persisted:${notice.seq ?? ""}|${notice.title}` : "");
+  const persisted = !notice?.key && !!notice?.title;
   useEffect(() => {
-    if (!key) return;
+    if (!key || persisted) return;
     const t = setTimeout(() => setDismissed(key), 9000);
     return () => clearTimeout(t);
-  }, [key]);
-  const showNotice = notice?.title && key && dismissed !== key;
+  }, [key, persisted]);
+  const showNotice = notice?.title && key && dismissed !== key
+    && !(persisted && sessionStorage.getItem(`raxor-notice-dismissed:${key}`));
   const showCompaction = compaction
     && ["in_progress", "completed", "failed"].includes(compaction.status);
   if (!showNotice && !showCompaction) return null;
@@ -476,7 +579,11 @@ export function NoticeToasts() {
             {notice.description ? <span className="muted"> {notice.description}</span> : null}
           </span>
           <button type="button" className="rx-toast-close" aria-label="Dismiss notice"
-            onClick={() => setDismissed(key)}><X size={13} /></button>
+            onClick={() => {
+              if (persisted)
+                sessionStorage.setItem(`raxor-notice-dismissed:${key}`, "1");
+              setDismissed(key);
+            }}><X size={13} /></button>
         </div>
       ) : null}
       {showCompaction ? (

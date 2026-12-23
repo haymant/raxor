@@ -403,3 +403,36 @@ Gaps: slash insert does not pre-fill/select the hint placeholder
 tool timeline groups split around interleaved text chunks (header
 hidden for single steps); subagent child transcripts and prompt
 suggestions are not yet rendered.
+
+### Persistence + visibility (LI live test, 2026-12-24)
+
+Reload/switch now restores the full rendered conversation — by
+design, not text-only:
+
+- **Message parts**: bridge accumulates ordered assistant-ui-shaped
+  parts (reasoning / tool-call with title/kind/args/result / text /
+  approval data) per assistant message and persists them in
+  `messages.parts_json` (migration 0003, sqlite+postgres;
+  `content_json {text}` kept for search/feedback/back-compat).
+  History hydration renders parts directly; pre-parts rows fall back
+  to text. Reasoning is persisted (retention proposal in ADR map is
+  superseded by LI's expectation).
+- **Folded session state**: every `session/update` fold persists to
+  `acp_sessions.state_json`; `session_info_update` also updates
+  `conversations.title/updated_at`. On spawn the handle seeds from
+  the durable row; the app merges the REST seed under live AG-UI
+  state, so plan/subagents/usage/commands/mode/config/notices are
+  visible after reload before any new run.
+- **Visibility**: ThreadList rows show title + updated timestamp;
+  a session status strip above the composer shows title, mode,
+  model, context % used/size (+cost) and plan progress;
+  ContextDisplay shows ring + `% · used/size` label with a click
+  breakdown; the persisted last notice reappears as a dismissible
+  callout.
+- **CUSTOM audit**: the bridge emits exactly three CUSTOM names —
+  `raxor.approval.auto_granted`, `raxor.approval.requested`,
+  `raxor.approval.decided` — all rendered as muted shield notes in
+  the timeline (persisted as data parts), never spec-sheet cards.
+  Unknown `raxor.*` data parts are state-only in the renderer.
+  (`raxor.suggestions` is handled in the headless store but never
+  emitted.)

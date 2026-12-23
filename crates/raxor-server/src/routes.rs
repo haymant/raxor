@@ -241,6 +241,7 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "run_id",
                 "role",
                 "content_json",
+                "parts_json",
                 "sequence",
             ],
         },

@@ -17,7 +17,6 @@ import {
   unstable_useSlashCommandAdapter,
 } from "@assistant-ui/react";
 import {
-  fromAgUiMessages,
   useAgUiInterrupts,
   useAgUiRuntime,
   useAgUiState,
@@ -34,10 +33,10 @@ import {
 import { RaxorHttpAgent } from "@raxor.ai/react";
 import "@raxor.ai/react/styles.css";
 import {
-  AgentStatusPill, ArtifactsPanel, CommandPalette, ContextRing, DataPartView,
-  DiffView, DraftRestore, FeedbackDialogButton, GrantsPanel, ModeConfigSelects,
-  NoticeToasts, PlanList, QuoteToolbar, RunsPanel, SubagentList, TerminalView,
-  looksLikeDiff,
+  AcpSeedContext, AgentStatusPill, ApprovalNote, ArtifactsPanel, CommandPalette,
+  ContextRing, DataPartView, DiffView, DraftRestore, FeedbackDialogButton,
+  GrantsPanel, ModeConfigSelects, NoticeToasts, PlanList, QuoteToolbar,
+  RunsPanel, SessionStatusStrip, SubagentList, TerminalView, looksLikeDiff,
 } from "./elements";
 
 /**
@@ -227,6 +226,11 @@ function MessageView() {
                   );
                 case "data":
                   if (String(part.name ?? "").startsWith("acp")) return null;
+                  // Approval CUSTOM events -> muted shield note, never
+                  // a spec-sheet card; unknown raxor.* stays state-only.
+                  if (String(part.name ?? "").startsWith("raxor.approval."))
+                    return <ApprovalNote name={part.name} data={part.data} />;
+                  if (String(part.name ?? "").startsWith("raxor.")) return null;
                   return <DataPartView name={part.name} data={part.data} />;
                 case "indicator":
                   return <div className="rx-typing" aria-label="Agent is working">
@@ -379,6 +383,7 @@ function humanizeError(raw: string): string {
 
 interface ChatContext {
   conversationId: string;
+  conversationTitle?: string;
   profileId: string;
   profiles: Profile[];
   agents: AgentInfo[];
@@ -554,11 +559,29 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               return !String(c.name ?? "").startsWith("acp")
                 && !text.startsWith("acp.session_update");
             })
-            .map((r: any) => ({
-              id: r.id, role: r.role,
-              content: String((r.content_json ?? r.content)?.text ?? ""),
-            }));
-          return ExportedMessageRepository.fromArray(fromAgUiMessages(messages) as any);
+            .map((r: any) => {
+              const text = String((r.content_json ?? r.content)?.text ?? "");
+              // Durable parts (reasoning/tool/approval) restore the
+              // full rendered message; pre-parts rows fall back to text.
+              const rawParts = r.parts_json ?? r.parts;
+              const parts = Array.isArray(rawParts)
+                ? rawParts.filter((p: any) =>
+                    !(p?.type === "tool-call"
+                      && String(p.toolName ?? "").startsWith("acp."))
+                    && !(p?.type === "data"
+                      && String(p.name ?? "").startsWith("acp")))
+                : null;
+              return {
+                id: r.id, role: r.role,
+                content: parts?.length
+                  ? parts
+                  : [{ type: "text", text }],
+              };
+            })
+            .filter((m: any) => m.content.length
+              && !(m.content.length === 1 && m.content[0].type === "text"
+                && !m.content[0].text));
+          return ExportedMessageRepository.fromArray(messages as any);
         },
         append: async () => {},
       } as any,
@@ -566,6 +589,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   });
   return (
     <AssistantRuntimeProvider runtime={runtime}>
+      <AcpSeedContext.Provider value={ctx.acpSeed}>
       <AcpStateBridge onState={setLiveAcp} onSessionInfo={ctx.onSessionInfo}
         composerRef={composerRef} />
       <DraftRestore conversationId={ctx.conversationId} />
@@ -596,6 +620,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             <ArrowDown size={16} />
           </ThreadPrimitive.ScrollToBottom>
         </ThreadPrimitive.Viewport>
+        <SessionStatusStrip fallbackTitle={ctx.conversationTitle} />
         <ComposerPrimitive.TriggerPopoverRoot>
         <ComposerPrimitive.Root className="rx-composer">
             <ComposerPrimitive.TriggerPopover char="/" adapter={slash.adapter} className="rx-trigger-popover">
@@ -675,6 +700,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
         </ComposerPrimitive.TriggerPopoverRoot>
         <NoticeToasts />
       </ThreadPrimitive.Root>
+      </AcpSeedContext.Provider>
     </AssistantRuntimeProvider>
   );
 }
@@ -1031,8 +1057,20 @@ export default function App() {
                           <button
                             className={`thread ${t.id === conversationId ? "active" : ""}`}
                             onClick={() => selectConversation(t.id)}
+                            title={t.title ?? t.id}
                           >
-                            {t.title ?? t.id.slice(0, 8)}
+                            <span className="rx-thread-title">
+                              {t.title ?? t.id.slice(0, 8)}
+                            </span>
+                            {(t.updated_at ?? t.created_at) ? (
+                              <span className="rx-thread-time">
+                                {new Date(t.updated_at ?? t.created_at!)
+                                  .toLocaleString([], {
+                                    month: "short", day: "numeric",
+                                    hour: "2-digit", minute: "2-digit",
+                                  })}
+                              </span>
+                            ) : null}
                           </button>
                           <button className="rx-thread-archive" aria-label="Archive conversation"
                             title="Archive"
@@ -1113,7 +1151,9 @@ export default function App() {
         <main className="centre">
           {agent ? (
             <Chat key={`${session}:${conversationId}`} agent={agent} ctx={{
-              conversationId, profileId, profiles, agents, workspaceFiles,
+              conversationId,
+              conversationTitle: threads.find((t) => t.id === conversationId)?.title,
+              profileId, profiles, agents, workspaceFiles,
               acpSeed, onAcpSeed: setAcpSeed,
               onSessionInfo: (title) => setThreads((ts) => {
                 const found = ts.some((t) => t.id === conversationId);

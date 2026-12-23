@@ -503,3 +503,48 @@ body {
 .rx-trigger-item { display: block; width: 100%; box-sizing: border-box;
   white-space: normal; line-height: 1.4; }
 .rx-toasts { bottom: 112px; }
+
+/* ---- Persistence + visibility pass (LI 2026-12-24) ---- */
+/* Approval notes: muted shield line inside the timeline, not a card. */
+.rx-approval-note {
+  display: flex; align-items: center; gap: 7px;
+  color: var(--rx-muted); font-size: 12.5px; padding: 3px 6px;
+}
+.rx-approval-note svg { color: #22c55e; flex: none; }
+.rx-approval-note code { font-size: 12px; }
+/* Session status strip above composer: title/mode/model/context/plan. */
+.rx-session-strip {
+  max-width: 48rem; width: calc(100% - 32px); margin: 0 auto 8px;
+  box-sizing: border-box; display: flex; align-items: center; gap: 14px;
+  flex-wrap: wrap; font-size: 12.5px; color: var(--rx-muted);
+  padding: 0 6px;
+}
+.rx-session-title {
+  color: var(--rx-text); font-weight: 600; max-width: 40%;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.rx-session-item strong { color: var(--rx-text); font-weight: 600; }
+/* ContextDisplay: ring + visible % label + click breakdown. */
+.rx-context-wrap { position: relative; display: inline-flex; }
+.rx-context-ring {
+  display: inline-flex; align-items: center; gap: 6px;
+  border: 0; background: transparent; color: var(--rx-muted);
+  cursor: pointer; font: inherit; padding: 2px 4px; border-radius: 999px;
+}
+.rx-context-ring:hover { background: var(--rx-bg); color: var(--rx-text); }
+.rx-context-label { font-size: 12px; font-family: ui-monospace, monospace;
+  white-space: nowrap; }
+.rx-context-breakdown {
+  position: absolute; bottom: calc(100% + 8px); right: 0; z-index: 65;
+  display: flex; flex-direction: column; gap: 3px; min-width: 230px;
+  background: var(--rx-bg); color: var(--rx-text);
+  border: 1px solid var(--rx-border); border-radius: 12px;
+  padding: 10px 12px; font-size: 13px;
+  box-shadow: 0 8px 28px rgb(0 0 0 / .25);
+}
+/* ThreadList rows: title + updated timestamp. */
+.thread { display: flex; flex-direction: column; align-items: flex-start;
+  gap: 1px; text-align: left; }
+.rx-thread-title { max-width: 100%; white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+.rx-thread-time { font-size: 11px; color: var(--rx-muted); }

@@ -14,6 +14,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0002_message_feedback",
         include_str!("../../../migrations/sqlite/0002_message_feedback.sql"),
     ),
+    (
+        "0003_message_parts_session_state",
+        include_str!("../../../migrations/sqlite/0003_message_parts_session_state.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -23,6 +27,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0002_message_feedback",
         include_str!("../../../migrations/postgres/0002_message_feedback.sql"),
+    ),
+    (
+        "0003_message_parts_session_state",
+        include_str!("../../../migrations/postgres/0003_message_parts_session_state.sql"),
     ),
 ];
 
@@ -102,7 +110,20 @@ pub async fn migrate(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
     } else {
         SQLITE_MIGRATIONS
     };
+    // Version-gated: 0003+ use ALTER TABLE, which is not idempotent in
+    // SQLite, so applied migrations must not re-run. (0001/0002 are
+    // IF NOT EXISTS and were recorded on every previous startup.)
+    let applied: std::collections::HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT version FROM schema_migrations")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
     for (version, sql) in migrations {
+        if applied.contains(*version) {
+            continue;
+        }
         sqlx::raw_sql(sql).execute(pool).await?;
         sqlx::query(&translate(pool, "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?) ON CONFLICT(version) DO NOTHING"))
             .bind(version)
