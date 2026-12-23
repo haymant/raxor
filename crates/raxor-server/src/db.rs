@@ -18,6 +18,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0003_message_parts_session_state",
         include_str!("../../../migrations/sqlite/0003_message_parts_session_state.sql"),
     ),
+    (
+        "0004_session_cwd",
+        include_str!("../../../migrations/sqlite/0004_session_cwd.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -31,6 +35,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0003_message_parts_session_state",
         include_str!("../../../migrations/postgres/0003_message_parts_session_state.sql"),
+    ),
+    (
+        "0004_session_cwd",
+        include_str!("../../../migrations/postgres/0004_session_cwd.sql"),
     ),
 ];
 

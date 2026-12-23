@@ -50,6 +50,10 @@ pub struct AcpHandle {
     /// conversations) so reload/restart restores title/usage/commands/
     /// mode/config/plan/notices.
     persist: Mutex<Option<(crate::db::Db, String, String)>>,
+    /// cwd this ACP session was created with (session/new). A workspace
+    /// rebind changes the desired cwd; a handle whose cwd differs must
+    /// never serve another run (LI 2026-12-24).
+    pub cwd: Mutex<Option<String>>,
 }
 
 impl AcpHandle {
@@ -64,6 +68,7 @@ impl AcpHandle {
             capabilities: Mutex::new(json!({})),
             session_state: Mutex::new(json!({"plan": [], "acp": {}})),
             persist: Mutex::new(None),
+            cwd: Mutex::new(None),
         })
     }
     pub async fn bind_persistence(
@@ -173,6 +178,9 @@ pub struct ParkedPermission {
     pub run_id: String,
     pub session_record_id: String,
     pub conversation_id: String,
+    /// Assistant message the continuation must render into (same
+    /// message, not a new one, after approval).
+    pub message_id: String,
 }
 
 /// Unwrap nested ACP JSON-RPC errors into a readable sentence.
@@ -203,6 +211,10 @@ pub struct AcpRegistryInner {
     pub sessions: HashMap<String, Arc<AcpHandle>>,
     pub parked: HashMap<String, ParkedPermission>,
     pub run_sessions: HashMap<String, String>,
+    /// session_record_id -> session/prompt completion, parked while a
+    /// permission approval is outstanding so resume can wait for the
+    /// agent to actually finish the same prompt (not an idle guess).
+    pub prompt_done: HashMap<String, oneshot::Receiver<anyhow::Result<Value>>>,
 }
 pub type AcpRegistry = Arc<Mutex<AcpRegistryInner>>;
 
@@ -276,16 +288,293 @@ pub async fn spawn_stdio(
     Ok(handle)
 }
 
+/// Desired ACP cwd for a conversation: worktree root, else bound
+/// workspace root, else lake dir. Canonicalized so grant/containment
+/// comparisons and session-cwd equality are stable.
+pub async fn desired_cwd(st: &AppState, conv: Option<&Value>) -> String {
+    let mut cwd = st.cfg.lake_dir.to_string_lossy().to_string();
+    if let Some(conv) = conv {
+        if let Some(wt) = conv["primary_worktree_id"].as_str() {
+            if let Ok(Some(row)) = fetch_one(
+                &st.pool,
+                "SELECT root_path FROM workspace_worktrees WHERE id = ?",
+                &[json!(wt)],
+            )
+            .await
+            {
+                cwd = row["root_path"].as_str().unwrap_or(&cwd).to_string();
+            }
+        } else if let Some(ws) = conv["primary_workspace_id"].as_str() {
+            if let Ok(Some(row)) = fetch_one(
+                &st.pool,
+                "SELECT root_path FROM workspaces WHERE id = ?",
+                &[json!(ws)],
+            )
+            .await
+            {
+                cwd = row["root_path"].as_str().unwrap_or(&cwd).to_string();
+            }
+        }
+    }
+    crate::config::Config::absolutize(std::path::Path::new(&cwd))
+        .to_string_lossy()
+        .to_string()
+}
+
+/// Bind a workspace to a conversation (forwardedProps / acp-session
+/// seed). Changing the workspace clears any worktree of the old one;
+/// session supersede happens in resolve_session_record via cwd.
+pub async fn bind_workspace(
+    st: &AppState,
+    conversation_id: &str,
+    workspace_id: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(ws) = workspace_id.filter(|w| !w.is_empty()) else {
+        return Ok(());
+    };
+    let exists = fetch_one(
+        &st.pool,
+        "SELECT id FROM workspaces WHERE id = ?",
+        &[json!(ws)],
+    )
+    .await?;
+    if exists.is_none() {
+        anyhow::bail!("workspace {ws} not found — register it in the Workspace panel first");
+    }
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT primary_workspace_id FROM conversations WHERE id = ?",
+        &[json!(conversation_id)],
+    )
+    .await?;
+    if conv
+        .as_ref()
+        .and_then(|c| c["primary_workspace_id"].as_str())
+        != Some(ws)
+    {
+        execute(
+            &st.pool,
+            "UPDATE conversations SET primary_workspace_id=?, primary_worktree_id=NULL, updated_at=? WHERE id=?",
+            &[json!(ws), json!(now_rfc3339()), json!(conversation_id)],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Drop live handles + supersede session rows for a conversation, so
+/// the next run/seed creates a fresh ACP session (e.g. after a
+/// workspace/worktree rebind changes the cwd).
+pub async fn invalidate_conversation_sessions(st: &AppState, conversation_id: &str) {
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT id FROM acp_sessions WHERE conversation_id=? AND status IN ('new','active')",
+        &[json!(conversation_id)],
+    )
+    .await
+    .unwrap_or_default();
+    {
+        let mut reg = st.acp.lock().await;
+        for row in &rows {
+            if let Some(id) = row["id"].as_str() {
+                reg.sessions.remove(id);
+            }
+        }
+    }
+    let _ = execute(
+        &st.pool,
+        "UPDATE acp_sessions SET status='superseded', updated_at=? WHERE conversation_id=? AND status IN ('new','active')",
+        &[json!(now_rfc3339()), json!(conversation_id)],
+    )
+    .await;
+}
+
+/// Pick (or create) the ACP session record for (conversation, agent)
+/// whose cwd matches the conversation's current workspace binding.
+/// A session seeded before the workspace was chosen (UI seeds on
+/// connect, cwd=lake dir) is superseded, never reused — that was the
+/// "workspace set to test3, agent ran in repo" bug.
+pub async fn resolve_session_record(
+    st: &AppState,
+    conversation_id: &str,
+    agent_id: &str,
+) -> anyhow::Result<String> {
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT * FROM conversations WHERE id = ?",
+        &[json!(conversation_id)],
+    )
+    .await?;
+    let cwd = desired_cwd(st, conv.as_ref()).await;
+    let workspace_id = conv
+        .as_ref()
+        .and_then(|c| c["primary_workspace_id"].as_str())
+        .map(|s| s.to_string());
+    let sess = fetch_one(&st.pool,
+        "SELECT * FROM acp_sessions WHERE conversation_id=? AND agent_id=? AND status IN ('new','active') ORDER BY created_at DESC LIMIT 1",
+        &[json!(conversation_id), json!(agent_id)]).await?;
+    if let Some(s) = &sess {
+        let recorded = s["cwd"].as_str();
+        // Legacy rows (cwd NULL) predate tracking: trust them only when
+        // no workspace is bound (cwd would be the lake dir anyway).
+        let matches = match recorded {
+            Some(c) => c == cwd,
+            None => workspace_id.is_none(),
+        };
+        if matches {
+            return Ok(s["id"].as_str().unwrap().to_string());
+        }
+        // Workspace changed since this session was created: supersede
+        // it and fall through to a fresh session in the new cwd. The
+        // conversation/history survive; only the ACP session restarts.
+        let old_id = s["id"].as_str().unwrap_or("").to_string();
+        st.acp.lock().await.sessions.remove(&old_id);
+        execute(
+            &st.pool,
+            "UPDATE acp_sessions SET status='superseded', updated_at=? WHERE id=?",
+            &[json!(now_rfc3339()), json!(old_id)],
+        )
+        .await?;
+    }
+    let id = new_id();
+    let now = now_rfc3339();
+    let transport = fetch_one(
+        &st.pool,
+        "SELECT transport FROM agents WHERE id=?",
+        &[json!(agent_id)],
+    )
+    .await?
+    .and_then(|a| a["transport"].as_str().map(|s| s.to_string()))
+    .unwrap_or_else(|| "stdio".into());
+    // Monotonic session state: the replacement session inherits the
+    // folded state (title/usage/plan/commands/notices/subagents) of
+    // the conversation's latest prior session, so a workspace rebind
+    // or agent switch never blanks the mapped surfaces.
+    let inherited = fetch_one(&st.pool,
+        "SELECT state_json FROM acp_sessions WHERE conversation_id=? ORDER BY created_at DESC LIMIT 1",
+        &[json!(conversation_id)]).await?
+        .map(|r| r["state_json"].clone())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    execute(&st.pool,
+        "INSERT INTO acp_sessions (id,conversation_id,agent_id,transport,status,cwd,workspace_id,state_json,created_at,updated_at) VALUES (?,?,?,?, 'new',?,?,?,?,?)",
+        &[json!(id), json!(conversation_id), json!(agent_id), json!(transport),
+          json!(cwd), workspace_id.map(|w| json!(w)).unwrap_or(Value::Null),
+          json!(inherited.to_string()),
+          json!(now), json!(now)]).await?;
+    execute(
+        &st.pool,
+        "UPDATE conversations SET active_session_id=?, updated_at=? WHERE id=?",
+        &[json!(id), json!(now), json!(conversation_id)],
+    )
+    .await?;
+    Ok(id)
+}
+
+/// Select the agent-offered permission option for a decision, by
+/// `kind` (allow_once/allow_always/reject_once/reject_always).
+/// optionIds are agent-chosen: hardcoding "allow-always" (the fake
+/// agent's id) made Copilot treat Always Allow as an unknown option
+/// and reject by host policy with no HITL (LI 2026-12-24).
+pub fn choose_permission_option(options: &Value, decision: &str) -> Option<String> {
+    let opts = options.as_array()?;
+    let want: &[&str] = match decision {
+        "allow_once" => &["allow_once", "allow_always"],
+        "always_allow" => &["allow_always", "allow_once"],
+        _ => &["reject_once", "reject_always"],
+    };
+    for kind in want {
+        if let Some(o) = opts.iter().find(|o| o["kind"] == *kind) {
+            if let Some(id) = o["optionId"].as_str() {
+                return Some(id.to_string());
+            }
+        }
+    }
+    // Fallback: id/name heuristics for agents omitting kind.
+    let needles: &[&str] = match decision {
+        "allow_once" => &["allow_once", "allow-once", "allow"],
+        "always_allow" => &["allow_always", "allow-always", "always", "allow"],
+        _ => &["reject", "deny", "cancel"],
+    };
+    for needle in needles {
+        if let Some(o) = opts.iter().find(|o| {
+            o["optionId"]
+                .as_str()
+                .map(|id| id.to_lowercase().contains(needle))
+                .unwrap_or(false)
+        }) {
+            if let Some(id) = o["optionId"].as_str() {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// First absolute target path in a permission toolCall (locations or
+/// rawInput), for approval display + grant scoping.
+pub fn extract_target_path(tool_call: &Value) -> Option<String> {
+    if let Some(locs) = tool_call["locations"].as_array() {
+        for loc in locs {
+            if let Some(p) = loc["path"].as_str().filter(|p| p.starts_with('/')) {
+                return Some(p.to_string());
+            }
+        }
+    }
+    fn walk(v: &Value, depth: usize) -> Option<String> {
+        if depth > 4 {
+            return None;
+        }
+        match v {
+            Value::Object(map) => {
+                for key in ["path", "file", "directory", "dir", "cwd", "target"] {
+                    if let Some(p) = map.get(key).and_then(|x| x.as_str()) {
+                        if p.starts_with('/') {
+                            return Some(p.to_string());
+                        }
+                    }
+                }
+                map.values().find_map(|x| walk(x, depth + 1))
+            }
+            Value::Array(items) => items.iter().find_map(|x| match x {
+                Value::String(t) if t.starts_with('/') => Some(t.clone()),
+                _ => walk(x, depth + 1),
+            }),
+            _ => None,
+        }
+    }
+    walk(&tool_call["rawInput"], 0)
+}
+
+/// Canonical, prefix-boundary-safe containment: /a/bc is NOT within
+/// /a/b; symlinks resolved when the path exists.
+pub fn path_within(root: &str, path: &str) -> bool {
+    let canon = |p: &str| {
+        let abs = std::fs::canonicalize(p)
+            .unwrap_or_else(|_| crate::config::Config::absolutize(std::path::Path::new(p)));
+        // Lexically resolve . / .. so /tmp/ws/../other cannot sneak in
+        // when the path does not exist yet.
+        let mut out = std::path::PathBuf::new();
+        for c in abs.components() {
+            match c {
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    };
+    let root = canon(root);
+    let path = canon(path);
+    path == root || path.starts_with(&root)
+}
+
 pub async fn ensure_session(
     st: &AppState,
     session_record_id: &str,
 ) -> anyhow::Result<Arc<AcpHandle>> {
-    {
-        let reg = st.acp.lock().await;
-        if let Some(h) = reg.sessions.get(session_record_id) {
-            return Ok(h.clone());
-        }
-    }
     let sess = fetch_one(
         &st.pool,
         "SELECT * FROM acp_sessions WHERE id = ?",
@@ -307,34 +596,17 @@ pub async fn ensure_session(
         &[json!(sess["conversation_id"].as_str().unwrap_or(""))],
     )
     .await?;
-    let mut cwd = st.cfg.lake_dir.to_string_lossy().to_string();
-    if let Some(conv) = &conv {
-        if let Some(wt) = conv["primary_worktree_id"].as_str() {
-            if let Some(row) = fetch_one(
-                &st.pool,
-                "SELECT root_path FROM workspace_worktrees WHERE id = ?",
-                &[json!(wt)],
-            )
-            .await?
-            {
-                cwd = row["root_path"].as_str().unwrap_or(&cwd).to_string();
+    let cwd = desired_cwd(st, conv.as_ref()).await;
+    {
+        // Reuse the live handle only if it was created in this cwd.
+        let existing = st.acp.lock().await.sessions.get(session_record_id).cloned();
+        if let Some(h) = existing {
+            if h.cwd.lock().await.as_deref() == Some(cwd.as_str()) {
+                return Ok(h);
             }
-        } else if let Some(ws) = conv["primary_workspace_id"].as_str() {
-            if let Some(row) = fetch_one(
-                &st.pool,
-                "SELECT root_path FROM workspaces WHERE id = ?",
-                &[json!(ws)],
-            )
-            .await?
-            {
-                cwd = row["root_path"].as_str().unwrap_or(&cwd).to_string();
-            }
+            st.acp.lock().await.sessions.remove(session_record_id);
         }
     }
-    // Legacy rows / relative env config must never reach ACP as relative cwd.
-    let cwd = crate::config::Config::absolutize(std::path::Path::new(&cwd))
-        .to_string_lossy()
-        .to_string();
     let transport = agent["transport"].as_str().unwrap_or("stdio").to_string();
     let handle = match transport.as_str() {
         "stdio" => {
@@ -408,6 +680,7 @@ pub async fn ensure_session(
         .await?;
     let acp_id = new_sess["sessionId"].as_str().unwrap_or("").to_string();
     *handle.acp_session_id.lock().await = Some(acp_id.clone());
+    *handle.cwd.lock().await = Some(cwd.clone());
     {
         // session/new carries modes + configOptions (NewSessionResponse);
         // seed folded state so the composer selectors work pre-prompt.
@@ -422,8 +695,10 @@ pub async fn ensure_session(
     }
     handle.persist_state().await;
     execute(&st.pool,
-        "UPDATE acp_sessions SET acp_session_id=?, status='active', protocol_revision=?, updated_at=? WHERE id=?",
-        &[json!(acp_id), json!(version.to_string()), json!(now_rfc3339()), json!(session_record_id)]).await?;
+        "UPDATE acp_sessions SET acp_session_id=?, status='active', protocol_revision=?, cwd=?, workspace_id=?, updated_at=? WHERE id=?",
+        &[json!(acp_id), json!(version.to_string()), json!(cwd),
+          conv.as_ref().and_then(|c| c["primary_workspace_id"].as_str()).map(|w| json!(w)).unwrap_or(Value::Null),
+          json!(now_rfc3339()), json!(session_record_id)]).await?;
     st.acp
         .lock()
         .await
@@ -545,12 +820,38 @@ fn capability_for_tool(params: &Value) -> String {
     }
 }
 
-async fn find_grant(st: &AppState, session_record_id: &str, capability: &str) -> Option<Value> {
-    fetch_one(&st.pool,
-        "SELECT * FROM capability_grants WHERE session_id=? AND capability=? AND revoked_at IS NULL \
-         AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT 1",
-        &[json!(session_record_id), json!(capability), json!(now_rfc3339())])
-        .await.ok().flatten()
+/// Grant lookup scoped by session OR workspace (a workspace rebind
+/// supersedes the session; an Always-Allow grant for that workspace
+/// must survive it), and by target path when the grant is path-scoped:
+/// canonical prefix-boundary containment, never string prefix.
+async fn find_grant(
+    st: &AppState,
+    session_record_id: &str,
+    workspace_id: Option<&str>,
+    capability: &str,
+    target_path: Option<&str>,
+) -> Option<Value> {
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT * FROM capability_grants WHERE capability=? AND revoked_at IS NULL \
+         AND (expires_at IS NULL OR expires_at > ?) \
+         AND (session_id=? OR (workspace_id IS NOT NULL AND workspace_id=?)) \
+         ORDER BY created_at DESC",
+        &[
+            json!(capability),
+            json!(now_rfc3339()),
+            json!(session_record_id),
+            workspace_id.map(|w| json!(w)).unwrap_or(Value::Null),
+        ],
+    )
+    .await
+    .ok()?;
+    rows.into_iter().find(|g| {
+        match g["target_path"].as_str().filter(|t| !t.is_empty()) {
+            None => true, // capability-wide within its session/workspace
+            Some(root) => target_path.map(|t| path_within(root, t)).unwrap_or(false),
+        }
+    })
 }
 
 /// Per-run translation state for ACP session/update -> AG-UI.
@@ -606,6 +907,10 @@ impl UpdateState {
             .find(|p| p["type"] == "tool-call" && p["toolCallId"] == tc)
         {
             part["result"] = json!(content);
+            if part["args"].is_object() {
+                part["args"]["status"] = json!(if failed { "failed" } else { "completed" });
+                part["argsText"] = json!(part["args"].to_string());
+            }
             if failed {
                 part["isError"] = json!(true);
             }
@@ -691,6 +996,38 @@ fn tool_content_text(content: &Value) -> String {
 /// sessionInfo,usage,notice,compaction,subagents,lastUpdate}}).
 /// Pure; unit-tested. Notice gets a monotonic seq so the UI can toast
 /// each new notice exactly once.
+/// Append a human-readable entry to the persistent session-activity
+/// log (acp.activity, bounded to the last 100, consecutive duplicates
+/// collapsed). Session updates must remain VISIBLE as a record — not
+/// spec-sheet cards, not vanished into state only (LI 2026-12-24) —
+/// in addition to their mapped elements (title/usage/commands/mode).
+fn push_activity(state: &mut Value, kind: &str, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    if !state["acp"]["activity"].is_array() {
+        state["acp"]["activity"] = json!([]);
+    }
+    let log = state["acp"]["activity"].as_array_mut().unwrap();
+    if log.last().map(|e| e["text"].as_str()) == Some(Some(text.as_str())) {
+        return;
+    }
+    let seq = log.last().and_then(|e| e["seq"].as_i64()).unwrap_or(0) + 1;
+    log.push(json!({"seq": seq, "at": now_rfc3339(), "kind": kind, "text": text}));
+    if log.len() > 100 {
+        let drop = log.len() - 100;
+        log.drain(..drop);
+    }
+}
+
+fn fmt_tokens(n: i64) -> String {
+    if n >= 1000 {
+        format!("{}k", (n as f64 / 1000.0).round() as i64)
+    } else {
+        n.to_string()
+    }
+}
+
 pub fn fold_session_update(state: &mut Value, upd: &Value) {
     if !state.is_object() {
         *state = json!({"plan": [], "acp": {}});
@@ -699,7 +1036,17 @@ pub fn fold_session_update(state: &mut Value, upd: &Value) {
         state["acp"] = json!({});
     }
     match upd["sessionUpdate"].as_str().unwrap_or("") {
-        "plan" => state["plan"] = upd["entries"].clone(),
+        "plan" => {
+            // Partial/empty plan updates never blank a known plan;
+            // only plan_removed clears it.
+            if upd["entries"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+            {
+                state["plan"] = upd["entries"].clone();
+            }
+        }
         "plan_update" => {
             // PlanUpdate {plan:{entries:[...]}} or bare entries.
             let entries = if upd["plan"]["entries"].is_array() {
@@ -707,29 +1054,114 @@ pub fn fold_session_update(state: &mut Value, upd: &Value) {
             } else {
                 upd["entries"].clone()
             };
-            if entries.is_array() {
+            if entries.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
                 state["plan"] = entries;
             }
         }
         "plan_removed" => state["plan"] = json!([]),
         "available_commands_update" => {
-            state["acp"]["availableCommands"] = upd["availableCommands"].clone()
+            if let Some(cmds) = upd["availableCommands"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+            {
+                let n = cmds.len();
+                state["acp"]["availableCommands"] = upd["availableCommands"].clone();
+                push_activity(state, "commands", format!("{n} commands available"));
+            }
         }
-        "current_mode_update" => state["acp"]["currentModeId"] = upd["currentModeId"].clone(),
-        "config_option_update" => state["acp"]["configOptions"] = upd["configOptions"].clone(),
-        "session_info_update" => state["acp"]["sessionInfo"] = upd.clone(),
+        "current_mode_update" => {
+            if let Some(mode) = upd["currentModeId"].as_str() {
+                state["acp"]["currentModeId"] = upd["currentModeId"].clone();
+                push_activity(state, "mode", format!("Mode: {mode}"));
+            }
+        }
+        "config_option_update" => {
+            if upd["configOptions"]
+                .as_array()
+                .map(|a| !a.is_empty())
+                .unwrap_or(false)
+            {
+                state["acp"]["configOptions"] = upd["configOptions"].clone();
+                let summary: Vec<String> = upd["configOptions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|o| {
+                        let name = o["name"].as_str().or(o["id"].as_str())?;
+                        let value = o["kind"]["currentValue"]
+                            .as_str()
+                            .or(o["currentValue"].as_str())?;
+                        Some(format!("{name}: {value}"))
+                    })
+                    .collect();
+                if !summary.is_empty() {
+                    push_activity(state, "config", summary.join(" · "));
+                }
+            }
+        }
+        "session_info_update" => {
+            // Merge: a partial update (e.g. only updatedAt) must not
+            // blank the known title.
+            if !state["acp"]["sessionInfo"].is_object() {
+                state["acp"]["sessionInfo"] = json!({});
+            }
+            if let (Some(dst), Some(src)) =
+                (state["acp"]["sessionInfo"].as_object_mut(), upd.as_object())
+            {
+                for (k, v) in src {
+                    if !v.is_null() && v != "" {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            if let Some(title) = upd["title"].as_str().filter(|t| !t.is_empty()) {
+                push_activity(state, "title", format!("Title updated: {title}"));
+            }
+        }
         "usage_update" => {
-            state["acp"]["usage"] = json!({
-                "used": upd["used"], "size": upd["size"], "cost": upd["cost"]})
+            if !state["acp"]["usage"].is_object() {
+                state["acp"]["usage"] = json!({});
+            }
+            for key in ["used", "size", "cost"] {
+                if !upd[key].is_null() {
+                    state["acp"]["usage"][key] = upd[key].clone();
+                }
+            }
+            let used = state["acp"]["usage"]["used"].as_i64();
+            let size = state["acp"]["usage"]["size"].as_i64();
+            if let (Some(used), Some(size)) = (used, size.filter(|s| *s > 0)) {
+                let pct = (used as f64 / size as f64 * 100.0).round() as i64;
+                push_activity(
+                    state,
+                    "usage",
+                    format!("Usage {}/{size} ({pct}%)", fmt_tokens(used))
+                        .replace(&format!("/{size}"), &format!("/{}", fmt_tokens(size))),
+                );
+            }
         }
         "notice" => {
             let seq = state["acp"]["notice"]["seq"].as_i64().unwrap_or(0) + 1;
             let mut n = upd.clone();
             n["seq"] = json!(seq);
             state["acp"]["notice"] = n;
+            if let Some(title) = upd["title"].as_str().filter(|t| !t.is_empty()) {
+                let desc = upd["description"].as_str().unwrap_or("");
+                push_activity(
+                    state,
+                    "notice",
+                    if desc.is_empty() {
+                        format!("Notice: {title}")
+                    } else {
+                        format!("Notice: {title} — {desc}")
+                    },
+                );
+            }
         }
         "compaction_update" | "compaction_summary_chunk" => {
-            state["acp"]["compaction"] = upd.clone()
+            state["acp"]["compaction"] = upd.clone();
+            if let Some(status) = upd["status"].as_str() {
+                push_activity(state, "compaction", format!("Context compaction {status}"));
+            }
         }
         "subagent_update" => {
             if !state["acp"]["subagents"].is_object() {
@@ -842,9 +1274,13 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
                 }
                 let content = tool_content_text(&upd["content"]);
                 st.set_tool_result(&tc, &content, upd["status"] == "failed");
-                ev.push(json!({"type":"TOOL_CALL_RESULT","messageId":new_id(),
+                let mut result_ev = json!({"type":"TOOL_CALL_RESULT","messageId":new_id(),
                     "toolCallId":tc,"content":content,
-                    "role":"tool"}));
+                    "role":"tool"});
+                if upd["status"] == "failed" {
+                    result_ev["error"] = json!(content);
+                }
+                ev.push(result_ev);
             }
         }
         "tool_call_update" => {
@@ -891,8 +1327,12 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
                         content = "Tool call failed.".to_string();
                     }
                     st.set_tool_result(&tc, &content, upd["status"] == "failed");
-                    ev.push(json!({"type":"TOOL_CALL_RESULT","messageId":new_id(),
-                        "toolCallId":tc,"content":content,"role":"tool"}));
+                    let mut result_ev = json!({"type":"TOOL_CALL_RESULT","messageId":new_id(),
+                        "toolCallId":tc,"content":content,"role":"tool"});
+                    if upd["status"] == "failed" {
+                        result_ev["error"] = json!(content);
+                    }
+                    ev.push(result_ev);
                 }
             }
             // Non-terminal updates (pending/in_progress, title/content
@@ -965,6 +1405,15 @@ async fn emit_update(emitter: &RunEmitter, upd: &Value, message_id: &str, st: &m
     }
 }
 
+/// Push the folded session-activity log live (ingest folds before
+/// broadcast, so handle state already includes this update).
+async fn emit_activity(emitter: &RunEmitter, handle: &Arc<AcpHandle>) {
+    let activity = handle.session_state.lock().await["acp"]["activity"].clone();
+    if activity.is_array() {
+        emitter.emit(state_delta("/acp/activity", activity)).await;
+    }
+}
+
 /// Persist (or update) an assistant message so history hydration and
 /// feedback have a durable row keyed by the AG-UI message id. Parts
 /// (reasoning/tool/data) persist alongside text: reload restores the
@@ -980,15 +1429,176 @@ async fn persist_assistant_message(
     if text.is_empty() && parts.is_empty() {
         return;
     }
+    // Same message_id across park/resume: merge with what is already
+    // persisted instead of replacing it with the continuation only.
+    let (text, parts) = match fetch_one(
+        &st.pool,
+        "SELECT content_json, parts_json FROM messages WHERE id=?",
+        &[json!(message_id)],
+    )
+    .await
+    .ok()
+    .flatten()
+    {
+        Some(existing) => {
+            let old_text = existing["content_json"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let merged_text = if old_text.is_empty() || text.starts_with(&old_text) {
+                text.to_string()
+            } else {
+                format!("{old_text}{text}")
+            };
+            let mut merged_parts = existing["parts_json"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for part in parts {
+                // Tool-call parts: continuation result wins.
+                if part["type"] == "tool-call" {
+                    if let Some(slot) = merged_parts
+                        .iter_mut()
+                        .find(|p| p["type"] == "tool-call" && p["toolCallId"] == part["toolCallId"])
+                    {
+                        *slot = part.clone();
+                        continue;
+                    }
+                }
+                merged_parts.push(part.clone());
+            }
+            (merged_text, merged_parts)
+        }
+        None => (text.to_string(), parts.to_vec()),
+    };
     let _ = execute(&st.pool,
         "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,created_at) \
          VALUES (?,?,?,'assistant',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?) \
          ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json, parts_json=excluded.parts_json",
         &[json!(message_id), json!(conversation_id), json!(run_id),
           json!(json!({"text": text}).to_string()),
-          json!(Value::Array(parts.to_vec()).to_string()),
+          json!(Value::Array(parts).to_string()),
           json!(conversation_id),
           json!(now_rfc3339())]).await;
+}
+
+/// Handle one ACP session/request_permission. Returns true when the
+/// run parked on a HITL approval (interrupt emitted). Auto-grant only
+/// when a scoped grant matches AND the agent offered an allow option;
+/// otherwise the human always sees an approval card — a policy denial
+/// is never silently answered with an option the agent didn't offer.
+#[allow(clippy::too_many_arguments)]
+async fn handle_permission_request(
+    st: &AppState,
+    emitter: &RunEmitter,
+    handle: &Arc<AcpHandle>,
+    session_record_id: &str,
+    conversation_id: &str,
+    thread_id: &str,
+    msg: &Value,
+    message_id: &str,
+    upd_state: &mut UpdateState,
+) -> bool {
+    let run_id = emitter.run_id.clone();
+    let params = &msg["params"];
+    let capability = capability_for_tool(params);
+    let target_path = extract_target_path(&params["toolCall"]);
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT * FROM conversations WHERE id=?",
+        &[json!(conversation_id)],
+    )
+    .await
+    .ok()
+    .flatten();
+    let workspace_id = conv
+        .as_ref()
+        .and_then(|c| c["primary_workspace_id"].as_str())
+        .map(|w| w.to_string());
+    if find_grant(
+        st,
+        session_record_id,
+        workspace_id.as_deref(),
+        &capability,
+        target_path.as_deref(),
+    )
+    .await
+    .is_some()
+    {
+        if let Some(option) = choose_permission_option(&params["options"], "allow_once") {
+            handle
+                .respond(
+                    &msg["id"],
+                    json!({"outcome":{"outcome":"selected","optionId":option}}),
+                )
+                .await;
+            let note = json!({"capability":capability,
+                "toolTitle":params["toolCall"]["title"],
+                "targetPath":target_path});
+            upd_state.push_data_part("raxor.approval.auto_granted", note.clone());
+            emitter
+                .emit(json!({"type":"CUSTOM","name":"raxor.approval.auto_granted","value":note}))
+                .await;
+            return false;
+        }
+        // Grant exists but agent offered no allow option: fall through
+        // to HITL rather than inventing an optionId.
+    }
+    let approval_id = new_id();
+    let _ = execute(&st.pool,
+        "INSERT INTO approvals (id,conversation_id,session_id,run_id,tool_call_id,capability,target_json,workspace_id,worktree_id,status,policy_revision,created_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',1,?)",
+        &[json!(approval_id), json!(conversation_id), json!(session_record_id),
+          json!(run_id), json!(params["toolCall"]["toolCallId"].as_str().unwrap_or("")),
+          json!(capability),
+          json!(json!({"toolCall": params["toolCall"], "options": params["options"],
+                       "path": target_path}).to_string()),
+          conv.as_ref().map(|c| c["primary_workspace_id"].clone()).unwrap_or(Value::Null),
+          conv.as_ref().map(|c| c["primary_worktree_id"].clone()).unwrap_or(Value::Null),
+          json!(now_rfc3339())]).await;
+    st.acp.lock().await.parked.insert(
+        approval_id.clone(),
+        ParkedPermission {
+            handle: handle.clone(),
+            request_id: msg["id"].clone(),
+            run_id: run_id.clone(),
+            session_record_id: session_record_id.to_string(),
+            conversation_id: conversation_id.to_string(),
+            message_id: message_id.to_string(),
+        },
+    );
+    move_token(st, &run_id, "waiting_approval", "waiting").await;
+    let _ = execute(
+        &st.pool,
+        "UPDATE runs SET status='waiting_approval' WHERE id=?",
+        &[json!(run_id)],
+    )
+    .await;
+    for event in upd_state.finish(message_id) {
+        emitter.emit(event).await;
+    }
+    upd_state.push_data_part(
+        "raxor.approval.requested",
+        json!({"approvalId":approval_id,"capability":capability,
+               "toolTitle":params["toolCall"]["title"],"targetPath":target_path}),
+    );
+    emitter
+        .emit(json!({"type":"CUSTOM","name":"raxor.approval.requested",
+            "value":{"approvalId":approval_id,"capability":capability,
+                     "targetPath":target_path,
+                     "toolCall":params["toolCall"],"options":params["options"]}}))
+        .await;
+    emitter
+        .emit(
+            json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
+            "outcome":{"type":"interrupt","interrupts":[
+                {"id":approval_id,"reason":"approval","message":"Approval required",
+                 "toolCallId":params["toolCall"]["toolCallId"],
+                 "metadata":{"capability":capability,"targetPath":target_path,
+                             "toolCall":params["toolCall"],
+                             "options":params["options"]}}]}}),
+        )
+        .await;
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1046,60 +1656,12 @@ async fn drive_prompt(
                         }
                     }
                     emit_update(&emitter, upd, &message_id, &mut upd_state).await;
-                } else if method == "session/request_permission" {
-                    let params = &msg["params"];
-                    let capability = capability_for_tool(params);
-                    if find_grant(&st, &session_record_id, &capability).await.is_some() {
-                        handle.respond(&msg["id"], json!({"outcome":{"outcome":"selected","optionId":"allow-once"}})).await;
-                        // CUSTOM -> data part; UI renders a muted shield
-                        // note in the timeline, never a spec-sheet card.
-                        upd_state.push_data_part(
-                            "raxor.approval.auto_granted",
-                            json!({"capability":capability,
-                                   "toolTitle":params["toolCall"]["title"]}),
-                        );
-                        emitter.emit(json!({"type":"CUSTOM","name":"raxor.approval.auto_granted",
-                            "value":{"capability":capability,
-                                     "toolTitle":params["toolCall"]["title"]}})).await;
-                        continue;
-                    }
-                    let approval_id = new_id();
-                    let conv = fetch_one(&st.pool, "SELECT * FROM conversations WHERE id=?",
-                        &[json!(conversation_id)]).await.ok().flatten();
-                    let _ = execute(&st.pool,
-                        "INSERT INTO approvals (id,conversation_id,session_id,run_id,tool_call_id,capability,target_json,workspace_id,worktree_id,status,policy_revision,created_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',1,?)",
-                        &[json!(approval_id), json!(conversation_id), json!(session_record_id),
-                          json!(run_id), json!(params["toolCall"]["toolCallId"].as_str().unwrap_or("")),
-                          json!(capability),
-                          json!(json!({"toolCall": params["toolCall"], "options": params["options"]}).to_string()),
-                          conv.as_ref().map(|c| c["primary_workspace_id"].clone()).unwrap_or(Value::Null),
-                          conv.as_ref().map(|c| c["primary_worktree_id"].clone()).unwrap_or(Value::Null),
-                          json!(now_rfc3339())]).await;
-                    st.acp.lock().await.parked.insert(approval_id.clone(), ParkedPermission {
-                        handle: handle.clone(), request_id: msg["id"].clone(),
-                        run_id: run_id.clone(), session_record_id: session_record_id.clone(),
-                        conversation_id: conversation_id.clone(),
-                    });
-                    move_token(&st, &run_id, "waiting_approval", "waiting").await;
-                    let _ = execute(&st.pool, "UPDATE runs SET status='waiting_approval' WHERE id=?",
-                        &[json!(run_id)]).await;
-                    for event in upd_state.finish(&message_id) {
-                        emitter.emit(event).await;
-                    }
-                    upd_state.push_data_part(
-                        "raxor.approval.requested",
-                        json!({"approvalId":approval_id,"capability":capability,
-                               "toolTitle":params["toolCall"]["title"]}),
-                    );
-                    emitter.emit(json!({"type":"CUSTOM","name":"raxor.approval.requested",
-                        "value":{"approvalId":approval_id,"capability":capability,
-                                 "toolCall":params["toolCall"],"options":params["options"]}})).await;
-                    emitter.emit(json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
-                        "outcome":{"type":"interrupt","interrupts":[
-                            {"id":approval_id,"reason":"approval","message":"Approval required",
-                             "toolCallId":params["toolCall"]["toolCallId"],
-                             "metadata":{"capability":capability,"toolCall":params["toolCall"],
-                                         "options":params["options"]}}]}})).await;
+                    emit_activity(&emitter, &handle).await;
+                } else if method == "session/request_permission"
+                    && handle_permission_request(&st, &emitter, &handle,
+                        &session_record_id, &conversation_id, &thread_id,
+                        &msg, &message_id, &mut upd_state).await
+                {
                     parked = true;
                     break;
                 }
@@ -1125,6 +1687,14 @@ async fn drive_prompt(
     )
     .await;
     if parked {
+        // Keep the prompt-completion channel for the resume run: the
+        // agent is still inside the same session/prompt, blocked on
+        // the permission response.
+        st.acp
+            .lock()
+            .await
+            .prompt_done
+            .insert(session_record_id.clone(), done_rx);
         return;
     }
     for event in upd_state.finish(&message_id) {
@@ -1271,6 +1841,19 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     if conv["status"] == "archived" {
         return Err(err(StatusCode::CONFLICT, "conversation is archived"));
     }
+    // forwardedProps.workspaceId binds (or rebinds) the workspace for
+    // this and subsequent runs; resolve_session_record supersedes any
+    // session created in the old cwd.
+    bind_workspace(&st, &conversation_id, forwarded["workspaceId"].as_str())
+        .await
+        .map_err(|e| bad(e.to_string()))?;
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT * FROM conversations WHERE id=?",
+        &[json!(conversation_id.clone())],
+    )
+    .await?
+    .unwrap_or(conv);
 
     let resume = input["resume"].as_array().cloned().unwrap_or_default();
     if !resume.is_empty() {
@@ -1289,34 +1872,9 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     .await?
     .ok_or_else(|| not_found("profile"))?;
     let agent_id = profile["agent_id"].as_str().unwrap_or("fake").to_string();
-    let sess = fetch_one(&st.pool,
-        "SELECT * FROM acp_sessions WHERE conversation_id=? AND agent_id=? AND status IN ('new','active') ORDER BY created_at DESC LIMIT 1",
-        &[json!(conversation_id), json!(agent_id)]).await?;
-    let session_record_id = match sess {
-        Some(s) => s["id"].as_str().unwrap().to_string(),
-        None => {
-            let id = new_id();
-            let now = now_rfc3339();
-            let transport = fetch_one(
-                &st.pool,
-                "SELECT transport FROM agents WHERE id=?",
-                &[json!(agent_id)],
-            )
-            .await?
-            .and_then(|a| a["transport"].as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "stdio".into());
-            execute(&st.pool,
-                "INSERT INTO acp_sessions (id,conversation_id,agent_id,transport,status,created_at,updated_at) VALUES (?,?,?,?, 'new',?,?)",
-                &[json!(id), json!(conversation_id), json!(agent_id), json!(transport), json!(now), json!(now)]).await?;
-            execute(
-                &st.pool,
-                "UPDATE conversations SET active_session_id=?, updated_at=? WHERE id=?",
-                &[json!(id), json!(now), json!(conversation_id)],
-            )
-            .await?;
-            id
-        }
-    };
+    let session_record_id = resolve_session_record(&st, &conversation_id, &agent_id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
     let handle = ensure_session(&st, &session_record_id)
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
@@ -1450,31 +2008,34 @@ async fn resume_run(
     .await?;
     move_token(&st, &run_id, "running", "active").await;
     let mut parked_list = Vec::new();
-    for (approval_id, decision, _) in &entries {
+    for (approval_id, decision, approval) in &entries {
         if let Some(parked) = st.acp.lock().await.parked.remove(approval_id) {
-            parked_list.push((decision.clone(), parked));
+            parked_list.push((decision.clone(), parked, approval.clone()));
         }
     }
+    let resume_message_id = parked_list
+        .first()
+        .map(|(_, parked, _)| parked.message_id.clone());
     let handle = match parked_list.first() {
-        Some((_, parked)) => parked.handle.clone(),
+        Some((_, parked, _)) => parked.handle.clone(),
         None => ensure_session(&st, &session_record_id)
             .await
             .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?,
     };
     // Subscribe BEFORE answering so no updates are lost.
     let events_rx = handle.events.subscribe();
-    for (decision, parked) in &parked_list {
-        let option = match decision.as_str() {
-            "allow_once" => "allow-once",
-            "always_allow" => "allow-always",
-            _ => "reject",
+    for (decision, parked, approval) in &parked_list {
+        // Answer with an option the agent actually offered (by kind);
+        // an invented optionId is treated by Copilot as a host-policy
+        // rejection with no HITL (LI 2026-12-24).
+        let options = &approval["target_json"]["options"];
+        let outcome = match choose_permission_option(options, decision) {
+            Some(option) => json!({"outcome":"selected","optionId":option}),
+            None => json!({"outcome":"cancelled"}),
         };
         parked
             .handle
-            .respond(
-                &parked.request_id,
-                json!({"outcome":{"outcome":"selected","optionId":option}}),
-            )
+            .respond(&parked.request_id, json!({"outcome": outcome}))
             .await;
     }
     let (tx, rx) = mpsc::channel::<Event>(256);
@@ -1505,10 +2066,13 @@ async fn resume_run(
         drive_resume(
             st,
             emitter,
+            handle,
+            session_record_id,
             events_rx,
             thread_id,
             conversation_id,
             decision_notes,
+            resume_message_id,
         )
         .await;
     });
@@ -1516,16 +2080,25 @@ async fn resume_run(
 }
 
 /// Stream remaining updates after answering a parked permission until idle.
+#[allow(clippy::too_many_arguments)]
 async fn drive_resume(
     st: AppState,
     emitter: RunEmitter,
+    handle: Arc<AcpHandle>,
+    session_record_id: String,
     mut rx: broadcast::Receiver<Value>,
     thread_id: String,
     conversation_id: String,
     decision_notes: Vec<Value>,
+    resume_message_id: Option<String>,
 ) {
     let run_id = emitter.run_id.clone();
+    // Live continuation needs a fresh message id: react-ag-ui drops
+    // TEXT_MESSAGE_CONTENT for an already-completed message id.
+    // Persistence merges into the parked message, so reload shows a
+    // single assistant message for the whole prompt.
     let message_id = new_id();
+    let persist_message_id = resume_message_id.unwrap_or_else(|| message_id.clone());
     let mut upd_state = UpdateState::default();
     // The decision itself is part of the durable record (muted note in
     // the timeline, live and after reload).
@@ -1544,8 +2117,16 @@ async fn drive_resume(
             .emit(json!({"type":"CUSTOM","name":"raxor.approval.decided","value":note}))
             .await;
     }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    // Wait for the agent to finish the SAME session/prompt. The old
+    // 1.5s-idle break lost continuations when the agent took longer
+    // than that after approval — LI approved, nothing arrived, and he
+    // had to rerun the prompt. Idle fallback only when no prompt
+    // channel was parked (e.g. server restart mid-approval).
+    let mut prompt_done = st.acp.lock().await.prompt_done.remove(&session_record_id);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
     let mut idle = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+    let mut parked = false;
+    let has_prompt = prompt_done.is_some();
     loop {
         tokio::select! {
             ev = rx.recv() => {
@@ -1553,12 +2134,46 @@ async fn drive_resume(
                 idle = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
                 if msg["method"] == "session/update" {
                     emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
+                    emit_activity(&emitter, &handle).await;
+                } else if msg["method"] == "session/request_permission" {
+                    // A follow-up permission during resume must surface
+                    // as HITL too, never be dropped on the floor.
+                    if handle_permission_request(&st, &emitter, &handle,
+                        &session_record_id, &conversation_id, &thread_id,
+                        &msg, &message_id, &mut upd_state).await {
+                        parked = true;
+                        break;
+                    }
                 }
             }
-            _ = tokio::time::sleep_until(idle.min(deadline)) => { break; }
+            done = async {
+                match prompt_done.as_mut() {
+                    Some(rx) => rx.await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                let _ = done;
+                // Drain trailing updates, then finish.
+                while let Ok(msg) = rx.try_recv() {
+                    if msg["method"] == "session/update" {
+                        emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
+                    }
+                }
+                break;
+            }
+            _ = tokio::time::sleep_until(if has_prompt { deadline } else { idle.min(deadline) }) => { break; }
         }
         if tokio::time::Instant::now() > deadline {
             break;
+        }
+    }
+    if parked {
+        if let Some(done_rx) = prompt_done {
+            st.acp
+                .lock()
+                .await
+                .prompt_done
+                .insert(session_record_id.clone(), done_rx);
         }
     }
     for event in upd_state.finish(&message_id) {
@@ -1568,12 +2183,15 @@ async fn drive_resume(
         &st,
         &conversation_id,
         &run_id,
-        &message_id,
+        &persist_message_id,
         &upd_state.text_acc.clone(),
         &upd_state.parts.clone(),
     )
     .await;
-    backfill_tool_results(&st, &conversation_id, &message_id, &upd_state.parts).await;
+    backfill_tool_results(&st, &conversation_id, &persist_message_id, &upd_state.parts).await;
+    if parked {
+        return; // interrupt already emitted; run waits for approval
+    }
     move_token(&st, &run_id, "done", "completed").await;
     let _ = execute(
         &st.pool,
@@ -1703,6 +2321,15 @@ async fn ensure_conversation_session(
     conversation_id: &str,
     profile_id: &str,
 ) -> Result<Arc<AcpHandle>, ApiError> {
+    ensure_conversation_session_ws(st, conversation_id, profile_id, None).await
+}
+
+async fn ensure_conversation_session_ws(
+    st: &AppState,
+    conversation_id: &str,
+    profile_id: &str,
+    workspace_id: Option<&str>,
+) -> Result<Arc<AcpHandle>, ApiError> {
     let conv = fetch_one(
         &st.pool,
         "SELECT * FROM conversations WHERE id=?",
@@ -1724,6 +2351,9 @@ async fn ensure_conversation_session(
         )
         .await?;
     }
+    bind_workspace(st, conversation_id, workspace_id)
+        .await
+        .map_err(|e| bad(e.to_string()))?;
     let profile = fetch_one(
         &st.pool,
         "SELECT * FROM profiles WHERE id=? ORDER BY revision DESC LIMIT 1",
@@ -1732,34 +2362,9 @@ async fn ensure_conversation_session(
     .await?
     .ok_or_else(|| not_found("profile"))?;
     let agent_id = profile["agent_id"].as_str().unwrap_or("fake").to_string();
-    let sess = fetch_one(&st.pool,
-        "SELECT * FROM acp_sessions WHERE conversation_id=? AND agent_id=? AND status IN ('new','active') ORDER BY created_at DESC LIMIT 1",
-        &[json!(conversation_id), json!(agent_id)]).await?;
-    let session_record_id = match sess {
-        Some(s) => s["id"].as_str().unwrap().to_string(),
-        None => {
-            let id = new_id();
-            let now = now_rfc3339();
-            let transport = fetch_one(
-                &st.pool,
-                "SELECT transport FROM agents WHERE id=?",
-                &[json!(agent_id)],
-            )
-            .await?
-            .and_then(|a| a["transport"].as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "stdio".into());
-            execute(&st.pool,
-                "INSERT INTO acp_sessions (id,conversation_id,agent_id,transport,status,created_at,updated_at) VALUES (?,?,?,?, 'new',?,?)",
-                &[json!(id), json!(conversation_id), json!(agent_id), json!(transport), json!(now), json!(now)]).await?;
-            execute(
-                &st.pool,
-                "UPDATE conversations SET active_session_id=?, updated_at=? WHERE id=?",
-                &[json!(id), json!(now), json!(conversation_id)],
-            )
-            .await?;
-            id
-        }
-    };
+    let session_record_id = resolve_session_record(st, conversation_id, &agent_id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
     ensure_session(st, &session_record_id)
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))
@@ -1771,7 +2376,13 @@ pub async fn acp_session_state(
     Json(input): Json<Value>,
 ) -> ApiResult {
     let profile_id = input["profileId"].as_str().unwrap_or("default");
-    let handle = ensure_conversation_session(&st, &conversation_id, profile_id).await?;
+    let handle = ensure_conversation_session_ws(
+        &st,
+        &conversation_id,
+        profile_id,
+        input["workspaceId"].as_str(),
+    )
+    .await?;
     // Give the agent a beat to emit available_commands_update after
     // session/new (Copilot does); folded state is returned either way.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -2055,5 +2666,102 @@ mod tests {
         assert_eq!(ev[0]["toolCallName"], "Read file");
         assert_eq!(ev[3]["type"], "TOOL_CALL_RESULT");
         assert!(ev[3]["content"].as_str().unwrap().contains("+y"));
+    }
+    #[test]
+    fn permission_option_selected_by_kind_not_hardcoded_id() {
+        // Copilot-style ids: hardcoding "allow-always" (fake agent's old
+        // id) made Always Allow a host-policy rejection with no HITL.
+        let opts = serde_json::json!([
+            {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
+            {"optionId":"allow_always","name":"Always allow","kind":"allow_always"},
+            {"optionId":"reject_once","name":"Reject","kind":"reject_once"}]);
+        assert_eq!(
+            super::choose_permission_option(&opts, "always_allow").as_deref(),
+            Some("allow_always")
+        );
+        assert_eq!(
+            super::choose_permission_option(&opts, "allow_once").as_deref(),
+            Some("allow_once")
+        );
+        assert_eq!(
+            super::choose_permission_option(&opts, "deny").as_deref(),
+            Some("reject_once")
+        );
+        // Arbitrary agent ids still resolve via kind.
+        let opts = serde_json::json!([
+            {"optionId":"opt-7","name":"Yes, always","kind":"allow_always"}]);
+        assert_eq!(
+            super::choose_permission_option(&opts, "always_allow").as_deref(),
+            Some("opt-7")
+        );
+        assert_eq!(
+            super::choose_permission_option(&serde_json::json!([]), "allow_once"),
+            None
+        );
+    }
+
+    #[test]
+    fn path_within_is_prefix_boundary_safe() {
+        assert!(super::path_within("/tmp/ws", "/tmp/ws/file.txt"));
+        assert!(super::path_within("/tmp/ws", "/tmp/ws"));
+        assert!(!super::path_within("/tmp/ws", "/tmp/ws-evil/file.txt"));
+        assert!(!super::path_within("/tmp/ws", "/tmp/other"));
+        assert!(!super::path_within("/tmp/ws", "/tmp/ws/../other"));
+    }
+
+    #[test]
+    fn fold_session_state_is_monotonic() {
+        // Partial updates must never blank known title/usage/mode/plan/
+        // commands (session updates "disappearing", LI 2026-12-24).
+        let mut state = serde_json::json!({"plan": [], "acp": {}});
+        for upd in [
+            serde_json::json!({"sessionUpdate":"session_info_update","title":"Summarize"}),
+            serde_json::json!({"sessionUpdate":"usage_update","used":100,"size":1000,
+                "cost":{"amount":0.5,"currency":"USD"}}),
+            serde_json::json!({"sessionUpdate":"current_mode_update","currentModeId":"agent"}),
+            serde_json::json!({"sessionUpdate":"plan","entries":[
+                {"content":"Inspect","priority":"high","status":"completed"}]}),
+            serde_json::json!({"sessionUpdate":"available_commands_update",
+                "availableCommands":[{"name":"compact"}]}),
+            // Partial / empty follow-ups:
+            serde_json::json!({"sessionUpdate":"session_info_update",
+                "updatedAt":"2026-12-24T00:00:00Z"}),
+            serde_json::json!({"sessionUpdate":"usage_update","used":120}),
+            serde_json::json!({"sessionUpdate":"current_mode_update","currentModeId":null}),
+            serde_json::json!({"sessionUpdate":"plan","entries":[]}),
+            serde_json::json!({"sessionUpdate":"available_commands_update",
+                "availableCommands":[]}),
+            serde_json::json!({"sessionUpdate":"config_option_update","configOptions":[]}),
+        ] {
+            super::fold_session_update(&mut state, &upd);
+        }
+        assert_eq!(state["acp"]["sessionInfo"]["title"], "Summarize");
+        assert_eq!(state["acp"]["usage"]["used"], 120);
+        assert_eq!(state["acp"]["usage"]["size"], 1000);
+        assert_eq!(state["acp"]["usage"]["cost"]["amount"], 0.5);
+        assert_eq!(state["acp"]["currentModeId"], "agent");
+        assert_eq!(state["plan"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            state["acp"]["availableCommands"].as_array().unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn extract_target_path_from_locations_and_raw_input() {
+        assert_eq!(
+            super::extract_target_path(&serde_json::json!({
+                "locations":[{"path":"/Users/x/Downloads/test3/a.txt"}],
+                "rawInput":{"path":"/other"}}))
+            .as_deref(),
+            Some("/Users/x/Downloads/test3/a.txt")
+        );
+        assert_eq!(
+            super::extract_target_path(&serde_json::json!({
+                "rawInput":{"paths":["relative","/abs/b"]}}))
+            .as_deref(),
+            Some("/abs/b")
+        );
+        assert_eq!(super::extract_target_path(&serde_json::json!({})), None);
     }
 }

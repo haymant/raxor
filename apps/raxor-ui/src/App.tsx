@@ -36,6 +36,7 @@ import {
   AcpSeedContext, AgentStatusPill, ApprovalNote, ArtifactsPanel, CommandPalette,
   ContextRing, DataPartView, DiffView, DraftRestore, FeedbackDialogButton,
   GrantsPanel, ModeConfigSelects, NoticeToasts, PlanList, QuoteToolbar,
+  SessionActivity, mergeAcpState, mergeSessionState,
   RunsPanel, SessionStatusStrip, SubagentList, TerminalView, looksLikeDiff,
 } from "./elements";
 
@@ -54,7 +55,7 @@ type ConnStatus = "disconnected" | "connecting" | "connected" | "error";
 
 interface Profile { id: string; name?: string; agent_id?: string; model_id?: string; description?: string; revision?: number }
 interface AgentInfo { id: string; name?: string; transport?: string }
-interface ThreadInfo { id: string; title?: string; archived_at?: string | null; created_at?: string; updated_at?: string }
+interface ThreadInfo { id: string; title?: string; archived_at?: string | null; created_at?: string; updated_at?: string; primary_workspace_id?: string | null }
 interface WorkspaceInfo { id: string; name?: string; root_path?: string; vcs_kind?: string }
 
 const items = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
@@ -83,7 +84,7 @@ function toolMeta(props: any) {
   const chip = [input?.command, input?.path, input?.query, input?.url,
     input?.file, args?.locations?.[0]?.path]
     .find((v) => typeof v === "string" && v) as string | undefined;
-  const failed = props.isError === true
+  const failed = props.isError === true || args?.status === "failed"
     || (props.status?.type === "incomplete" && props.status?.reason === "error");
   const running = !failed && props.result === undefined
     && props.status?.type !== "complete";
@@ -119,6 +120,29 @@ function ToolCallView(props: any) {
           const text = typeof props.result === "string" ? props.result
             : JSON.stringify(props.result, null, 2);
           if (!text) return null;
+          if (failed) {
+            // Human-readable error first; raw payload collapsed.
+            let message = text;
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed?.message) message = String(parsed.message);
+            } catch { /* plain text error */ }
+            const hint = /host policy|trusted director|permission denied/i.test(message)
+              ? "The agent was denied access outside its trusted workspace. " +
+                "Register/select that directory as the Workspace (left panel), " +
+                "then retry — or approve the request when the approval card appears."
+              : null;
+            return (
+              <div className="rx-tool-error" role="alert">
+                <div>{message}</div>
+                {hint ? <div className="muted">{hint}</div> : null}
+                {message !== text ? (
+                  <details><summary>Details</summary>
+                    <pre className="rx-code">{text}</pre></details>
+                ) : null}
+              </div>
+            );
+          }
           if (looksLikeDiff(text)) return <DiffView text={text} />;
           if (kind === "execute") return <TerminalView text={text} status={status} />;
           return <pre className="rx-code">{text}</pre>;
@@ -337,6 +361,15 @@ function ApprovalCards({ agent }: { agent: RaxorHttpAgent }) {
                   ? <> · {(i as any).metadata.toolCall.title}</> : null}
               </div>
             ) : null}
+            {((i as any).metadata?.targetPath
+              ?? (i as any).metadata?.toolCall?.locations?.[0]?.path
+              ?? (i as any).metadata?.toolCall?.rawInput?.path) ? (
+              <div className="muted">
+                Target: <code>{(i as any).metadata?.targetPath
+                  ?? (i as any).metadata.toolCall.locations[0].path
+                  ?? (i as any).metadata.toolCall.rawInput.path}</code>
+              </div>
+            ) : null}
             {(i as any).metadata?.toolCall?.rawInput ? (
               <pre className="rx-code">
                 {JSON.stringify((i as any).metadata.toolCall.rawInput, null, 2)}
@@ -471,7 +504,7 @@ class ArtifactAttachmentAdapter {
 function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const [liveAcp, setLiveAcp] = useState<any>(undefined);
   const composerRef = useRef<((text: string) => void) | null>(null);
-  const acp = { ...(ctx.acpSeed?.acp ?? ctx.acpSeed ?? {}), ...(liveAcp ?? {}) };
+  const acp = mergeAcpState(ctx.acpSeed?.acp ?? ctx.acpSeed ?? {}, liveAcp ?? {});
   // available_commands_update -> SlashCommands: agent commands merged
   // with local ones; selecting inserts "/name " (hint shown in palette),
   // sending passes the text through to the agent as the prompt.
@@ -590,7 +623,9 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <AcpSeedContext.Provider value={ctx.acpSeed}>
-      <AcpStateBridge onState={setLiveAcp} onSessionInfo={ctx.onSessionInfo}
+      <AcpStateBridge onState={(next) =>
+          setLiveAcp((prev: any) => mergeAcpState(prev ?? {}, next ?? {}))}
+        onSessionInfo={ctx.onSessionInfo}
         composerRef={composerRef} />
       <DraftRestore conversationId={ctx.conversationId} />
       <ThreadPrimitive.Root className="rx-thread">
@@ -621,6 +656,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           </ThreadPrimitive.ScrollToBottom>
         </ThreadPrimitive.Viewport>
         <SessionStatusStrip fallbackTitle={ctx.conversationTitle} />
+        <SessionActivity />
         <ComposerPrimitive.TriggerPopoverRoot>
         <ComposerPrimitive.Root className="rx-composer">
             <ComposerPrimitive.TriggerPopover char="/" adapter={slash.adapter} className="rx-trigger-popover">
@@ -722,8 +758,16 @@ export default function App() {
   const [workspaceId, setWorkspaceId] = useState("");
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [newRoot, setNewRoot] = useState("");
-  const [conversationId, setConversationId] = useState(
-    () => localStorage.getItem("raxor-conversation") ?? crypto.randomUUID());
+  const [conversationId, setConversationId] = useState(() => {
+    // Persist the initial id too: generating without storing made
+    // every reload start a fresh conversation (history/activity
+    // "disappearing", LI 2026-12-24).
+    const existing = localStorage.getItem("raxor-conversation");
+    if (existing) return existing;
+    const id = crypto.randomUUID();
+    localStorage.setItem("raxor-conversation", id);
+    return id;
+  });
   const [session, setSession] = useState(0); // bump to remount chat on reconnect
   const [threadQuery, setThreadQuery] = useState("");
   const [acpSeed, setAcpSeed] = useState<any>(undefined);
@@ -754,6 +798,7 @@ export default function App() {
       threadId: conversationId,
       conversationId,
       profileId,
+      workspaceId: workspaceId || undefined,
     });
     // profileId changes go through setProfileId, not a new agent/runtime.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -815,16 +860,26 @@ export default function App() {
 
   // Seed folded ACP state (commands/mode/config) before the first prompt
   // so the slash palette and composer selectors are populated.
+  const seedConvRef = useRef("");
   useEffect(() => {
     if (status !== "connected") return;
     let live = true;
+    if (seedConvRef.current !== conversationId) {
+      seedConvRef.current = conversationId;
+      setAcpSeed(undefined); // never leak another conversation's state
+    }
     void rest(`/conversations/${conversationId}/acp-session`, {
-      method: "POST", body: JSON.stringify({ profileId }),
+      method: "POST",
+      body: JSON.stringify({ profileId, workspaceId: workspaceId || undefined }),
     }).then(async (r) => {
-      if (live && r.ok) setAcpSeed((await r.json()).state);
+      if (live && r.ok) {
+        const state = (await r.json()).state;
+        // Monotonic: a partial/empty seed never blanks known state.
+        setAcpSeed((prev: any) => mergeSessionState(prev, state));
+      }
     }).catch(() => undefined);
     return () => { live = false; };
-  }, [status, conversationId, profileId, rest]);
+  }, [status, conversationId, profileId, workspaceId, rest]);
 
   useEffect(() => {
     if (status !== "connected") return;
@@ -864,15 +919,26 @@ export default function App() {
     agent?.setProfileId(value);
   };
 
+  const [workspaceNotice, setWorkspaceNotice] = useState("");
   const selectWorkspace = async (id: string) => {
     setWorkspaceId(id);
     setWorkspaceFiles([]);
-    if (!id) return;
-    // Bind as the conversation's primary workspace (ADR §8); agent cwd and
-    // approval containment follow it. @-mentions complete from its files.
-    await rest(`/conversations/${conversationId}`, {
+    agent?.setWorkspaceId(id || undefined);
+    if (!id) { setWorkspaceNotice(""); return; }
+    // Bind as the conversation's primary workspace (ADR §8); the server
+    // supersedes any ACP session created in the old cwd, so the next
+    // run starts in this root. @-mentions complete from its files.
+    const patch = await rest(`/conversations/${conversationId}`, {
       method: "PATCH", body: JSON.stringify({ primary_workspace_id: id }),
-    }).catch(() => undefined);
+    }).catch(() => null);
+    if (patch && !patch.ok && patch.status !== 404) {
+      setError(`Binding workspace failed (${patch.status}) — agent cwd unchanged.`);
+      return;
+    }
+    const root = workspaces.find((w) => w.id === id)?.root_path;
+    setWorkspaceNotice(
+      `Agent session will (re)start in ${root ?? "the selected workspace"} on the next message.`);
+    setError("");
     const res = await rest(`/workspaces/${id}/files?limit=200`).catch(() => null);
     if (res?.ok) {
       setWorkspaceFiles(items(await res.json())
@@ -918,6 +984,9 @@ export default function App() {
     setDrawerOpen(false);
     localStorage.setItem("raxor-conversation", id);
     setConversationId(id);
+    const bound = threads.find((t) => t.id === id)?.primary_workspace_id ?? "";
+    setWorkspaceId(bound);
+    agent?.setWorkspaceId(bound || undefined);
   };
 
   const profileOptions = [
@@ -1116,6 +1185,7 @@ export default function App() {
                   Create worktree for this conversation
                 </button>
               ) : null}
+              {workspaceNotice ? <p className="hint" role="status">{workspaceNotice}</p> : null}
               {workspaceFiles.length ? (
                 <p className="hint">{workspaceFiles.length} files available via @-mention.</p>
               ) : null}
@@ -1154,7 +1224,7 @@ export default function App() {
               conversationId,
               conversationTitle: threads.find((t) => t.id === conversationId)?.title,
               profileId, profiles, agents, workspaceFiles,
-              acpSeed, onAcpSeed: setAcpSeed,
+              acpSeed, onAcpSeed: (state: any) => setAcpSeed((prev: any) => mergeSessionState(prev, state)),
               onSessionInfo: (title) => setThreads((ts) => {
                 const found = ts.some((t) => t.id === conversationId);
                 const next = found

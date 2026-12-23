@@ -482,3 +482,67 @@ test("reload + switch restore reasoning/tools/plan/approval/title/usage", async 
   await page.locator(".sidebar").getByText(/Fake: permission again/).click();
   await assertRestored();
 });
+
+test("workspace binding sets agent cwd; outside permission HITL; activity log persists", async ({ page }) => {
+  await login(page);
+  // Register a fresh workspace root (like LI's ~/Downloads/test3) AFTER
+  // connect seeded a session in the lake dir.
+  const wsRoot = mkdtempSync(join(tmpdir(), "raxor-ws-test3-"));
+  await page.getByLabel("Workspace root path").fill(wsRoot);
+  await page.getByRole("button", { name: "Register workspace" }).click();
+  await expect(page.getByText(/Agent session will \(re\)start in/))
+    .toBeVisible({ timeout: 15_000 });
+
+  await page.getByPlaceholder(/Send a message/).fill("outside permission please");
+  await page.getByRole("button", { name: "Send" }).click();
+  // Approval card surfaces with capability + target path (no silent reject).
+  const card = page.getByRole("alertdialog", { name: "Approval required" });
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await expect(card).toContainText("fs.read");
+  await expect(card).toContainText("outside.txt");
+  // Agent cwd is the bound workspace.
+  await expect(page.getByText(new RegExp(`cwd: ${wsRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`)))
+    .toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Always Allow" }).click();
+  await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/host policy/)).toHaveCount(0);
+  const step = page.locator("details.rx-tool-step").first();
+  await expect(step).toHaveAttribute("data-status", "complete");
+
+  // Session-activity log: mapped updates visible as a record.
+  const activity = page.getByLabel("Session activity");
+  await expect(activity).toBeVisible();
+  await activity.locator("> summary").click();
+  await expect(activity).toContainText("commands available");
+  await expect(activity).toContainText("Usage 42k/200k (21%)");
+  await expect(activity).toContainText("Title updated:");
+  await expect(page.getByText("acp.session_update")).toHaveCount(0);
+  await expect(page.locator(".rx-data-card")).toHaveCount(0);
+
+  // Reload: activity log + mapped elements persist without a new run.
+  await page.reload();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  const activity2 = page.getByLabel("Session activity");
+  await expect(activity2).toBeVisible({ timeout: 15_000 });
+  await activity2.locator("> summary").click();
+  await expect(activity2).toContainText("commands available");
+  await expect(activity2).toContainText("Usage 42k/200k (21%)");
+  await expect(page.getByLabel("Session status")).toContainText("21%");
+});
+
+test("approval resumes same prompt automatically, single user message", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder(/Send a message/)
+    .fill("slow outside permission summarize this workspace");
+  await page.getByRole("button", { name: "Send" }).click();
+  const card = page.getByRole("alertdialog", { name: "Approval required" });
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Allow Once" }).click();
+  // Summary continuation arrives WITHOUT a second prompt, even though
+  // the agent takes >1.5s after approval (old idle-break lost it).
+  await expect(page.getByText(/Permission granted; command ran/))
+    .toBeVisible({ timeout: 20_000 });
+  await expect(page.locator(".rx-bubble-user")).toHaveCount(1);
+});

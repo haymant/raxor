@@ -89,6 +89,8 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "acp_session_id",
                 "status",
                 "remote_endpoint",
+                "cwd",
+                "workspace_id",
             ],
         },
         "runs" => Entity {
@@ -563,6 +565,13 @@ pub async fn patch_entity(
         &[json!(id)],
     )
     .await?;
+    if e.table == "conversations"
+        && (obj.contains_key("primary_workspace_id") || obj.contains_key("primary_worktree_id"))
+    {
+        // Workspace rebind changes the ACP cwd: supersede live sessions
+        // so the next run/seed starts in the new root, not the old one.
+        crate::bridge::invalidate_conversation_sessions(&st, &id).await;
+    }
     Ok(Json(row.unwrap_or(json!({}))).into_response())
 }
 
@@ -771,7 +780,10 @@ pub async fn approval_decision(
             "worktree_id": approval["worktree_id"],
             "capability": approval["capability"],
             "target_pattern": approval["target_json"].get("pattern").cloned().unwrap_or(Value::Null),
-            "target_path": approval["target_json"].get("path").cloned().unwrap_or(Value::Null),
+            "target_path": approval["target_json"].get("path").cloned()
+                .filter(|v| !v.is_null())
+                .or_else(|| crate::bridge::extract_target_path(&approval["target_json"]["toolCall"]).map(|p| json!(p)))
+                .unwrap_or(Value::Null),
             "policy_revision": approval["policy_revision"],
             "created_by": body["decided_by"].as_str().unwrap_or("api"),
         });
@@ -863,6 +875,7 @@ pub async fn create_worktree(
         execute(&st.pool,
             "UPDATE conversations SET primary_workspace_id=?, primary_worktree_id=?, updated_at=? WHERE id=?",
             &[json!(ws_id), json!(wt_id), json!(now_rfc3339()), json!(conv)]).await?;
+        crate::bridge::invalidate_conversation_sessions(&st, conv).await;
     }
     Ok((StatusCode::CREATED, Json(row)).into_response())
 }

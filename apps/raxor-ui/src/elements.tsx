@@ -435,12 +435,79 @@ function useSeedState(): any {
   return seed?.state ?? seed ?? undefined;
 }
 
-/** Folded ACP state: REST seed merged under live AG-UI state (/acp). */
+/** Monotonic merge of folded ACP state: a partial/empty live update
+ *  must never blank previously known title/usage/mode/commands/plan/
+ *  activity (session updates "disappearing", LI 2026-12-24). */
+export function mergeAcpState(prev: any, next: any): any {
+  if (!next || typeof next !== "object") return prev;
+  if (!prev || typeof prev !== "object") return next;
+  const out: any = { ...prev };
+  for (const [k, v] of Object.entries(next)) {
+    if (v === null || v === undefined || v === "") continue;
+    if (Array.isArray(v) && v.length === 0 && Array.isArray(prev[k]) && prev[k].length) continue;
+    if (k === "activity" && Array.isArray(v) && Array.isArray(prev[k])) {
+      const seen = new Set(prev[k].map((e: any) => `${e.seq}|${e.at}|${e.text}`));
+      out[k] = [...prev[k], ...v.filter((e: any) => !seen.has(`${e.seq}|${e.at}|${e.text}`))]
+        .slice(-100);
+      continue;
+    }
+    if (k === "subagents" && v && typeof v === "object" && prev[k]) {
+      out[k] = { ...prev[k] };
+      for (const [id, sub] of Object.entries(v as any))
+        out[k][id] = { ...(prev[k][id] ?? {}), ...(sub as any) };
+      continue;
+    }
+    if (v && typeof v === "object" && !Array.isArray(v)
+        && prev[k] && typeof prev[k] === "object" && !Array.isArray(prev[k])) {
+      out[k] = mergeAcpState(prev[k], v);
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+/** Merge whole folded states ({plan, acp}) monotonically. */
+export function mergeSessionState(prev: any, next: any): any {
+  if (!next) return prev;
+  if (!prev) return next;
+  return {
+    ...prev, ...next,
+    plan: Array.isArray(next.plan) && next.plan.length ? next.plan : prev.plan,
+    acp: mergeAcpState(prev.acp ?? {}, next.acp ?? {}),
+  };
+}
+
+/** Folded ACP state: REST seed merged under live AG-UI state (/acp),
+ *  monotonically — partial live state never blanks the seed. */
 export function useAcpState(): any {
   const state = useAgUiState<any>();
   const seed = useSeedState();
-  const merged = { ...(seed?.acp ?? {}), ...(state?.acp ?? {}) };
-  return Object.keys(merged).length ? merged : undefined;
+  const merged = mergeAcpState(seed?.acp ?? {}, state?.acp ?? {});
+  return merged && Object.keys(merged).length ? merged : undefined;
+}
+
+/** Persistent session-activity record: every mapped session/update
+ *  (title/commands/usage/mode/config/notice/compaction) as a compact
+ *  timestamped log — visible in addition to its mapped element, never
+ *  a spec-sheet card, never vanished into state only (LI 2026-12-24). */
+export function SessionActivity() {
+  const acp = useAcpState();
+  const log: any[] = Array.isArray(acp?.activity) ? acp.activity : [];
+  if (!log.length) return null;
+  return (
+    <details className="rx-session-activity" aria-label="Session activity">
+      <summary>Session activity · {log.length}</summary>
+      <ol className="rx-session-activity-list">
+        {[...log].reverse().map((e, i) => (
+          <li key={`${e.seq ?? i}-${e.at ?? ""}`}>
+            <time>{e.at ? new Date(e.at).toLocaleTimeString() : ""}</time>
+            <span>{e.text}</span>
+          </li>
+        ))}
+      </ol>
+    </details>
+  );
 }
 export function usePlanState(): any[] {
   const state = useAgUiState<any>();

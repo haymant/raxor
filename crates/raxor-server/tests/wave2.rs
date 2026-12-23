@@ -261,3 +261,145 @@ fn agent_command_resolves_exe_dir_sibling() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn workspace_binding_determines_cwd_and_outside_permission() {
+    // LI 2026-12-24: workspace set to ~/Downloads/test3 but the agent
+    // ran in the repo/lake dir (session seeded on connect, before the
+    // workspace was chosen, then reused), and Always Allow on
+    // "Access paths outside trusted directories" was rejected by host
+    // policy with no HITL (hardcoded optionId the agent never offered).
+    let (app, token, dir) = setup().await;
+    let ws_root = dir.join("test3");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let ws_canon = std::fs::canonicalize(&ws_root).unwrap();
+
+    // Seed a session first (UI does this on connect) — cwd = lake dir.
+    let (s, body) = post(
+        &app,
+        "/api/v1/conversations/conv-ws/acp-session",
+        &token,
+        json!({"profileId": "default"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    // Register + bind the workspace, then prompt.
+    let (s, body) = post(
+        &app,
+        "/api/v1/workspaces",
+        &token,
+        json!({"name": "test3", "root_path": ws_root.to_string_lossy()}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let ws: Value = serde_json::from_str(&body).unwrap();
+    let ws_id = ws["id"].as_str().unwrap().to_string();
+
+    let (s, body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({
+            "threadId": "conv-ws", "runId": "run-ws-1",
+            "messages": [{"id": "m1", "role": "user",
+                          "content": "outside permission please"}],
+            "forwardedProps": {"workspaceId": ws_id}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let ev = events(&body);
+    // Agent cwd is the bound workspace, not the lake/repo dir.
+    let text: String = ev
+        .iter()
+        .filter(|e| e["type"] == "TEXT_MESSAGE_CONTENT")
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    assert!(
+        text.contains(&format!("cwd: {}", ws_canon.display())),
+        "cwd must be workspace root: {text} / {ev:?}"
+    );
+    // HITL approval surfaces with capability + target path.
+    let interrupt = ev.iter().find(|e| e["type"] == "RUN_FINISHED").unwrap();
+    assert_eq!(interrupt["outcome"]["type"], "interrupt", "{ev:?}");
+    let meta = &interrupt["outcome"]["interrupts"][0]["metadata"];
+    assert_eq!(meta["capability"], "fs.read");
+    assert!(
+        meta["targetPath"]
+            .as_str()
+            .map(|p| p.starts_with(&*ws_canon.to_string_lossy()))
+            .unwrap_or(false),
+        "target path in workspace: {meta}"
+    );
+    let approval_id = interrupt["outcome"]["interrupts"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Always Allow -> resume answers with the agent-offered optionId
+    // (allow_always) and the tool succeeds.
+    let (s, _) = post(
+        &app,
+        &format!("/api/v1/approvals/{approval_id}/decision"),
+        &token,
+        json!({"decision": "always_allow"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({
+            "threadId": "conv-ws", "runId": "run-ws-2", "messages": [],
+            "resume": [{"interruptId": approval_id, "status": "resolved",
+                        "payload": {"approvalId": approval_id,
+                                    "decision": "always_allow"}}]
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let ev = events(&body);
+    let text: String = ev
+        .iter()
+        .filter(|e| e["type"] == "TEXT_MESSAGE_CONTENT")
+        .filter_map(|e| e["delta"].as_str())
+        .collect();
+    assert!(text.contains("Permission granted"), "{ev:?}");
+    assert!(
+        !body.contains("host policy"),
+        "must not be rejected: {body}"
+    );
+
+    // Session-activity log persisted in folded state (seed endpoint):
+    // title/commands/usage/mode entries survive, monotonic.
+    let (s, body) = post(
+        &app,
+        "/api/v1/conversations/conv-ws/acp-session",
+        &token,
+        json!({"profileId": "default", "workspaceId": ws_id}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let seed: Value = serde_json::from_str(&body).unwrap();
+    let activity = seed["state"]["acp"]["activity"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let texts: Vec<&str> = activity.iter().filter_map(|e| e["text"].as_str()).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("commands available")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|t| t.starts_with("Usage ")), "{texts:?}");
+    assert!(
+        texts.iter().any(|t| t.starts_with("Title updated:")),
+        "{texts:?}"
+    );
+    assert!(
+        seed["state"]["acp"]["sessionInfo"]["title"].is_string(),
+        "{seed}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

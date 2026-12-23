@@ -66,6 +66,7 @@ fn main() {
     let mut current_mode = "agent".to_string();
     let mut model = "fake-1".to_string();
     let mut permissions = "manual".to_string();
+    let mut session_cwd = String::new();
     while let Some(Ok(line)) = lines.next() {
         if line.trim().is_empty() {
             continue;
@@ -102,6 +103,7 @@ fn main() {
             }
             "session/new" => {
                 session_counter += 1;
+                session_cwd = msg["params"]["cwd"].as_str().unwrap_or("").to_string();
                 send(
                     &mut out,
                     &result(
@@ -200,12 +202,30 @@ fn main() {
                     &session,
                     &format!(
                         "Hello from fake ACP agent (cwd: {}). ",
-                        std::env::current_dir()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default()
+                        if session_cwd.is_empty() {
+                            std::env::current_dir()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default()
+                        } else {
+                            session_cwd.clone()
+                        }
                     ),
                 );
-                if text.contains("permission") {
+                let outside = text.contains("outside");
+                if outside {
+                    // Copilot-like: reading outside trusted directories
+                    // needs permission; unknown optionId in the response
+                    // is a host-policy rejection (the LI bug).
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"tool_call",
+                        "toolCallId":"tc-1","title":"Access paths outside trusted directories",
+                        "kind":"read","status":"pending",
+                        "locations":[{"path": format!("{session_cwd}/outside.txt")}],
+                        "rawInput":{"path": format!("{session_cwd}/outside.txt")}}),
+                    );
+                } else if text.contains("permission") {
                     update(
                         &mut out,
                         &session,
@@ -214,19 +234,27 @@ fn main() {
                         "status":"pending","rawInput":{"command":"echo hello"}}),
                     );
                 }
-                if text.contains("permission") {
+                if text.contains("permission") || outside {
                     // Ask permission and block for the client's response.
                     send(
                         &mut out,
                         &json!({"jsonrpc":"2.0","id":"perm-1",
                         "method":"session/request_permission",
                         "params":{"sessionId":session,
-                            "toolCall":{"toolCallId":"tc-1","title":"Run shell command","kind":"execute",
-                                "status":"pending","rawInput":{"command":"echo hello"}},
+                            "toolCall": if outside {
+                                json!({"toolCallId":"tc-1",
+                                    "title":"Access paths outside trusted directories",
+                                    "kind":"read","status":"pending",
+                                    "locations":[{"path": format!("{session_cwd}/outside.txt")}],
+                                    "rawInput":{"path": format!("{session_cwd}/outside.txt")}})
+                            } else {
+                                json!({"toolCallId":"tc-1","title":"Run shell command","kind":"execute",
+                                    "status":"pending","rawInput":{"command":"echo hello"}})
+                            },
                             "options":[
-                                {"optionId":"allow-once","name":"Allow once","kind":"allow_once"},
-                                {"optionId":"allow-always","name":"Always allow","kind":"allow_always"},
-                                {"optionId":"reject","name":"Reject","kind":"reject_once"}]}}),
+                                {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
+                                {"optionId":"allow_always","name":"Always allow","kind":"allow_always"},
+                                {"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}),
                     );
                     let mut decision = "cancelled".to_string();
                     for resp_line in lines.by_ref() {
@@ -242,13 +270,23 @@ fn main() {
                         }
                     }
                     let approved = decision.starts_with("allow");
+                    if text.contains("slow") {
+                        // Continuation slower than the old 1.5s idle
+                        // break in drive_resume: approval must still
+                        // deliver the summary without a rerun.
+                        std::thread::sleep(std::time::Duration::from_millis(2600));
+                    }
                     update(
                         &mut out,
                         &session,
                         json!({"sessionUpdate":"tool_call_update",
                         "toolCallId":"tc-1","status": if approved {"completed"} else {"failed"},
                         "content":[{"type":"content","content":{"type":"text",
-                            "text": if approved {"hello\n"} else {"denied"}}}]}),
+                            "text": if approved {
+                                if outside { "outside file contents\n" } else { "hello\n" }
+                            } else if outside {
+                                "{\"message\":\"Permission denied by host policy. Use an action permitted by the host policy, or ask the policy administrator to change it.\",\"code\":\"rejected\"}"
+                            } else { "denied" }}}]}),
                     );
                     chunk(
                         &mut out,

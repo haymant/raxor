@@ -97,6 +97,15 @@ export class RaxorHttpAgent extends HttpAgent {
     return this.cfg.profileId;
   }
 
+  /** Bind the workspace whose root becomes the ACP session cwd. */
+  setWorkspaceId(workspaceId: string | undefined): void {
+    this.cfg = { ...this.cfg, workspaceId };
+  }
+
+  get workspaceId(): string | undefined {
+    return this.cfg.workspaceId;
+  }
+
   /**
    * Inject RAXOR forwardedProps defaults on every run, whichever runtime
    * drives the agent (our provider, assistant-ui react-ag-ui, ...).
