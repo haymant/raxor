@@ -6,7 +6,7 @@
   RAXOR_LAKE_DIR/worktrees/<workspace_id>/<worktree_id>; runs/approvals snapshot
   workspace_id+worktree_id; extend capability_grants (no workspace_grants);
   execution_hosts table; versioned policy_json v1.
-- 2026-12-24 UI Option C: @raxtor/react headless on @ag-ui/client/@ag-ui/core,
+- 2026-12-24 UI Option C: @raxor.ai/react headless on @ag-ui/client/@ag-ui/core,
   CopilotKit patterns/conventions for UI behavior unless they cannot fulfill
   RAXOR requirements (deviations recorded here). No @copilotkit/*, no Copilot
   Runtime, no assistant-ui.
@@ -33,3 +33,9 @@
 - RAXOR_LAKE_DIR/DATABASE_URL default to ./.raxor-lake for local first-run
   ergonomics (ADR said required; env overrides, hosted must set explicitly).
 - Artifacts upload is multipart/form-data field `file` (100MiB default cap).
+- 2026-12-24 npm scope correction (LI): org reserved is `raxor.ai`
+  (npmjs.com/settings/raxor.ai/packages). Published packages are
+  `@raxor.ai/react` and `@raxor.ai/ui` (npx @raxor.ai/ui), superseding the
+  ADR's `@raxtor/*` scope. Internal dirs (packages/raxor-react,
+  packages/raxor-ui-cli) and Rust crate names unchanged. Historical ADR /
+  ADR-REVIEW copies retain original @raxtor wording.

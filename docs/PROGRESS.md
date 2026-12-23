@@ -5,8 +5,8 @@ Counts are exact and only claim tests actually run on the build VM
 
 ## Wave 0 — scaffold — DONE (local)
 - Monorepo: Rust workspace (raxor-core/protocol/workflow/server/fake-agent),
-  pnpm workspace (apps/raxor-ui, packages/raxor-react=@raxtor/react,
-  packages/raxor-ui-cli=@raxtor/ui, e2e), migrations/, docs/ (ADR+review+UI spec),
+  pnpm workspace (apps/raxor-ui, packages/raxor-react=@raxor.ai/react,
+  packages/raxor-ui-cli=@raxor.ai/ui, e2e), migrations/, docs/ (ADR+review+UI spec),
   MIT/Apache licenses, CI skeleton with Postgres service.
 - Pins verified: agent-client-protocol =5.10.0 (ProtocolVersion::V1 serializes
   to 1; SDK test passes), @ag-ui/client/@ag-ui/core 1.0.7, react 19.3.1,

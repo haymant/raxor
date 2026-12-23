@@ -2,7 +2,7 @@
 
 Protocol-driven, thin-client agent workspace. `raxor-server` (Rust/Axum) is the
 authoritative backend and ACP client; it translates ACP events into AG-UI for
-browser/Tauri clients. `@raxtor/react` is a headless React package on
+browser/Tauri clients. `@raxor.ai/react` is a headless React package on
 `@ag-ui/client` following CopilotKit UI conventions (no CopilotKit dependency).
 
 See `docs/ADR.md`, `docs/DECISIONS.md`, `docs/PROGRESS.md`.

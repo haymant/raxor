@@ -1,9 +1,9 @@
 {
-  "name": "@raxtor/ui",
+  "name": "@raxor.ai/ui",
   "version": "0.1.0",
   "license": "MIT OR Apache-2.0",
   "type": "module",
-  "bin": { "raxtor-ui": "dist/cli.js" },
+  "bin": { "raxor-ui": "dist/cli.js" },
   "files": ["dist"],
   "scripts": {
     "build": "tsc -p tsconfig.json",

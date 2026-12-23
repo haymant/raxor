@@ -1,7 +1,7 @@
-# @raxtor/react — headless UI spec (CopilotKit patterns, no CopilotKit dependency)
+# @raxor.ai/react — headless UI spec (CopilotKit patterns, no CopilotKit dependency)
 
 Date: 2026-12-24 (Asia/Singapore)
-Decision (LI, 2026-12-24): **Option C.** Build `@raxtor/react` headless on
+Decision (LI, 2026-12-24): **Option C.** Build `@raxor.ai/react` headless on
 `@ag-ui/client`, following CopilotKit's UI patterns, **without** using
 CopilotKit itself. No `@copilotkit/*` packages, no Copilot Runtime sidecar,
 no `selfManagedAgents` licensing question, and assistant-ui (ADR §14) is
@@ -17,7 +17,7 @@ itself builds on: `AbstractAgent` (state, message history, event processing),
 event families we render (lifecycle, text, tool calls, state snapshot/delta,
 activity, reasoning, interrupts with `resume`). Everything CopilotKit adds
 above that — surfaces, slots, hooks, registries — is pattern, not protocol,
-and is what `@raxtor/react` reimplements under its own names.
+and is what `@raxor.ai/react` reimplements under its own names.
 
 Dependencies: `@ag-ui/client` + `@ag-ui/core` (exact-pinned at scaffold time,
 re-verified then; this train moves fast), React 19 peer. No zod requirement:
@@ -27,7 +27,7 @@ host apps may bring zod themselves.
 ## Layering
 
 ```text
-@raxtor/react
+@raxor.ai/react
   transport/   RaxorHttpAgent extends HttpAgent
   store/       event reducer + external store (useSyncExternalStore)
   hooks/       useRaxorAgent, useFrontendTool, useRenderTool, ...
@@ -68,7 +68,7 @@ message re-renders only its bubble, not the workspace panels.
 
 ### 3. Hooks (CopilotKit pattern → RAXOR name)
 
-| Pattern | `@raxtor/react` | Notes |
+| Pattern | `@raxor.ai/react` | Notes |
 |---|---|---|
 | Provider | `<RaxorProvider agent={…} \| url getAccessToken>` | one agent registry, keyed by agentId |
 | `useAgent` | `useRaxorAgent({ agentId, updates })` | messages, state, isRunning, run/stop |
@@ -135,14 +135,14 @@ must not ride in on the chat package by default.
 ### 7. Package shape
 
 ```text
-packages/raxor-react/        # publishes as @raxtor/react
+packages/raxor-react/        # publishes as @raxor.ai/react
   src/transport/ store/ hooks/ components/ theme/
   exports: "."  "./headless"  "./styles.css"
   peerDependencies: react ^19, react-dom ^19
   dependencies: @ag-ui/client, @ag-ui/core (exact pins)
 ```
 
-`apps/raxor-ui` consumes it for the full workspace; `@raxtor/ui` CLI and
+`apps/raxor-ui` consumes it for the full workspace; `@raxor.ai/ui` CLI and
 Tauri shell wrap the same app. No server code in the package; transport is
 plain HTTPS/SSE to `raxor-server`, so web, Tauri, and embedded hosts share
 one path.
@@ -161,7 +161,7 @@ one path.
 
 ## ADR amendments implied by this decision
 
-- §14: replace "assistant-ui integration" with "`@raxtor/react` headless on
+- §14: replace "assistant-ui integration" with "`@raxor.ai/react` headless on
   `@ag-ui/client`, following CopilotKit surface/slot/hook patterns; no
   CopilotKit or assistant-ui dependency."
 - §5: approval continuation = AG-UI interrupt + `resume` run, validated
