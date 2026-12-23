@@ -17,6 +17,7 @@ jobs:
         with: { toolchain: "1.100.0", components: "rustfmt, clippy" }
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo build -p raxor-fake-agent # wave2 tests spawn this binary
       - run: cargo test --workspace
   js:
     runs-on: ubuntu-latest
