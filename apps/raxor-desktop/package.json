@@ -1,0 +1,14 @@
+{
+  "name": "@raxor/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "lint": "true",
+    "typecheck": "true",
+    "test": "true"
+  },
+  "devDependencies": { "@tauri-apps/cli": "2.0.0" }
+}

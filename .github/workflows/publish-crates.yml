@@ -1,0 +1,23 @@
+name: publish-crates
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+  id-token: write # crates.io trusted publishing (OIDC)
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          for crate in raxor-core raxor-protocol raxor-workflow raxor-fake-agent raxor-server; do
+            cargo publish -p "$crate" --locked || echo "$crate already published or failed"
+            sleep 20
+          done

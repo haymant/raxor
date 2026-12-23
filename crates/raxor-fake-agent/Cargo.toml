@@ -7,6 +7,4 @@ repository.workspace=true
 description="RAXOR raxor-fake-agent"
 
 [dependencies]
-serde.workspace=true
 serde_json.workspace=true
-tokio.workspace=true

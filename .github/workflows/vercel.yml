@@ -1,0 +1,25 @@
+name: vercel-ui
+on:
+  push:
+    branches: [main]
+    paths: ["apps/raxor-ui/**", "packages/raxor-react/**"]
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @raxor.ai/react build && pnpm --filter @raxor/ui-app build
+      # Static SPA only; raxor-server is never hosted on Vercel (ADR).
+      # Requires VERCEL_TOKEN / VERCEL_ORG_ID / VERCEL_PROJECT_ID secrets.
+      - name: Deploy static UI to Vercel
+        env:
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+        run: |
+          if [ -z "$VERCEL_TOKEN" ]; then echo "Vercel secrets not configured; skipping"; exit 0; fi
+          npx vercel deploy apps/raxor-ui/dist --prod --token "$VERCEL_TOKEN" --yes

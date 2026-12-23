@@ -1,0 +1,26 @@
+name: publish-npm
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+  id-token: write # npm trusted publishing (OIDC), no NPM_TOKEN
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @raxor.ai/react build
+      - run: pnpm --filter @raxor.ai/ui build
+      # Requires npm trusted-publisher config for @raxor.ai/react + @raxor.ai/ui
+      # pointing at this repo/workflow (docs/RELEASE-SETUP.md).
+      - run: npm publish --provenance --access public
+        working-directory: packages/raxor-react
+      - run: npm publish --provenance --access public
+        working-directory: packages/raxor-ui-cli

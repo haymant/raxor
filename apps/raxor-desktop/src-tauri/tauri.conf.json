@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RAXOR",
+  "version": "0.1.0",
+  "identifier": "ai.raxor.desktop",
+  "build": {
+    "frontendDist": "../../raxor-ui/dist",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeDevCommand": "pnpm --filter @raxor/ui-app dev",
+    "beforeBuildCommand": "pnpm --filter @raxor/ui-app build"
+  },
+  "app": {
+    "windows": [
+      { "title": "RAXOR", "width": 1280, "height": 860, "minWidth": 900, "minHeight": 600 }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg"],
+    "externalBin": ["binaries/raxor-server"],
+    "macOS": { "signingIdentity": null, "entitlements": null }
+  }
+}

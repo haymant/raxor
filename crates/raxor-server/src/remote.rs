@@ -1,7 +1,119 @@
-//! Remote ACP transports (Wave 5 implements ws/http; interface fixed here).
+//! Remote ACP transports behind the same AcpHandle interface as stdio.
+//! remote-ws (primary): JSON-RPC messages as WebSocket text frames.
+//! remote-http (companion): POST each JSON-RPC message; response is a
+//! single JSON message or an SSE/NDJSON stream of messages.
+//! Dev Tunnel auth: ACP_TUNNEL_TOKEN sent as Bearer + X-Tunnel-Authorization.
+//! Remote ACP is an ACP RFD/preview surface; live tunnel tests are gated.
 use crate::bridge::AcpHandle;
+use futures_util::{SinkExt, StreamExt};
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
-pub async fn connect(url: &str, _tunnel_token: Option<&str>) -> anyhow::Result<Arc<AcpHandle>> {
-    anyhow::bail!("remote ACP transport not yet implemented for {url} (Wave 5)")
+pub async fn connect(url: &str, tunnel_token: Option<&str>) -> anyhow::Result<Arc<AcpHandle>> {
+    if url.starts_with("ws://") || url.starts_with("wss://") {
+        connect_ws(url, tunnel_token).await
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        connect_http(url, tunnel_token).await
+    } else {
+        anyhow::bail!("unsupported remote ACP URL scheme: {url}")
+    }
+}
+
+async fn connect_ws(url: &str, tunnel_token: Option<&str>) -> anyhow::Result<Arc<AcpHandle>> {
+    let mut request =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url)
+            .map_err(|e| anyhow::anyhow!("bad ws url: {e}"))?;
+    if let Some(token) = tunnel_token {
+        let headers = request.headers_mut();
+        headers.insert(
+            "authorization",
+            format!("Bearer {token}")
+                .parse()
+                .map_err(|_| anyhow::anyhow!("bad token"))?,
+        );
+        headers.insert(
+            "x-tunnel-authorization",
+            format!("tunnel {token}")
+                .parse()
+                .map_err(|_| anyhow::anyhow!("bad token"))?,
+        );
+    }
+    let (ws, _resp) = tokio_tungstenite::connect_async(request).await?;
+    let (mut sink, mut stream) = ws.split();
+    let (tx, mut rx) = mpsc::channel::<String>(256);
+    let handle = AcpHandle::new(tx);
+    tokio::spawn(async move {
+        while let Some(line) = rx.recv().await {
+            if sink
+                .send(tokio_tungstenite::tungstenite::Message::Text(line.into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let reader = handle.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = stream.next().await {
+            match msg {
+                Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
+                    for line in text.lines() {
+                        if !line.trim().is_empty() {
+                            reader.ingest(line).await;
+                        }
+                    }
+                }
+                Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+    });
+    Ok(handle)
+}
+
+async fn connect_http(url: &str, tunnel_token: Option<&str>) -> anyhow::Result<Arc<AcpHandle>> {
+    let client = reqwest::Client::builder().build()?;
+    let (tx, mut rx) = mpsc::channel::<String>(256);
+    let handle = AcpHandle::new(tx);
+    let url = url.to_string();
+    let token = tunnel_token.map(|t| t.to_string());
+    let reader = handle.clone();
+    tokio::spawn(async move {
+        while let Some(line) = rx.recv().await {
+            let mut req = client
+                .post(&url)
+                .header("content-type", "application/json")
+                .header("accept", "text/event-stream, application/json")
+                .body(line);
+            if let Some(t) = &token {
+                req = req
+                    .header("authorization", format!("Bearer {t}"))
+                    .header("x-tunnel-authorization", format!("tunnel {t}"));
+            }
+            match req.send().await {
+                Ok(mut resp) => {
+                    let mut buf = String::new();
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        buf.push_str(&String::from_utf8_lossy(&chunk));
+                        while let Some(idx) = buf.find('\n') {
+                            let l: String = buf.drain(..=idx).collect();
+                            let l = l.trim().trim_start_matches("data:").trim();
+                            if !l.is_empty() {
+                                reader.ingest(l).await;
+                            }
+                        }
+                    }
+                    let rest = buf.trim().trim_start_matches("data:").trim();
+                    if !rest.is_empty() {
+                        reader.ingest(rest).await;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("remote-http ACP request failed: {e}");
+                }
+            }
+        }
+    });
+    Ok(handle)
 }

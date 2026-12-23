@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod config;
 pub mod db;
 pub mod openapi;
+pub use raxor_protocol as protocol;
 pub mod remote;
 pub mod routes;
 

@@ -246,11 +246,6 @@ pub fn entity(name: &str) -> Option<Entity> {
     })
 }
 
-fn body_obj(body: &Value) -> Result<&serde_json::Map<String, Value>, ApiError> {
-    body.as_object()
-        .ok_or_else(|| bad("JSON object body required"))
-}
-
 /// Map API field aliases (camelCase / unsuffixed json) to column names.
 fn normalize(entity: &Entity, body: &Value) -> Value {
     let mut out = serde_json::Map::new();
@@ -311,7 +306,7 @@ pub async fn list_entity(
     let rows = fetch_all(&st.pool, &sql, &binds).await?;
     // For versioned entities, list only latest revision per id unless ?all=1.
     let rows =
-        if (e.table == "profiles" || e.table == "approval_policies") && q.get("all").is_none() {
+        if (e.table == "profiles" || e.table == "approval_policies") && !q.contains_key("all") {
             let mut seen = std::collections::HashSet::new();
             rows.into_iter()
                 .filter(|r| seen.insert(r["id"].as_str().unwrap_or("").to_string()))
@@ -688,13 +683,13 @@ pub async fn workflow_snapshot(State(st): State<AppState>, Path(id): Path<String
             fetch_all(
                 &st.pool,
                 "SELECT * FROM workflow_places WHERE workflow_revision_id = ?",
-                &[rid.clone()],
+                std::slice::from_ref(&rid),
             )
             .await?,
             fetch_all(
                 &st.pool,
                 "SELECT * FROM workflow_transitions WHERE workflow_revision_id = ?",
-                &[rid.clone()],
+                std::slice::from_ref(&rid),
             )
             .await?,
             fetch_all(

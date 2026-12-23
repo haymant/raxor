@@ -1,0 +1,32 @@
+name: macos-desktop
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: pnpm install --frozen-lockfile
+      - name: Build sidecar
+        run: |
+          cargo build --release -p raxor-server
+          mkdir -p apps/raxor-desktop/src-tauri/binaries
+          TRIPLE=$(rustc -vV | sed -n 's/host: //p')
+          cp target/release/raxor-server "apps/raxor-desktop/src-tauri/binaries/raxor-server-$TRIPLE"
+      # Unsigned draft until Apple signing secrets are configured
+      # (APPLE_CERTIFICATE, APPLE_SIGNING_IDENTITY, notarization creds).
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/raxor-desktop
+          tagName: ${{ github.ref_name }}
+          releaseDraft: true

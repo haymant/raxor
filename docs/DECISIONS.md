@@ -39,3 +39,12 @@
   ADR's `@raxtor/*` scope. Internal dirs (packages/raxor-react,
   packages/raxor-ui-cli) and Rust crate names unchanged. Historical ADR /
   ADR-REVIEW copies retain original @raxtor wording.
+- Resume streaming: after answering a parked permission, remaining ACP
+  updates stream until 1.5s idle / 30s deadline (original prompt task
+  completion is not directly observable on the resume path). Subscribe
+  happens before answering so no updates are lost.
+- CORS currently permissive (Any) for local dev; tighten to
+  RAXOR_SERVER_PUBLIC_ORIGIN before hosted exposure.
+- Remote ACP (ws/http) implements the RFD/preview shape behind the stdio
+  interface; live compatibility unverified until tunnel test runs.
+- Tauri desktop excluded from pnpm workspace (built via tauri CLI/CI only).

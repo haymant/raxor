@@ -1,0 +1,15 @@
+name: live-acp
+on: workflow_dispatch
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Gated: requires ACP_TUNNEL_TOKEN + RAXOR_REMOTE_ACP_URL secrets.
+      # Never required for ordinary CI/PRs.
+      - name: Live Dev Tunnel ACP test
+        env:
+          ACP_TUNNEL_TOKEN: ${{ secrets.ACP_TUNNEL_TOKEN }}
+          RAXOR_REMOTE_ACP_URL: ${{ secrets.RAXOR_REMOTE_ACP_URL }}
+        run: cargo test -p raxor-server --test live_acp -- --ignored

@@ -87,3 +87,33 @@ Counts are exact and only claim tests actually run on the build VM
 - Server maintenance worker expires pending approvals (30s tick).
 - Tests run: raxor-workflow 4 passed (joins, fan-out/cancel,
   effect+lease fencing, retry/worker); raxor-server suite still green.
+
+## Wave 5 — distribution — DONE (local; external registry/signing pending)
+- Remote ACP: remote-ws primary + remote-http companion behind AcpHandle,
+  tunnel auth headers from env token only; fake-server tests 2 passed.
+- Tauri v2 macOS scaffold apps/raxor-desktop (sidecar raxor-server,
+  unsigned draft; cannot build/sign macOS on Linux VM — external).
+- @raxor.ai/ui CLI: find/download server, spawn with lake/bind env, wait
+  health, open UI; arg tests 3 passed. npm dotted scope verified:
+  `npm pack --dry-run` accepts @raxor.ai/react + @raxor.ai/ui
+  (raxor.ai-react-0.1.0.tgz); packages not yet published (404 expected).
+- Workflows: ci, publish-npm (OIDC trusted publishing), publish-crates
+  (OIDC), macos-desktop (unsigned draft), vercel-ui (static only, skips
+  without secrets), live-acp (gated dispatch). scripts/release-dry-run.sh
+  passes (cargo package list + npm pack dry-run, nothing published).
+- docs/RELEASE-SETUP.md checklist for LI external steps.
+
+## Final verification (2026-12-24)
+- cargo test --workspace: 20 passed, 0 failed, 2 ignored (live gated).
+  (core 4, protocol 3, workflow 4, server unit 2, wave1 3 incl PG
+  gated-skip, wave2 2, remote 2)
+- cargo clippy --workspace --all-targets -- -D warnings: clean.
+  cargo fmt --check: clean.
+- pnpm -r build: ok (ui chunk-size warning only). typecheck: ok.
+  tests: @raxor.ai/react 5, @raxor.ai/ui 3, e2e 1 — all passed.
+- could_not_run here: Postgres migrations (no PG on VM; CI service),
+  live Copilot ACP (no auth), live Dev Tunnel (no token), Playwright
+  browser E2E (browser download), macOS Tauri build/sign (Linux VM),
+  registry publishing (accounts/trusted-publishing setup = LI).
+- Push: git push no credentials; connector push_files 403 (GitHub App not
+  authorized on haymant/raxor). Archive + patches delivered for Mac push.

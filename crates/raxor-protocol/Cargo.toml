@@ -10,4 +10,3 @@ description="RAXOR raxor-protocol"
 serde.workspace=true
 serde_json.workspace=true
 agent-client-protocol.workspace=true
-thiserror.workspace=true
