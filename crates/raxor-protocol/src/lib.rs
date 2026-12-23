@@ -15,3 +15,50 @@ mod tests {
         assert_eq!(v, serde_json::json!(1));
     }
 }
+
+/// AG-UI run input (subset RAXOR consumes; official shape per AG-UI 1.0).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunAgentInput {
+    pub thread_id: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub messages: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub state: serde_json::Value,
+    #[serde(default)]
+    pub tools: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub context: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub forwarded_props: serde_json::Value,
+    #[serde(default)]
+    pub resume: Vec<serde_json::Value>,
+}
+
+/// JSON-RPC 2.0 batch arrays are rejected with -32600 (ADR §4).
+pub fn reject_batch(msg: &serde_json::Value) -> Option<serde_json::Value> {
+    if msg.is_array() {
+        Some(serde_json::json!({"jsonrpc":"2.0","id":null,
+            "error":{"code":-32600,"message":"batch requests not supported"}}))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod agui_tests {
+    #[test]
+    fn batch_rejected() {
+        let r = super::reject_batch(&serde_json::json!([{"jsonrpc":"2.0"}])).unwrap();
+        assert_eq!(r["error"]["code"], -32600);
+        assert!(super::reject_batch(&serde_json::json!({"jsonrpc":"2.0"})).is_none());
+    }
+    #[test]
+    fn run_input_parses() {
+        let v: super::RunAgentInput = serde_json::from_value(serde_json::json!({
+            "threadId":"t","runId":"r","messages":[]}))
+        .unwrap();
+        assert_eq!(v.thread_id, "t");
+    }
+}

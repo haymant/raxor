@@ -1,18 +1,29 @@
-//! ACP <-> AG-UI bridge. Wave 1: cursor helpers + run cancel; Wave 2 fills
-//! in the streaming bridge (see docs/PROGRESS.md).
-use crate::db::{execute, fetch_one};
-use crate::routes::{err, ApiResult};
+//! ACP client (stdio; remote transports in `remote.rs`) + ACP→AG-UI bridge.
+//! Semantics: new runId starts a run; same runId + eventCursor attaches/
+//! replays only; approval continuation is a new run with `resume` validated
+//! against the durable REST decision. Approval records persist before the
+//! interrupt event. Every AG-UI event persists in workflow_events with a
+//! monotonic per-run sequence; SSE `id:` carries the opaque cursor.
+use crate::db::{execute, fetch_all, fetch_one};
+use crate::routes::{bad, err, not_found, ApiResult};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
-    response::IntoResponse,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
     Json,
 };
-use raxor_core::now_rfc3339;
-use serde_json::json;
+use raxor_core::{new_id, now_rfc3339};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 
-/// Opaque event cursor: base64-ish `seq:<n>` (epoch reserved for retention).
 pub fn make_cursor(sequence: i64) -> String {
     format!("seq:{sequence}")
 }
@@ -20,14 +31,952 @@ pub fn parse_cursor(cursor: &str) -> Option<i64> {
     cursor.strip_prefix("seq:")?.parse().ok()
 }
 
-pub type AcpRegistry =
-    std::sync::Arc<tokio::sync::Mutex<std::collections::HashMap<String, String>>>;
+pub struct AcpHandle {
+    pub writer: mpsc::Sender<String>,
+    pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
+    pub events: broadcast::Sender<Value>,
+    next_id: AtomicI64,
+    pub acp_session_id: Mutex<Option<String>>,
+    pub capabilities: Mutex<Value>,
+}
 
-pub async fn ag_ui() -> ApiResult {
-    Err(err(
-        StatusCode::NOT_IMPLEMENTED,
-        "AG-UI bridge lands in Wave 2",
-    ))
+impl AcpHandle {
+    pub fn new(writer: mpsc::Sender<String>) -> Arc<Self> {
+        let (events, _) = broadcast::channel(512);
+        Arc::new(Self {
+            writer,
+            pending: Mutex::new(HashMap::new()),
+            events,
+            next_id: AtomicI64::new(1),
+            acp_session_id: Mutex::new(None),
+            capabilities: Mutex::new(json!({})),
+        })
+    }
+    pub async fn ingest(&self, line: &str) {
+        let Ok(msg) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if msg.is_array() {
+            let _ = self.writer.send(
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch requests not supported"}})
+                    .to_string(),
+            ).await;
+            return;
+        }
+        let has_method = msg.get("method").is_some();
+        if !has_method {
+            if let Some(id) = msg.get("id").cloned() {
+                if let Some(tx) = self.pending.lock().await.remove(&id.to_string()) {
+                    let _ = tx.send(msg);
+                    return;
+                }
+            }
+        }
+        let _ = self.events.send(msg);
+    }
+    pub async fn request(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id.to_string(), tx);
+        self.writer
+            .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string())
+            .await
+            .map_err(|_| anyhow::anyhow!("ACP transport closed"))?;
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(180), rx)
+            .await
+            .map_err(|_| anyhow::anyhow!("ACP request {method} timed out"))?
+            .map_err(|_| anyhow::anyhow!("ACP transport closed"))?;
+        if let Some(e) = resp.get("error") {
+            anyhow::bail!("ACP {method} error: {e}");
+        }
+        Ok(resp["result"].clone())
+    }
+    pub async fn notify(&self, method: &str, params: Value) {
+        let _ = self
+            .writer
+            .send(json!({"jsonrpc":"2.0","method":method,"params":params}).to_string())
+            .await;
+    }
+    pub async fn respond(&self, id: &Value, result: Value) {
+        let _ = self
+            .writer
+            .send(json!({"jsonrpc":"2.0","id":id,"result":result}).to_string())
+            .await;
+    }
+}
+
+pub struct ParkedPermission {
+    pub handle: Arc<AcpHandle>,
+    pub request_id: Value,
+    pub run_id: String,
+    pub session_record_id: String,
+    pub conversation_id: String,
+}
+
+#[derive(Default)]
+pub struct AcpRegistryInner {
+    pub sessions: HashMap<String, Arc<AcpHandle>>,
+    pub parked: HashMap<String, ParkedPermission>,
+    pub run_sessions: HashMap<String, String>,
+}
+pub type AcpRegistry = Arc<Mutex<AcpRegistryInner>>;
+
+pub async fn spawn_stdio(
+    command: &str,
+    args: &[String],
+    cwd: &str,
+) -> anyhow::Result<Arc<AcpHandle>> {
+    let mut child = tokio::process::Command::new(command)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .map_err(|e| anyhow::anyhow!("failed to spawn ACP agent '{command}': {e}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, mut rx) = mpsc::channel::<String>(256);
+    let handle = AcpHandle::new(tx);
+    tokio::spawn(async move {
+        while let Some(line) = rx.recv().await {
+            if stdin.write_all(line.as_bytes()).await.is_err()
+                || stdin.write_all(b"\n").await.is_err()
+                || stdin.flush().await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    let h = handle.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            h.ingest(&line).await;
+        }
+        let _ = child.wait().await;
+    });
+    Ok(handle)
+}
+
+pub async fn ensure_session(
+    st: &AppState,
+    session_record_id: &str,
+) -> anyhow::Result<Arc<AcpHandle>> {
+    {
+        let reg = st.acp.lock().await;
+        if let Some(h) = reg.sessions.get(session_record_id) {
+            return Ok(h.clone());
+        }
+    }
+    let sess = fetch_one(
+        &st.pool,
+        "SELECT * FROM acp_sessions WHERE id = ?",
+        &[json!(session_record_id)],
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("session not found"))?;
+    let agent_id = sess["agent_id"].as_str().unwrap_or("fake").to_string();
+    let agent = fetch_one(
+        &st.pool,
+        "SELECT * FROM agents WHERE id = ?",
+        &[json!(agent_id)],
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("agent not found"))?;
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT * FROM conversations WHERE id = ?",
+        &[json!(sess["conversation_id"].as_str().unwrap_or(""))],
+    )
+    .await?;
+    let mut cwd = st.cfg.lake_dir.to_string_lossy().to_string();
+    if let Some(conv) = &conv {
+        if let Some(wt) = conv["primary_worktree_id"].as_str() {
+            if let Some(row) = fetch_one(
+                &st.pool,
+                "SELECT root_path FROM workspace_worktrees WHERE id = ?",
+                &[json!(wt)],
+            )
+            .await?
+            {
+                cwd = row["root_path"].as_str().unwrap_or(&cwd).to_string();
+            }
+        } else if let Some(ws) = conv["primary_workspace_id"].as_str() {
+            if let Some(row) = fetch_one(
+                &st.pool,
+                "SELECT root_path FROM workspaces WHERE id = ?",
+                &[json!(ws)],
+            )
+            .await?
+            {
+                cwd = row["root_path"].as_str().unwrap_or(&cwd).to_string();
+            }
+        }
+    }
+    let transport = agent["transport"].as_str().unwrap_or("stdio").to_string();
+    let handle = match transport.as_str() {
+        "stdio" => {
+            let command = agent["command"]
+                .as_str()
+                .unwrap_or("raxor-fake-agent")
+                .to_string();
+            let command = if agent["id"] == "fake" {
+                st.cfg.fake_agent_bin.clone()
+            } else {
+                command
+            };
+            let args: Vec<String> = agent["args_json"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            spawn_stdio(&command, &args, &cwd).await?
+        }
+        "remote-ws" | "remote-http" => {
+            let url = st
+                .cfg
+                .remote_acp_url
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("RAXOR_REMOTE_ACP_URL not configured"))?;
+            crate::remote::connect(&url, st.cfg.acp_tunnel_token.as_deref()).await?
+        }
+        other => anyhow::bail!("unknown ACP transport {other}"),
+    };
+    let init = handle
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "raxor-server", "version": env!("CARGO_PKG_VERSION")}
+            }),
+        )
+        .await?;
+    let version = init["protocolVersion"].as_i64().unwrap_or(0);
+    let v2_enabled = std::env::var("RAXOR_ACP_V2")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if version != 1 && !(version == 2 && v2_enabled) {
+        anyhow::bail!(
+            "unsupported ACP protocolVersion {version} (v1 required; v2 gated by RAXOR_ACP_V2=1)"
+        );
+    }
+    *handle.capabilities.lock().await = init["agentCapabilities"].clone();
+    let new_sess = handle
+        .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
+        .await?;
+    let acp_id = new_sess["sessionId"].as_str().unwrap_or("").to_string();
+    *handle.acp_session_id.lock().await = Some(acp_id.clone());
+    execute(&st.pool,
+        "UPDATE acp_sessions SET acp_session_id=?, status='active', protocol_revision=?, updated_at=? WHERE id=?",
+        &[json!(acp_id), json!(version.to_string()), json!(now_rfc3339()), json!(session_record_id)]).await?;
+    st.acp
+        .lock()
+        .await
+        .sessions
+        .insert(session_record_id.to_string(), handle.clone());
+    Ok(handle)
+}
+
+pub struct RunEmitter {
+    pub st: AppState,
+    pub run_id: String,
+    pub workflow_id: Option<String>,
+    pub tx: mpsc::Sender<Event>,
+    pub sequence: Arc<AtomicI64>,
+}
+
+impl RunEmitter {
+    pub async fn emit(&self, event: Value) {
+        let seq = self.sequence.fetch_add(1, Ordering::SeqCst) + 1;
+        let kind = event["type"].as_str().unwrap_or("CUSTOM").to_string();
+        let _ = execute(&self.st.pool,
+            "INSERT INTO workflow_events (event_id,run_id,workflow_id,sequence,kind,payload_json,source,created_at) VALUES (?,?,?,?,?,?,?,?)",
+            &[json!(new_id()), json!(self.run_id),
+              self.workflow_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
+              json!(seq), json!(kind), json!(event.to_string()), json!("acp"), json!(now_rfc3339())]).await;
+        let _ = execute(
+            &self.st.pool,
+            "UPDATE runs SET event_sequence=? WHERE id=?",
+            &[json!(seq), json!(self.run_id)],
+        )
+        .await;
+        let sse = Event::default()
+            .id(make_cursor(seq))
+            .event(kind)
+            .data(event.to_string());
+        let _ = self.tx.send(sse).await;
+    }
+}
+
+fn sse_response(rx: mpsc::Receiver<Event>) -> Response {
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|e| (Ok::<Event, std::io::Error>(e), rx))
+    });
+    Sse::new(stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn create_projection(st: &AppState, run_id: &str) -> anyhow::Result<String> {
+    let wf_id = new_id();
+    let rev_id = new_id();
+    let now = now_rfc3339();
+    execute(&st.pool, "INSERT INTO workflows (id,run_id,status,current_revision,created_at,updated_at) VALUES (?,?, 'active',1,?,?)",
+        &[json!(wf_id), json!(run_id), json!(now), json!(now)]).await?;
+    execute(&st.pool, "INSERT INTO workflow_revisions (id,workflow_id,revision,run_id,status,graph_json,created_at,created_by) VALUES (?,?,1,?,'active',?,?,?)",
+        &[json!(rev_id), json!(wf_id), json!(run_id),
+          json!(json!({"places":["input","running","waiting_approval","done","failed","cancelled"],
+                       "transitions":["prompt","tool","approval"]}).to_string()),
+          json!(now), json!("raxor-server")]).await?;
+    for place in [
+        "input",
+        "running",
+        "waiting_approval",
+        "done",
+        "failed",
+        "cancelled",
+    ] {
+        execute(&st.pool, "INSERT INTO workflow_places (id,workflow_revision_id,place_key,kind,label) VALUES (?,?,?,?,?)",
+            &[json!(new_id()), json!(rev_id), json!(place), json!("state"), json!(place)]).await?;
+    }
+    for (key, class) in [
+        ("prompt", "semantic"),
+        ("tool", "semantic"),
+        ("approval", "deterministic"),
+    ] {
+        execute(&st.pool, "INSERT INTO workflow_transitions (id,workflow_revision_id,transition_key,node_class) VALUES (?,?,?,?)",
+            &[json!(new_id()), json!(rev_id), json!(key), json!(class)]).await?;
+    }
+    let input_place = fetch_one(
+        &st.pool,
+        "SELECT id FROM workflow_places WHERE workflow_revision_id=? AND place_key='input'",
+        &[json!(rev_id)],
+    )
+    .await?;
+    execute(&st.pool,
+        "INSERT INTO workflow_tokens (id,workflow_revision_id,run_id,token_key,place_id,state,provenance_json,created_at,updated_at) VALUES (?,?,?,?,?,'active',?,?,?)",
+        &[json!(new_id()), json!(rev_id), json!(run_id), json!("main"),
+          input_place.map(|r| r["id"].clone()).unwrap_or(Value::Null),
+          json!("{}"), json!(now), json!(now)]).await?;
+    Ok(wf_id)
+}
+
+async fn move_token(st: &AppState, run_id: &str, place_key: &str, state: &str) {
+    let _ = execute(
+        &st.pool,
+        "UPDATE workflow_tokens SET place_id=(SELECT p.id FROM workflow_places p \
+         JOIN workflow_tokens t ON t.workflow_revision_id=p.workflow_revision_id \
+         WHERE t.run_id=? AND p.place_key=? LIMIT 1), state=?, updated_at=? WHERE run_id=?",
+        &[
+            json!(run_id),
+            json!(place_key),
+            json!(state),
+            json!(now_rfc3339()),
+            json!(run_id),
+        ],
+    )
+    .await;
+}
+
+fn capability_for_tool(params: &Value) -> String {
+    match params["toolCall"]["kind"].as_str().unwrap_or("") {
+        "execute" => "shell.exec".into(),
+        "edit" | "delete" | "move" => "fs.write".into(),
+        "read" | "search" => "fs.read".into(),
+        "fetch" => "net.access".into(),
+        other if !other.is_empty() => format!("tool.{other}"),
+        _ => "tool.unknown".into(),
+    }
+}
+
+async fn find_grant(st: &AppState, session_record_id: &str, capability: &str) -> Option<Value> {
+    fetch_one(&st.pool,
+        "SELECT * FROM capability_grants WHERE session_id=? AND capability=? AND revoked_at IS NULL \
+         AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT 1",
+        &[json!(session_record_id), json!(capability), json!(now_rfc3339())])
+        .await.ok().flatten()
+}
+
+/// Translate one ACP session/update into AG-UI events. Returns text_started.
+async fn emit_update(emitter: &RunEmitter, upd: &Value, message_id: &str, text_started: &mut bool) {
+    match upd["sessionUpdate"].as_str().unwrap_or("") {
+        "agent_message_chunk" => {
+            if !*text_started {
+                *text_started = true;
+                emitter.emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"})).await;
+            }
+            emitter
+                .emit(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":message_id,
+                "delta": upd["content"]["text"].as_str().unwrap_or("")}))
+                .await;
+        }
+        "agent_thought_chunk" => {
+            emitter
+                .emit(
+                    json!({"type":"REASONING_MESSAGE_CONTENT","messageId":message_id,
+                "delta": upd["content"]["text"].as_str().unwrap_or("")}),
+                )
+                .await;
+        }
+        "tool_call" => {
+            let tc = upd["toolCallId"].as_str().unwrap_or("");
+            emitter
+                .emit(json!({"type":"TOOL_CALL_START","toolCallId":tc,
+                "toolCallName": upd["title"].as_str().unwrap_or("tool"),
+                "parentMessageId": message_id}))
+                .await;
+            emitter
+                .emit(json!({"type":"TOOL_CALL_ARGS","toolCallId":tc,
+                "delta": upd["rawInput"].to_string()}))
+                .await;
+            emitter
+                .emit(json!({"type":"TOOL_CALL_END","toolCallId":tc}))
+                .await;
+        }
+        "tool_call_update" => {
+            if matches!(upd["status"].as_str(), Some("completed" | "failed")) {
+                emitter
+                    .emit(json!({"type":"TOOL_CALL_RESULT","messageId":new_id(),
+                    "toolCallId": upd["toolCallId"],
+                    "content": upd["content"][0]["content"]["text"].as_str().unwrap_or(""),
+                    "role":"tool"}))
+                    .await;
+            }
+        }
+        "plan" => {
+            emitter
+                .emit(json!({"type":"STATE_DELTA","delta":[
+                {"op":"replace","path":"/plan","value": upd["entries"]}]}))
+                .await;
+        }
+        _ => {
+            emitter
+                .emit(json!({"type":"CUSTOM","name":"acp.session_update","value":upd}))
+                .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_prompt(
+    st: AppState,
+    emitter: RunEmitter,
+    handle: Arc<AcpHandle>,
+    session_record_id: String,
+    conversation_id: String,
+    thread_id: String,
+    prompt_text: String,
+) {
+    let run_id = emitter.run_id.clone();
+    let acp_session = handle
+        .acp_session_id
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_default();
+    let mut events_rx = handle.events.subscribe();
+    let (done_tx, mut done_rx) = oneshot::channel::<anyhow::Result<Value>>();
+    {
+        let h = handle.clone();
+        tokio::spawn(async move {
+            let r = h
+                .request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": acp_session,
+                        "prompt": [{"type": "text", "text": prompt_text}]
+                    }),
+                )
+                .await;
+            let _ = done_tx.send(r);
+        });
+    }
+    let message_id = new_id();
+    let mut text_started = false;
+    let mut prompt_done: Option<anyhow::Result<Value>> = None;
+    let mut parked = false;
+    loop {
+        tokio::select! {
+            ev = events_rx.recv() => {
+                let Ok(msg) = ev else { break };
+                let method = msg["method"].as_str().unwrap_or("");
+                if method == "session/update" {
+                    emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started).await;
+                } else if method == "session/request_permission" {
+                    let params = &msg["params"];
+                    let capability = capability_for_tool(params);
+                    if find_grant(&st, &session_record_id, &capability).await.is_some() {
+                        handle.respond(&msg["id"], json!({"outcome":{"outcome":"selected","optionId":"allow-once"}})).await;
+                        emitter.emit(json!({"type":"CUSTOM","name":"raxor.approval.auto_granted",
+                            "value":{"capability":capability}})).await;
+                        continue;
+                    }
+                    let approval_id = new_id();
+                    let conv = fetch_one(&st.pool, "SELECT * FROM conversations WHERE id=?",
+                        &[json!(conversation_id)]).await.ok().flatten();
+                    let _ = execute(&st.pool,
+                        "INSERT INTO approvals (id,conversation_id,session_id,run_id,tool_call_id,capability,target_json,workspace_id,worktree_id,status,policy_revision,created_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',1,?)",
+                        &[json!(approval_id), json!(conversation_id), json!(session_record_id),
+                          json!(run_id), json!(params["toolCall"]["toolCallId"].as_str().unwrap_or("")),
+                          json!(capability),
+                          json!(json!({"toolCall": params["toolCall"], "options": params["options"]}).to_string()),
+                          conv.as_ref().map(|c| c["primary_workspace_id"].clone()).unwrap_or(Value::Null),
+                          conv.as_ref().map(|c| c["primary_worktree_id"].clone()).unwrap_or(Value::Null),
+                          json!(now_rfc3339())]).await;
+                    st.acp.lock().await.parked.insert(approval_id.clone(), ParkedPermission {
+                        handle: handle.clone(), request_id: msg["id"].clone(),
+                        run_id: run_id.clone(), session_record_id: session_record_id.clone(),
+                        conversation_id: conversation_id.clone(),
+                    });
+                    move_token(&st, &run_id, "waiting_approval", "waiting").await;
+                    let _ = execute(&st.pool, "UPDATE runs SET status='waiting_approval' WHERE id=?",
+                        &[json!(run_id)]).await;
+                    if text_started {
+                        emitter.emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id})).await;
+                        text_started = false;
+                    }
+                    emitter.emit(json!({"type":"CUSTOM","name":"raxor.approval.requested",
+                        "value":{"approvalId":approval_id,"capability":capability,
+                                 "toolCall":params["toolCall"],"options":params["options"]}})).await;
+                    emitter.emit(json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
+                        "outcome":{"type":"interrupt","interrupts":[
+                            {"id":approval_id,"reason":"approval","message":"Approval required"}]}})).await;
+                    parked = true;
+                    break;
+                }
+            }
+            done = &mut done_rx => {
+                prompt_done = Some(done.unwrap_or_else(|_| Err(anyhow::anyhow!("prompt task lost"))));
+                while let Ok(msg) = events_rx.try_recv() {
+                    if msg["method"] == "session/update" {
+                        emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started).await;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if parked {
+        return;
+    }
+    if text_started {
+        emitter
+            .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
+            .await;
+    }
+    match prompt_done {
+        Some(Ok(result)) => {
+            let stop = result["stopReason"].as_str().unwrap_or("end_turn");
+            let status = if stop == "cancelled" {
+                "cancelled"
+            } else {
+                "completed"
+            };
+            move_token(
+                &st,
+                &run_id,
+                if status == "cancelled" {
+                    "cancelled"
+                } else {
+                    "done"
+                },
+                status,
+            )
+            .await;
+            let _ = execute(
+                &st.pool,
+                "UPDATE runs SET status=?, completed_at=? WHERE id=?",
+                &[json!(status), json!(now_rfc3339()), json!(run_id)],
+            )
+            .await;
+            emitter
+                .emit(
+                    json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
+                "outcome":{"type":"success"}}),
+                )
+                .await;
+        }
+        Some(Err(e)) => {
+            move_token(&st, &run_id, "failed", "failed").await;
+            let _ = execute(
+                &st.pool,
+                "UPDATE runs SET status='failed', completed_at=? WHERE id=?",
+                &[json!(now_rfc3339()), json!(run_id)],
+            )
+            .await;
+            emitter
+                .emit(json!({"type":"RUN_ERROR","message":e.to_string(),"code":"acp_error"}))
+                .await;
+        }
+        None => {}
+    }
+}
+
+fn extract_prompt(input: &Value) -> Option<String> {
+    let messages = input["messages"].as_array()?;
+    for m in messages.iter().rev() {
+        if m["role"] == "user" {
+            if let Some(s) = m["content"].as_str() {
+                return Some(s.to_string());
+            }
+            if let Some(parts) = m["content"].as_array() {
+                let text: Vec<&str> = parts.iter().filter_map(|p| p["text"].as_str()).collect();
+                if !text.is_empty() {
+                    return Some(text.join("\n"));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiResult {
+    let thread_id = input["threadId"].as_str().unwrap_or("").to_string();
+    if thread_id.is_empty() {
+        return Err(bad("threadId required"));
+    }
+    let run_id = input["runId"]
+        .as_str()
+        .map(|s| s.to_string())
+        .unwrap_or_else(new_id);
+    let forwarded = input["forwardedProps"].clone();
+    let conversation_id = forwarded["conversationId"]
+        .as_str()
+        .unwrap_or(&thread_id)
+        .to_string();
+
+    if let Some(cursor) = forwarded["eventCursor"].as_str() {
+        let after = parse_cursor(cursor).unwrap_or(0);
+        let existing = fetch_one(
+            &st.pool,
+            "SELECT * FROM runs WHERE id=?",
+            &[json!(run_id.clone())],
+        )
+        .await?;
+        if existing.is_some() {
+            let rows = fetch_all(
+                &st.pool,
+                "SELECT * FROM workflow_events WHERE run_id=? AND sequence>? ORDER BY sequence",
+                &[json!(run_id), json!(after)],
+            )
+            .await?;
+            let (tx, rx) = mpsc::channel::<Event>(256);
+            tokio::spawn(async move {
+                for row in rows {
+                    let seq = row["sequence"].as_i64().unwrap_or(0);
+                    let _ = tx
+                        .send(
+                            Event::default()
+                                .id(make_cursor(seq))
+                                .event(row["kind"].as_str().unwrap_or("CUSTOM"))
+                                .data(row["payload_json"].to_string()),
+                        )
+                        .await;
+                }
+            });
+            return Ok(sse_response(rx));
+        }
+    }
+
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT * FROM conversations WHERE id=?",
+        &[json!(conversation_id.clone())],
+    )
+    .await?;
+    let conv = match conv {
+        Some(c) => c,
+        None => {
+            let now = now_rfc3339();
+            execute(&st.pool,
+                "INSERT INTO conversations (id,title,primary_workspace_id,status,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+                &[json!(conversation_id), json!("New conversation"),
+                  forwarded["workspaceId"].clone(), json!("active"), json!(now), json!(now)]).await?;
+            fetch_one(
+                &st.pool,
+                "SELECT * FROM conversations WHERE id=?",
+                &[json!(conversation_id.clone())],
+            )
+            .await?
+            .unwrap()
+        }
+    };
+    if conv["status"] == "archived" {
+        return Err(err(StatusCode::CONFLICT, "conversation is archived"));
+    }
+
+    let resume = input["resume"].as_array().cloned().unwrap_or_default();
+    if !resume.is_empty() {
+        return resume_run(st, thread_id, run_id, conversation_id, resume).await;
+    }
+
+    let profile_id = forwarded["profileId"]
+        .as_str()
+        .unwrap_or("default")
+        .to_string();
+    let profile = fetch_one(
+        &st.pool,
+        "SELECT * FROM profiles WHERE id=? ORDER BY revision DESC LIMIT 1",
+        &[json!(profile_id.clone())],
+    )
+    .await?
+    .ok_or_else(|| not_found("profile"))?;
+    let agent_id = profile["agent_id"].as_str().unwrap_or("fake").to_string();
+    let sess = fetch_one(&st.pool,
+        "SELECT * FROM acp_sessions WHERE conversation_id=? AND agent_id=? AND status IN ('new','active') ORDER BY created_at DESC LIMIT 1",
+        &[json!(conversation_id), json!(agent_id)]).await?;
+    let session_record_id = match sess {
+        Some(s) => s["id"].as_str().unwrap().to_string(),
+        None => {
+            let id = new_id();
+            let now = now_rfc3339();
+            let transport = fetch_one(
+                &st.pool,
+                "SELECT transport FROM agents WHERE id=?",
+                &[json!(agent_id)],
+            )
+            .await?
+            .and_then(|a| a["transport"].as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "stdio".into());
+            execute(&st.pool,
+                "INSERT INTO acp_sessions (id,conversation_id,agent_id,transport,status,created_at,updated_at) VALUES (?,?,?,?, 'new',?,?)",
+                &[json!(id), json!(conversation_id), json!(agent_id), json!(transport), json!(now), json!(now)]).await?;
+            execute(
+                &st.pool,
+                "UPDATE conversations SET active_session_id=?, updated_at=? WHERE id=?",
+                &[json!(id), json!(now), json!(conversation_id)],
+            )
+            .await?;
+            id
+        }
+    };
+    let handle = ensure_session(&st, &session_record_id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let prompt_text = extract_prompt(&input).unwrap_or_default();
+    let now = now_rfc3339();
+    execute(&st.pool,
+        "INSERT INTO runs (id,conversation_id,acp_session_id,profile_id,profile_revision,workspace_id,worktree_id,status,created_at,started_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        &[json!(run_id), json!(conversation_id), json!(session_record_id),
+          json!(profile_id), profile["revision"].clone(),
+          conv["primary_workspace_id"].clone(), conv["primary_worktree_id"].clone(),
+          json!("running"), json!(now), json!(now)]).await?;
+    let workflow_id = create_projection(&st, &run_id).await?;
+    execute(
+        &st.pool,
+        "UPDATE runs SET workflow_id=? WHERE id=?",
+        &[json!(workflow_id), json!(run_id)],
+    )
+    .await?;
+    move_token(&st, &run_id, "running", "active").await;
+    if !prompt_text.is_empty() {
+        execute(&st.pool,
+            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,sequence,created_at) VALUES (?,?,?,'user',?,0,?)",
+            &[json!(new_id()), json!(conversation_id), json!(run_id),
+              json!(json!({"text": prompt_text}).to_string()), json!(now)]).await?;
+    }
+    st.acp
+        .lock()
+        .await
+        .run_sessions
+        .insert(run_id.clone(), session_record_id.clone());
+    let (tx, rx) = mpsc::channel::<Event>(256);
+    let emitter = RunEmitter {
+        st: st.clone(),
+        run_id: run_id.clone(),
+        workflow_id: Some(workflow_id),
+        tx,
+        sequence: Arc::new(AtomicI64::new(0)),
+    };
+    let snapshot = json!({
+        "conversationId": conversation_id, "workspaceId": conv["primary_workspace_id"],
+        "worktreeId": conv["primary_worktree_id"], "plan": [], "artifacts": []
+    });
+    tokio::spawn(async move {
+        emitter
+            .emit(json!({"type":"RUN_STARTED","threadId":thread_id,"runId":run_id}))
+            .await;
+        emitter
+            .emit(json!({"type":"STATE_SNAPSHOT","snapshot":snapshot}))
+            .await;
+        drive_prompt(
+            st,
+            emitter,
+            handle,
+            session_record_id,
+            conversation_id,
+            thread_id,
+            prompt_text,
+        )
+        .await;
+    });
+    Ok(sse_response(rx))
+}
+
+async fn resume_run(
+    st: AppState,
+    thread_id: String,
+    run_id: String,
+    conversation_id: String,
+    resume: Vec<Value>,
+) -> ApiResult {
+    let mut entries = Vec::new();
+    for entry in &resume {
+        let approval_id = entry["payload"]["approvalId"]
+            .as_str()
+            .or(entry["interruptId"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let approval = fetch_one(
+            &st.pool,
+            "SELECT * FROM approvals WHERE id=?",
+            &[json!(approval_id.clone())],
+        )
+        .await?
+        .ok_or_else(|| not_found("approval"))?;
+        if approval["status"] == "pending" {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "approval not decided; POST /api/v1/approvals/{id}/decision first",
+            ));
+        }
+        let decision = approval["scope"].as_str().unwrap_or("deny").to_string();
+        if let Some(claimed) = entry["payload"]["decision"].as_str() {
+            if claimed != decision {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "resume decision disagrees with durable approval record",
+                ));
+            }
+        }
+        entries.push((approval_id, decision, approval));
+    }
+    let parent_run = entries[0].2["run_id"].as_str().unwrap_or("").to_string();
+    let session_record_id = entries[0].2["session_id"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT * FROM conversations WHERE id=?",
+        &[json!(conversation_id.clone())],
+    )
+    .await?;
+    let now = now_rfc3339();
+    execute(&st.pool,
+        "INSERT INTO runs (id,conversation_id,acp_session_id,parent_run_id,workspace_id,worktree_id,status,created_at,started_at) VALUES (?,?,?,?,?,?, 'running',?,?)",
+        &[json!(run_id), json!(conversation_id), json!(session_record_id), json!(parent_run),
+          conv.as_ref().map(|c| c["primary_workspace_id"].clone()).unwrap_or(Value::Null),
+          conv.as_ref().map(|c| c["primary_worktree_id"].clone()).unwrap_or(Value::Null),
+          json!(now), json!(now)]).await?;
+    let workflow_id = create_projection(&st, &run_id).await?;
+    execute(
+        &st.pool,
+        "UPDATE runs SET workflow_id=? WHERE id=?",
+        &[json!(workflow_id), json!(run_id)],
+    )
+    .await?;
+    move_token(&st, &run_id, "running", "active").await;
+    let mut parked_list = Vec::new();
+    for (approval_id, decision, _) in &entries {
+        if let Some(parked) = st.acp.lock().await.parked.remove(approval_id) {
+            parked_list.push((decision.clone(), parked));
+        }
+    }
+    let handle = match parked_list.first() {
+        Some((_, parked)) => parked.handle.clone(),
+        None => ensure_session(&st, &session_record_id)
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, e.to_string()))?,
+    };
+    // Subscribe BEFORE answering so no updates are lost.
+    let events_rx = handle.events.subscribe();
+    for (decision, parked) in &parked_list {
+        let option = match decision.as_str() {
+            "allow_once" => "allow-once",
+            "always_allow" => "allow-always",
+            _ => "reject",
+        };
+        parked
+            .handle
+            .respond(
+                &parked.request_id,
+                json!({"outcome":{"outcome":"selected","optionId":option}}),
+            )
+            .await;
+    }
+    let (tx, rx) = mpsc::channel::<Event>(256);
+    let emitter = RunEmitter {
+        st: st.clone(),
+        run_id: run_id.clone(),
+        workflow_id: Some(workflow_id),
+        tx,
+        sequence: Arc::new(AtomicI64::new(0)),
+    };
+    tokio::spawn(async move {
+        emitter
+            .emit(
+                json!({"type":"RUN_STARTED","threadId":thread_id,"runId":run_id,
+            "parentRunId": parent_run}),
+            )
+            .await;
+        drive_resume(st, emitter, events_rx, thread_id).await;
+    });
+    Ok(sse_response(rx))
+}
+
+/// Stream remaining updates after answering a parked permission until idle.
+async fn drive_resume(
+    st: AppState,
+    emitter: RunEmitter,
+    mut rx: broadcast::Receiver<Value>,
+    thread_id: String,
+) {
+    let run_id = emitter.run_id.clone();
+    let message_id = new_id();
+    let mut text_started = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut idle = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+    loop {
+        tokio::select! {
+            ev = rx.recv() => {
+                let Ok(msg) = ev else { break };
+                idle = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+                if msg["method"] == "session/update" {
+                    emit_update(&emitter, &msg["params"]["update"], &message_id, &mut text_started).await;
+                }
+            }
+            _ = tokio::time::sleep_until(idle.min(deadline)) => { break; }
+        }
+        if tokio::time::Instant::now() > deadline {
+            break;
+        }
+    }
+    if text_started {
+        emitter
+            .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
+            .await;
+    }
+    move_token(&st, &run_id, "done", "completed").await;
+    let _ = execute(
+        &st.pool,
+        "UPDATE runs SET status='completed', completed_at=? WHERE id=?",
+        &[json!(now_rfc3339()), json!(run_id)],
+    )
+    .await;
+    emitter
+        .emit(
+            json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
+        "outcome":{"type":"success"}}),
+        )
+        .await;
 }
 
 pub async fn cancel_run(State(st): State<AppState>, Path(run_id): Path<String>) -> ApiResult {
@@ -37,7 +986,7 @@ pub async fn cancel_run(State(st): State<AppState>, Path(run_id): Path<String>) 
         &[json!(run_id.clone())],
     )
     .await?
-    .ok_or_else(|| crate::routes::not_found("run"))?;
+    .ok_or_else(|| not_found("run"))?;
     if matches!(
         run["status"].as_str(),
         Some("completed" | "failed" | "cancelled")
@@ -50,7 +999,22 @@ pub async fn cancel_run(State(st): State<AppState>, Path(run_id): Path<String>) 
         &[json!(run_id.clone())],
     )
     .await?;
-    let _ = now_rfc3339();
+    let session_record = st
+        .acp
+        .lock()
+        .await
+        .run_sessions
+        .get(&run_id)
+        .cloned()
+        .or_else(|| run["acp_session_id"].as_str().map(|s| s.to_string()));
+    if let Some(sr) = session_record {
+        let handle = st.acp.lock().await.sessions.get(&sr).cloned();
+        if let Some(h) = handle {
+            let sid = h.acp_session_id.lock().await.clone().unwrap_or_default();
+            h.notify("session/cancel", json!({"sessionId": sid})).await;
+        }
+    }
+    move_token(&st, &run_id, "cancelled", "cancelled").await;
     let row = fetch_one(
         &st.pool,
         "SELECT * FROM runs WHERE id = ?",
@@ -66,5 +1030,16 @@ mod tests {
     fn cursor_roundtrip() {
         assert_eq!(super::parse_cursor(&super::make_cursor(42)), Some(42));
         assert_eq!(super::parse_cursor("bogus"), None);
+    }
+    #[test]
+    fn capability_mapping() {
+        assert_eq!(
+            super::capability_for_tool(&serde_json::json!({"toolCall":{"kind":"execute"}})),
+            "shell.exec"
+        );
+        assert_eq!(
+            super::capability_for_tool(&serde_json::json!({"toolCall":{"kind":"edit"}})),
+            "fs.write"
+        );
     }
 }

@@ -33,3 +33,27 @@ Counts are exact and only claim tests actually run on the build VM
 - Tests run: cargo test -p raxor-server — wave1 integration 2 passed +
   postgres gated 1 (could_not_run locally, counted as pass-by-skip in harness;
   CI runs it for real), bridge cursor unit 1 passed. raxor-core 4 passed.
+- Push attempt Wave 0+1: git push failed (no credentials on VM); connector
+  push_files approved by LI but GitHub returned 403 "Resource not accessible
+  by integration" initializing haymant/raxor — Muse GitHub App is not
+  installed/authorized on that repo. Continuing locally; archive+patch at end.
+
+## Wave 2 — ACP↔AG-UI bridge — DONE (local, fake agent)
+- Deterministic fake ACP agent (stdio NDJSON): initialize/session/new/
+  prompt/update/tool_call/request_permission/cancel, batch -32600.
+- ACP client: initialize v1 negotiation (v2 gated RAXOR_ACP_V2=1),
+  session/new with workspace/worktree cwd, prompt, updates,
+  request_permission, cancel, timeouts, correlation. Official SDK
+  agent-client-protocol =5.10.0 pinned in raxor-protocol (types resolve;
+  wire handling is NDJSON JSON-RPC validated against fake + SDK types).
+- POST /ag-ui SSE: RUN_STARTED/STATE_SNAPSHOT/text/tool/state-delta/
+  RUN_FINISHED(success|interrupt)/RUN_ERROR; events persisted with per-run
+  sequence, SSE id = cursor; same runId+eventCursor replay; resume validated
+  against durable REST decision (409 before decision / on mismatch);
+  Always-Allow grant auto-responds on later prompts in the session;
+  workflow projection rows created per run, token moves
+  input->running->waiting_approval->done/failed/cancelled.
+- Tests run: cargo test -p raxor-server — 7 passed (2 unit, wave1 3 incl.
+  PG gated-skip, wave2 2: text+tool stream+replay, permission
+  interrupt/resume/grant). Live Copilot/tunnel tests present but ignored
+  (external auth) — could_not_run here.
