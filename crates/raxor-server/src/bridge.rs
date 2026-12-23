@@ -5,7 +5,7 @@
 //! interrupt event. Every AG-UI event persists in workflow_events with a
 //! monotonic per-run sequence; SSE `id:` carries the opaque cursor.
 use crate::db::{execute, fetch_all, fetch_one};
-use crate::routes::{bad, err, not_found, ApiResult};
+use crate::routes::{bad, err, not_found, ApiError, ApiResult};
 use crate::AppState;
 use axum::{
     extract::{Path, State},
@@ -38,6 +38,12 @@ pub struct AcpHandle {
     next_id: AtomicI64,
     pub acp_session_id: Mutex<Option<String>>,
     pub capabilities: Mutex<Value>,
+    /// Latest folded ACP session state ({plan, acp:{...}}), accumulated
+    /// from every session/update (incl. outside a prompt run, e.g. right
+    /// after session/new) plus session/new modes/configOptions. Seeded
+    /// into each run's STATE_SNAPSHOT so commands/mode/usage/plan survive
+    /// across runs instead of resetting to {}.
+    pub session_state: Mutex<Value>,
 }
 
 impl AcpHandle {
@@ -50,6 +56,7 @@ impl AcpHandle {
             next_id: AtomicI64::new(1),
             acp_session_id: Mutex::new(None),
             capabilities: Mutex::new(json!({})),
+            session_state: Mutex::new(json!({"plan": [], "acp": {}})),
         })
     }
     pub async fn ingest(&self, line: &str) {
@@ -71,6 +78,10 @@ impl AcpHandle {
                     return;
                 }
             }
+        }
+        if msg["method"] == "session/update" {
+            let mut state = self.session_state.lock().await;
+            fold_session_update(&mut state, &msg["params"]["update"]);
         }
         let _ = self.events.send(msg);
     }
@@ -310,7 +321,13 @@ pub async fn ensure_session(
             "initialize",
             json!({
                 "protocolVersion": 1,
-                "clientCapabilities": {},
+                "clientCapabilities": {
+                    "fs": {"readTextFile": false, "writeTextFile": false},
+                    "terminal": false,
+                    "session": {"notices": {}, "compaction": {}, "configOptions": {}},
+                    "subagents": {},
+                    "plan": {}
+                },
                 "clientInfo": {"name": "raxor-server", "version": env!("CARGO_PKG_VERSION")}
             }),
         )
@@ -330,6 +347,18 @@ pub async fn ensure_session(
         .await?;
     let acp_id = new_sess["sessionId"].as_str().unwrap_or("").to_string();
     *handle.acp_session_id.lock().await = Some(acp_id.clone());
+    {
+        // session/new carries modes + configOptions (NewSessionResponse);
+        // seed folded state so the composer selectors work pre-prompt.
+        let mut state = handle.session_state.lock().await;
+        if new_sess["modes"].is_object() {
+            state["acp"]["modes"] = new_sess["modes"]["availableModes"].clone();
+            state["acp"]["currentModeId"] = new_sess["modes"]["currentModeId"].clone();
+        }
+        if new_sess["configOptions"].is_array() {
+            state["acp"]["configOptions"] = new_sess["configOptions"].clone();
+        }
+    }
     execute(&st.pool,
         "UPDATE acp_sessions SET acp_session_id=?, status='active', protocol_revision=?, updated_at=? WHERE id=?",
         &[json!(acp_id), json!(version.to_string()), json!(now_rfc3339()), json!(session_record_id)]).await?;
@@ -538,6 +567,78 @@ fn tool_content_text(content: &Value) -> String {
         .join("\n")
 }
 
+/// Fold one ACP session/update into the accumulated session state
+/// ({plan, acp:{availableCommands,currentModeId,modes,configOptions,
+/// sessionInfo,usage,notice,compaction,subagents,lastUpdate}}).
+/// Pure; unit-tested. Notice gets a monotonic seq so the UI can toast
+/// each new notice exactly once.
+pub fn fold_session_update(state: &mut Value, upd: &Value) {
+    if !state.is_object() {
+        *state = json!({"plan": [], "acp": {}});
+    }
+    if !state["acp"].is_object() {
+        state["acp"] = json!({});
+    }
+    match upd["sessionUpdate"].as_str().unwrap_or("") {
+        "plan" => state["plan"] = upd["entries"].clone(),
+        "plan_update" => {
+            // PlanUpdate {plan:{entries:[...]}} or bare entries.
+            let entries = if upd["plan"]["entries"].is_array() {
+                upd["plan"]["entries"].clone()
+            } else {
+                upd["entries"].clone()
+            };
+            if entries.is_array() {
+                state["plan"] = entries;
+            }
+        }
+        "plan_removed" => state["plan"] = json!([]),
+        "available_commands_update" => {
+            state["acp"]["availableCommands"] = upd["availableCommands"].clone()
+        }
+        "current_mode_update" => state["acp"]["currentModeId"] = upd["currentModeId"].clone(),
+        "config_option_update" => state["acp"]["configOptions"] = upd["configOptions"].clone(),
+        "session_info_update" => state["acp"]["sessionInfo"] = upd.clone(),
+        "usage_update" => {
+            state["acp"]["usage"] = json!({
+                "used": upd["used"], "size": upd["size"], "cost": upd["cost"]})
+        }
+        "notice" => {
+            let seq = state["acp"]["notice"]["seq"].as_i64().unwrap_or(0) + 1;
+            let mut n = upd.clone();
+            n["seq"] = json!(seq);
+            state["acp"]["notice"] = n;
+        }
+        "compaction_update" | "compaction_summary_chunk" => {
+            state["acp"]["compaction"] = upd.clone()
+        }
+        "subagent_update" => {
+            if !state["acp"]["subagents"].is_object() {
+                state["acp"]["subagents"] = json!({});
+            }
+            let id = upd["sessionId"].as_str().unwrap_or("").to_string();
+            if !id.is_empty() {
+                // Patch semantics: omitted fields keep previous values.
+                let prev = state["acp"]["subagents"][&id].clone();
+                let mut merged = if prev.is_object() { prev } else { json!({}) };
+                if let (Some(m), Some(u)) = (merged.as_object_mut(), upd.as_object()) {
+                    for (k, v) in u {
+                        m.insert(k.clone(), v.clone());
+                    }
+                }
+                state["acp"]["subagents"][&id] = merged;
+            }
+        }
+        "prompt_suggestions_update" => state["acp"]["promptSuggestions"] = upd.clone(),
+        "agent_message_chunk"
+        | "agent_thought_chunk"
+        | "user_message_chunk"
+        | "tool_call"
+        | "tool_call_update" => {}
+        _ => state["acp"]["lastUpdate"] = upd.clone(),
+    }
+}
+
 fn state_delta(path: &str, value: Value) -> Value {
     json!({"type":"STATE_DELTA","delta":[{"op":"add","path":path,"value":value}]})
 }
@@ -663,7 +764,16 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
             // until its result lands.
         }
         "plan" => ev.push(state_delta("/plan", upd["entries"].clone())),
-        "plan_update" => ev.push(state_delta("/acp/planUpdate", upd.clone())),
+        "plan_update" => {
+            let entries = if upd["plan"]["entries"].is_array() {
+                upd["plan"]["entries"].clone()
+            } else {
+                upd["entries"].clone()
+            };
+            if entries.is_array() {
+                ev.push(state_delta("/plan", entries));
+            }
+        }
         "plan_removed" => ev.push(state_delta("/plan", json!([]))),
         "available_commands_update" => ev.push(state_delta(
             "/acp/availableCommands",
@@ -683,7 +793,25 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
             json!({
             "used": upd["used"], "size": upd["size"], "cost": upd["cost"]}),
         )),
-        "notice" => ev.push(state_delta("/acp/notice", upd.clone())),
+        "notice" => {
+            // seq is stamped by fold_session_update in the snapshot; the
+            // delta carries a content key so the UI toasts once per notice.
+            let mut n = upd.clone();
+            n["key"] = json!(format!(
+                "{}|{}",
+                upd["title"].as_str().unwrap_or(""),
+                upd["description"].as_str().unwrap_or("")
+            ));
+            ev.push(state_delta("/acp/notice", n));
+        }
+        "compaction_update" | "compaction_summary_chunk" => {
+            ev.push(state_delta("/acp/compaction", upd.clone()))
+        }
+        "subagent_update" => ev.push(state_delta("/acp/subagentUpdate", upd.clone())),
+        "session_message" | "session_message_chunk" => {
+            ev.push(state_delta("/acp/sessionMessage", upd.clone()))
+        }
+        "prompt_suggestions_update" => ev.push(state_delta("/acp/promptSuggestions", upd.clone())),
         "user_message_chunk" => {} // echo of our own prompt; already shown
         other => {
             // compaction_*, subagent_update, session_message*, future
@@ -766,7 +894,17 @@ async fn drive_prompt(
                 let Ok(msg) = ev else { break };
                 let method = msg["method"].as_str().unwrap_or("");
                 if method == "session/update" {
-                    emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
+                    let upd = &msg["params"]["update"];
+                    if upd["sessionUpdate"] == "session_info_update" {
+                        if let Some(title) = upd["title"].as_str().filter(|t| !t.is_empty()) {
+                            // ThreadList title without polling (LI mapping):
+                            // persist so /conversations reflects it too.
+                            let _ = execute(&st.pool,
+                                "UPDATE conversations SET title=?, updated_at=? WHERE id=?",
+                                &[json!(title), json!(now_rfc3339()), json!(conversation_id)]).await;
+                        }
+                    }
+                    emit_update(&emitter, upd, &message_id, &mut upd_state).await;
                 } else if method == "session/request_permission" {
                     let params = &msg["params"];
                     let capability = capability_for_tool(params);
@@ -1064,9 +1202,12 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
         tx,
         sequence: Arc::new(AtomicI64::new(0)),
     };
+    let folded = handle.session_state.lock().await.clone();
     let snapshot = json!({
         "conversationId": conversation_id, "workspaceId": conv["primary_workspace_id"],
-        "worktreeId": conv["primary_worktree_id"], "plan": [], "artifacts": [], "acp": {}
+        "worktreeId": conv["primary_worktree_id"],
+        "plan": folded["plan"].clone(), "artifacts": [],
+        "acp": folded["acp"].clone()
     });
     tokio::spawn(async move {
         emitter
@@ -1300,6 +1441,156 @@ pub async fn cancel_run(State(st): State<AppState>, Path(run_id): Path<String>) 
     Ok(Json(row.unwrap_or(json!({}))).into_response())
 }
 
+/// Ensure conversation + ACP session for (conversation, profile) without
+/// starting a run, so the UI can populate slash commands / mode / config
+/// selectors before the first prompt. Returns the folded session state.
+async fn ensure_conversation_session(
+    st: &AppState,
+    conversation_id: &str,
+    profile_id: &str,
+) -> Result<Arc<AcpHandle>, ApiError> {
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT * FROM conversations WHERE id=?",
+        &[json!(conversation_id)],
+    )
+    .await?;
+    if conv.is_none() {
+        let now = now_rfc3339();
+        execute(
+            &st.pool,
+            "INSERT INTO conversations (id,title,status,created_at,updated_at) VALUES (?,?,?,?,?)",
+            &[
+                json!(conversation_id),
+                json!("New conversation"),
+                json!("active"),
+                json!(now),
+                json!(now),
+            ],
+        )
+        .await?;
+    }
+    let profile = fetch_one(
+        &st.pool,
+        "SELECT * FROM profiles WHERE id=? ORDER BY revision DESC LIMIT 1",
+        &[json!(profile_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("profile"))?;
+    let agent_id = profile["agent_id"].as_str().unwrap_or("fake").to_string();
+    let sess = fetch_one(&st.pool,
+        "SELECT * FROM acp_sessions WHERE conversation_id=? AND agent_id=? AND status IN ('new','active') ORDER BY created_at DESC LIMIT 1",
+        &[json!(conversation_id), json!(agent_id)]).await?;
+    let session_record_id = match sess {
+        Some(s) => s["id"].as_str().unwrap().to_string(),
+        None => {
+            let id = new_id();
+            let now = now_rfc3339();
+            let transport = fetch_one(
+                &st.pool,
+                "SELECT transport FROM agents WHERE id=?",
+                &[json!(agent_id)],
+            )
+            .await?
+            .and_then(|a| a["transport"].as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "stdio".into());
+            execute(&st.pool,
+                "INSERT INTO acp_sessions (id,conversation_id,agent_id,transport,status,created_at,updated_at) VALUES (?,?,?,?, 'new',?,?)",
+                &[json!(id), json!(conversation_id), json!(agent_id), json!(transport), json!(now), json!(now)]).await?;
+            execute(
+                &st.pool,
+                "UPDATE conversations SET active_session_id=?, updated_at=? WHERE id=?",
+                &[json!(id), json!(now), json!(conversation_id)],
+            )
+            .await?;
+            id
+        }
+    };
+    ensure_session(st, &session_record_id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))
+}
+
+pub async fn acp_session_state(
+    State(st): State<AppState>,
+    Path(conversation_id): Path<String>,
+    Json(input): Json<Value>,
+) -> ApiResult {
+    let profile_id = input["profileId"].as_str().unwrap_or("default");
+    let handle = ensure_conversation_session(&st, &conversation_id, profile_id).await?;
+    // Give the agent a beat to emit available_commands_update after
+    // session/new (Copilot does); folded state is returned either way.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let state = handle.session_state.lock().await.clone();
+    Ok(Json(json!({"state": state})).into_response())
+}
+
+pub async fn acp_set_mode(
+    State(st): State<AppState>,
+    Path(conversation_id): Path<String>,
+    Json(input): Json<Value>,
+) -> ApiResult {
+    let profile_id = input["profileId"].as_str().unwrap_or("default");
+    let mode_id = input["modeId"]
+        .as_str()
+        .ok_or_else(|| bad("modeId required"))?;
+    let handle = ensure_conversation_session(&st, &conversation_id, profile_id).await?;
+    let sid = handle
+        .acp_session_id
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_default();
+    handle
+        .request(
+            "session/set_mode",
+            json!({"sessionId": sid, "modeId": mode_id}),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
+    // Optimistic fold; agent's current_mode_update confirms.
+    fold_session_update(
+        &mut *handle.session_state.lock().await,
+        &json!({"sessionUpdate":"current_mode_update","currentModeId":mode_id}),
+    );
+    let state = handle.session_state.lock().await.clone();
+    Ok(Json(json!({"state": state})).into_response())
+}
+
+pub async fn acp_set_config(
+    State(st): State<AppState>,
+    Path(conversation_id): Path<String>,
+    Json(input): Json<Value>,
+) -> ApiResult {
+    let profile_id = input["profileId"].as_str().unwrap_or("default");
+    let config_id = input["configId"]
+        .as_str()
+        .ok_or_else(|| bad("configId required"))?;
+    let handle = ensure_conversation_session(&st, &conversation_id, profile_id).await?;
+    let sid = handle
+        .acp_session_id
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_default();
+    let result = handle
+        .request(
+            "session/set_config_option",
+            json!({"sessionId": sid, "configId": config_id, "value": input["value"]}),
+        )
+        .await
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
+    if result["configOptions"].is_array() {
+        fold_session_update(
+            &mut *handle.session_state.lock().await,
+            &json!({"sessionUpdate":"config_option_update",
+                    "configOptions": result["configOptions"]}),
+        );
+    }
+    let state = handle.session_state.lock().await.clone();
+    Ok(Json(json!({"state": state})).into_response())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1336,6 +1627,10 @@ mod tests {
             serde_json::json!({"sessionUpdate":"plan","entries":[]}),
             serde_json::json!({"sessionUpdate":"user_message_chunk",
                 "content":{"type":"text","text":"hi"}}),
+            serde_json::json!({"sessionUpdate":"notice","severity":"info","title":"Hi"}),
+            serde_json::json!({"sessionUpdate":"compaction_update","compactionId":"c1","status":"completed"}),
+            serde_json::json!({"sessionUpdate":"subagent_update","sessionId":"child-1","title":"Helper"}),
+            serde_json::json!({"sessionUpdate":"session_message","messageId":"m9"}),
             serde_json::json!({"sessionUpdate":"some_future_variant","x":1}),
         ];
         for v in &variants {
@@ -1414,6 +1709,42 @@ mod tests {
         assert_eq!(st.text_acc, "done");
         let ev = st.finish("m1");
         assert_eq!(ev[0]["type"], "TEXT_MESSAGE_END");
+    }
+
+    #[test]
+    fn fold_session_update_accumulates_state() {
+        let mut state = serde_json::json!({"plan": [], "acp": {}});
+        for upd in [
+            serde_json::json!({"sessionUpdate":"available_commands_update",
+                "availableCommands":[{"name":"compact","description":"Compact",
+                    "input":{"hint":"focus instructions"}}]}),
+            serde_json::json!({"sessionUpdate":"current_mode_update","currentModeId":"ask"}),
+            serde_json::json!({"sessionUpdate":"usage_update","used":10,"size":100,
+                "cost":{"amount":0.5,"currency":"USD"}}),
+            serde_json::json!({"sessionUpdate":"plan","entries":[
+                {"content":"Step one","priority":"high","status":"in_progress"}]}),
+            serde_json::json!({"sessionUpdate":"notice","severity":"warning","title":"Heads up"}),
+            serde_json::json!({"sessionUpdate":"notice","severity":"info","title":"Again"}),
+            serde_json::json!({"sessionUpdate":"subagent_update","sessionId":"child-1",
+                "title":"Helper","state":{"status":"working"}}),
+            serde_json::json!({"sessionUpdate":"subagent_update","sessionId":"child-1",
+                "state":{"status":"idle"}}),
+            serde_json::json!({"sessionUpdate":"agent_message_chunk",
+                "content":{"type":"text","text":"hi"}}),
+        ] {
+            super::fold_session_update(&mut state, &upd);
+        }
+        assert_eq!(state["acp"]["availableCommands"][0]["name"], "compact");
+        assert_eq!(state["acp"]["currentModeId"], "ask");
+        assert_eq!(state["acp"]["usage"]["used"], 10);
+        assert_eq!(state["plan"][0]["content"], "Step one");
+        assert_eq!(state["acp"]["notice"]["seq"], 2);
+        // Subagent patch merge keeps title, replaces state.
+        assert_eq!(state["acp"]["subagents"]["child-1"]["title"], "Helper");
+        assert_eq!(
+            state["acp"]["subagents"]["child-1"]["state"]["status"],
+            "idle"
+        );
     }
 
     #[test]

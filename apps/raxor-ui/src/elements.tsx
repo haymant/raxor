@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Paperclip, ThumbsDown } from "lucide-react";
+import { AlertTriangle, Bot, Check, Circle, Info, ListTodo, Paperclip, ThumbsDown, X } from "lucide-react";
+import { useAgUiState } from "@assistant-ui/react-ag-ui";
 import {
   SelectionToolbarPrimitive,
   useAui,
@@ -124,6 +125,8 @@ export function AgentStatusPill() {
 
 // ---------- composer: context ring (approximate, labelled as such) ----------
 export function ContextRing() {
+  const acp = useAcpState();
+  const usage = acp?.usage;
   const chars = useAuiState((s: any) => {
     let n = String(s.thread?.composer?.text ?? "").length;
     for (const m of s.thread?.messages ?? []) {
@@ -131,14 +134,22 @@ export function ContextRing() {
     }
     return n;
   });
-  const tokens = Math.round(chars / 4);
-  const limit = 128_000; // display scale only; ACP agents own the real window
+  // usage_update (ACP) replaces the chars/4 estimate when present.
+  const real = usage && typeof usage.used === "number" && usage.size > 0;
+  const tokens = real ? usage.used : Math.round(chars / 4);
+  const limit = real ? usage.size : 128_000;
   const frac = Math.min(1, tokens / limit);
+  const cost = usage?.cost
+    ? ` · ${usage.cost.currency ?? ""} ${Number(usage.cost.amount ?? 0).toFixed(4)}` : "";
   const r = 9, c = 2 * Math.PI * r;
   return (
     <span className="rx-context-ring" role="img"
-      aria-label={`Context approximately ${tokens} tokens`}
-      title={`~${tokens.toLocaleString()} tokens in thread (estimate; agent owns the real context window)`}>
+      aria-label={real
+        ? `Context ${tokens} of ${limit} tokens`
+        : `Context approximately ${tokens} tokens`}
+      title={real
+        ? `${tokens.toLocaleString()} / ${limit.toLocaleString()} context tokens (agent-reported)${cost}`
+        : `~${tokens.toLocaleString()} tokens in thread (estimate; agent owns the real context window)`}>
       <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden>
         <circle cx="11" cy="11" r={r} className="rx-ring-track" />
         <circle cx="11" cy="11" r={r} className={frac > 0.8 ? "rx-ring-fill rx-ring-warn" : "rx-ring-fill"}
@@ -365,5 +376,175 @@ export function ArtifactsPanel({ rest, conversationId }: { rest: RestFn; convers
         </div>
       ))}
     </section>
+  );
+}
+
+// ---------- ACP session/update -> elements (docs/ASSISTANT-UI-ELEMENTS.md) ----------
+
+/** Folded ACP state from AG-UI STATE_SNAPSHOT/STATE_DELTA (/acp). */
+export function useAcpState(): any {
+  const state = useAgUiState<any>();
+  return state?.acp ?? undefined;
+}
+export function usePlanState(): any[] {
+  const state = useAgUiState<any>();
+  return Array.isArray(state?.plan) ? state.plan : [];
+}
+
+/** plan -> AgentPlan/TodoList with per-step states. */
+export function PlanList() {
+  const plan = usePlanState();
+  if (!plan.length) return null;
+  const done = plan.filter((e) => e.status === "completed").length;
+  return (
+    <section className="rx-plan" aria-label="Agent plan">
+      <div className="rx-plan-head">
+        <ListTodo size={14} aria-hidden /> Plan
+        <span className="muted">{done}/{plan.length}</span>
+      </div>
+      <ol className="rx-plan-list">
+        {plan.map((e, i) => (
+          <li key={i} className="rx-plan-step" data-status={e.status ?? "pending"}>
+            {e.status === "completed"
+              ? <Check size={14} className="rx-plan-done" aria-hidden />
+              : e.status === "in_progress"
+                ? <span className="rx-tool-dot rx-tool-dot-running rx-plan-dot" aria-hidden />
+                : <Circle size={12} className="rx-plan-pending" aria-hidden />}
+            <span className={e.status === "completed" ? "rx-plan-text-done" : undefined}>
+              {e.content}
+            </span>
+            {e.priority && e.priority !== "medium"
+              ? <span className="rx-tool-chip">{e.priority}</span> : null}
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+/** subagent_update -> SubagentList/TaskCard, nested under the thread. */
+export function SubagentList() {
+  const acp = useAcpState();
+  const map: Record<string, any> = { ...(acp?.subagents ?? {}) };
+  const latest = acp?.subagentUpdate;
+  if (latest?.sessionId) {
+    map[latest.sessionId] = { ...(map[latest.sessionId] ?? {}), ...latest };
+  }
+  const subs = Object.values(map);
+  if (!subs.length) return null;
+  return (
+    <section className="rx-subagents" aria-label="Subagents">
+      {subs.map((sub: any) => (
+        <div key={sub.sessionId} className="rx-subagent-card">
+          <Bot size={14} aria-hidden />
+          <span className="rx-subagent-title">{sub.title ?? sub.sessionId}</span>
+          {sub.description ? <span className="muted">{sub.description}</span> : null}
+          {sub.state?.status
+            ? <span className="rx-status-chip">{String(sub.state.status)}</span> : null}
+        </div>
+      ))}
+    </section>
+  );
+}
+
+/** notice/compaction -> Callout/Toast outside the message flow.
+ *  Only live deltas toast (they carry `key`); snapshot notices don't. */
+export function NoticeToasts() {
+  const acp = useAcpState();
+  const notice = acp?.notice;
+  const compaction = acp?.compaction;
+  const [dismissed, setDismissed] = useState<string>("");
+  const key = notice?.key ?? "";
+  useEffect(() => {
+    if (!key) return;
+    const t = setTimeout(() => setDismissed(key), 9000);
+    return () => clearTimeout(t);
+  }, [key]);
+  const showNotice = notice?.title && key && dismissed !== key;
+  const showCompaction = compaction
+    && ["in_progress", "completed", "failed"].includes(compaction.status);
+  if (!showNotice && !showCompaction) return null;
+  return (
+    <div className="rx-toasts" aria-live="polite">
+      {showNotice ? (
+        <div className={`rx-toast rx-toast-${notice.severity ?? "info"}`} role="status">
+          {notice.severity === "warning" || notice.severity === "error"
+            ? <AlertTriangle size={15} aria-hidden />
+            : <Info size={15} aria-hidden />}
+          <span>
+            <strong>{notice.title}</strong>
+            {notice.description ? <span className="muted"> {notice.description}</span> : null}
+          </span>
+          <button type="button" className="rx-toast-close" aria-label="Dismiss notice"
+            onClick={() => setDismissed(key)}><X size={13} /></button>
+        </div>
+      ) : null}
+      {showCompaction ? (
+        <div className="rx-toast" role="status">
+          <Info size={15} aria-hidden />
+          <span>Context compaction {String(compaction.status).replace("_", " ")}
+            {compaction.error ? <span className="muted"> — {String(compaction.error)}</span> : null}
+          </span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** current_mode_update/config_option_update -> Selects in composer bar. */
+export function ModeConfigSelects({ seed, onSetMode, onSetConfig }: {
+  seed?: any;
+  onSetMode: (modeId: string) => void;
+  onSetConfig: (configId: string, value: any) => void;
+}) {
+  const live = useAcpState();
+  const acp = { ...(seed ?? {}), ...(live ?? {}) };
+  const modes: any[] = Array.isArray(acp.modes) ? acp.modes : [];
+  const configs: any[] = Array.isArray(acp.configOptions) ? acp.configOptions : [];
+  if (!modes.length && !configs.length && !acp.currentModeId) return null;
+  return (
+    <span className="rx-mode-selects">
+      {modes.length ? (
+        <select className="rx-mode-select" aria-label="Agent mode" title="Agent mode"
+          value={acp.currentModeId ?? modes[0]?.id}
+          onChange={(e) => onSetMode(e.target.value)}>
+          {modes.map((m) => (
+            <option key={m.id} value={m.id} title={m.description}>{m.name ?? m.id}</option>
+          ))}
+        </select>
+      ) : acp.currentModeId ? (
+        <span className="rx-mode-chip" title="Agent mode">{acp.currentModeId}</span>
+      ) : null}
+      {configs.map((opt) => {
+        const kind = opt.kind ?? {};
+        const options = kind.options ?? opt.options ?? [];
+        const current = kind.currentValue ?? opt.currentValue;
+        if (kind.type === "boolean" || typeof current === "boolean") {
+          return (
+            <label key={opt.id} className="rx-mode-chip" title={opt.description}>
+              <input type="checkbox" aria-label={opt.name ?? opt.id}
+                checked={!!current}
+                onChange={(e) => onSetConfig(opt.id, e.target.checked)} />
+              {opt.name ?? opt.id}
+            </label>
+          );
+        }
+        if (!options.length) return null;
+        const flat = options.flatMap((o: any) =>
+          Array.isArray(o.options) ? o.options : [o]);
+        return (
+          <select key={opt.id} className="rx-mode-select"
+            aria-label={opt.name ?? opt.id} title={opt.description ?? opt.name}
+            value={current ?? flat[0]?.value}
+            onChange={(e) => onSetConfig(opt.id, e.target.value)}>
+            {flat.map((o: any) => (
+              <option key={o.value} value={o.value} title={o.description}>
+                {o.name ?? o.value}
+              </option>
+            ))}
+          </select>
+        );
+      })}
+    </span>
   );
 }

@@ -20,8 +20,10 @@ import {
   fromAgUiMessages,
   useAgUiInterrupts,
   useAgUiRuntime,
+  useAgUiState,
   useAgUiSubmitInterruptResponses,
 } from "@assistant-ui/react-ag-ui";
+import { useAui, useAuiState } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
   Archive, ArrowDown, ArrowUp, Brain, Check, ChevronDown, ChevronLeft,
@@ -33,8 +35,9 @@ import { RaxorHttpAgent } from "@raxor.ai/react";
 import "@raxor.ai/react/styles.css";
 import {
   AgentStatusPill, ArtifactsPanel, CommandPalette, ContextRing, DataPartView,
-  DiffView, DraftRestore, FeedbackDialogButton, GrantsPanel, QuoteToolbar,
-  RunsPanel, TerminalView, looksLikeDiff,
+  DiffView, DraftRestore, FeedbackDialogButton, GrantsPanel, ModeConfigSelects,
+  NoticeToasts, PlanList, QuoteToolbar, RunsPanel, SubagentList, TerminalView,
+  looksLikeDiff,
 } from "./elements";
 
 /**
@@ -160,6 +163,7 @@ function MoreActions() {
 const MessageCtx = React.createContext<{ agent: RaxorHttpAgent; conversationId: string } | null>(null);
 function MessageView() {
   const { agent, conversationId } = React.useContext(MessageCtx)!;
+  const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
   return (
     <MessagePrimitive.Root className="rx-msg">
       <MessagePrimitive.If user>
@@ -178,18 +182,24 @@ function MessageView() {
             {({ part, children }: any) => {
               switch (part.type) {
                 case "group-reasoning":
+                  // Thought chunk -> Reasoning: shimmer + open while
+                  // streaming, collapses when the run finishes.
                   return (
-                    <details className="rx-reasoning-group">
-                      <summary>Reasoning</summary>
+                    <details className="rx-reasoning-group" open={isRunning}>
+                      <summary className={isRunning ? "rx-shimmer" : undefined}>
+                        {isRunning ? "Thinking…" : "Reasoning"}
+                      </summary>
                       {children}
                     </details>
                   );
                 case "group-tool":
                   return (
                     <div className="rx-tool-timeline" aria-label="Tool timeline">
-                      <div className="rx-tool-timeline-head">
-                        {part.indices.length} step{part.indices.length === 1 ? "" : "s"}
-                      </div>
+                      {part.indices.length > 1 ? (
+                        <div className="rx-tool-timeline-head">
+                          {part.indices.length} steps
+                        </div>
+                      ) : null}
                       {children}
                     </div>
                   );
@@ -198,6 +208,9 @@ function MessageView() {
                 case "reasoning":
                   return <ReasoningView {...part} />;
                 case "tool-call":
+                  // Legacy history: pre-fix CUSTOM acp.session_update
+                  // parts must never render (spec-sheet spam).
+                  if (String(part.toolName ?? "").startsWith("acp.")) return null;
                   return part.toolUI ?? <ToolCallView {...part} />;
                 case "image":
                   return part.image ? (
@@ -213,6 +226,7 @@ function MessageView() {
                     </div>
                   );
                 case "data":
+                  if (String(part.name ?? "").startsWith("acp")) return null;
                   return <DataPartView name={part.name} data={part.data} />;
                 case "indicator":
                   return <div className="rx-typing" aria-label="Agent is working">
@@ -365,11 +379,43 @@ function humanizeError(raw: string): string {
 
 interface ChatContext {
   conversationId: string;
+  profileId: string;
   profiles: Profile[];
   agents: AgentInfo[];
   workspaceFiles: string[];
+  /** Folded ACP state seeded via REST before the first run. */
+  acpSeed?: any;
+  onAcpSeed: (state: any) => void;
+  onSessionInfo: (title: string) => void;
   onNewConversation: () => void;
   onTheme: (t: Theme) => void;
+}
+
+/** Inside the runtime provider: lift AG-UI state (/acp) to Chat for the
+ *  slash palette, report session_info titles, expose composer setter. */
+function AcpStateBridge({ onState, onSessionInfo, composerRef }: {
+  onState: (acp: any) => void;
+  onSessionInfo: (title: string) => void;
+  composerRef: React.MutableRefObject<((text: string) => void) | null>;
+}) {
+  const state = useAgUiState<any>();
+  const aui = useAui();
+  const lastTitle = useRef("");
+  useEffect(() => {
+    composerRef.current = (text: string) => {
+      try { (aui as any).thread.composer().setText(text); } catch { /* not ready */ }
+    };
+  }, [aui, composerRef]);
+  useEffect(() => {
+    if (state?.acp) onState(state.acp);
+    const title = state?.acp?.sessionInfo?.title;
+    if (title && title !== lastTitle.current) {
+      lastTitle.current = title;
+      onSessionInfo(title);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state]);
+  return null;
 }
 
 /** Attachment adapter backed by the artifact lake (ADR §8): files upload to
@@ -418,6 +464,14 @@ class ArtifactAttachmentAdapter {
 }
 
 function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
+  const [liveAcp, setLiveAcp] = useState<any>(undefined);
+  const composerRef = useRef<((text: string) => void) | null>(null);
+  const acp = { ...(ctx.acpSeed?.acp ?? ctx.acpSeed ?? {}), ...(liveAcp ?? {}) };
+  // available_commands_update -> SlashCommands: agent commands merged
+  // with local ones; selecting inserts "/name " (hint shown in palette),
+  // sending passes the text through to the agent as the prompt.
+  const agentCommands: any[] = Array.isArray(acp.availableCommands)
+    ? acp.availableCommands : [];
   const slash = unstable_useSlashCommandAdapter({
     removeOnExecute: true,
     commands: [
@@ -425,8 +479,34 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
         execute: () => ctx.onNewConversation() },
       { id: "dark", label: "Dark theme", execute: () => ctx.onTheme("dark") },
       { id: "light", label: "Light theme", execute: () => ctx.onTheme("light") },
+      ...agentCommands
+        .filter((c) => c?.name && !["new", "dark", "light"].includes(c.name))
+        .map((c) => ({
+          id: `agent:${c.name}`,
+          label: c.name,
+          description: [c.description,
+            c.input?.hint ? `<${c.input.hint}>` : ""].filter(Boolean).join(" · "),
+          execute: () => {
+            // After removeOnExecute strips the trigger text.
+            setTimeout(() => composerRef.current?.(`/${c.name} `), 0);
+          },
+        })),
     ],
   });
+  const setMode = async (modeId: string) => {
+    const res = await agent.rest(`/conversations/${ctx.conversationId}/acp-mode`, {
+      method: "POST",
+      body: JSON.stringify({ profileId: ctx.profileId, modeId }),
+    }).catch(() => null);
+    if (res?.ok) ctx.onAcpSeed((await res.json()).state);
+  };
+  const setConfig = async (configId: string, value: any) => {
+    const res = await agent.rest(`/conversations/${ctx.conversationId}/acp-config`, {
+      method: "POST",
+      body: JSON.stringify({ profileId: ctx.profileId, configId, value }),
+    }).catch(() => null);
+    if (res?.ok) ctx.onAcpSeed((await res.json()).state);
+  };
   const mention = unstable_useMentionAdapter({
     includeModelContextTools: false,
     categories: [
@@ -466,10 +546,18 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           const rows = items(await res.json())
             .sort((a: any, b: any) => (a.sequence ?? 0) - (b.sequence ?? 0)
               || String(a.created_at).localeCompare(String(b.created_at)));
-          const messages = rows.map((r: any) => ({
-            id: r.id, role: r.role,
-            content: String((r.content_json ?? r.content)?.text ?? ""),
-          }));
+          const messages = rows
+            // Legacy rows from the CUSTOM acp.session_update era never render.
+            .filter((r: any) => {
+              const c = r.content_json ?? r.content ?? {};
+              const text = String(c.text ?? "");
+              return !String(c.name ?? "").startsWith("acp")
+                && !text.startsWith("acp.session_update");
+            })
+            .map((r: any) => ({
+              id: r.id, role: r.role,
+              content: String((r.content_json ?? r.content)?.text ?? ""),
+            }));
           return ExportedMessageRepository.fromArray(fromAgUiMessages(messages) as any);
         },
         append: async () => {},
@@ -478,6 +566,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   });
   return (
     <AssistantRuntimeProvider runtime={runtime}>
+      <AcpStateBridge onState={setLiveAcp} onSessionInfo={ctx.onSessionInfo}
+        composerRef={composerRef} />
       <DraftRestore conversationId={ctx.conversationId} />
       <ThreadPrimitive.Root className="rx-thread">
         <ThreadPrimitive.Viewport className="rx-viewport">
@@ -497,6 +587,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           <MessageCtx.Provider value={{ agent, conversationId: ctx.conversationId }}>
             <ThreadPrimitive.Messages components={{ Message: MessageView }} />
           </MessageCtx.Provider>
+          <PlanList />
+          <SubagentList />
           <AgentStatusPill />
           <QuoteToolbar />
           <ApprovalCards agent={agent} />
@@ -559,6 +651,9 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               className="rx-icon-btn" aria-label="Attach file" title="Attach file (uploads to artifact lake)">
               <Plus size={18} />
             </ComposerPrimitive.AddAttachment>
+            <ModeConfigSelects seed={acp}
+              onSetMode={(m) => void setMode(m)}
+              onSetConfig={(id, v) => void setConfig(id, v)} />
             <span className="rx-composer-spacer" />
             <ContextRing />
             <ComposerPrimitive.Dictate
@@ -578,6 +673,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           </div>
         </ComposerPrimitive.Root>
         </ComposerPrimitive.TriggerPopoverRoot>
+        <NoticeToasts />
       </ThreadPrimitive.Root>
     </AssistantRuntimeProvider>
   );
@@ -604,6 +700,7 @@ export default function App() {
     () => localStorage.getItem("raxor-conversation") ?? crypto.randomUUID());
   const [session, setSession] = useState(0); // bump to remount chat on reconnect
   const [threadQuery, setThreadQuery] = useState("");
+  const [acpSeed, setAcpSeed] = useState<any>(undefined);
   const [drawerOpen, setDrawerOpen] = useState(false);
   useEffect(() => {
     if (!drawerOpen) return;
@@ -689,6 +786,19 @@ export default function App() {
       setError(e?.message ?? String(e));
     }
   }, [serverUrl, rest, profileId, refreshThreads]);
+
+  // Seed folded ACP state (commands/mode/config) before the first prompt
+  // so the slash palette and composer selectors are populated.
+  useEffect(() => {
+    if (status !== "connected") return;
+    let live = true;
+    void rest(`/conversations/${conversationId}/acp-session`, {
+      method: "POST", body: JSON.stringify({ profileId }),
+    }).then(async (r) => {
+      if (live && r.ok) setAcpSeed((await r.json()).state);
+    }).catch(() => undefined);
+    return () => { live = false; };
+  }, [status, conversationId, profileId, rest]);
 
   useEffect(() => {
     if (status !== "connected") return;
@@ -1003,7 +1113,17 @@ export default function App() {
         <main className="centre">
           {agent ? (
             <Chat key={`${session}:${conversationId}`} agent={agent} ctx={{
-              conversationId, profiles, agents, workspaceFiles,
+              conversationId, profileId, profiles, agents, workspaceFiles,
+              acpSeed, onAcpSeed: setAcpSeed,
+              onSessionInfo: (title) => setThreads((ts) => {
+                const found = ts.some((t) => t.id === conversationId);
+                const next = found
+                  ? ts.map((t) => t.id === conversationId
+                      ? { ...t, title, updated_at: new Date().toISOString() } : t)
+                  : [{ id: conversationId, title,
+                       updated_at: new Date().toISOString() }, ...ts];
+                return next;
+              }),
               onNewConversation: newConversation, onTheme: setTheme,
             }} />
           ) : (

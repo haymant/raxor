@@ -30,11 +30,21 @@ fn chunk(out: &mut impl Write, session: &str, text: &str) {
     );
 }
 
+fn config_option(model: &str) -> Value {
+    json!({"id":"model","name":"Model","description":"Fake model selector",
+        "category":"model",
+        "kind":{"type":"select","currentValue":model,"options":[
+            {"value":"fake-1","name":"Fake 1"},
+            {"value":"fake-2","name":"Fake 2"}]}})
+}
+
 fn main() {
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     let mut out = std::io::stdout().lock();
     let mut session_counter = 0u64;
+    let mut current_mode = "agent".to_string();
+    let mut model = "fake-1".to_string();
     while let Some(Ok(line)) = lines.next() {
         if line.trim().is_empty() {
             continue;
@@ -75,7 +85,13 @@ fn main() {
                     &mut out,
                     &result(
                         &id,
-                        json!({"sessionId": format!("fake-session-{session_counter}")}),
+                        json!({"sessionId": format!("fake-session-{session_counter}"),
+                            "modes": {"currentModeId": current_mode,
+                                "availableModes": [
+                                    {"id":"agent","name":"Agent","description":"Full tool access"},
+                                    {"id":"ask","name":"Ask","description":"Read-only answers"},
+                                    {"id":"plan","name":"Plan","description":"Plan before acting"}]},
+                            "configOptions": [config_option(&model)]}),
                     ),
                 );
             }
@@ -101,21 +117,61 @@ fn main() {
                     .unwrap_or_default();
                 // Like real agents (Copilot): session metadata updates
                 // around every prompt. These must NOT render as tool cards.
+                let title: String = text.chars().take(40).collect();
                 for upd in [
                     json!({"sessionUpdate":"available_commands_update",
-                        "availableCommands":[{"name":"help","description":"Show help"}]}),
-                    json!({"sessionUpdate":"current_mode_update","currentModeId":"agent"}),
-                    json!({"sessionUpdate":"usage_update","used":128,"size":200000}),
-                    json!({"sessionUpdate":"session_info_update","title":"Fake session"}),
+                        "availableCommands":[
+                            {"name":"help","description":"Show help"},
+                            {"name":"compact","description":"Summarize conversation history",
+                             "input":{"hint":"focus instructions"}},
+                            {"name":"context","description":"Show context window usage"}]}),
+                    json!({"sessionUpdate":"current_mode_update","currentModeId":current_mode}),
+                    json!({"sessionUpdate":"usage_update","used":42000,"size":200000,
+                        "cost":{"amount":0.0123,"currency":"USD"}}),
+                    json!({"sessionUpdate":"session_info_update",
+                        "title": format!("Fake: {title}")}),
                 ] {
                     update(&mut out, &session, upd);
                 }
                 if text.contains("tool") {
+                    // Plan + notice + subagent + thought + tool all arrive
+                    // BEFORE any agent_message_chunk: the client must
+                    // initialize the assistant container for early events.
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"plan","entries":[
+                        {"content":"Inspect workspace","priority":"high","status":"completed"},
+                        {"content":"Run shell command","priority":"high","status":"in_progress"},
+                        {"content":"Report back","priority":"medium","status":"pending"}]}),
+                    );
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"notice",
+                        "severity":"info","title":"Fake agent notice",
+                        "description":"Out-of-band notice, not part of history."}),
+                    );
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"subagent_update",
+                        "sessionId":"fake-child-1","title":"Research helper",
+                        "description":"Reads files in parallel",
+                        "state":{"status":"working"}}),
+                    );
                     update(
                         &mut out,
                         &session,
                         json!({"sessionUpdate":"agent_thought_chunk",
                         "content":{"type":"text","text":"Planning the tool calls."}}),
+                    );
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"tool_call",
+                        "toolCallId":"tc-1","title":"Run shell command","kind":"execute",
+                        "status":"pending","rawInput":{"command":"echo hello"}}),
                     );
                 }
                 chunk(
@@ -128,7 +184,7 @@ fn main() {
                             .unwrap_or_default()
                     ),
                 );
-                if text.contains("tool") || text.contains("permission") {
+                if text.contains("permission") {
                     update(
                         &mut out,
                         &session,
@@ -205,6 +261,45 @@ fn main() {
                     chunk(&mut out, &session, &format!("You said: {text}"));
                 }
                 send(&mut out, &result(&id, json!({"stopReason":"end_turn"})));
+            }
+            "session/set_mode" => {
+                let session = msg["params"]["sessionId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                current_mode = msg["params"]["modeId"]
+                    .as_str()
+                    .unwrap_or("agent")
+                    .to_string();
+                update(
+                    &mut out,
+                    &session,
+                    json!({"sessionUpdate":"current_mode_update",
+                    "currentModeId": current_mode}),
+                );
+                send(&mut out, &result(&id, json!({})));
+            }
+            "session/set_config_option" => {
+                let session = msg["params"]["sessionId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                if msg["params"]["configId"] == "model" {
+                    model = msg["params"]["value"]
+                        .as_str()
+                        .unwrap_or("fake-1")
+                        .to_string();
+                }
+                update(
+                    &mut out,
+                    &session,
+                    json!({"sessionUpdate":"config_option_update",
+                    "configOptions":[config_option(&model)]}),
+                );
+                send(
+                    &mut out,
+                    &result(&id, json!({"configOptions":[config_option(&model)]})),
+                );
             }
             "session/cancel" => { /* notification, no response */ }
             "" => { /* response to our request; ignore outside prompt */ }

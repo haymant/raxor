@@ -57,9 +57,9 @@ test("chat UI streams agent text and tool call", async ({ page }) => {
   await expect(page.getByText("Run shell command").first()).toBeVisible();
   // Regression: ACP metadata updates never render as tool cards.
   await expect(page.getByText("acp.session_update")).toHaveCount(0);
-  // Tool timeline: 2 steps, one-line disclosures expanding to detail.
-  await expect(page.locator(".rx-tool-timeline")).toHaveCount(1);
-  await expect(page.locator(".rx-tool-timeline-head")).toContainText("2 steps");
+  // Tool timeline steps (thought+tool precede text, so groups may split
+  // around the text chunk): one-line disclosures expanding to detail.
+  await expect(page.locator(".rx-tool-timeline").first()).toBeVisible();
   const steps = page.locator("details.rx-tool-step");
   await expect(steps).toHaveCount(2);
   await expect(steps.first()).toHaveAttribute("data-status", "complete");
@@ -74,7 +74,7 @@ test("chat UI streams agent text and tool call", async ({ page }) => {
   // Action bar + scroll-to-bottom affordances exist.
   await expect(page.getByRole("button", { name: "Copy message" })).toBeVisible();
   await expect(page.getByRole("button", { name: "Regenerate response" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Scroll to bottom" })).toBeAttached();
+  await expect(page.locator(".rx-scroll-bottom")).toBeAttached();
   await expect(page.getByRole("button", { name: "Attach file" })).toBeVisible();
 });
 
@@ -326,4 +326,67 @@ test("desktop conversation: message pair, actions, timeline screenshot", async (
   expect(parseFloat(radius)).toBe(16);
   await page.locator(".rx-msg").last().hover();
   await page.screenshot({ path: "../../your_files/raxor-messages-desktop-dark-2026-12-24.png" });
+});
+
+test("ACP mapping: plan/notice/subagent/usage/mode/slash/title, no spec-sheet", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto("/?theme=dark");
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "+ New" }).click();
+
+  // Mode + config selectors seeded from session/new before first prompt.
+  const mode = page.getByLabel("Agent mode");
+  await expect(mode).toBeVisible({ timeout: 15_000 });
+  await expect(mode).toHaveValue("agent");
+  await expect(page.getByLabel("Model")).toBeVisible();
+  await mode.selectOption("ask");
+  await expect(mode).toHaveValue("ask", { timeout: 10_000 });
+  await mode.selectOption("agent");
+
+  // Thought + tool arrive before text; plan/notice/subagent alongside.
+  await page.getByPlaceholder(/Send a message/).fill("hi tool mapping");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Tool finished/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("acp.session_update")).toHaveCount(0);
+  await expect(page.locator(".rx-data-card")).toHaveCount(0);
+
+  // plan -> AgentPlan list with step states.
+  const plan = page.getByLabel("Agent plan");
+  await expect(plan).toBeVisible();
+  await expect(plan).toContainText("Inspect workspace");
+  await expect(plan.locator('[data-status="completed"]')).toHaveCount(1);
+  await expect(plan.locator('[data-status="in_progress"]')).toHaveCount(1);
+  // subagent_update -> TaskCard; notice -> toast outside message flow.
+  await expect(page.getByLabel("Subagents")).toContainText("Research helper");
+  await expect(page.locator(".rx-toast")).toContainText("Fake agent notice");
+  // usage_update -> real context ring (42k/200k), not chars/4 estimate.
+  await expect(page.getByLabel("Context 42000 of 200000 tokens")).toBeVisible();
+  // session_info_update -> thread title without polling.
+  await expect(page.locator(".sidebar").getByText("Fake: hi tool mapping"))
+    .toBeVisible({ timeout: 10_000 });
+  // Reasoning collapsed after run; timeline intact.
+  await expect(page.locator("details.rx-reasoning-group")).not.toHaveAttribute("open", "");
+  await expect(page.locator("details.rx-tool-step")).toHaveCount(2);
+  // Thin themed scrollbar on the viewport.
+  const sb = await page.locator(".rx-viewport").evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { width: (cs as any).scrollbarWidth, color: (cs as any).scrollbarColor };
+  });
+  expect(sb.width).toBe("thin");
+  await page.screenshot({
+    path: "../../your_files/raxor-acp-map-dark-2026-12-24.png" });
+
+  // available_commands_update -> slash palette with description + hint.
+  const input = page.getByPlaceholder(/Send a message/);
+  await input.click();
+  await input.pressSequentially("/");
+  await expect(page.getByText("/compact")).toBeVisible({ timeout: 10_000 });
+  await expect(page.getByText(/focus instructions/)).toBeVisible();
+  await expect(page.getByText("/Dark theme")).toBeVisible();
+  await page.screenshot({
+    path: "../../your_files/raxor-acp-map-slash-dark-2026-12-24.png" });
+  await page.getByText("/compact").click();
+  await expect(input).toHaveValue("/compact ", { timeout: 10_000 });
 });

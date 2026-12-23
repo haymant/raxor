@@ -68,6 +68,18 @@ pub fn router(state: AppState) -> Router {
             get(routes::profile_revisions),
         )
         .route("/api/v1/runs/{id}/cancel", post(bridge::cancel_run))
+        .route(
+            "/api/v1/conversations/{id}/acp-session",
+            post(bridge::acp_session_state),
+        )
+        .route(
+            "/api/v1/conversations/{id}/acp-mode",
+            post(bridge::acp_set_mode),
+        )
+        .route(
+            "/api/v1/conversations/{id}/acp-config",
+            post(bridge::acp_set_config),
+        )
         .route("/api/v1/runs/{id}/events", get(routes::run_events))
         .route(
             "/api/v1/workflows/{id}/snapshot",

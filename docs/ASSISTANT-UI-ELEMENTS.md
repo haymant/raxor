@@ -356,3 +356,50 @@ session_info_update/usage_update/notice→STATE_DELTA under /acp,
 user_message_chunk dropped (own echo), unknown→state + log. Never
 CUSTOM: react-ag-ui renders CUSTOM as tool-call parts, which was the
 "▶ acp.session_update" spam in LI's Copilot screenshots.
+
+### ACP session/update → element mapping (LI table, implemented)
+
+Verified variant names against agent-client-protocol 5.10.0 /
+schema 1.26.1 `SessionUpdate` (v1): the thought variant is
+`agent_thought_chunk` (not `thought_message_chunk`), and
+`subagent_update` **does** exist (gated on the `subagents` client
+capability, which we now advertise along with `plan`,
+`session.notices`, `session.compaction`, `session.configOptions`).
+Server folds every update into per-session state
+(`fold_session_update`) seeded into each run's STATE_SNAPSHOT, so
+commands/mode/usage/plan persist across runs; `POST
+/conversations/{id}/acp-session` ensures the session pre-prompt so
+selectors populate before the first message.
+
+| ACP variant | Element | Status |
+|---|---|---|
+| agent_message_chunk | Thread + MarkdownText | done (streamed text) |
+| user_message_chunk | Thread (own echo dropped) | done |
+| agent_thought_chunk | Reasoning collapsible, shimmer while streaming, collapses on finish | done |
+| tool_call / tool_call_update | Tool timeline steps; TerminalBlock for execute, CodeDiff for diffs (ReviewableDiff gate = approval card, not inline) | done |
+| session/request_permission | ApprovalCard (REST decision first, then interrupt resume) | done |
+| plan / plan_update / plan_removed | AgentPlan/TodoList with step states + progress | done |
+| subagent_update | SubagentList/TaskCard (patch-merged by sessionId) | done (display; child transcript via session_message is state-only) |
+| session_info_update | ThreadList title/timestamp, persisted server-side, no polling | done |
+| usage_update | ContextDisplay ring with real used/size + cost in tooltip (replaces chars/4 estimate) | done |
+| available_commands_update | SlashCommands merged with local /new /dark /light; description + `<hint>` shown; select inserts `/name `, send passes through as prompt | done |
+| current_mode_update / config_option_update | Mode + config Selects in composer bar; change round-trips via `session/set_mode` / `session/set_config_option` REST endpoints | done |
+| notice | Toast outside message flow (severity-styled, dismiss, auto-expire; snapshot notices don't re-toast) | done |
+| compaction_update | Callout toast with lifecycle status | done (summary chunk state-only) |
+| session_message(_chunk) | state only (`/acp/sessionMessage`) | partial |
+| prompt_suggestions_update | state only (`/acp/promptSuggestions`) | partial |
+| unknown/future | state + server log, never a card | done |
+
+Early events: thought/tool/plan arriving before any
+agent_message_chunk initialize the assistant container (fake agent
+emits them first; Playwright asserts rendering + zero
+`acp.session_update` text + zero spec-sheet data cards). Legacy
+history parts named `acp.*` are filtered on hydration and in the
+message renderer. Scrollbars are thin/themed (`scrollbar-width:
+thin` + webkit thumb) across viewport, sidebar, code and palette.
+
+Gaps: slash insert does not pre-fill/select the hint placeholder
+(composer API has no selection control) — hint shows in palette;
+tool timeline groups split around interleaved text chunks (header
+hidden for single steps); subagent child transcripts and prompt
+suggestions are not yet rendered.
