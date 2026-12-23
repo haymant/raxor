@@ -2,6 +2,8 @@
 - `pnpm --filter @raxor/e2e test` — deterministic headless E2E: real
   raxor-server + fake ACP agent, AG-UI SSE + approval interrupt/resume.
   Requires `cargo build -p raxor-server -p raxor-fake-agent` first.
-- Browser (Playwright) E2E: not run in the build VM (browser download);
-  harness plan: serve apps/raxor-ui against the same fake-backed server,
-  paste bootstrap key, assert chat stream + approval card + Always Allow.
+- `pnpm --filter @raxor/e2e test:browser` — Playwright browser E2E of the
+  chat UI (login, streamed text + tool call, approval card Allow Once)
+  against the same fake-backed server. One-time browser download:
+  `pnpm --filter @raxor/e2e exec playwright install chromium`.
+  Runs in CI as the `browser` job.

@@ -7,6 +7,8 @@ import "@raxor.ai/react/styles.css";
 
 const SERVER = (import.meta as any).env?.VITE_RAXOR_SERVER ?? "http://127.0.0.1:8787";
 
+const items = (d: any) => (Array.isArray(d) ? d : (d?.items ?? []));
+
 function RightPanel() {
   const { agent } = useRaxor();
   const { state } = useRaxorAgent();
@@ -15,9 +17,9 @@ function RightPanel() {
   const [workflow, setWorkflow] = useState<any>(null);
   const refresh = useCallback(async () => {
     const [a, ar, runs] = await Promise.all([
-      agent.rest("/approvals?status=pending").then((r: Response) => r.json()).catch(() => []),
-      agent.rest("/artifacts?limit=20").then((r: Response) => r.json()).catch(() => []),
-      agent.rest("/runs?limit=1").then((r: Response) => r.json()).catch(() => []),
+      agent.rest("/approvals?status=pending").then((r: Response) => r.json()).then(items).catch(() => []),
+      agent.rest("/artifacts?limit=20").then((r: Response) => r.json()).then(items).catch(() => []),
+      agent.rest("/runs?limit=1").then((r: Response) => r.json()).then(items).catch(() => []),
     ]);
     setApprovals(Array.isArray(a) ? a : []);
     setArtifacts(Array.isArray(ar) ? ar : []);

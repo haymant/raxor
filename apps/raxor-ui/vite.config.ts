@@ -9,7 +9,7 @@ const reactPkg = fileURLToPath(new URL('../../packages/raxor-react/', import.met
 
 export default defineConfig({
   plugins: [react()],
-  server: { port: 5173 },
+  server: { host: '127.0.0.1', port: 5173 },
   resolve: {
     alias: [
       { find: /^@raxor\.ai\/react\/styles\.css$/, replacement: `${reactPkg}src/styles.css` },

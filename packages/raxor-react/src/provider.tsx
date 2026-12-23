@@ -240,7 +240,10 @@ export function useRaxorThreads(): {
   const [threads, setThreads] = useState<RaxorThread[]>([]);
   const refresh = useCallback(async () => {
     const res = await agent.rest("/conversations?limit=100");
-    if (res.ok) setThreads(await res.json());
+    if (res.ok) {
+      const data = await res.json();
+      setThreads(Array.isArray(data) ? data : (data.items ?? []));
+    }
   }, [agent]);
   useEffect(() => { void refresh(); }, [refresh]);
   const createThread = useCallback(async (title?: string) => {
