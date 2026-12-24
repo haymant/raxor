@@ -185,3 +185,22 @@ describe("classified source places + readonly arcs", () => {
     expect(names.some((n) => n.startsWith("Write"))).toBe(true);
   });
 });
+
+import { parseNodePositions } from "./workflow";
+
+describe("dragged node position persistence", () => {
+  it("round-trips valid positions", () => {
+    const pos = { "p:done": { x: 120.5, y: -40 }, "t:prompt": { x: 0, y: 88 } };
+    expect(parseNodePositions(JSON.stringify(pos))).toEqual(pos);
+  });
+  it("rejects corrupt or non-numeric entries", () => {
+    expect(parseNodePositions(null)).toEqual({});
+    expect(parseNodePositions("not json")).toEqual({});
+    expect(parseNodePositions("[1,2]")).toEqual({});
+    expect(parseNodePositions(JSON.stringify({
+      "p:done": { x: "10", y: 5 },
+      "t:prompt": { x: 10 },
+      "p:input": { x: 1, y: 2 },
+    }))).toEqual({ "p:input": { x: 1, y: 2 } });
+  });
+});

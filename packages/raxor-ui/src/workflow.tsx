@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Workflow as WorkflowIcon } from "lucide-react";
 import {
   Background, Controls, Handle, MarkerType, MiniMap, Position, ReactFlow,
-  type Edge, type Node, type NodeProps,
+  type Edge, type Node, type NodeChangeset, type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import {
@@ -812,8 +812,51 @@ function transitionRows(t: NetTransition): [string, string][] {
   return rows;
 }
 
+/** User-dragged node positions, persisted per net/mode/conversation
+ *  (layoutKey) in localStorage; auto-layout is the fallback and
+ *  "Reset layout" clears the overrides. */
+export type NodePositions = Record<string, { x: number; y: number }>;
+
+export function parseNodePositions(raw: string | null): NodePositions {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    const out: NodePositions = {};
+    for (const [id, pos] of Object.entries(parsed as Record<string, any>)) {
+      if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
+        out[id] = { x: pos.x, y: pos.y };
+      }
+    }
+    return out;
+  } catch { return {}; }
+}
+
+const layoutStorageKey = (layoutKey: string) => `rx-wf-layout:v1:${layoutKey}`;
+const LAYOUT_EVENT = "rx-wf-layout";
+
+function loadNodePositions(layoutKey: string): NodePositions {
+  try {
+    return parseNodePositions(localStorage.getItem(layoutStorageKey(layoutKey)));
+  } catch { return {}; }
+}
+
+function storeNodePositions(layoutKey: string, pos: NodePositions | null) {
+  try {
+    if (pos && Object.keys(pos).length) {
+      localStorage.setItem(layoutStorageKey(layoutKey), JSON.stringify(pos));
+    } else {
+      localStorage.removeItem(layoutStorageKey(layoutKey));
+    }
+  } catch { /* storage unavailable: drag still works for the session */ }
+  // Keep the inline and expanded instances of the same net in sync.
+  window.dispatchEvent(new CustomEvent(LAYOUT_EVENT, { detail: { layoutKey } }));
+}
+
 export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
-  detailContext }: {
+  detailContext, layoutKey }: {
   net: Net;
   tokens: WfToken[];
   mode: "petri" | "dag";
@@ -821,14 +864,79 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
   tall?: boolean;
   /** Chat-history items for run-level detail (same elements as chat). */
   detailContext?: { parts: any[]; approvals: any[] };
+  /** Persistence scope for dragged positions (conversation + net +
+   *  granularity + mode, supplied by WorkflowPanel). */
+  layoutKey?: string;
 }) {
   const [hover, setHover] = useState<string>("");
   const [selected, setSelected] = useState<string>("");
   const [selectedEdge, setSelectedEdge] = useState<string>("");
   const dark = typeof document !== "undefined"
     && document.documentElement.dataset.theme === "dark";
+  const scope = layoutKey ?? `net:${net.id}:${net.revision}:${mode}`;
+  const [overrides, setOverrides] = useState<NodePositions>(
+    () => loadNodePositions(scope));
+  const overridesRef = useRef(overrides);
+  overridesRef.current = overrides;
+  const [dragging, setDragging] = useState<string>("");
+  const dragStart = useRef<{ id: string; x: number; y: number } | null>(null);
+  const suppressClickUntil = useRef(0);
+  const [flowEpoch, setFlowEpoch] = useState(0);
 
-  const { nodes, edges } = useMemo(() => {
+  // Reload overrides when the scope changes (mode/granularity/
+  // conversation switch) or another instance of this net saves.
+  useEffect(() => {
+    setOverrides(loadNodePositions(scope));
+    const sync = (e: Event) => {
+      if ((e as CustomEvent).detail?.layoutKey !== scope) return;
+      const next = loadNodePositions(scope);
+      if (JSON.stringify(next) !== JSON.stringify(overridesRef.current)) {
+        setOverrides(next);
+      }
+    };
+    const storage = (e: StorageEvent) => {
+      if (e.key === layoutStorageKey(scope)) {
+        setOverrides(parseNodePositions(e.newValue));
+      }
+    };
+    window.addEventListener(LAYOUT_EVENT, sync);
+    window.addEventListener("storage", storage);
+    return () => {
+      window.removeEventListener(LAYOUT_EVENT, sync);
+      window.removeEventListener("storage", storage);
+    };
+  }, [scope]);
+
+  const persist = useCallback((pos: NodePositions) => {
+    storeNodePositions(scope, pos);
+  }, [scope]);
+
+  const onNodesChange = useCallback((changes: NodeChangeset) => {
+    let next: NodePositions | null = null;
+    let finished = false;
+    for (const change of changes.getByType("position")) {
+      if (change.position) {
+        next = { ...(next ?? overridesRef.current),
+          [change.id]: change.position };
+        if (!change.dragging) finished = true;
+      }
+    }
+    if (next) {
+      overridesRef.current = next;
+      setOverrides(next);
+      if (finished) persist(next);
+    }
+  }, [persist]);
+
+  const resetLayout = useCallback(() => {
+    overridesRef.current = {};
+    setOverrides({});
+    storeNodePositions(scope, null);
+    // Remount so fitView reframes the restored auto-layout.
+    setFlowEpoch((n) => n + 1);
+  }, [scope]);
+
+  const { nodes: layoutNodes, edges } = useMemo(() => {
     const tokenPlaces = new Set(tokens.map((t) => t.placeKey));
     const tState = (t: NetTransition) =>
       t.outputs.some((o) => tokenPlaces.has(o)) ? "done"
@@ -927,6 +1035,14 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
     }));
     return { nodes: ns, edges: es };
   }, [net, tokens, mode, enabled]);
+
+  // Dragged positions win over auto-layout; edges follow their nodes.
+  const nodes = useMemo(() => layoutNodes.map((n) => ({
+    ...n,
+    position: overrides[n.id] ?? n.position,
+    selected: n.id === selected,
+    draggable: true,
+  })), [layoutNodes, overrides, selected]);
 
   // Detail = the SAME assistant-ui elements as chat, populated with
   // the history items this net item indexes (duality principle).
@@ -1136,18 +1252,48 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
           {net.color_sets?.length ? ` · color sets: ${net.color_sets.join(", ")}` : ""}
           {enabled.length ? ` · enabled: ${enabled.join(", ")}` : ""}
         </span>
+        <button type="button" className="ghost-btn rx-wf-reset-layout"
+          disabled={!Object.keys(overrides).length}
+          title="Restore auto-layout (clear dragged node positions)"
+          onClick={resetLayout}>
+          Reset layout
+        </button>
       </div>
       <div className={`rx-workflow-flow${tall ? " rx-workflow-tall" : ""}${dark ? " dark" : ""}`}
         aria-label={`${mode} workflow diagram with ${nodes.length} nodes`}>
         <ReactFlow
+          key={flowEpoch}
           nodes={nodes} edges={edges} nodeTypes={nodeTypes}
           fitView fitViewOptions={{ padding: 0.15 }}
           minZoom={0.2} maxZoom={2.5}
-          nodesDraggable={false} nodesConnectable={false}
+          nodesDraggable panOnDrag nodesConnectable={false}
           elementsSelectable
-          onNodeMouseEnter={(_, n) => setHover(n.id)}
+          onNodesChange={onNodesChange}
+          onNodeDragStart={(_, n) => {
+            dragStart.current = { id: n.id, x: n.position.x, y: n.position.y };
+            setDragging(n.id);
+            setHover("");
+          }}
+          onNodeDragStop={(_, n) => {
+            setDragging("");
+            const start = dragStart.current;
+            dragStart.current = null;
+            // A real drag must not also pin the detail card.
+            if (start && start.id === n.id
+              && Math.hypot(n.position.x - start.x, n.position.y - start.y) > 4) {
+              suppressClickUntil.current = Date.now() + 300;
+            }
+            const next = { ...overridesRef.current, [n.id]: n.position };
+            overridesRef.current = next;
+            setOverrides(next);
+            persist(next);
+          }}
+          onNodeMouseEnter={(_, n) => { if (!dragging) setHover(n.id); }}
           onNodeMouseLeave={() => setHover("")}
-          onNodeClick={(_, n) => { setSelected(n.id); setSelectedEdge(""); }}
+          onNodeClick={(_, n) => {
+            if (Date.now() < suppressClickUntil.current) return;
+            setSelected(n.id); setSelectedEdge("");
+          }}
           onEdgeClick={(_, e) => { setSelectedEdge(e.id); setSelected(""); }}
           onPaneClick={() => { setSelected(""); setSelectedEdge(""); }}
           proOptions={{ hideAttribution: true }}
@@ -1156,7 +1302,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
           <Controls showInteractive={false} />
           {tall ? <MiniMap pannable zoomable /> : null}
         </ReactFlow>
-        {hover && hover !== selected ? (
+        {hover && hover !== selected && !dragging ? (
           <div className="rx-wf-tooltip">{card(hover, false)}</div>
         ) : null}
       </div>
@@ -1164,7 +1310,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         <span><i className="rx-wf-dot rx-wf-dot-active" /> token / active</span>
         <span><i className="rx-wf-dot rx-wf-dot-done" /> done</span>
         <span><i className="rx-wf-dot rx-wf-dot-pending" /> pending</span>
-        <span>○ place · ╌○ source place (readonly) · ▭ transition · hover for card · click node/arc for element detail</span>
+        <span>○ place · ╌○ source place (readonly) · ▭ transition · drag nodes to arrange (saved) · drag background to pan · hover for card · click node/arc for element detail</span>
       </div>
       {selected ? (
         <div className="rx-workflow-detail">{card(selected, true)}</div>
@@ -1282,6 +1428,14 @@ export function WorkflowPanel({ rest, conversationId, bare = false }: {
   const shownNet = granularity === "tool" ? toolNet?.net ?? null : net;
   const shownTokens = granularity === "tool" ? toolNet?.tokens ?? [] : tokens;
   const shownEnabled = granularity === "tool" ? [] : enabled;
+  // Dragged positions persist per conversation + net + granularity
+  // (+ density at tool level) + Petri/DAG mode; inline and expanded
+  // instances share the scope and stay in sync.
+  const layoutKey = shownNet
+    ? [conversationId, granularity,
+      granularity === "tool" ? density : "run", mode,
+      shownNet.id, shownNet.revision].join("|")
+    : undefined;
 
   return (
     <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Workflow"}>
@@ -1322,7 +1476,7 @@ export function WorkflowPanel({ rest, conversationId, bare = false }: {
           </div>
           {shownNet ? (
             <>
-              <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode} enabled={shownEnabled} detailContext={toolData} />
+              <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode} enabled={shownEnabled} detailContext={toolData} layoutKey={layoutKey} />
               <button type="button" className="ghost-btn"
                 onClick={() => setExpanded(true)}>Expand diagram</button>
               {expanded ? (
@@ -1336,7 +1490,8 @@ export function WorkflowPanel({ rest, conversationId, bare = false }: {
                         onClick={() => setExpanded(false)}>Close</button>
                     </div>
                     <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode}
-                      enabled={shownEnabled} tall detailContext={toolData} />
+                      enabled={shownEnabled} tall detailContext={toolData}
+                      layoutKey={layoutKey} />
                   </div>
                 </div>
               ) : null}

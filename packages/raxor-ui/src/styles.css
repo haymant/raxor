@@ -627,11 +627,17 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-artifact-meta { font-family:ui-monospace,monospace; font-size:11px; color:var(--rx-muted); }
 .rx-panel-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .rx-workflow-bar { display:flex; align-items:center; gap:6px; margin:6px 0; font-size:12px; }
+.rx-wf-reset-layout { margin-left:auto; }
+.rx-wf-reset-layout:disabled { opacity:.45; cursor:default; }
 .rx-workflow-flow { position:relative; height:300px; border:1px solid var(--rx-border); border-radius:12px; overflow:hidden; background:var(--rx-bg); }
+.rx-workflow-flow .react-flow__node { cursor:grab; }
+.rx-workflow-flow .react-flow__node.dragging { cursor:grabbing; }
+.rx-workflow-flow .react-flow__pane { cursor:grab; }
+.rx-workflow-flow .react-flow__pane.dragging { cursor:grabbing; }
 .rx-workflow-tall { height:520px; }
 .rx-workflow-flow .react-flow__attribution { display:none; }
 .rx-wf-handle { opacity:0; pointer-events:none; }
-.rx-wf-place { width:76px; height:76px; border-radius:50%; border:2px solid var(--rx-muted); background:var(--rx-surface); color:var(--rx-text); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; font-family:ui-monospace,monospace; font-size:10px; text-align:center; padding:6px; cursor:pointer; }
+.rx-wf-place { width:76px; height:76px; border-radius:50%; border:2px solid var(--rx-muted); background:var(--rx-surface); color:var(--rx-text); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; font-family:ui-monospace,monospace; font-size:10px; text-align:center; padding:6px; cursor:grab; }
 .rx-wf-place.rx-wf-token-active, .rx-wf-place.rx-wf-token-waiting { border-color:#3b82f6; box-shadow:0 0 0 3px rgba(59,130,246,.25); }
 .rx-wf-place.rx-wf-token-done { border-color:#22c55e; }
 .rx-wf-place.rx-wf-token-failed, .rx-wf-place.rx-wf-token-cancelled { border-color:var(--rx-danger); }
@@ -641,7 +647,7 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-wf-token.rx-wf-token-done { background:#22c55e; } .rx-wf-token.rx-wf-token-waiting { background:#f59e0b; }
 .rx-wf-token.rx-wf-token-failed, .rx-wf-token.rx-wf-token-cancelled { background:var(--rx-danger); }
 .rx-wf-end { font-size:8px; color:var(--rx-muted); }
-.rx-wf-transition { min-width:104px; max-width:140px; border:2px solid var(--rx-border); border-radius:8px; background:var(--rx-surface); color:var(--rx-text); display:flex; flex-direction:column; align-items:center; gap:1px; padding:8px 10px; font-family:ui-monospace,monospace; cursor:pointer; }
+.rx-wf-transition { min-width:104px; max-width:140px; border:2px solid var(--rx-border); border-radius:8px; background:var(--rx-surface); color:var(--rx-text); display:flex; flex-direction:column; align-items:center; gap:1px; padding:8px 10px; font-family:ui-monospace,monospace; cursor:grab; }
 .rx-wf-transition-label { font-size:12px; font-weight:600; overflow-wrap:anywhere; text-align:center; }
 .rx-wf-transition-action { font-size:10px; color:var(--rx-muted); text-transform:uppercase; letter-spacing:.06em; }
 .rx-wf-class-deterministic { border-style:dashed; }

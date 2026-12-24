@@ -863,3 +863,92 @@ test("responsive header: title truncates, buttons <=50%, overflow menu works", a
   expect(titleBox.x + titleBox.width).toBeLessThanOrEqual(actionsBox2.x + 1);
   await page.screenshot({ path: "../../your_files/raxor-dialogs-header-narrow-2026-12-24.png" });
 });
+
+test("workflow nodes draggable, positions persist, reset restores", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await login(page);
+  await page.getByPlaceholder(/Send a message/).fill("hi tool");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/)).toBeVisible({ timeout: 15_000 });
+
+  const openWorkflow = async () => {
+    await openDialog(page, "Workflow");
+    const diagram = page.locator('[data-slot="workflow-diagram"]');
+    await expect(diagram.locator('[data-node="p:done"]')).toBeVisible({ timeout: 15_000 });
+    return diagram;
+  };
+  const dragNode = async (loc: import("@playwright/test").Locator,
+    dx: number, dy: number) => {
+    const box = (await loc.boundingBox())!;
+    const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+    await page.mouse.move(cx, cy);
+    await page.mouse.down();
+    await page.mouse.move(cx + dx / 2, cy + dy / 2, { steps: 6 });
+    await page.mouse.move(cx + dx, cy + dy, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(150);
+    return (await loc.boundingBox())!;
+  };
+  const rel = async (diagram: import("@playwright/test").Locator,
+    loc: import("@playwright/test").Locator) => {
+    const d = (await diagram.locator(".rx-workflow-flow").boundingBox())!;
+    const b = (await loc.boundingBox())!;
+    return { x: b.x - d.x, y: b.y - d.y };
+  };
+
+  let diagram = await openWorkflow();
+  const place = diagram.locator('[data-node="p:done"]');
+  const transition = diagram.locator('[data-node="t:prompt"]');
+  const place0 = await rel(diagram, place);
+  const trans0 = await rel(diagram, transition);
+  await expect(diagram.getByRole("button", { name: "Reset layout" }))
+    .toBeDisabled();
+
+  // Drag a place and a transition; edges follow, no detail pinned.
+  await dragNode(place, -70, 55);
+  await dragNode(transition, 45, -40);
+  const place1 = await rel(diagram, place);
+  const trans1 = await rel(diagram, transition);
+  expect(Math.abs(place1.x - place0.x)).toBeGreaterThan(25);
+  expect(Math.abs(place1.y - place0.y)).toBeGreaterThan(20);
+  expect(Math.abs(trans1.x - trans0.x) + Math.abs(trans1.y - trans0.y))
+    .toBeGreaterThan(25);
+  await expect(diagram.locator(".rx-workflow-detail")).toHaveCount(0);
+  await expect(diagram.locator(".react-flow__edge").first()).toBeVisible();
+  await expect(diagram.getByRole("button", { name: "Reset layout" }))
+    .toBeEnabled();
+  // Positions persisted to localStorage under a scoped key.
+  const stored = await page.evaluate(() =>
+    Object.keys(localStorage).filter((k) => k.startsWith("rx-wf-layout:")));
+  expect(stored.length).toBeGreaterThan(0);
+
+  // Reload: dragged layout restored for this conversation/net/mode.
+  await page.reload();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  diagram = await openWorkflow();
+  const place2 = await rel(diagram, diagram.locator('[data-node="p:done"]'));
+  // Still displaced from the auto-layout spot (fitView may rescale).
+  expect(Math.hypot(place2.x - place0.x, place2.y - place0.y))
+    .toBeGreaterThan(20);
+
+  // Reset restores auto-layout and clears persistence.
+  await diagram.getByRole("button", { name: "Reset layout" }).click();
+  await page.waitForTimeout(300);
+  const place3 = await rel(diagram, diagram.locator('[data-node="p:done"]'));
+  expect(Math.hypot(place3.x - place0.x, place3.y - place0.y))
+    .toBeLessThan(15);
+  await expect(diagram.getByRole("button", { name: "Reset layout" }))
+    .toBeDisabled();
+
+  // DAG mode nodes draggable too.
+  await page.getByRole("button", { name: "DAG", exact: true }).click();
+  const dagNode = diagram.locator('[data-node="t:complete"]');
+  await expect(dagNode).toBeVisible();
+  const dag0 = await rel(diagram, dagNode);
+  await dragNode(dagNode, -55, 45);
+  const dag1 = await rel(diagram, dagNode);
+  expect(Math.hypot(dag1.x - dag0.x, dag1.y - dag0.y)).toBeGreaterThan(25);
+  await page.screenshot({ path: "test-results/workflow-draggable.png" });
+});
