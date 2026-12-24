@@ -306,13 +306,17 @@ describe("prompt completeness: prompt/reasoning/final mapped", () => {
     const names = built.net.transitions.map((t) => t.name);
     expect(names[0]).toContain("Prompt: Summarize");
     expect(names).toContain("Reasoning");
-    expect(names[names.length - 1]).toBe("Final response");
+    expect(names).toContain("Final response");
+    // Human-after stub: a next prompt exists in this fixture.
+    expect(names[names.length - 1]).toContain("Human thinking");
     expect(built.net.places.some((pl) => pl.id === "done"
       && pl.name.includes("answer"))).toBe(true);
     expect(built.tokens[0].placeKey).toBe("done");
     expect(built.tokens[0].state).toBe("done");
-    const plan = built.net.arcs!.filter((a) => a.arc_kind === "plan");
+    const plan = built.net.arcs!.filter((a) =>
+      a.arc_kind === "plan" || a.arc_kind === "fork");
     expect(plan).toHaveLength(2); // reasoning fans out to both tools
+    expect(plan.every((a) => a.arc_kind === "fork")).toBe(true);
     const prompt = built.net.transitions.find((t) => t.id === "prompt")!;
     expect(anchors2(prompt.detail)).toContain("message:u1");
     const reasoning = built.net.transitions
@@ -332,8 +336,11 @@ describe("prompt completeness: prompt/reasoning/final mapped", () => {
     const names = built.net.transitions.map((t) => t.name);
     expect(names[0]).toContain("Prompt:");
     expect(names).toContain("Reasoning");
-    expect(names[names.length - 1]).toBe("Final response");
-    expect(built.net.arcs!.some((a) => a.arc_kind === "plan")).toBe(true);
+    expect(names).toContain("Final response");
+    // Human-after stub: a next prompt exists in this fixture.
+    expect(names[names.length - 1]).toContain("Human thinking");
+    expect(built.net.arcs!.some((a) =>
+      a.arc_kind === "plan" || a.arc_kind === "fork")).toBe(true);
     expect(built.tokens[0].placeKey).toBe("done");
     const nodes = built.net.places.length + built.net.transitions.length;
     expect(nodes).toBeLessThanOrEqual(9 + 2 * MAX_CONCISE_GROUPS + 4);
@@ -378,5 +385,111 @@ describe("prompt completeness: prompt/reasoning/final mapped", () => {
     const capped = buildForestToolNet(many)!;
     expect(capped.net.subnets).toHaveLength(6);
     expect(capped.net.forestNote).toContain("latest 6 of 20");
+  });
+});
+
+import { deriveCausalBatches, fmtGap } from "./workflow";
+
+describe("causal order, concurrency, human thinking", () => {
+  const messages = [
+    { id: "u1", role: "user", sequence: 1, text: "first parallel",
+      created_at: "2026-12-24T00:00:00Z" },
+    { id: "a1", role: "assistant", sequence: 2, run_id: "r1",
+      text: "done one", created_at: "2026-12-24T00:01:00Z" },
+    { id: "u2", role: "user", sequence: 3, text: "second please",
+      created_at: "2026-12-24T00:03:30Z" },
+    { id: "a2", role: "assistant", sequence: 4, run_id: "r2",
+      text: "done two", created_at: "2026-12-24T00:04:00Z" },
+  ];
+  const tool = (id: string, title: string, mid: string, i: number) => ({
+    type: "tool-call", toolCallId: id, __messageId: mid, __partIndex: i,
+    args: { title, kind: "read", status: "completed",
+      input: { path: "README.md" } },
+  });
+  const parts = [
+    { type: "reasoning", text: "fan out", __messageId: "a1", __partIndex: 0 },
+    tool("t1", "Viewing alpha.md", "a1", 1),
+    tool("t2", "Viewing beta.md", "a1", 2),
+    tool("t3", "Finding gamma", "a1", 3),
+    { type: "reasoning", text: "results in", __messageId: "a1", __partIndex: 4 },
+    tool("t4", "Viewing delta.md", "a1", 5),
+    { type: "text", text: "done one", __messageId: "a1", __partIndex: 6 },
+    { type: "reasoning", text: "again", __messageId: "a2", __partIndex: 0 },
+    tool("t5", "Viewing epsilon.md", "a2", 1),
+    { type: "text", text: "done two", __messageId: "a2", __partIndex: 2 },
+  ];
+
+  it("batches: consecutive tools concurrent, reasoning-separated sequential", () => {
+    const units = derivePromptUnits(messages, parts, []);
+    const batches = deriveCausalBatches(units[0].parts);
+    expect(batches).toHaveLength(2);
+    expect(batches[0].concurrent).toBe(true);
+    expect(batches[0].parts).toHaveLength(3);
+    expect(batches[1].concurrent).toBe(false);
+  });
+
+  it("human gap derived from message timestamps", () => {
+    const units = derivePromptUnits(messages, parts, []);
+    expect(units[1].humanGapBeforeMs).toBe(150_000);
+    expect(units[0].humanGapAfterMs).toBe(150_000);
+    expect(units[0].hasNextPrompt).toBe(true);
+    expect(fmtGap(150_000)).toBe("3m");
+    expect(fmtGap(undefined)).toBeNull();
+  });
+
+  it("detailed: seq badges, fork/join, result->reasoning causal arc", () => {
+    const units = derivePromptUnits(messages, parts, []);
+    const built = buildToolNet(units[0].parts, [],
+      { promptUnit: units[0], workspaceRoot: "/ws" })!;
+    const ts = built.net.transitions;
+    expect(ts.find((t) => t.action === "prompt")!.seq).toBe(1);
+    const tools = ts.filter((t) => t.action === "tool");
+    expect(tools.map((t) => t.seq)).toEqual([3, 4, 5, 7]);
+    expect(tools.slice(0, 3).every((t) => t.concurrent)).toBe(true);
+    expect(tools[3].concurrent).toBe(false);
+    const arcs = built.net.arcs!;
+    expect(arcs.filter((a) => a.arc_kind === "fork")).toHaveLength(3);
+    expect(arcs.filter((a) => a.arc_kind === "join")).toHaveLength(3);
+    const causal = arcs.filter((a) => a.arc_kind === "causal");
+    // batch1 result -> reasoning2, batch2 result -> final
+    expect(causal.some((a) => a.label?.includes("result ∥ join"))).toBe(true);
+    expect(built.net.places.some((pl) => pl.name === "result ∥×3")).toBe(true);
+    // human-after stub (next prompt exists), no human-before on #1
+    expect(ts.some((t) => t.action === "human"
+      && t.name.includes("Human thinking"))).toBe(true);
+    expect(built.net.places.some((pl) => pl.id === "prev-answer"))
+      .toBe(false);
+  });
+
+  it("second prompt single view: human-before stub with duration", () => {
+    const units = derivePromptUnits(messages, parts, []);
+    const built = buildConciseToolNet(units[1].parts, [],
+      { promptUnit: units[1], workspaceRoot: "/ws" })!;
+    const human = built.net.transitions.find((t) => t.action === "human")!;
+    expect(human.name).toContain("Human thinking");
+    expect(human.delay_ms).toBe(150_000);
+    expect(built.net.places.some((pl) => pl.id === "prev-answer")).toBe(true);
+    const prompt = built.net.transitions.find((t) => t.action === "prompt")!;
+    expect(prompt.inputs).toEqual(["prompt-ready"]);
+  });
+
+  it("forest: subnets linked by human transition, concise concurrent", () => {
+    const units = derivePromptUnits(messages, parts, []);
+    const built = buildForestToolNet(units, { workspaceRoot: "/ws" })!;
+    const human = built.net.transitions
+      .filter((t) => t.action === "human");
+    expect(human).toHaveLength(1);
+    expect(human[0].inputs).toContain("u0:done");
+    expect(built.net.arcs!.some((a) => a.arc_kind === "human"
+      && a.from === "u0:done")).toBe(true);
+    const prompt2 = built.net.transitions.find((t) => t.id === "u1:prompt")!;
+    expect(prompt2.inputs).toEqual(["u1:prompt-ready"]);
+    // concise group carries concurrency + order annotation
+    const viewing = built.net.transitions.find((t) =>
+      t.id === "u0:tool0")!;
+    expect(viewing.concurrent).toBe(true);
+    expect(viewing.description).toContain("∥ concurrent (inferred)");
+    expect(built.net.arcs!.some((a) => a.arc_kind === "fork")).toBe(true);
+    expect(built.net.arcs!.some((a) => a.arc_kind === "join")).toBe(true);
   });
 });

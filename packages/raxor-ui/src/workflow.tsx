@@ -170,6 +170,10 @@ interface NetTransition {
   tool_class?: ToolClass;
   source?: SourceKind;
   guard_detail?: [string, string][];
+  /** Observed stream order (1-based) + concurrent-batch annotation.
+   *  Order is reliable (persisted parts order); causality between
+   *  adjacent segments is inferred, not proven — see map doc. */
+  seq?: number; batch?: number; concurrent?: boolean; lane?: number;
   subnet?: string;
   detail?: NetDetail;
 }
@@ -180,7 +184,8 @@ interface NetArc {
    *  append, version unchanged — LI correction 2026-12-24);
    *  readonly = dashed source arc (no token consumed from the source
    *  place); guard = HITL predicate arc. */
-  arc_kind?: "read" | "readonly" | "guard" | "consume" | "produce" | "plan";
+  arc_kind?: "read" | "readonly" | "guard" | "consume" | "produce" | "plan"
+    | "causal" | "fork" | "join" | "human";
   detail?: NetDetail & { bound?: [string, string][] };
 }
 interface Net {
@@ -267,6 +272,9 @@ export interface ProjectionOptions {
   /** Prompt unit being projected (prompt/reasoning/final mapping).
    *  Absent = legacy parts-only projection (unit tests, standalone). */
   promptUnit?: PromptUnit;
+  /** Forest builder adds inter-prompt Human-thinking links itself;
+   *  per-unit builders otherwise render start/end stubs. */
+  suppressHumanStubs?: boolean;
 }
 
 /** One user prompt + the assistant turn(s) answering it: the unit a
@@ -275,7 +283,7 @@ export interface ProjectionOptions {
  *  latest / all / one prompt in the workflow title bar. */
 export interface PromptMessage {
   id: string; role: string; text?: string;
-  sequence?: number; run_id?: string;
+  sequence?: number; run_id?: string; created_at?: string;
 }
 export interface PromptUnit {
   id: string; index: number; label: string;
@@ -283,6 +291,11 @@ export interface PromptUnit {
   assistantMessages: PromptMessage[];
   parts: any[]; approvals: any[];
   userOrdinal: number; assistantOrdinal: number;
+  /** Human-thinking gap before this prompt: prev assistant message
+   *  created_at -> this user message created_at (ms, if known). */
+  humanGapBeforeMs?: number;
+  humanGapAfterMs?: number;
+  hasNextPrompt?: boolean;
 }
 
 const truncateLabel = (s: string, n = 42) =>
@@ -338,7 +351,9 @@ export function derivePromptUnits(
         userOrdinal, assistantOrdinal: assistantOrdinal + 1,
       };
       units.push(unit);
-      annotate(unit, msg);
+      // User parts are the prompt itself (mapped via userMessage);
+      // annotating them would render the prompt as a Response segment.
+      if (msg.role !== "user") annotate(unit, msg);
     } else if (msg.role === "assistant") {
       assistantOrdinal += 1;
       if (!units.length) {
@@ -404,6 +419,27 @@ export function derivePromptUnits(
       if (i >= 0) unit.approvals.push(pool.splice(i, 1)[0]);
     }
   }
+  const ts = (m?: PromptMessage) => {
+    const t = m?.created_at ? Date.parse(m.created_at) : NaN;
+    return Number.isFinite(t) ? t : null;
+  };
+  units.forEach((unit, i) => {
+    const prev = units[i - 1];
+    const next = units[i + 1];
+    unit.hasNextPrompt = !!next;
+    const prevEnd = prev ? ts(prev.assistantMessages[
+      prev.assistantMessages.length - 1]) : null;
+    const start = ts(unit.userMessage);
+    if (prevEnd != null && start != null && start >= prevEnd) {
+      unit.humanGapBeforeMs = start - prevEnd;
+    }
+    const end = ts(unit.assistantMessages[
+      unit.assistantMessages.length - 1]);
+    const nextStart = next ? ts(next.userMessage) : null;
+    if (end != null && nextStart != null && nextStart >= end) {
+      unit.humanGapAfterMs = nextStart - end;
+    }
+  });
   return units;
 }
 
@@ -652,6 +688,70 @@ export function historySegments(parts: any[]): HistorySegment[] {
   return segs;
 }
 
+/** Causal batches: maximal consecutive tool segments between
+ *  reasoning/text segments. A batch of >1 is annotated concurrent
+ *  (AND-split fork from the preceding reasoning, AND-join into a
+ *  result place feeding the next reasoning/response/final).
+ *  Reliability: persisted part order is exact, so sequence and
+ *  batch adjacency are reliable; that the agent truly executed
+ *  them in parallel, or that the next reasoning causally used a
+ *  given result, is inferred from adjacency — ACP parts carry no
+ *  per-tool timestamps or dependency ids to prove either. */
+export interface CausalBatch {
+  index: number; segmentIndexes: number[]; parts: any[];
+  concurrent: boolean;
+}
+export function deriveCausalBatches(parts: any[]): CausalBatch[] {
+  return causalBatchesOf(historySegments(parts));
+}
+function causalBatchesOf(segments: HistorySegment[]): CausalBatch[] {
+  const batches: CausalBatch[] = [];
+  segments.forEach((seg, i) => {
+    if (seg.kind !== "tool") return;
+    const last = batches[batches.length - 1];
+    if (last && last.segmentIndexes[last.segmentIndexes.length - 1] === i - 1) {
+      last.segmentIndexes.push(i);
+      last.parts.push(seg.part);
+      last.concurrent = last.parts.length > 1;
+    } else {
+      batches.push({ index: batches.length, segmentIndexes: [i],
+        parts: [seg.part], concurrent: false });
+    }
+  });
+  return batches;
+}
+
+export const fmtGap = (ms?: number): string | null => {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return null;
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s`;
+  if (ms < 3_600_000) return `${Math.round(ms / 60_000)}m`;
+  return `${(ms / 3_600_000).toFixed(1)}h`;
+};
+
+/** Human-thinking transition between prompts: previous answer
+ *  token + user intent -> human -> next prompt token. Approval /
+ *  elicitation waits are already human (guard) transitions; this
+ *  is the between-prompt gap. Duration is observed wall-clock
+ *  (message timestamps), not proof the human spent it thinking. */
+function humanTransition(
+  id: string, inputs: string[], outputs: string[],
+  gapMs: number | undefined, anchors: string[],
+): NetTransition {
+  const gap = fmtGap(gapMs);
+  return {
+    id, name: gap ? `Human thinking · ${gap}` : "Human thinking",
+    class: "semantic", action: "human", inputs, outputs,
+    assignee: "human",
+    delay_ms: gapMs,
+    description: "between-prompt human transition: previous answer "
+      + "token is read by the human, who produces the next prompt"
+      + (gap ? ` · observed gap ${gap} (message timestamps)` : "")
+      + " · duration is wall-clock, not proven thinking time",
+    detail: { anchors, count: 1 },
+  };
+}
+
 export function buildToolNet(parts: any[], approvals: any[],
   opts: ProjectionOptions = {}):
   { net: Net; tokens: WfToken[] } | null {
@@ -698,15 +798,37 @@ export function buildToolNet(parts: any[], approvals: any[],
   if (unit?.userMessage) {
     const acc = accFor("user");
     acc.targets.push(unit.label);
+    let promptInput = "source:user";
+    if (unit.index > 0 && !opts.suppressHumanStubs) {
+      places.push({ id: "prev-answer", name: "prev answer",
+        color_set: "answer", is_start: true,
+        detail: { anchors: promptAnchors(unit), count: 1,
+          provenance: ["previous prompt's final response"] } });
+      places.push({ id: "prompt-ready", name: "prompt ready",
+        color_set: "context" });
+      transitions.push(humanTransition("human-before",
+        ["prev-answer", "source:user"], ["prompt-ready"],
+        unit.humanGapBeforeMs, promptAnchors(unit)));
+      arcs.push({ from: "prev-answer", to: "human-before",
+        label: "answer read", arc_kind: "human",
+        detail: { anchors: promptAnchors(unit) } });
+      arcs.push({ from: "source:user", to: "human-before",
+        label: "intent", arc_kind: "human",
+        detail: { anchors: promptAnchors(unit) } });
+      arcs.push({ from: "human-before", to: "prompt-ready",
+        label: "next prompt", arc_kind: "human",
+        detail: { anchors: promptAnchors(unit) } });
+      promptInput = "prompt-ready";
+    }
     transitions.push({
       id: "prompt", name: `Prompt: ${unit.label}`.slice(0, 48),
-      class: "semantic", action: "prompt",
-      inputs: ["source:user"], outputs: [cur],
+      class: "semantic", action: "prompt", seq: 1,
+      inputs: [promptInput], outputs: [cur],
       description: `initial prompt · ${(unit.userMessage.text ?? "").slice(0, 160)}`,
       detail: { anchors: promptAnchors(unit), count: 1 },
     });
-    arcs.push({ from: "source:user", to: "prompt", label: "prompt",
-      arc_kind: "readonly",
+    arcs.push({ from: promptInput, to: "prompt", label: "prompt",
+      arc_kind: promptInput === "source:user" ? "readonly" : "human",
       detail: { anchors: promptAnchors(unit),
         bound: [["prompt", unit.label]] } });
     arcs.push({ from: "prompt", to: cur, label: "OUT context v0",
@@ -721,6 +843,30 @@ export function buildToolNet(parts: any[], approvals: any[],
   });
   let finalPlace: string | null = null;
   let finalPart: any = null;
+  // Causal order: batches of consecutive tools; each batch joins
+  // into a result place that causally feeds the next reasoning /
+  // response / final transition (observed order, inferred cause).
+  const batches = causalBatchesOf(segments);
+  const batchOf = new Map<number, { batch: CausalBatch; lane: number }>();
+  for (const b of batches) {
+    b.segmentIndexes.forEach((si, lane) => batchOf.set(si, { batch: b, lane }));
+  }
+  let pendingResult: { place: string; batch: CausalBatch } | null = null;
+  const causalArc = (toTid: string, anchors: string[]) => {
+    if (!pendingResult) return;
+    arcs.push({ from: pendingResult.place, to: toTid,
+      label: pendingResult.batch.concurrent
+        ? `result ∥ join → next (observed order)`
+        : "result → next (observed order)",
+      arc_kind: "causal",
+      detail: { anchors,
+        bound: [["batch", `#${pendingResult.batch.index + 1}`
+          + (pendingResult.batch.concurrent
+            ? ` ∥ ×${pendingResult.batch.parts.length} concurrent (inferred)`
+            : " sequential")],
+          ["causality", "observed order; inferred, not proven"]] } });
+    pendingResult = null;
+  };
   segments.forEach((seg, i) => {
     const part = seg.part;
     if (seg.kind === "reasoning") {
@@ -729,6 +875,7 @@ export function buildToolNet(parts: any[], approvals: any[],
       const tid = `reasoning${i}`;
       transitions.push({
         id: tid, name: "Reasoning", class: "semantic", action: "reasoning",
+        seq: i + 2,
         inputs: [cur], outputs: [cur],
         description: `reasoning plans tools, provenance append `
           + `(context v${version} unchanged) · ${String(part.text).slice(0, 160)}`,
@@ -743,10 +890,13 @@ export function buildToolNet(parts: any[], approvals: any[],
         label: `OUT context v${version} · provenance +plan`,
         arc_kind: "read",
         detail: { anchors: reasoningAnchors([part]) } });
+      causalArc(tid, reasoningAnchors([part]));
       for (let j = i + 1; j < segments.length; j++) {
         if (segments[j].kind !== "tool") break;
+        const tb = batchOf.get(j)?.batch;
         arcs.push({ from: tid, to: toolTid.get(segments[j].part)!,
-          label: "plan", arc_kind: "plan",
+          label: tb?.concurrent ? "plan ∥ fork" : "plan",
+          arc_kind: tb?.concurrent ? "fork" : "plan",
           detail: { anchors: reasoningAnchors([part]),
             bound: [["plans", String(
               segments[j].part.args?.title ?? "tool call")]] } });
@@ -765,7 +915,7 @@ export function buildToolNet(parts: any[], approvals: any[],
             provenance: [String(part.text).slice(0, 160)] } });
         transitions.push({
           id: `final${i}`, name: "Final response", class: "semantic",
-          action: "complete", inputs: [cur], outputs: ["done"],
+          action: "complete", seq: i + 2, inputs: [cur], outputs: ["done"],
           description: `complete token · ${String(part.text).slice(0, 160)}`,
           detail: { anchors, count: 1 },
         });
@@ -773,12 +923,13 @@ export function buildToolNet(parts: any[], approvals: any[],
           arc_kind: "consume", detail: { anchors } });
         arcs.push({ from: `final${i}`, to: "done", label: "OUT answer",
           arc_kind: "produce", detail: { anchors } });
+        causalArc(`final${i}`, anchors);
         cur = "done";
       } else {
         provenance.push(`response: ${String(part.text).slice(0, 80)}`);
         transitions.push({
           id: `response${i}`, name: "Response", class: "semantic",
-          action: "response", inputs: [cur], outputs: [cur],
+          action: "response", seq: i + 2, inputs: [cur], outputs: [cur],
           description: `intermediate response, provenance append `
             + `(context v${version} unchanged) · ${String(part.text).slice(0, 160)}`,
           detail: { anchors, count: 1 },
@@ -790,6 +941,7 @@ export function buildToolNet(parts: any[], approvals: any[],
         arcs.push({ from: `response${i}`, to: cur,
           label: `OUT context v${version} · provenance +response`,
           arc_kind: "read", detail: { anchors } });
+        causalArc(`response${i}`, anchors);
       }
       return;
     }
@@ -814,7 +966,8 @@ export function buildToolNet(parts: any[], approvals: any[],
       places.push({ id: approved, name: "guard ✓", color_set: "context" });
       transitions.push({
         id: gid, name: `approve: ${approval.capability ?? "tool"}`,
-        class: "semantic", action: "hitl", inputs: [cur], outputs: [approved],
+        class: "semantic", action: "hitl", seq: i + 2,
+        inputs: [cur], outputs: [approved],
         assignee: approval.decided_by ?? "human",
         guard: `human evaluates: ${approval.capability ?? "?"}`
           + (atarget ? ` on ${atarget}` : ""),
@@ -861,11 +1014,18 @@ export function buildToolNet(parts: any[], approvals: any[],
       });
     }
     const tid = toolTid.get(p)!;
+    const tb = batchOf.get(i);
     transitions.push({
       id: tid, name: title.slice(0, 42), class: "semantic", action: "tool",
+      seq: i + 2, batch: tb?.batch.index, concurrent: tb?.batch.concurrent,
+      lane: tb?.lane,
       tool_class: cls, source, inputs: [input], outputs: [next],
       description: `${cls} · source=${SOURCE_LABEL[source]}`
         + `${target ? ` · ${target}` : ""} · ACP kind=${kind} · status=${status}`
+        + (tb ? ` · batch #${tb.batch.index + 1}`
+          + (tb.batch.concurrent
+            ? ` ∥ concurrent lane ${tb.lane + 1}/${tb.batch.parts.length} (inferred)`
+            : " sequential") : "")
         + (readonly
           ? ` · readonly: context v${version} unchanged, `
             + (cls === "observe" ? "inspected only"
@@ -922,7 +1082,43 @@ export function buildToolNet(parts: any[], approvals: any[],
         detail: { anchors: anchorsForDetail({ parts: [p] }) } });
     }
     cur = next;
+    if (tb && tb.lane === tb.batch.parts.length - 1) {
+      const rp = `result${tb.batch.index}`;
+      places.push({ id: rp,
+        name: tb.batch.concurrent
+          ? `result ∥×${tb.batch.parts.length}` : "result",
+        color_set: "result",
+        detail: { anchors: anchorsForDetail({ parts: tb.batch.parts }),
+          count: tb.batch.parts.length,
+          provenance: [`batch #${tb.batch.index + 1}`
+            + (tb.batch.concurrent
+              ? " concurrent fork/join (inferred from adjacency)"
+              : " sequential")] } });
+      for (const si of tb.batch.segmentIndexes) {
+        arcs.push({ from: toolTid.get(segments[si].part)!, to: rp,
+          label: tb.batch.concurrent ? "result ∥ join" : "result",
+          arc_kind: tb.batch.concurrent ? "join" : "causal",
+          detail: { anchors: anchorsForDetail(
+            { parts: [segments[si].part] }) } });
+      }
+      pendingResult = { place: rp, batch: tb.batch };
+    }
   });
+  if (unit?.hasNextPrompt && !opts.suppressHumanStubs) {
+    const from = finalPlace ?? cur;
+    places.push({ id: "next-prompt", name: "next prompt …",
+      color_set: "context", is_end: true,
+      detail: { anchors: promptAnchors(unit), count: 1,
+        provenance: ["next user prompt (outside this subnet)"] } });
+    transitions.push(humanTransition("human-after",
+      [from], ["next-prompt"], unit.humanGapAfterMs,
+      promptAnchors(unit)));
+    arcs.push({ from, to: "human-after", label: "answer read",
+      arc_kind: "human", detail: { anchors: promptAnchors(unit) } });
+    arcs.push({ from: "human-after", to: "next-prompt",
+      label: "next prompt", arc_kind: "human",
+      detail: { anchors: promptAnchors(unit) } });
+  }
   // Refresh the terminal context place with full provenance (readonly
   // appends after the last write live here, version unchanged).
   {
@@ -989,6 +1185,8 @@ interface ToolGroup {
   parts: any[]; approvals: any[]; artifacts: any[];
   versionFrom: number; versionTo: number; failed: number;
   writes: number; incorporated: string[];
+  firstSeg: number; seqs: number[]; batches: number[];
+  concurrent: boolean;
 }
 
 export function buildConciseToolNet(parts: any[], approvals: any[],
@@ -1015,8 +1213,11 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
   let version = 0;
   const incorporated: string[] = [];
   let groups: ToolGroup[] = [];
-  for (const seg of segments) {
-    if (seg.kind !== "tool") continue;
+  const batches = causalBatchesOf(segments);
+  const batchOf = new Map<number, CausalBatch>();
+  for (const b of batches) for (const si of b.segmentIndexes) batchOf.set(si, b);
+  segments.forEach((seg, segIdx) => {
+    if (seg.kind !== "tool") return;
     const p = seg.part;
     const args = p.args ?? {};
     const title = String(args.title ?? p.toolName ?? "Tool call");
@@ -1036,7 +1237,12 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       parts: [], approvals: [], artifacts: [],
       versionFrom: from, versionTo: version, failed: 0,
       writes: 0, incorporated: [],
+      firstSeg: segIdx, seqs: [], batches: [], concurrent: false,
     };
+    group.seqs.push(segIdx + 2);
+    const tb = batchOf.get(segIdx);
+    if (tb && !group.batches.includes(tb.index)) group.batches.push(tb.index);
+    if (tb?.concurrent) group.concurrent = true;
     if (group !== last) groups.push(group);
     group.parts.push(p);
     if (target) group.targets.push(target);
@@ -1050,7 +1256,7 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
     if (approval) group.approvals.push(approval);
     group.artifacts.push(...(artifacts.get(String(p.toolCallId ?? "")) ?? []));
     if (p.isError || args.status === "failed") group.failed += 1;
-  }
+  });
   {
     // Concise index: merge globally by key, first-seen order (the
     // interleaving order lives in chat history / Detailed mode).
@@ -1067,6 +1273,10 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       m.incorporated.push(...g.incorporated);
       m.versionFrom = Math.min(m.versionFrom, g.versionFrom);
       m.versionTo = Math.max(m.versionTo, g.versionTo);
+      m.firstSeg = Math.min(m.firstSeg, g.firstSeg);
+      m.seqs.push(...g.seqs);
+      for (const b of g.batches) if (!m.batches.includes(b)) m.batches.push(b);
+      m.concurrent = m.concurrent || g.concurrent;
     }
     groups = [...merged.values()];
   }
@@ -1084,6 +1294,10 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       failed: rest.reduce((n, g) => n + g.failed, 0),
       writes: rest.reduce((n, g) => n + g.writes, 0),
       incorporated: rest.flatMap((g) => g.incorporated),
+      firstSeg: Math.min(...rest.map((g) => g.firstSeg)),
+      seqs: rest.flatMap((g) => g.seqs),
+      batches: [...new Set(rest.flatMap((g) => g.batches))],
+      concurrent: rest.some((g) => g.concurrent),
     };
     groups = [...keep, other];
   }
@@ -1161,16 +1375,38 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
   const arcs: NetArc[] = [];
   // Prompt start, aggregated reasoning (plan fan-out to tool groups),
   // aggregated intermediate response — concise index, same anchors.
+  let promptInput = "source:user";
+  if (unit?.userMessage && unit.index > 0 && !opts.suppressHumanStubs) {
+    places.push({ id: "prev-answer", name: "prev answer",
+      color_set: "answer", is_start: true,
+      detail: { anchors: promptAnchors(unit), count: 1,
+        provenance: ["previous prompt's final response"] } });
+    places.push({ id: "prompt-ready", name: "prompt ready",
+      color_set: "context" });
+    transitions.push(humanTransition("human-before",
+      ["prev-answer", "source:user"], ["prompt-ready"],
+      unit.humanGapBeforeMs, promptAnchors(unit)));
+    arcs.push({ from: "prev-answer", to: "human-before",
+      label: "answer read", arc_kind: "human",
+      detail: { anchors: promptAnchors(unit) } });
+    arcs.push({ from: "source:user", to: "human-before",
+      label: "intent", arc_kind: "human",
+      detail: { anchors: promptAnchors(unit) } });
+    arcs.push({ from: "human-before", to: "prompt-ready",
+      label: "next prompt", arc_kind: "human",
+      detail: { anchors: promptAnchors(unit) } });
+    promptInput = "prompt-ready";
+  }
   if (unit?.userMessage) {
     transitions.push({
       id: "prompt", name: `Prompt: ${unit.label}`.slice(0, 48),
-      class: "semantic", action: "prompt",
-      inputs: ["source:user"], outputs: ["context"],
+      class: "semantic", action: "prompt", seq: 1,
+      inputs: [promptInput], outputs: ["context"],
       description: `initial prompt · ${(unit.userMessage.text ?? "").slice(0, 160)}`,
       detail: { anchors: promptAnchors(unit), count: 1 },
     });
-    arcs.push({ from: "source:user", to: "prompt", label: "prompt",
-      arc_kind: "readonly",
+    arcs.push({ from: promptInput, to: "prompt", label: "prompt",
+      arc_kind: promptInput === "source:user" ? "readonly" : "human",
       detail: { anchors: promptAnchors(unit),
         bound: [["prompt", unit.label]] } });
     arcs.push({ from: "prompt", to: "context", label: "OUT context v0",
@@ -1183,16 +1419,21 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       name: reasoningParts.length > 1
         ? `Reasoning ×${reasoningParts.length}` : "Reasoning",
       class: "semantic", action: "reasoning",
+      seq: Math.min(...segments.map((sg, i) =>
+        sg.kind === "reasoning" ? i + 2 : Infinity)),
       inputs: ["context"], outputs: ["context"],
       description: "reasoning appends plan provenance (context version "
-        + "unchanged) and plans the tool transitions it fans out to",
+        + "unchanged) and plans the tool transitions it fans out to; "
+        + "tool results return via context/result arcs (observed "
+        + "order, inferred causality)",
       detail: { anchors, count: reasoningParts.length },
     });
     arcs.push({ from: "context", to: "reasoning",
-      label: "think · version unchanged",
-      arc_kind: "read", detail: { anchors,
+      label: "results inform reasoning (observed order)",
+      arc_kind: "causal", detail: { anchors,
         bound: [["segments", String(reasoningParts.length)],
-          ["context", "version unchanged (provenance +plan)"]] } });
+          ["context", "version unchanged (provenance +plan)"],
+          ["causality", "observed order; inferred, not proven"]] } });
     arcs.push({ from: "reasoning", to: "context",
       label: "OUT context · provenance +plan",
       arc_kind: "read", detail: { anchors } });
@@ -1253,10 +1494,14 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       id: `tool${i}`,
       name: n > 1 ? `${g.verb} ×${n}` : firstTitle.slice(0, 42),
       class: "semantic", action: "tool", tool_class: g.cls, source: g.source,
+      seq: Math.min(...g.seqs), concurrent: g.concurrent,
       inputs: ["context"], outputs: ["context"],
       description: `${g.cls ?? "mixed"}`
         + `${g.source ? ` · source=${SOURCE_LABEL[g.source]}` : ""}`
         + ` · ACP kind=${g.kind} · ${n} call${n === 1 ? "" : "s"}`
+        + ` · order #${[...g.seqs].sort((a, b) => a - b).join(",#")}`
+        + ` · batch ${g.batches.map((b) => `#${b + 1}`).join(",")}`
+        + (g.concurrent ? " ∥ concurrent (inferred)" : " sequential")
         + (g.failed ? ` · ${g.failed} failed` : "")
         + (g.cls && READONLY_CLASSES.includes(g.cls)
           ? " · readonly: context version unchanged, "
@@ -1289,11 +1534,11 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
               .slice(0, 6).join(", ")] as [string, string]] : [])] },
     });
     arcs.push({ from: `tool${i}`, to: "context",
-      arc_kind: gReadonly ? "read" : "produce",
-      label: gReadonly
-        ? "OUT context · "
-          + (g.cls === "observe" ? "inspected" : "provenance +sources")
-        : `OUT context v${g.versionTo}`,
+      arc_kind: g.concurrent ? "join" : "causal",
+      label: (g.concurrent ? "result ∥ join → context · " : "result → context · ")
+        + (gReadonly
+          ? (g.cls === "observe" ? "inspected" : "provenance +sources")
+          : `OUT context v${g.versionTo}`),
       detail: { anchors: anchorsForDetail({ parts: g.parts }),
         bound: [["context", gReadonly
           ? "same version (readonly)" : `v${g.versionTo}`]] } });
@@ -1331,8 +1576,9 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
   if (reasoningParts.length) {
     const anchors = reasoningAnchors(reasoningParts);
     groups.forEach((g, i) => {
-      arcs.push({ from: "reasoning", to: `tool${i}`, label: "plan",
-        arc_kind: "plan",
+      arcs.push({ from: "reasoning", to: `tool${i}`,
+        label: g.concurrent ? "plan ∥ fork" : "plan",
+        arc_kind: g.concurrent ? "fork" : "plan",
         detail: { anchors,
           bound: [["plans", `${g.verb} ×${g.parts.length}`]] } });
     });
@@ -1341,7 +1587,9 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
     const anchors = textAnchors(finalPart, unit);
     transitions.push({
       id: "final", name: "Final response", class: "semantic",
-      action: "complete", inputs: ["context"], outputs: ["done"],
+      action: "complete",
+      seq: segments.findIndex((sg) => sg.final) + 2,
+      inputs: ["context"], outputs: ["done"],
       description: `complete token · ${String(finalPart.text).slice(0, 160)}`,
       detail: { anchors, count: 1 },
     });
@@ -1349,6 +1597,20 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       arc_kind: "consume", detail: { anchors } });
     arcs.push({ from: "final", to: "done", label: "OUT answer",
       arc_kind: "produce", detail: { anchors } });
+  }
+  if (unit?.hasNextPrompt && !opts.suppressHumanStubs) {
+    const from = finalPart ? "done" : "context";
+    places.push({ id: "next-prompt", name: "next prompt …",
+      color_set: "context", is_end: true,
+      detail: { anchors: promptAnchors(unit), count: 1,
+        provenance: ["next user prompt (outside this subnet)"] } });
+    transitions.push(humanTransition("human-after",
+      [from], ["next-prompt"], unit.humanGapAfterMs, promptAnchors(unit)));
+    arcs.push({ from, to: "human-after", label: "answer read",
+      arc_kind: "human", detail: { anchors: promptAnchors(unit) } });
+    arcs.push({ from: "human-after", to: "next-prompt",
+      label: "next prompt", arc_kind: "human",
+      detail: { anchors: promptAnchors(unit) } });
   }
   return {
     net: {
@@ -1390,7 +1652,7 @@ export function buildForestToolNet(
   const subnets: { id: string; label: string }[] = [];
   for (const unit of shown) {
     const built = buildConciseToolNet(unit.parts, unit.approvals,
-      { ...opts, promptUnit: unit });
+      { ...opts, promptUnit: unit, suppressHumanStubs: true });
     if (!built) continue;
     const prefix = `u${unit.index}:`;
     const subnet = `prompt-${unit.index}`;
@@ -1423,6 +1685,41 @@ export function buildForestToolNet(
     }
   }
   if (!subnets.length) return null;
+  // Inter-prompt Human-thinking links: prev done -> human ->
+  // prompt-ready -> next Prompt (answer read + user intent).
+  for (let i = 1; i < shown.length; i++) {
+    const prev = shown[i - 1];
+    const unit = shown[i];
+    if (unit.index !== prev.index + 1) continue;
+    const prevDone = `u${prev.index}:done`;
+    const nextPrompt = `u${unit.index}:prompt`;
+    if (!places.some((pl) => pl.id === prevDone)
+      || !transitions.some((t) => t.id === nextPrompt)) continue;
+    const ready = `u${unit.index}:prompt-ready`;
+    const human = `u${unit.index}:human-before`;
+    places.push({ id: ready, name: "prompt ready", color_set: "context",
+      subnet: `prompt-${unit.index}` });
+    transitions.push({ ...humanTransition(human,
+      [prevDone, "source:user"], [ready], unit.humanGapBeforeMs,
+      promptAnchors(unit)), subnet: `prompt-${unit.index}` });
+    // Rewire next prompt input from shared user source to ready.
+    for (let j = arcs.length - 1; j >= 0; j--) {
+      if (arcs[j].from === "source:user" && arcs[j].to === nextPrompt) {
+        arcs.splice(j, 1);
+      }
+    }
+    const pt = transitions.find((t) => t.id === nextPrompt)!;
+    pt.inputs = [ready];
+    arcs.push({ from: prevDone, to: human, label: "answer read",
+      arc_kind: "human", detail: { anchors: promptAnchors(unit) } });
+    arcs.push({ from: "source:user", to: human, label: "intent",
+      arc_kind: "human", detail: { anchors: promptAnchors(unit) } });
+    arcs.push({ from: human, to: ready, label: "next prompt",
+      arc_kind: "human", detail: { anchors: promptAnchors(unit) } });
+    arcs.push({ from: ready, to: nextPrompt, label: "prompt",
+      arc_kind: "human", detail: { anchors: promptAnchors(unit),
+        bound: [["prompt", unit.label]] } });
+  }
   return {
     net: {
       id: "tool-projection-forest", revision: 1, places, transitions, arcs,
@@ -1517,6 +1814,32 @@ export function mergeRunNets(
     }
     enabled.push(...entry.enabled.map(mapId));
   });
+  for (let i = 1; i < shown.length; i++) {
+    const prevIdx = shown[i - 1].unit?.index ?? i - 1;
+    const idx = shown[i].unit?.index ?? i;
+    const prevDone = `u${prevIdx}:done`;
+    const nextPrompt = `u${idx}:prompt`;
+    if (!places.some((pl) => pl.id === prevDone)
+      || !transitions.some((t) => t.id === nextPrompt)) continue;
+    const ready = `u${idx}:prompt-ready`;
+    const human = `u${idx}:human-before`;
+    places.push({ id: ready, name: "prompt ready", color_set: "run",
+      subnet: `prompt-${idx}` });
+    transitions.push({ ...humanTransition(human, [prevDone], [ready],
+      shown[i].unit?.humanGapBeforeMs,
+      promptAnchors(shown[i].unit)), subnet: `prompt-${idx}` });
+    const pt = transitions.find((t) => t.id === nextPrompt)!;
+    pt.inputs = [...pt.inputs, ready];
+    arcs.push({ from: prevDone, to: human, label: "answer read",
+      arc_kind: "human",
+      detail: { anchors: promptAnchors(shown[i].unit) } });
+    arcs.push({ from: human, to: ready, label: "next prompt",
+      arc_kind: "human",
+      detail: { anchors: promptAnchors(shown[i].unit) } });
+    arcs.push({ from: ready, to: nextPrompt, label: "prompt",
+      arc_kind: "human",
+      detail: { anchors: promptAnchors(shown[i].unit) } });
+  }
   return {
     net: {
       id: "run-projection-forest", revision: 1, places, transitions, arcs,
@@ -1570,6 +1893,7 @@ type PlaceData = {
 type TransitionData = {
   label: string; state: string; cls: string; action: string;
   enabled: boolean; transition: NetTransition;
+  seq?: number; concurrent?: boolean;
 };
 
 function PlaceNode({ data, selected }: NodeProps<Node<PlaceData>>) {
@@ -1606,6 +1930,10 @@ function TransitionNode({ data, selected }: NodeProps<Node<TransitionData>>) {
       data-node={`t:${data.label}`} data-state={data.state}
       role="img" aria-label={`Transition ${data.label}, ${data.action}, ${data.state}${data.enabled ? ", enabled" : ""}`}>
       <Handle type="target" position={Position.Left} className="rx-wf-handle" />
+      {data.seq != null
+        ? <span className="rx-wf-seq" aria-hidden>#{data.seq}</span> : null}
+      {data.concurrent
+        ? <span className="rx-wf-concurrent" aria-hidden>∥</span> : null}
       <span className="rx-wf-transition-label">{data.label}</span>
       <span className="rx-wf-transition-action">{data.action}</span>
       <Handle type="source" position={Position.Right} className="rx-wf-handle" />
@@ -1676,6 +2004,7 @@ function sameNodeData(a: any, b: any): boolean {
     && a.enabled === b.enabled && a.source === b.source
     && a.sublabel === b.sublabel && a.isStart === b.isStart
     && a.isEnd === b.isEnd && a.colorSet === b.colorSet
+    && a.seq === b.seq && a.concurrent === b.concurrent
     && tokenSig(a) === tokenSig(b);
 }
 
@@ -1690,6 +2019,10 @@ function transitionRows(t: NetTransition): [string, string][] {
       `${t.inputs.join(", ") || "∅"} → ${t.outputs.join(", ") || "∅"}`],
     ["join / failure", `${t.join ?? "all"} / ${t.failure ?? "wait_for_all"}`],
   ];
+  if (t.seq != null) rows.push(["order", `#${t.seq} (observed stream order)`]);
+  if (t.batch != null) rows.push(["batch",
+    `#${t.batch + 1}${t.concurrent
+      ? ` ∥ concurrent lane ${(t.lane ?? 0) + 1} (inferred)` : " sequential"}`]);
   if (t.tool_class) rows.push(["tool class", t.tool_class]);
   if (t.source) rows.push(["source", SOURCE_LABEL[t.source]]);
   if (t.description) rows.push(["description", t.description]);
@@ -1923,6 +2256,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
             label: t.name, cls: t.class,
             action: t.tool_class ?? t.action ?? "auto",
             state: tState(t), enabled: enabled.includes(t.id), transition: t,
+            seq: t.seq, concurrent: t.concurrent,
           } satisfies TransitionData,
         })),
       ];
@@ -1934,6 +2268,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         data: {
           label: t.name, cls: t.class, action: t.action ?? "auto",
           state: tState(t), enabled: enabled.includes(t.id), transition: t,
+          seq: t.seq, concurrent: t.concurrent,
         } satisfies TransitionData,
       }));
       rawEdges = [];
@@ -1957,7 +2292,48 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         }
       }
     }
-    const pos = layoutLayers(rawNodes, rawEdges);
+    let pos = layoutLayers(rawNodes, rawEdges);
+    if (mode === "petri" && !net.hub && !net.forest
+      && net.transitions.some((t) => t.seq != null)) {
+      // Detailed causal layout: columns by observed order (concurrent
+      // batch members share a column, stacked in parallel lanes),
+      // places between the transitions they connect. Longest-path
+      // layering over read/causal cycles snakes unreadably here.
+      const colOf = new Map<string, number>();
+      const keys = [...new Set(net.transitions.map((t) =>
+        (t.seq ?? 0) - (t.concurrent ? (t.lane ?? 0) : 0)))].sort((a, b) => a - b);
+      const colIndex = new Map(keys.map((k, i) => [k, i]));
+      for (const t of net.transitions) {
+        colOf.set(`t:${t.id}`,
+          colIndex.get((t.seq ?? 0) - (t.concurrent ? (t.lane ?? 0) : 0)) ?? 0);
+      }
+      const COLS = 7;
+      const xy = (col: number, lane = 0, dy = 0) => {
+        const row = Math.floor(col / COLS);
+        const c = row % 2 === 0 ? col % COLS : COLS - 1 - (col % COLS);
+        return { x: c * 210, y: row * 300 + lane * 76 + dy };
+      };
+      pos = new Map();
+      for (const t of net.transitions) {
+        pos.set(`t:${t.id}`, xy(colOf.get(`t:${t.id}`) ?? 0,
+          t.concurrent ? (t.lane ?? 0) - 1 : 0));
+      }
+      let srcSlot = 0;
+      for (const pl of net.places) {
+        if (pl.source) {
+          pos.set(`p:${pl.id}`, { x: -260, y: srcSlot++ * 130 });
+          continue;
+        }
+        const cols = net.transitions
+          .filter((t) => t.inputs.includes(pl.id)
+            || t.outputs.includes(pl.id))
+          .map((t) => colOf.get(`t:${t.id}`) ?? 0);
+        const col = cols.length
+          ? Math.round(cols.reduce((a, b) => a + b, 0) / cols.length) : 0;
+        const base = xy(col, 0, 120);
+        pos.set(`p:${pl.id}`, { x: base.x + 20, y: base.y });
+      }
+    }
     if (net.forest && net.subnets?.length) {
       // Forest: one row per prompt subnet, shared source places in
       // the left column. Tool subnets are hub-shaped (context ->
@@ -1982,10 +2358,15 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
           for (const n of nodesHere) {
             if (n.type !== "place") continue;
             const isDone = n.id.endsWith(":done")
-              || n.id.endsWith(":tool_failed");
-            pos.set(n.id, { x: isDone ? 940 : 320,
+              || n.id.endsWith(":tool_failed")
+              || n.id.endsWith(":next-prompt");
+            pos.set(n.id, { x: isDone ? 940
+                : n.id.endsWith(":prev-answer") ? 150 : 320,
               y: rowY + rowH / 2 - 40
-                + (n.id.endsWith(":tool_failed") ? 110 : 0) });
+                + (n.id.endsWith(":tool_failed")
+                  || n.id.endsWith(":next-prompt") ? 110 : 0)
+                + (n.id.endsWith(":prompt-ready")
+                  || n.id.endsWith(":prev-answer") ? 130 : 0) });
           }
           rowCenters.push(rowY + rowH / 2);
           rowY += rowH + 44;
@@ -2023,9 +2404,11 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         { x: 0, y: midY + (i - (srcs.length - 1) / 2) * 118 }));
       for (const n of rawNodes) {
         if (n.type === "place" && !(n.data as PlaceData).source) {
-          pos.set(n.id, n.id === "p:tool_failed"
+          pos.set(n.id, n.id === "p:tool_failed" || n.id === "p:next-prompt"
             ? { x: 940, y: midY + 110 }
             : n.id === "p:done" ? { x: 940, y: midY }
+            : n.id === "p:prev-answer" ? { x: 150, y: midY + 130 }
+            : n.id === "p:prompt-ready" ? { x: 320, y: midY + 130 }
             : { x: 320, y: midY });
         }
       }
@@ -2040,7 +2423,11 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         : e.arc?.arc_kind === "readonly" ? "rx-wf-edge-readonly"
         : e.arc?.arc_kind === "read" ? "rx-wf-edge-read"
         : e.arc?.arc_kind === "guard" ? "rx-wf-edge-guard"
-        : e.arc?.arc_kind === "plan" ? "rx-wf-edge-plan" : "rx-wf-edge",
+        : e.arc?.arc_kind === "plan" ? "rx-wf-edge-plan"
+        : e.arc?.arc_kind === "causal" ? "rx-wf-edge-causal"
+        : e.arc?.arc_kind === "fork" ? "rx-wf-edge-fork"
+        : e.arc?.arc_kind === "join" ? "rx-wf-edge-join"
+        : e.arc?.arc_kind === "human" ? "rx-wf-edge-human" : "rx-wf-edge",
       markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
       data: { arc: e.arc },
     }));
@@ -2306,7 +2693,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         <span><i className="rx-wf-dot rx-wf-dot-active" /> token / active</span>
         <span><i className="rx-wf-dot rx-wf-dot-done" /> done</span>
         <span><i className="rx-wf-dot rx-wf-dot-pending" /> pending</span>
-        <span>○ place · ╌○ source (readonly) · ▭ transition · version = writes only (readonly = provenance) · drag nodes · click scrolls history</span>
+        <span>○ place · ╌○ source (readonly) · ▭ transition · #n observed order · ∥ concurrent batch (inferred) · result→reasoning causal arc · version = writes only · drag nodes · click scrolls history</span>
       </div>
       {navStatus ? (
         <div className="rx-wf-nav-status muted" role="status"
@@ -2480,7 +2867,7 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
           parts,
           messages: rows.map((r: any) => ({
             id: r.id, role: r.role, sequence: r.sequence,
-            run_id: r.run_id,
+            run_id: r.run_id, created_at: r.created_at,
             text: String((r.content_json ?? r.content)?.text ?? ""),
           })),
           approvals: ar.ok ? items(await ar.json()) : [],

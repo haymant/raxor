@@ -246,6 +246,7 @@ fn main() {
                 ] {
                     update(&mut out, &session, upd);
                 }
+                let parallel = text.contains("parallel");
                 if text.contains("tool") {
                     // Plan + notice + subagent + thought + tool all arrive
                     // BEFORE any agent_message_chunk: the client must
@@ -296,36 +297,80 @@ fn main() {
                         "status":"pending","rawInput":{"command":"echo hello"}}),
                     );
                 }
-                chunk(
-                    &mut out,
-                    &session,
-                    &format!(
-                        "Hello from fake ACP agent (cwd: {}). ",
-                        if session_cwd.is_empty() {
-                            std::env::current_dir()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_default()
-                        } else {
-                            session_cwd.clone()
-                        }
-                    ),
-                );
-                if resumed_sessions.contains(&session) {
+                if !parallel {
+                    chunk(
+                        &mut out,
+                        &session,
+                        &format!(
+                            "Hello from fake ACP agent (cwd: {}). ",
+                            if session_cwd.is_empty() {
+                                std::env::current_dir()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default()
+                            } else {
+                                session_cwd.clone()
+                            }
+                        ),
+                    );
+                }
+                if !parallel && resumed_sessions.contains(&session) {
                     chunk(
                         &mut out,
                         &session,
                         &format!("Session resumed ({session}). "),
                     );
                 }
-                if loaded_sessions.contains(&session) {
+                if !parallel && loaded_sessions.contains(&session) {
                     chunk(&mut out, &session, &format!("Session loaded ({session}). "));
                 }
-                if !media_blocks.is_empty() {
+                if !parallel && !media_blocks.is_empty() {
                     chunk(
                         &mut out,
                         &session,
                         &format!("Received content blocks: {}.", media_blocks.join(",")),
                     );
+                }
+                if parallel {
+                    // Causal-order fixture: reasoning -> concurrent
+                    // batch of 3 reads -> reasoning (based on results)
+                    // -> 1 sequential tool -> final response.
+                    let thought = |out: &mut _, text: &str| {
+                        update(
+                            out,
+                            &session,
+                            json!({"sessionUpdate":"agent_thought_chunk",
+                            "content":{"type":"text","text":text}}),
+                        );
+                    };
+                    thought(&mut out, "Fan out three reads in parallel.");
+                    for (tc, title) in [
+                        ("tc-p1", "Viewing alpha.md"),
+                        ("tc-p2", "Viewing beta.md"),
+                        ("tc-p3", "Finding gamma files"),
+                    ] {
+                        update(
+                            &mut out,
+                            &session,
+                            json!({"sessionUpdate":"tool_call",
+                            "toolCallId":tc,"title":title,"kind":"read",
+                            "status":"completed",
+                            "rawInput":{"path":"README.md"},
+                            "content":[{"type":"content","content":
+                                {"type":"text","text":"contents\n"}}]}),
+                        );
+                    }
+                    thought(&mut out, "Results in; now verify sequentially.");
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"tool_call",
+                        "toolCallId":"tc-p4","title":"Viewing delta.md",
+                        "kind":"read","status":"completed",
+                        "rawInput":{"path":"README.md"},
+                        "content":[{"type":"content","content":
+                            {"type":"text","text":"delta\n"}}]}),
+                    );
+                    chunk(&mut out, &session, "Parallel batch complete.");
                 }
                 let streaming = text.contains("stream");
                 if streaming {
@@ -475,7 +520,8 @@ fn main() {
                         "status":"pending","rawInput":{"command":"echo hello"}}),
                     );
                 }
-                if streaming
+                if parallel
+                    || streaming
                     || text.contains("question")
                     || text.contains("recommend")
                     || text.contains("artifact")

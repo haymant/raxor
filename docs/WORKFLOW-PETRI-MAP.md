@@ -433,6 +433,90 @@ or stale); classification is heuristic over ACP kind/title/targets and
 can mislabel (hover card shows the target so it is checkable); a tool
 reading several sources is attributed to its first target only.
 
+## Causal order, concurrency, human thinking (LI, 2026-12-24)
+
+LI asked three modelling questions. Short answer: **yes, all three
+model reliably as an observability projection** — with one honesty
+boundary: *observed order* is exact, *causality and parallelism are
+inferred*. ACP persisted parts carry stream order but no per-tool
+timestamps or dependency ids, so nothing in the data proves a given
+reasoning segment actually used a given tool result, or that two
+adjacent tool calls truly overlapped in execution. The diagram
+therefore labels these arcs "observed order" / "∥ concurrent
+(inferred)" rather than claiming proof. If a future ACP revision
+exposes tool start/end times or explicit dependencies, the same
+arcs upgrade from inferred to proven with no model change.
+
+### 1. Reasoning based on a tool response: result → reasoning chain
+
+Formally a Petri net is bipartite (places ↔ transitions), so a tool
+transition cannot arc directly into a reasoning transition. The
+result flows through a place, which is also the honest model: the
+tool produces a **result token**, the next reasoning consumes it.
+
+- Detailed net: history segments render in true stream order
+  (reasoning segments interleaved with tool batches as they
+  occurred, never one aggregated fan-out). Each tool batch joins
+  into a `result` place; a **causal arc** `result → next` feeds the
+  following reasoning / response / final transition, labelled
+  "result → next (observed order)" with bound values recording the
+  inference. Reasoning then fans **plan arcs** to the next batch.
+  So the chain reads: Reasoning #2 —plan→ tools #3–#5 —result→
+  Reasoning #6 —plan→ tool #7 —result→ Final #8.
+- **Order badges**: every transition carries `#n`, its 1-based
+  observed stream position (prompt = #1). Arc labels and tooltips
+  repeat batch/order so order survives aggregation and dragging.
+- Concise net: aggregation merges tool groups across batches, so
+  exact interleaving lives in Detailed mode / chat history; concise
+  groups carry `order #a,#b` + batch list in their description, the
+  context→reasoning arc is labelled "results inform reasoning
+  (observed order)", and tool out-arcs are "result → context".
+
+### 2. Concurrent fan-out: AND-split fork / AND-join
+
+A **batch** is a maximal run of consecutive tool segments between
+reasoning/text segments (`deriveCausalBatches`). Batch size > 1 is
+annotated **concurrent**: reasoning emits **fork arcs**
+(`plan ∥ fork`, AND-split), each tool transition carries a `∥`
+badge + lane `k/n`, and all batch tools arc into one
+`result ∥×n` place (**join arcs**, AND-join) before the next
+reasoning — i.e. the next reasoning is enabled only after the whole
+batch's results are in, which is exactly the observed stream shape.
+Batch size 1 is sequential (plain plan/result arcs, no ∥). Tools
+separated by a reasoning segment are never concurrent with each
+other: the reasoning transition is the synchronization point.
+Layout puts batch members in parallel lanes (same layer, stacked
+slots) in Detailed mode. Inference limit, stated on the arcs:
+adjacency between reasoning segments proves the agent *issued* them
+as one fan-out; without timestamps it does not prove overlapping
+execution — a serializing agent would look identical.
+
+### 3. Between prompts: Human-thinking transition
+
+Yes: `done · answer` place → **Human thinking** transition
+(action `human`, assignee human) → `prompt ready` place → next
+Prompt transition, with the shared `user input` source place also
+arcing into the human transition (answer read + intent in, next
+prompt out). Duration is the observed wall-clock gap (previous
+assistant message `created_at` → next user message `created_at`)
+when timestamps exist, labelled on the transition (`Human
+thinking · 3m`); it is not proof the human spent the gap thinking.
+Forest view links consecutive prompt subnets this way (shared
+source places stay fusion places); single-prompt view shows
+start/end stubs (`prev answer → Human thinking → Prompt`, and
+`Final → Human thinking → next prompt …`) so the chain is visible
+without the neighbouring subnet. Approval/elicitation waits inside
+a prompt are already human transitions (guard predicates); this
+completes the picture: every human wait in the conversation is a
+transition, every agent step is a transition, tokens carry state
+between them.
+
+Reliability summary: sequence numbers, batch grouping, fork/join
+shape, and human-gap duration are derived deterministically from
+persisted history (unit-tested); causal dependence and true
+parallel overlap are inferred from adjacency and labelled as such
+on the arcs themselves.
+
 ## Discussion items for LI
 
 1. Projection granularity: run-level + tool-level both shipped; project

@@ -710,18 +710,23 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await expect(diagram.locator('[data-node^="p:context v0…v"]')).toBeVisible();
   // Classified source places with dashed readonly arcs
   await expect(diagram.locator('[data-source="worktree"]')).toBeVisible();
-  await expect(diagram.locator(".rx-wf-edge-readonly").first()).toBeVisible();
+  // Latest prompt's user arc is now the Human-thinking link.
+  await expect(diagram.locator(".rx-wf-edge-human").first()).toBeVisible();
+  await expect(diagram.locator('[data-node^="t:Human thinking"]'))
+    .toBeVisible();
   await expect(diagram).toContainText("side-effect");
   // Latest prompt (permission) has no readonly enrich; forest shows
   // earlier prompts' enrich transitions, then back to latest.
   await wfDlg.getByLabel("Prompt filter").selectOption("all");
   await expect(diagram).toContainText("enrich-context", { timeout: 15_000 });
+  await expect(diagram.locator(".rx-wf-edge-readonly").first()).toBeVisible();
   await expect(diagram).toContainText("version unchanged");
   await wfDlg.getByLabel("Prompt filter").selectOption("latest");
   await expect(diagram.locator('[data-node^="t:Prompt: permission"]'))
     .toBeVisible({ timeout: 15_000 });
   const nodeCount = await diagram.locator("[data-node]").count();
-  expect(nodeCount).toBeLessThanOrEqual(24);
+  // +3 human-thinking stub nodes (prev answer/prompt ready/human)
+  expect(nodeCount).toBeLessThanOrEqual(27);
   const guardNode = diagram.locator('[data-node^="t:approve:"]').first();
   await expect(guardNode).toBeVisible();
   await guardNode.hover();
@@ -860,6 +865,50 @@ test("workflow completeness: prompt/reasoning/final, filter + forest", async ({ 
   const wf2 = await openDialog(page, "Workflow");
   await expect(wf2.getByLabel("Prompt filter")).toHaveValue("all",
     { timeout: 15_000 });
+});
+
+test("petri causal: concurrent batch fork/join, order, human thinking", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await login(page);
+  const send = async (text: string, done: string) => {
+    await page.getByPlaceholder("Send a message…").fill(text);
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByText(done).last())
+      .toBeVisible({ timeout: 15_000 });
+  };
+  await send("first parallel batch please", "Parallel batch complete.");
+  await send("second parallel batch please", "Parallel batch complete.");
+  const wfDlg = await openDialog(page, "Workflow");
+  const diagram = page.locator('[data-slot="workflow-diagram"]');
+  await page.getByRole("button", { name: "Tool level" }).click();
+  // Latest prompt, concise: concurrent group + human-before stub.
+  await expect(diagram.locator('[data-node^="t:Viewing"]'))
+    .toBeVisible({ timeout: 15_000 });
+  await expect(diagram).toContainText("∥");
+  await expect(diagram).toContainText("plan ∥ fork");
+  await expect(diagram.locator('[data-node^="t:Human thinking"]'))
+    .toBeVisible();
+  await expect(diagram.locator('[data-node="p:prev answer"]')).toBeVisible();
+  // Detailed: true stream order, result join place, causal arc.
+  await page.getByRole("button", { name: "Detailed" }).click();
+  await expect(diagram.locator('[data-node="p:result ∥×3"]'))
+    .toBeVisible({ timeout: 15_000 });
+  await expect(diagram).toContainText("result ∥ join");
+  await expect(diagram).toContainText("observed order");
+  await expect(diagram.locator(".rx-wf-seq").first()).toBeVisible();
+  await expect(diagram.locator(".rx-wf-concurrent")).toHaveCount(3);
+  await page.getByRole("button", { name: "Maximise Workflow" }).click();
+  await diagram.locator(".react-flow__controls-fitview").click()
+    .catch(() => {});
+  await page.waitForTimeout(600);
+  await page.screenshot({
+    path: "../../your_files/raxor-petri-causal-2026-12-24.png" });
+  await page.getByRole("button", { name: "Restore Workflow" }).click();
+  // Forest: subnets linked by Human thinking transition.
+  await wfDlg.getByLabel("Prompt filter").selectOption("all");
+  await expect(diagram.locator('[data-node^="t:Human thinking"]'))
+    .toHaveCount(1, { timeout: 15_000 });
+  await expect(diagram.locator('[data-node^="t:Prompt:"]')).toHaveCount(2);
 });
 
 test("shell: tiny header, popup dialogs drag/resize/persist, dblclick rename", async ({ page }) => {

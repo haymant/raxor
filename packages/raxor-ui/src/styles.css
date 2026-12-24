@@ -652,7 +652,7 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-wf-token.rx-wf-token-done { background:#22c55e; } .rx-wf-token.rx-wf-token-waiting { background:#f59e0b; }
 .rx-wf-token.rx-wf-token-failed, .rx-wf-token.rx-wf-token-cancelled { background:var(--rx-danger); }
 .rx-wf-end { font-size:8px; color:var(--rx-muted); }
-.rx-wf-transition { min-width:104px; max-width:140px; border:2px solid var(--rx-border); border-radius:8px; background:var(--rx-surface); color:var(--rx-text); display:flex; flex-direction:column; align-items:center; gap:1px; padding:8px 10px; font-family:ui-monospace,monospace; cursor:grab; }
+.rx-wf-transition { position:relative; min-width:104px; max-width:140px; border:2px solid var(--rx-border); border-radius:8px; background:var(--rx-surface); color:var(--rx-text); display:flex; flex-direction:column; align-items:center; gap:1px; padding:8px 10px; font-family:ui-monospace,monospace; cursor:grab; }
 .rx-wf-transition-label { font-size:12px; font-weight:600; overflow-wrap:anywhere; text-align:center; }
 .rx-wf-transition-action { font-size:10px; color:var(--rx-muted); text-transform:uppercase; letter-spacing:.06em; }
 .rx-wf-class-deterministic { border-style:dashed; }
@@ -685,6 +685,12 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-workflow-flow .react-flow__edge.rx-wf-edge-read .react-flow__edge-path { stroke:#3b82f6; stroke-dasharray:2 4; stroke-width:1.5; }
 .rx-workflow-flow .react-flow__edge.rx-wf-edge-guard .react-flow__edge-path { stroke:#f59e0b; stroke-dasharray:6 3; stroke-width:1.5; }
 .rx-workflow-flow .react-flow__edge.rx-wf-edge-plan .react-flow__edge-path { stroke:#a855f7; stroke-dasharray:2 5; stroke-width:1.5; }
+.rx-workflow-flow .react-flow__edge.rx-wf-edge-causal .react-flow__edge-path { stroke:#a855f7; stroke-width:2; }
+.rx-workflow-flow .react-flow__edge.rx-wf-edge-fork .react-flow__edge-path { stroke:#a855f7; stroke-dasharray:6 3; stroke-width:2; }
+.rx-workflow-flow .react-flow__edge.rx-wf-edge-join .react-flow__edge-path { stroke:#22c55e; stroke-dasharray:6 3; stroke-width:2; }
+.rx-workflow-flow .react-flow__edge.rx-wf-edge-human .react-flow__edge-path { stroke:#f59e0b; stroke-dasharray:8 4; stroke-width:2; }
+.rx-wf-seq { position:absolute; top:-9px; left:-9px; background:var(--rx-accent,#3b82f6); color:#fff; border-radius:999px; padding:0 6px; font-size:10px; font-weight:700; line-height:16px; }
+.rx-wf-concurrent { position:absolute; top:-9px; right:-9px; background:#a855f7; color:#fff; border-radius:999px; padding:0 6px; font-size:11px; font-weight:700; line-height:16px; }
 .rx-wf-elements { display:flex; flex-direction:column; gap:8px; margin-top:6px; }
 .rx-wf-elements .rx-tool-timeline { margin:0; }
 .rx-workflow-flow .react-flow__edge.selected .react-flow__edge-path { stroke:var(--rx-accent); stroke-width:2.5; }
