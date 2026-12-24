@@ -40,7 +40,7 @@ fn chunk(out: &mut impl Write, session: &str, text: &str) {
 /// these rendered as three mystery dropdowns "Agent/Agent/Manual"
 /// (LI 2026-12-24); labelled + deduped they are Mode/Model inline
 /// with Permissions in the overflow popover.
-fn config_options(model: &str, mode: &str, permissions: &str) -> Value {
+fn config_options(model: &str, mode: &str, permissions: &str, effort: &str) -> Value {
     json!([
         {"id":"model","name":"Model","description":"Fake model selector",
             "category":"model",
@@ -53,6 +53,12 @@ fn config_options(model: &str, mode: &str, permissions: &str) -> Value {
                 {"value":"agent","name":"Agent"},
                 {"value":"ask","name":"Ask"},
                 {"value":"plan","name":"Plan"}]}},
+        {"id":"effort","name":"Effort","description":"Reasoning effort",
+            "category":"thought_level",
+            "kind":{"type":"select","currentValue":effort,"options":[
+                {"value":"low","name":"Low"},
+                {"value":"medium","name":"Medium"},
+                {"value":"high","name":"High"}]}},
         {"id":"permissions","name":"Permissions",
             "description":"Tool approval posture",
             "kind":{"type":"select","currentValue":permissions,"options":[
@@ -82,6 +88,7 @@ fn main() {
     let mut current_mode = "agent".to_string();
     let mut model = "fake-1".to_string();
     let mut permissions = "manual".to_string();
+    let mut effort = "medium".to_string();
     let mut session_cwd = String::new();
     // E9: sessions reattached via load/resume in this process, so the
     // prompt echo can prove which setup path the client took.
@@ -139,7 +146,7 @@ fn main() {
                                     {"id":"agent","name":"Agent","description":"Full tool access"},
                                     {"id":"ask","name":"Ask","description":"Read-only answers"},
                                     {"id":"plan","name":"Plan","description":"Plan before acting"}]},
-                            "configOptions": config_options(&model, &current_mode, &permissions)}),
+                            "configOptions": config_options(&model, &current_mode, &permissions, &effort)}),
                     ),
                 );
             }
@@ -201,7 +208,7 @@ fn main() {
                                         {"id":"agent","name":"Agent","description":"Full tool access"},
                                         {"id":"ask","name":"Ask","description":"Read-only answers"},
                                         {"id":"plan","name":"Plan","description":"Plan before acting"}]},
-                                "configOptions": config_options(&model, &current_mode, &permissions)}),
+                                "configOptions": config_options(&model, &current_mode, &permissions, &effort)}),
                         ),
                     );
                 }
@@ -609,6 +616,18 @@ fn main() {
                             "text":"# RAXOR\n"}}]}),
                     );
                     chunk(&mut out, &session, "Tool finished.");
+                } else if text.contains("guardrail") {
+                    // C5: content-filter status arrives only as an
+                    // agent notice with guardrail severity.
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"notice",
+                        "severity":"guardrail",
+                        "title":"Guardrail: part of the response was filtered",
+                        "description":"The agent withheld filtered content."}),
+                    );
+                    chunk(&mut out, &session, "Guardrail notice shown.");
                 } else if text.contains("math sample") {
                     // B3: inline + block math, currency that must not
                     // become math, raw HTML that must stay sanitized.
@@ -642,7 +661,7 @@ fn main() {
                     &mut out,
                     &session,
                     json!({"sessionUpdate":"config_option_update",
-                    "configOptions": config_options(&model, &current_mode, &permissions)}),
+                    "configOptions": config_options(&model, &current_mode, &permissions, &effort)}),
                 );
                 send(&mut out, &result(&id, json!({})));
             }
@@ -655,10 +674,11 @@ fn main() {
                 match msg["params"]["configId"].as_str() {
                     Some("model") => model = value,
                     Some("permissions") => permissions = value,
+                    Some("effort") => effort = value,
                     Some("mode") => current_mode = value,
                     _ => {}
                 }
-                let options = config_options(&model, &current_mode, &permissions);
+                let options = config_options(&model, &current_mode, &permissions, &effort);
                 update(
                     &mut out,
                     &session,

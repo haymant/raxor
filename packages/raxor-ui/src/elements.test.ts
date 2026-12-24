@@ -31,3 +31,20 @@ describe("B5 model selector state", () => {
     expect(modelSelectorState([])).toEqual({ kind: "none" });
   });
 });
+
+import { effortOption, isEffortOption, isGuardrailNotice } from "./elements";
+describe("C5 effort + guardrail", () => {
+  it("effort recognized by id/category, absent means no control", () => {
+    expect(isEffortOption({ id: "effort" })).toBe(true);
+    expect(isEffortOption({ id: "x", category: "thought_level" })).toBe(true);
+    expect(isEffortOption({ id: "model", category: "model" })).toBe(false);
+    expect(effortOption([{ id: "model" }])).toBeUndefined();
+    expect(effortOption([{ id: "effort" }])?.id).toBe("effort");
+  });
+  it("guardrail only when agent says so", () => {
+    expect(isGuardrailNotice({ severity: "guardrail" })).toBe(true);
+    expect(isGuardrailNotice({ severity: "content_filter" })).toBe(true);
+    expect(isGuardrailNotice({ severity: "info", title: "hi" })).toBe(false);
+    expect(isGuardrailNotice(undefined)).toBe(false);
+  });
+});

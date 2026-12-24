@@ -987,3 +987,4 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
    character; alignment follows direction, layout stays LTR shell. */
 .rx-bubble[dir="auto"], .rx-composer-input[dir="auto"],
 .rx-queued-text[dir="auto"] { unicode-bidi: plaintext; text-align: start; }
+.rx-toast-guardrail { border-color: var(--rx-danger); }

@@ -1907,3 +1907,26 @@ test("E8: dir=auto message/composer, RTL text renders rtl", async ({ page }) => 
   await expect.poll(() => assistant.evaluate(
     (el) => getComputedStyle(el).direction)).toBe("ltr");
 });
+
+test("C5: effort via agent config option + guardrail notice", async ({ page }) => {
+  await login(page);
+  // Effort is a first-class labelled select (agent config option),
+  // round-tripping set_config_option like Model (B5 mechanism).
+  const effort = page.getByLabel("Effort");
+  await expect(effort).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-slot="effort-selector"]')).toBeVisible();
+  await expect(effort).toHaveValue("medium");
+  await effort.selectOption("high");
+  await expect(effort).toHaveValue("high", { timeout: 10_000 });
+  // No guardrail notice until the agent sends one.
+  await expect(page.locator('[data-slot="guardrail-notice"]')).toHaveCount(0);
+  await page.getByPlaceholder("Send a message…").fill("guardrail please");
+  await page.getByRole("button", { name: "Send" }).click();
+  const notice = page.locator('[data-slot="guardrail-notice"]');
+  await expect(notice).toBeVisible({ timeout: 15_000 });
+  await expect(notice).toHaveAttribute("role", "alert");
+  await expect(notice).toContainText("Guardrail: part of the response was filtered");
+  await expect(page.getByText("Guardrail notice shown.")).toBeVisible();
+  await notice.getByRole("button", { name: "Dismiss notice" }).click();
+  await expect(notice).toHaveCount(0);
+});

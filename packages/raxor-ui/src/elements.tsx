@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Bot, Brain, Check, ChevronDown, Circle, FileSearch, FolderInput, Globe, Info, ListTodo, Paperclip, PenLine, Search, ShieldCheck, SlidersHorizontal, Terminal, ThumbsDown, Trash2, Wrench, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, Check, ChevronDown, Circle, FileSearch, FolderInput, Globe, Info, ListTodo, Paperclip, PenLine, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, Terminal, ThumbsDown, Trash2, Wrench, X } from "lucide-react";
 import { useAgUiState } from "@assistant-ui/react-ag-ui";
 import {
   SelectionToolbarPrimitive,
@@ -849,19 +849,32 @@ export function SubagentListView({ subs, renderApproval }: {
 /** notice/compaction -> Callout/Toast outside the message flow.
  *  Live deltas toast (they carry `key`); the persisted last notice
  *  reappears as a dismissible callout after reload. */
+/** C5: a notice is a guardrail/content-filter notice when the agent
+ *  says so (severity/kind/category) — RAXOR invents no filter status
+ *  of its own; absent such a notice nothing renders. */
+export function isGuardrailNotice(notice: any): boolean {
+  const tag = String(notice?.severity ?? notice?.kind
+    ?? notice?.category ?? "").toLowerCase();
+  return tag === "guardrail" || tag === "content_filter"
+    || tag === "content-filter" || tag === "content filter";
+}
+
 export function NoticeToasts() {
   const acp = useAcpState();
   const notice = acp?.notice;
+  const guardrail = isGuardrailNotice(notice);
   const compaction = acp?.compaction;
   const [dismissed, setDismissed] = useState<string>("");
   const key = notice?.key ?? (notice?.title
     ? `persisted:${notice.seq ?? ""}|${notice.title}` : "");
   const persisted = !notice?.key && !!notice?.title;
   useEffect(() => {
-    if (!key || persisted) return;
+    // Guardrail notices stay until dismissed (content was filtered;
+    // the user should not miss why), unlike transient info toasts.
+    if (!key || persisted || guardrail) return;
     const t = setTimeout(() => setDismissed(key), 9000);
     return () => clearTimeout(t);
-  }, [key, persisted]);
+  }, [key, persisted, guardrail]);
   const showNotice = notice?.title && key && dismissed !== key
     && !(persisted && sessionStorage.getItem(`raxor-notice-dismissed:${key}`));
   const showCompaction = compaction
@@ -870,10 +883,14 @@ export function NoticeToasts() {
   return (
     <div className="rx-toasts" aria-live="polite">
       {showNotice ? (
-        <div className={`rx-toast rx-toast-${notice.severity ?? "info"}`} role="status">
-          {notice.severity === "warning" || notice.severity === "error"
-            ? <AlertTriangle size={15} aria-hidden />
-            : <Info size={15} aria-hidden />}
+        <div className={`rx-toast rx-toast-${guardrail ? "guardrail" : notice.severity ?? "info"}`}
+          role={guardrail ? "alert" : "status"}
+          data-slot={guardrail ? "guardrail-notice" : undefined}>
+          {guardrail
+            ? <ShieldAlert size={15} aria-hidden />
+            : notice.severity === "warning" || notice.severity === "error"
+              ? <AlertTriangle size={15} aria-hidden />
+              : <Info size={15} aria-hidden />}
           <span>
             <strong>{notice.title}</strong>
             {notice.description ? <span className="muted"> {notice.description}</span> : null}
@@ -910,6 +927,18 @@ export function NoticeToasts() {
 /** B5: first-class model selector state. Agent config option
  *  (category/id "model") wins and round-trips set_config_option;
  *  else profile model_id shows read-only; else no dead control. */
+/** C5: reasoning effort exists only as an agent config option
+ *  (category/id effort|thought_level|reasoning_effort) round-tripping
+ *  set_config_option via the B5 mechanism — no RAXOR-invented effort
+ *  parameter, and no control at all when the agent exposes none. */
+export function isEffortOption(opt: any): boolean {
+  const ids = ["effort", "thought_level", "reasoning_effort"];
+  return ids.includes(opt?.category) || ids.includes(opt?.id);
+}
+export function effortOption(configs: any[]): any | undefined {
+  return configs.find(isEffortOption);
+}
+
 export function modelSelectorState(configs: any[], fallbackModel?: string):
   { kind: "select"; option: any } | { kind: "readonly"; model: string }
   | { kind: "none" } {
@@ -963,9 +992,12 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
       return kind.type === "boolean" || typeof current === "boolean"
         || options.length > 0;
     })
-    // Model first (ModelSelector), then agent order.
-    .sort((a: any, b: any) =>
-      (a.category === "model" ? 0 : 1) - (b.category === "model" ? 0 : 1));
+    // Model first (ModelSelector), effort next (C5), then agent order.
+    .sort((a: any, b: any) => {
+      const rank = (o: any) => o.category === "model" || o.id === "model" ? 0
+        : isEffortOption(o) ? 1 : 2;
+      return rank(a) - rank(b);
+    });
   const modelState = modelSelectorState(configs, fallbackModel);
   // Restore persisted model choice once per conversation+profile
   // when the agent's model option appears and differs.
@@ -988,7 +1020,9 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
   }, [modelPersistKey, JSON.stringify(modelState)]);
   if (!modes.length && !configs.length && !acp.currentModeId
       && modelState.kind === "none") return null;
-  const inlineBudget = Math.max(0, 2 - (modes.length || acp.currentModeId ? 1 : 0)
+  // Inline: Mode + Model + Effort (three labelled selects max);
+  // the rest (permissions, …) overflow into "More settings".
+  const inlineBudget = Math.max(0, 3 - (modes.length || acp.currentModeId ? 1 : 0)
     - (modelState.kind === "readonly" ? 1 : 0));
   const inline = configs.slice(0, inlineBudget);
   const overflow = configs.slice(inlineBudget);
@@ -1010,11 +1044,14 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
     const flat = options.flatMap((o: any) =>
       Array.isArray(o.options) ? o.options : [o]);
     const isModel = opt.category === "model" || opt.id === "model";
+    const isEffort = isEffortOption(opt);
+    const shownLabel = isModel ? "Model" : isEffort ? "Effort" : label;
     return (
       <label key={opt.id} className="rx-select-wrap" title={opt.description ?? label}
-        data-slot={isModel ? "model-selector" : undefined}>
-        <span className="rx-select-label">{isModel ? "Model" : label}</span>
-        <select className="rx-mode-select" aria-label={isModel ? "Model" : label}
+        data-slot={isModel ? "model-selector"
+          : isEffort ? "effort-selector" : undefined}>
+        <span className="rx-select-label">{shownLabel}</span>
+        <select className="rx-mode-select" aria-label={shownLabel}
           value={current ?? flat[0]?.value}
           onChange={(e) => {
             if (isModel && modelPersistKey) {
