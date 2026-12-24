@@ -1894,7 +1894,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         <summary>ACP shape diagnostics (mode/config received)</summary>
         <pre>{acpShapeSummary(acpMerged)}</pre>
         <p className="hint">Sanitized: keys/ids/categories only.
-          Screenshot this if a Mode/Model pill says “not exposed”.</p>
+          Screenshot this if a Mode/Model/Effort pill says “N/A”.</p>
       </details>
       </div>
     ) : notConnected,

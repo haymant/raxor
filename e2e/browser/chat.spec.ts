@@ -2415,8 +2415,20 @@ test("real-agent shapes: mermaid + GFM/inline tables render, effort fallback pil
   // Effort pill always present: fallback when agent exposes none.
   const effortFallback = page.locator('[data-slot="effort-fallback"]');
   await expect(effortFallback).toBeVisible({ timeout: 15_000 });
-  await expect(effortFallback).toContainText("not exposed by agent");
+  await expect(effortFallback).toContainText("N/A");
+  await expect(effortFallback).not.toContainText("not exposed");
+  await expect(effortFallback).toHaveAttribute("title", /not exposed/);
   await expect(page.locator('[data-slot="effort-selector"]')).toHaveCount(0);
+  // Narrow composer: pills stay on one line (N/A, no wrap).
+  await page.setViewportSize({ width: 420, height: 800 });
+  await page.waitForTimeout(300);
+  const pillTops = await page.locator(".rx-select-wrap").evaluateAll(
+    (els) => els.map((el) => Math.round(el.getBoundingClientRect().top)));
+  expect(Math.max(...pillTops) - Math.min(...pillTops)).toBeLessThan(4);
+  await page.screenshot({
+    path: "../../your_files/raxor-pill-na-2026-12-25.png",
+  });
+  await page.setViewportSize({ width: 1280, height: 1700 });
   // Mermaid xychart (LI's Copilot output) renders as a diagram.
   await page.getByPlaceholder("Send a message…").fill("mermaid sample please");
   await page.getByRole("button", { name: "Send" }).click();

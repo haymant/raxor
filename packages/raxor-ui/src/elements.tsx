@@ -1234,7 +1234,7 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
         <span className="rx-select-wrap" data-slot="mode-fallback"
           title="This agent session has not exposed modes to RAXOR. See Session activity → ACP shape diagnostics.">
           <span className="rx-select-label">Mode</span>
-          <span className="rx-select-value">not exposed</span>
+          <span className="rx-select-value">N/A</span>
         </span>
       )}
       {modelState.kind === "readonly" ? (
@@ -1247,7 +1247,7 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
         <span className="rx-select-wrap" data-slot="model-fallback"
           title="This agent session has not exposed a model selector to RAXOR, and the profile sets no model_id. See Session activity → ACP shape diagnostics for what the agent sent.">
           <span className="rx-select-label">Model</span>
-          <span className="rx-select-value">not exposed by agent</span>
+          <span className="rx-select-value">N/A</span>
         </span>
       ) : null}
       {inline.filter((o: any) =>
@@ -1256,7 +1256,7 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
         <span className="rx-select-wrap" data-slot="effort-fallback"
           title="Reasoning effort is an agent config option (category thought_level / id effort). This agent session has not exposed one to RAXOR, so there is nothing to select — see Session activity → ACP shape diagnostics. OpenCode/Copilot builds vary.">
           <span className="rx-select-label">Effort</span>
-          <span className="rx-select-value">not exposed by agent</span>
+          <span className="rx-select-value">N/A</span>
         </span>
       ) : null}
       {inline.filter((o: any) =>

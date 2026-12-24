@@ -197,8 +197,11 @@ body {
   line-height: 1.5; width: 100%; box-sizing: border-box;
 }
 .rx-composer-input:focus { outline: none; }
-.rx-composer-toolbar { display: flex; align-items: center; gap: 6px; }
-.rx-composer-spacer { flex: 1; }
+.rx-composer-toolbar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
+  min-width: 0;
+}
+.rx-composer-spacer { flex: 1; min-width: 0; }
 .rx-icon-btn {
   width: 32px; height: 32px; border-radius: 999px; border: 0;
   background: transparent; color: var(--rx-muted); font-size: 18px;
@@ -226,7 +229,15 @@ body {
 .rx-composer { container-type: inline-size; }
 @container (max-width: 860px) {
   .rx-context-counts { display: none; }
-  .rx-mode-select { max-width: 92px; }
+  .rx-mode-select, .rx-select-value { max-width: 92px; }
+}
+@container (max-width: 560px) {
+  /* Keep values (incl. N/A) visible on one line: drop the
+     MODE/MODEL/EFFORT labels, values truncate instead. */
+  .rx-select-label { display: none; }
+  .rx-mode-select, .rx-select-value { max-width: 64px; }
+  .rx-select-wrap { padding: 3px 4px 3px 8px; gap: 4px; overflow: hidden; }
+  .rx-context-label { display: none; }
 }
 .rx-bubble-user {
   background: var(--rx-surface); color: inherit; border-radius: 24px;
@@ -516,24 +527,37 @@ body {
 .rx-toast-close { margin-left: auto; border: 0; background: none;
   color: var(--rx-muted); cursor: pointer; padding: 2px; flex: none; }
 
-.rx-mode-selects { display: inline-flex; align-items: center; gap: 6px; }
+.rx-mode-selects {
+  display: inline-flex; align-items: center; gap: 6px;
+  flex-wrap: nowrap; min-width: 0;
+  overflow-x: auto; scrollbar-width: none;
+}
+.rx-mode-selects::-webkit-scrollbar { display: none; }
 /* Labelled composer selects: visible purpose label + value in one pill,
-   so "Mode Agent / Model Fake 1" never reads as mystery dropdowns. */
+   so "Mode Agent / Model Fake 1" never reads as mystery dropdowns.
+   Pills never wrap to a second line (LI 2026-12-25): long values
+   truncate with ellipsis instead. */
 .rx-select-wrap {
   display: inline-flex; align-items: center; gap: 6px;
   border: 1px solid var(--rx-border); background: var(--rx-bg);
   border-radius: 999px; padding: 3px 6px 3px 10px;
   font-size: 12px; color: var(--rx-text); cursor: pointer;
+  white-space: nowrap; min-width: 0; flex: none;
 }
 .rx-select-label {
   color: var(--rx-muted); font-size: 10.5px; font-weight: 600;
   letter-spacing: .04em; text-transform: uppercase; white-space: nowrap;
+  flex: none;
 }
-.rx-select-value { padding-right: 4px; white-space: nowrap; }
+.rx-select-value {
+  padding-right: 4px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; max-width: 150px;
+}
 .rx-mode-select {
   border: 0; background: transparent; color: var(--rx-text);
   font: inherit; font-size: 12px; max-width: 150px; cursor: pointer;
-  padding: 1px 0;
+  padding: 1px 0; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; min-width: 0;
 }
 .rx-mode-select:focus-visible { outline: 2px solid var(--rx-accent); border-radius: 6px; }
 .rx-mode-chip {

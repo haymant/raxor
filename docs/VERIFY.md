@@ -172,7 +172,7 @@ config option (`thought_level` category), round-tripped via
 `session/set_config_option`. Change it to **High**; it stays High
 after the next prompt. RAXOR invents no effort parameter: the pill
 right of Model is Effort, and when the agent exposes no effort
-option it now reads **Effort · not exposed by agent** instead of
+option it now reads **Effort · N/A** (tooltip explains) instead of
 vanishing (LI 2026-12-25: OpenCode exposed Model
 "OpenCode API / Big Pickle" but no Effort; Copilot exposed
 neither Model nor Effort — both are agent gaps, now explicit).
