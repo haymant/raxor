@@ -161,6 +161,20 @@
   client-originated shared-state writes: the result is the only
   channel back. An agent-claimed result for a frontend-owned call
   is ignored.
+- 2026-12-25 real-agent correction (LI Copilot test) supersedes
+  the C2 transport above: Copilot refused the prompt-text catalog
+  as not callable. Frontend tools are now exposed as a real MCP
+  server (`raxor-frontend`, `raxor-server frontend-mcp` stdio)
+  passed in ACP `session/new|load|resume` `mcpServers`; calls
+  proxy to raxor-server (per-session token env) and queue for the
+  browser host, which executes (confirm gate unchanged) and posts
+  the result mid-prompt. No text catalog, no turn-boundary
+  follow-up, agent tool_call updates settle normally (part still
+  marked `frontend:true`). Remote agents get no MCP server.
+  Also: Effort pill always renders (fallback "not exposed by
+  agent"); Mermaid fences render (lazy, strict) and GFM tables
+  render (remark-gfm + single-line table normalization) because
+  real agents emit Markdown, not data parts.
 - 2026-12-24 WAVES defaults accepted (LI): group 3 C3 built as
   proposed — generative UI is a static allowlist only.
   `raxor.generative` v1 data part with exactly three kinds

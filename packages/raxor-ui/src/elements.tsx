@@ -1062,6 +1062,9 @@ export function normalizeModes(acp: any): any[] {
  *  screenshot of this reveals the agent's actual shape). Keys, ids,
  *  categories and option counts only; no free-text values. */
 export function acpShapeSummary(acp: any): string {
+  // Effort/model presence spelled out: LI 2026-12-25 asked what
+  // the missing pill right of Model was — it is Effort, present
+  // only when the agent exposes an effort config option.
   if (!acp || typeof acp !== "object") return "acp state: (none)";
   const modes = normalizeModes(acp);
   const configs = normalizeConfigOptions(acp);
@@ -1069,7 +1072,10 @@ export function acpShapeSummary(acp: any): string {
     `acp keys: ${Object.keys(acp).sort().join(", ") || "(none)"}`,
     `modes (${modes.length}): ${modes.map((m: any) => m.id).join(", ") || "(none)"}`
       + ` current=${acp.currentModeId ?? acp.modes?.currentModeId ?? "(none)"}`,
-    `configOptions (${configs.length}):`,
+    `configOptions (${configs.length}): categories=${
+      [...new Set(configs.map((o: any) => o.category ?? "(none)"))].join(",") || "(none)"}`
+      + ` model=${configs.some((o: any) => o.category === "model" || o.id === "model") ? "exposed" : "NOT exposed"}`
+      + ` effort=${effortOption(configs) ? "exposed" : "NOT exposed"}`, 
     ...configs.map((o: any) => {
       const { options, current, isBoolean } = configOptionParts(o);
       return `  id=${o.id} category=${o.category ?? "(none)"}`
@@ -1244,7 +1250,17 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
           <span className="rx-select-value">not exposed by agent</span>
         </span>
       ) : null}
-      {inline.map(configControl)}
+      {inline.filter((o: any) =>
+        o.category === "model" || o.id === "model").map(configControl)}
+      {!effortOption(configs) ? (
+        <span className="rx-select-wrap" data-slot="effort-fallback"
+          title="Reasoning effort is an agent config option (category thought_level / id effort). This agent session has not exposed one to RAXOR, so there is nothing to select — see Session activity → ACP shape diagnostics. OpenCode/Copilot builds vary.">
+          <span className="rx-select-label">Effort</span>
+          <span className="rx-select-value">not exposed by agent</span>
+        </span>
+      ) : null}
+      {inline.filter((o: any) =>
+        !(o.category === "model" || o.id === "model")).map(configControl)}
       {overflow.length ? (
         <span className="rx-more-settings" ref={moreRef}>
           <button type="button" className="rx-more-settings-btn"

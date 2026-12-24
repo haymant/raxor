@@ -40,8 +40,16 @@ fn chunk(out: &mut impl Write, session: &str, text: &str) {
 /// these rendered as three mystery dropdowns "Agent/Agent/Manual"
 /// (LI 2026-12-24); labelled + deduped they are Mode/Model inline
 /// with Permissions in the overflow popover.
-fn config_options(model: &str, mode: &str, permissions: &str, effort: &str) -> Value {
-    json!([
+fn config_options(
+    model: &str,
+    mode: &str,
+    permissions: &str,
+    effort: &str,
+    include_effort: bool,
+) -> Value {
+    // --no-effort: Copilot-like shape (mode/model/permissions, no
+    // effort config option) so the UI effort fallback is testable.
+    let mut options = json!([
         {"id":"model","name":"Model","description":"Fake model selector",
             "category":"model",
             "kind":{"type":"select","currentValue":model,"options":[
@@ -65,7 +73,14 @@ fn config_options(model: &str, mode: &str, permissions: &str, effort: &str) -> V
                 {"value":"manual","name":"Manual"},
                 {"value":"auto","name":"Auto"},
                 {"value":"allow-all","name":"Allow all"}]}},
-    ])
+    ]);
+    if !include_effort {
+        options
+            .as_array_mut()
+            .unwrap()
+            .retain(|o| o["id"] != "effort");
+    }
+    options
 }
 
 /// C6 fixture: an edit tool call carrying two per-file ACP diffs.
@@ -83,6 +98,125 @@ fn diff_tool_call() -> Value {
              "newText":"# Notes\n\nCreated by the fake agent.\n"}]})
 }
 
+/// C2: act as an MCP client against the raxor-frontend server the
+/// bridge passed in session/new mcpServers — the same path a real
+/// agent (Copilot/OpenCode) takes. Spawns the stdio server,
+/// initialize -> tools/list -> tools/call, returns
+/// (tool name, result text, is_error).
+fn call_frontend_mcp(server: &Value, want_set: bool) -> Result<(String, String, bool), String> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let command = server["command"]
+        .as_str()
+        .ok_or("mcp server has no command")?;
+    let mut cmd = Command::new(command);
+    if let Some(args) = server["args"].as_array() {
+        cmd.args(args.iter().filter_map(|a| a.as_str()));
+    }
+    if let Some(env) = server["env"].as_array() {
+        for e in env {
+            if let (Some(k), Some(v)) = (e["name"].as_str(), e["value"].as_str()) {
+                cmd.env(k, v);
+            }
+        }
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn frontend MCP server: {e}"))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let mut next_id = 0;
+    let mut request = |stdin: &mut std::process::ChildStdin,
+                       method: &str,
+                       params: Value|
+     -> Result<Value, String> {
+        next_id += 1;
+        let id = next_id;
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())?;
+        loop {
+            let msg = rx
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .map_err(|_| format!("frontend MCP {method} timed out"))?;
+            if msg["id"].as_i64() == Some(id) {
+                if let Some(e) = msg.get("error") {
+                    return Err(format!("frontend MCP {method} error: {e}"));
+                }
+                return Ok(msg["result"].clone());
+            }
+            // notifications (tools/list_changed) are skipped.
+        }
+    };
+    let outcome = (|| {
+        request(
+            &mut stdin,
+            "initialize",
+            json!({"protocolVersion":"2025-03-26","capabilities":{},
+                   "clientInfo":{"name":"raxor-fake-agent","version":"0.1.0"}}),
+        )?;
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+        )
+        .map_err(|e| e.to_string())?;
+        stdin.flush().map_err(|e| e.to_string())?;
+        let listed = request(&mut stdin, "tools/list", json!({}))?;
+        let tools = listed["tools"].as_array().cloned().unwrap_or_default();
+        if tools.is_empty() {
+            return Err("no frontend tools registered by the host page".to_string());
+        }
+        let tool = tools
+            .iter()
+            .find(|t| t["name"].as_str().unwrap_or("").contains("set") == want_set)
+            .unwrap_or(&tools[0]);
+        let name = tool["name"].as_str().unwrap_or("").to_string();
+        let args = if name.contains("set") {
+            json!({"value": "host-set-by-agent"})
+        } else {
+            json!({})
+        };
+        let result = request(
+            &mut stdin,
+            "tools/call",
+            json!({"name": name, "arguments": args}),
+        )?;
+        let text = result["content"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        Ok((name, text, result["isError"].as_bool().unwrap_or(false)))
+    })();
+    drop(stdin);
+    let _ = child.kill();
+    outcome
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let caps = argv
@@ -92,6 +226,7 @@ fn main() {
         .to_string();
     let reject_resume = argv.iter().any(|a| a == "--reject-resume");
     let reject_load = argv.iter().any(|a| a == "--reject-load");
+    let include_effort = !argv.iter().any(|a| a == "--no-effort");
     let force_protocol: Option<i64> = argv
         .iter()
         .find_map(|a| a.strip_prefix("--protocol="))
@@ -110,6 +245,8 @@ fn main() {
     // prompt echo can prove which setup path the client took.
     let mut resumed_sessions: Vec<String> = Vec::new();
     let mut loaded_sessions: Vec<String> = Vec::new();
+    // C2: mcpServers from session setup (raxor-frontend MCP).
+    let mut mcp_servers: Vec<Value> = Vec::new();
     while let Some(Ok(line)) = lines.next() {
         if line.trim().is_empty() {
             continue;
@@ -151,6 +288,10 @@ fn main() {
             }
             "session/new" => {
                 session_counter += 1;
+                mcp_servers = msg["params"]["mcpServers"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 session_cwd = msg["params"]["cwd"].as_str().unwrap_or("").to_string();
                 send(
                     &mut out,
@@ -162,11 +303,15 @@ fn main() {
                                     {"id":"agent","name":"Agent","description":"Full tool access"},
                                     {"id":"ask","name":"Ask","description":"Read-only answers"},
                                     {"id":"plan","name":"Plan","description":"Plan before acting"}]},
-                            "configOptions": config_options(&model, &current_mode, &permissions, &effort)}),
+                            "configOptions": config_options(&model, &current_mode, &permissions, &effort, include_effort)}),
                     ),
                 );
             }
             "session/load" | "session/resume" => {
+                mcp_servers = msg["params"]["mcpServers"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
                 let is_load = method == "session/load";
                 let advertised = if is_load {
                     caps == "both" || caps == "load"
@@ -224,7 +369,7 @@ fn main() {
                                         {"id":"agent","name":"Agent","description":"Full tool access"},
                                         {"id":"ask","name":"Ask","description":"Read-only answers"},
                                         {"id":"plan","name":"Plan","description":"Plan before acting"}]},
-                                "configOptions": config_options(&model, &current_mode, &permissions, &effort)}),
+                                "configOptions": config_options(&model, &current_mode, &permissions, &effort, include_effort)}),
                         ),
                     );
                 }
@@ -255,27 +400,10 @@ fn main() {
                         }
                         _ => (full_text, 0),
                     };
-                // C2: the bridge appends a frontend-tool catalog
-                // block; triggers/echo use the user text only, tool
-                // names are parsed from the catalog JSON.
-                let (text, frontend_tools): (String, Vec<String>) =
-                    match full_text.split_once("[raxor frontend tools]") {
-                        Some((user, catalog)) => {
-                            let names = catalog
-                                .split_once('[')
-                                .and_then(|(_, rest)| rest.split_once("]. To call"))
-                                .and_then(|(json, _)| {
-                                    serde_json::from_str::<Value>(&format!("[{json}]")).ok()
-                                })
-                                .and_then(|v| v.as_array().cloned())
-                                .unwrap_or_default()
-                                .iter()
-                                .filter_map(|t| t["name"].as_str().map(str::to_string))
-                                .collect();
-                            (user.trim().to_string(), names)
-                        }
-                        None => (full_text.clone(), Vec::new()),
-                    };
+                // C2: frontend tools arrive as a real MCP server in
+                // session/new mcpServers, not prompt text (real
+                // agents refuse text catalogs, LI 2026-12-25).
+                let text = full_text.clone();
                 // A5: echo non-text content block types received, so
                 // tests can prove attachments reached the agent as
                 // ACP image/resource/audio blocks, not flattened text.
@@ -303,8 +431,8 @@ fn main() {
                     update(&mut out, &session, upd);
                 }
                 let parallel = text.contains("parallel");
-                let frontend_call = text.contains("frontend") && !frontend_tools.is_empty();
                 let frontend_result = text.starts_with("[frontend tool result]");
+                let frontend_call = text.contains("frontend") && !frontend_result;
                 if text.contains("tool") && !frontend_call && !frontend_result {
                     // Plan + notice + subagent + thought + tool all arrive
                     // BEFORE any agent_message_chunk: the client must
@@ -606,37 +734,78 @@ fn main() {
                         &format!("Frontend tool result received: {text}"),
                     );
                 } else if frontend_call {
-                    // C2: call a host-registered frontend tool by
-                    // name and end the turn; the client executes it.
-                    let name = if text.contains("set") {
-                        frontend_tools
-                            .iter()
-                            .find(|n| n.contains("set"))
-                            .unwrap_or(&frontend_tools[0])
-                    } else {
-                        frontend_tools
-                            .iter()
-                            .find(|n| !n.contains("set"))
-                            .unwrap_or(&frontend_tools[0])
-                    }
-                    .clone();
+                    // C2: call the host tool through the MCP server
+                    // from session/new, mid-prompt, like a real agent.
                     frontend_counter += 1;
-                    update(
-                        &mut out,
-                        &session,
-                        json!({"sessionUpdate":"tool_call",
-                        "toolCallId":format!("tc-frontend-{frontend_counter}"),
-                        "name":name,
-                        "title":name,"kind":"other","status":"pending",
-                        "rawInput": if name.contains("set") {
-                            json!({"value":"host-set-by-agent"})
-                        } else { json!({}) }}),
-                    );
-                    chunk(
-                        &mut out,
-                        &session,
-                        &format!("Calling frontend tool {name}."),
-                    );
+                    let tc = format!("tc-frontend-{frontend_counter}");
+                    let want_set = text.contains("set");
+                    let server = mcp_servers
+                        .iter()
+                        .find(|s| s["name"] == "raxor-frontend")
+                        .cloned();
+                    match server {
+                        None => chunk(
+                            &mut out,
+                            &session,
+                            "No frontend MCP server was passed in session/new.",
+                        ),
+                        Some(server) => {
+                            // Name unknown until tools/list; the
+                            // pending update uses the expected host
+                            // tool name, completion carries the real one.
+                            let provisional = if want_set {
+                                "set_host_value"
+                            } else {
+                                "get_host_value"
+                            };
+                            update(
+                                &mut out,
+                                &session,
+                                json!({"sessionUpdate":"tool_call",
+                                "toolCallId":tc,
+                                "name":provisional,
+                                "title":provisional,"kind":"other","status":"pending",
+                                "rawInput": if want_set {
+                                    json!({"value":"host-set-by-agent"})
+                                } else { json!({}) }}),
+                            );
+                            match call_frontend_mcp(&server, want_set) {
+                                Ok((name, result_text, is_error)) => {
+                                    update(
+                                        &mut out,
+                                        &session,
+                                        json!({"sessionUpdate":"tool_call_update",
+                                        "toolCallId":tc,
+                                        "status": if is_error {"failed"} else {"completed"},
+                                        "content":[{"type":"content","content":
+                                            {"type":"text","text":result_text}}]}),
+                                    );
+                                    chunk(
+                                        &mut out,
+                                        &session,
+                                        &format!(
+                                            "Frontend tool result received: {name} {result_text}"
+                                        ),
+                                    );
+                                }
+                                Err(e) => {
+                                    update(
+                                        &mut out,
+                                        &session,
+                                        json!({"sessionUpdate":"tool_call_update",
+                                        "toolCallId":tc,"status":"failed",
+                                        "content":[{"type":"content","content":
+                                            {"type":"text","text":e}}]}),
+                                    );
+                                    chunk(
+                                        &mut out,
+                                        &session,
+                                        &format!("Frontend tool call failed: {e}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 } else if text.contains("permission") || outside {
                     // Ask permission and block for the client's response.
                     send(
@@ -756,6 +925,20 @@ fn main() {
                              "publisher":"Example"}]}}),
                     );
                     chunk(&mut out, &session, "Sources attached.");
+                } else if text.contains("mermaid sample") {
+                    // LI 2026-12-25 exact Copilot shape: Mermaid
+                    // xychart fenced block instead of a data part.
+                    chunk(&mut out, &session,
+                        "Here's a quick sample chart in Mermaid:\n\n```mermaid\nxychart-beta\n    title \"Monthly Samples\"\n    x-axis [\"Jan\", \"Feb\", \"Mar\", \"Apr\", \"May\"]\n    y-axis \"Count\" 0 --> 100\n    bar [32, 54, 41, 78, 63]\n```");
+                } else if text.contains("markdown table") {
+                    // LI 2026-12-25 Copilot table (GFM).
+                    chunk(&mut out, &session,
+                        "Here's a simple Markdown table sample:\n\n| Item | Qty | Price |\n| --- | ---: | ---: |\n| Apples | 12 | $1.50 |\n| Bananas | 6 | $0.75 |\n| Cherries | 20 | $3.00 |\n| Total | 38 | $84.00 |");
+                } else if text.contains("inline table") {
+                    // Same table collapsed onto one line, as pasted
+                    // agent output sometimes arrives.
+                    chunk(&mut out, &session,
+                        "| Item | Qty | Price | | --- | ---: | ---: | | Apples | 12 | $1.50 | | Bananas | 6 | $0.75 |");
                 } else if text.contains("invalid chart") {
                     // C3: unknown generative kind must degrade to
                     // state-only (allowlist: table/spec-sheet/bar-chart).
@@ -850,7 +1033,7 @@ fn main() {
                     &mut out,
                     &session,
                     json!({"sessionUpdate":"config_option_update",
-                    "configOptions": config_options(&model, &current_mode, &permissions, &effort)}),
+                    "configOptions": config_options(&model, &current_mode, &permissions, &effort, include_effort)}),
                 );
                 send(&mut out, &result(&id, json!({})));
             }
@@ -867,7 +1050,8 @@ fn main() {
                     Some("mode") => current_mode = value,
                     _ => {}
                 }
-                let options = config_options(&model, &current_mode, &permissions, &effort);
+                let options =
+                    config_options(&model, &current_mode, &permissions, &effort, include_effort);
                 update(
                     &mut out,
                     &session,

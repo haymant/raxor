@@ -43,6 +43,11 @@ fn required_scope(method: &Method, path: &str) -> &'static str {
 /// (or the admin key for api-key administration). Fail closed.
 pub async fn auth_middleware(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
+    // C2: the frontend-mcp subprocess authenticates with its
+    // per-session token inside the handler; it has no API key.
+    if path.starts_with("/api/v1/frontend-mcp/") {
+        return next.run(req).await;
+    }
     if path == "/api/v1/health" || path == "/health" {
         return next.run(req).await;
     }

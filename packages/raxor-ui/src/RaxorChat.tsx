@@ -95,10 +95,12 @@ export interface RaxorChatProps {
   /** @deprecated No sidebar anymore; false suppresses the default
    *  connection dialog. Use defaultOpenDialogs. */
   defaultPanelOpen?: boolean;
-  /** C2 host-registered frontend tools: declared to the agent per
-   *  run, executed client-side in the host handler; mutating tools
-   *  require an approval-style confirm; results recorded as
-   *  tool-call parts. No silent shared-state writes. */
+  /** C2 host-registered frontend tools: declared per run and
+   *  exposed to the agent as a real MCP server (raxor-frontend in
+   *  session/new mcpServers); executed client-side in the host
+   *  handler, mutating tools require an approval-style confirm;
+   *  results recorded as tool-call parts. No silent shared-state
+   *  writes. */
   frontendTools?: RaxorFrontendTool[];
 }
 const DEFAULT_SERVER = "http://127.0.0.1:8787";
@@ -981,7 +983,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
         composerRef={composerRef} />
       <DraftRestore conversationId={ctx.conversationId} />
       <FrontendTools tools={ctx.frontendTools}
-        requestConfirm={requestConfirm} />
+        requestConfirm={requestConfirm}
+        agent={agent} conversationId={ctx.conversationId} />
       <ApprovalDecisionProvider agent={agent}
         onRegister={ctx.onRegisterDecider}>
       <ThreadPrimitive.Root className="rx-thread">
@@ -1307,10 +1310,21 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       conversationId,
       profileId,
       workspaceId: workspaceId || undefined,
+      frontendTools: (props.frontendTools ?? []).map((t) => ({
+        name: t.name, description: t.description,
+        parameters: t.parameters,
+      })),
     });
     // profileId changes go through setProfileId, not a new agent/runtime.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [status, serverUrl, conversationId, session]);
+
+  useEffect(() => {
+    agent?.setFrontendTools((props.frontendTools ?? []).map((t) => ({
+      name: t.name, description: t.description,
+      parameters: t.parameters,
+    })));
+  }, [agent, props.frontendTools]);
 
   const rest = useCallback(async (path: string, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);

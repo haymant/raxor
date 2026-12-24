@@ -95,6 +95,15 @@ body {
 .rx-md > :last-child { margin-bottom: 0; }
 .rx-md pre { overflow-x: auto; background: var(--rx-bg); border: 1px solid var(--rx-border); border-radius: 8px; padding: 8px; font-size: 12px; }
 .rx-md code { font-size: .92em; }
+/* GFM tables (remark-gfm; Copilot markdown tables, LI 2026-12-25) */
+.rx-md table { border-collapse: collapse; margin: 8px 0; display: block;
+  overflow-x: auto; font-size: .95em; }
+.rx-md th, .rx-md td { border: 1px solid var(--rx-border);
+  padding: 4px 10px; text-align: left; }
+.rx-md th { background: var(--rx-bg); font-weight: 600; }
+.rx-mermaid { margin: 8px 0; overflow-x: auto; background: var(--rx-bg);
+  border: 1px solid var(--rx-border); border-radius: 8px; padding: 8px; }
+.rx-mermaid svg { max-width: 100%; height: auto; }
 .rx-actions { display: flex; gap: 6px; margin-top: 6px; }
 .rx-action {
   border: 1px solid var(--rx-border); background: var(--rx-bg); color: var(--rx-muted);
@@ -520,7 +529,7 @@ body {
   color: var(--rx-muted); font-size: 10.5px; font-weight: 600;
   letter-spacing: .04em; text-transform: uppercase; white-space: nowrap;
 }
-.rx-select-value { padding-right: 4px; }
+.rx-select-value { padding-right: 4px; white-space: nowrap; }
 .rx-mode-select {
   border: 0; background: transparent; color: var(--rx-text);
   font: inherit; font-size: 12px; max-width: 150px; cursor: pointer;

@@ -1,6 +1,6 @@
 # Verifying RAXOR features by hand (Mac)
 
-Date: 2026-12-25. Baseline: `3ae7f83`. Every feature below was
+Date: 2026-12-25. Baseline: `81aefcb` + real-agent producer fixes (this change). Every feature below was
 re-verified on 2026-12-25 with its Playwright test against the real
 server + deterministic fake ACP agent (10/10 passed, one test per
 feature). The fake agent is the reference: it emits exactly the ACP
@@ -95,7 +95,7 @@ original-branch context — the UI labels the continuation mode.
 Test: `npx playwright test -g "C1:"` ·
 `cargo test -p raxor-server c1_`
 
-## 4. Frontend tools (C2) — host-page feature, agent-dependent call
+## 4. Frontend tools (C2) — real MCP server, host-page execution
 
 Frontend tools are registered by the embedding host page, so use the
 built-in harness: open <http://127.0.0.1:5173/?host=frontend-tools>
@@ -103,22 +103,40 @@ built-in harness: open <http://127.0.0.1:5173/?host=frontend-tools>
 the chat; the harness registers `get_host_value` (read) and
 `set_host_value` (mutating, confirm required).
 
+How it reaches the agent (changed 2026-12-25 after LI's Copilot
+test): the bridge passes an MCP server named `raxor-frontend` in
+ACP `session/new|load|resume` `mcpServers` — the same
+`raxor-server` binary re-invoked as `raxor-server frontend-mcp`
+(stdio). The agent spawns it and calls `tools/list` / `tools/call`
+like any MCP server; calls proxy back to raxor-server (per-session
+token in the MCP env, never in the prompt), queue for the
+conversation, and the browser host polls, executes the handler
+(mutating only after the confirm card), and posts the result —
+unblocking the agent mid-prompt. The old `[raxor frontend tools]`
+prompt-text catalog is gone: Copilot rightly refused it as not a
+callable registration. Host tools declared after session setup
+propagate via `notifications/tools/list_changed` (the MCP
+subprocess polls the registry); an agent that ignores list_changed
+sees new tools from its next session. Remote (non-stdio) agents
+get no frontend MCP server — they cannot spawn a local command.
+
 1. Send: `please use the frontend get value`
-   → reply `Frontend tool result received: …host-value-42…`; the
-   tool-call part with its result is persisted (survives reload).
+   → reply `Frontend tool result received: get_host_value
+   {"value":"host-value-42"}`; the tool-call part (`frontend:true`)
+   with its result is persisted (survives reload). The fake agent
+   now acts as a real MCP client for this (spawns the server from
+   `mcpServers`, initialize/list/call), so this proves the wire a
+   real agent uses — Copilot/OpenCode compliance is still theirs
+   to demonstrate, but the registration is now a genuine MCP tool.
 2. Send: `please use the frontend set value`
    → a confirm card for `set_host_value` appears and the host value
    is still `host-value-42`. Click **Confirm** → host strip becomes
-   `host-set-by-agent`, result returns to the agent.
+   `host-set-by-agent`, result returns to the agent mid-prompt.
 3. Send it again and click **Decline** → host value unchanged, agent
    receives a "declined frontend tool" error result.
 
-With Copilot this only fires if the agent calls a declared frontend
-tool by name (turn-boundary only; ACP has no mid-prompt channel) —
-real-agent compliance is unverified.
-
 Test: `npx playwright test -g "C2:"` ·
-`cargo test -p raxor-server c2_`
+`cargo test -p raxor-server frontend`
 
 ## 5. Generative-UI allowlist (C3) — agent-dependent producer
 
@@ -131,6 +149,18 @@ Test: `npx playwright test -g "C2:"` ·
    and size-capped; no arbitrary HTML/component from the agent.
 4. Reload + reconnect: both cards persist.
 
+Real agents often emit Markdown instead of data parts (LI
+2026-12-25, Copilot): that now renders too — `mermaid sample
+please` → the Mermaid xychart renders as a diagram (lazy mermaid,
+securityLevel strict; invalid/partial diagrams fall back to the
+source block), `markdown table please` → GFM table (remark-gfm),
+`inline table please` → a table collapsed onto one line is split
+back into rows and renders. Generative data parts remain the
+allowlisted producer contract; Mermaid/GFM is rendering of
+ordinary agent Markdown, not a new producer channel.
+
+Test: `npx playwright test -g "real-agent"`
+
 Test: `npx playwright test -g "C3:"` ·
 `cargo test -p raxor-server dataparts`
 
@@ -140,9 +170,14 @@ Effort: with the fake profile the composer shows a labelled
 **Effort** select (Medium) beside Mode/Model — it is an agent
 config option (`thought_level` category), round-tripped via
 `session/set_config_option`. Change it to **High**; it stays High
-after the next prompt. RAXOR invents no effort parameter: if
-Copilot exposes no such option, no Effort select appears (check
-Session activity → "ACP shape diagnostics" for what it sent).
+after the next prompt. RAXOR invents no effort parameter: the pill
+right of Model is Effort, and when the agent exposes no effort
+option it now reads **Effort · not exposed by agent** instead of
+vanishing (LI 2026-12-25: OpenCode exposed Model
+"OpenCode API / Big Pickle" but no Effort; Copilot exposed
+neither Model nor Effort — both are agent gaps, now explicit).
+Session activity → "ACP shape diagnostics" spells out
+`model=… effort=…` plus config categories received.
 
 Guardrail: send `guardrail please` → a persistent alert
 `Guardrail: part of the response was filtered` (role=alert) above
@@ -225,6 +260,16 @@ Test: `npx playwright test -g "D6:"` ·
 
 ---
 
+## 11. Elicitation / question flow — verified with a real agent
+
+LI's 2026-12-25 Copilot session: the agent asked a chart-format
+question through ACP `elicitation/create` and the question flow
+rendered and answered in-thread ("Agent question asked" → options
+→ answer returned to the same prompt). That is the first
+real-agent confirmation of the elicitation gate (previously
+fake-only); no change needed. Fake equivalent: send
+`question flow please`.
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |
@@ -232,8 +277,8 @@ Test: `npx playwright test -g "D6:"` ·
 | 1 | Usage ledger | `usage please` | Session activity dialog | numbers yes |
 | 2 | Citations | `sources sample please` / `malformed sources please` | inline chips + sources list | producer yes |
 | 3 | Edit/branch | edit 2nd user message | BranchPicker + chip | continuation mode |
-| 4 | Frontend tools | `?host=frontend-tools`, `please use the frontend get/set value` | host strip + confirm card | call yes |
-| 5 | Generative UI | `chart sample` / `table sample` / `invalid chart please` | chart/table cards | producer yes |
+| 4 | Frontend tools | `?host=frontend-tools`, `please use the frontend get/set value` | host strip + confirm card | MCP call yes |
+| 5 | Generative UI | `chart sample` / `table sample` / `invalid chart please`; `mermaid sample` / `markdown table` / `inline table` | chart/table cards; diagram + GFM tables | producer yes |
 | 6 | Effort + guardrail | composer Effort select; `guardrail please` | composer; alert banner | both yes |
 | 7 | Diff expansion | `diff permission please` | approval card file diffs | diff content |
 | 8 | Git status | register a repo path | Workspace dialog status line | no |

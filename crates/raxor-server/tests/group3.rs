@@ -18,6 +18,23 @@ fn fake_bin() -> String {
 }
 
 async fn setup() -> (AppState, axum::Router, String, std::path::PathBuf) {
+    setup_inner(None).await
+}
+
+/// C2 MCP subprocess proxies over real loopback HTTP, so that test
+/// serves the router on an ephemeral port and points cfg.bind at it.
+async fn setup_http() -> (AppState, axum::Router, String, std::path::PathBuf) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (state, app, token, dir) = setup_inner(Some(addr)).await;
+    let serve_app = app.clone();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, serve_app).await;
+    });
+    (state, app, token, dir)
+}
+
+async fn setup_inner(bind: Option<String>) -> (AppState, axum::Router, String, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("raxor-g3-{}", raxor_core::new_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = Config {
@@ -26,7 +43,7 @@ async fn setup() -> (AppState, axum::Router, String, std::path::PathBuf) {
         admin_api_key: None,
         bootstrap_keys_env: None,
         public_origin: None,
-        bind: "127.0.0.1:0".into(),
+        bind: bind.unwrap_or_else(|| "127.0.0.1:0".into()),
         fake_agent_bin: fake_bin(),
         acp_tunnel_token: None,
         remote_acp_url: None,
@@ -133,8 +150,12 @@ async fn b8_fake_sources_part_persisted_malformed_state_only() {
 }
 
 #[tokio::test]
-async fn c2_frontend_tool_loop_pending_result_recorded() {
-    let (_state, app, token, _dir) = setup().await;
+async fn c2_frontend_tool_mcp_loop_result_recorded() {
+    // Real HTTP: the fake agent spawns the raxor-frontend MCP
+    // server from session/new mcpServers and calls the host tool
+    // through it mid-prompt; this test plays the browser host
+    // (poll pending calls, post result) concurrently.
+    let (_state, app, token, _dir) = setup_http().await;
     let conv = "conv-c2";
     let tools = json!([
         {"name": "get_host_value", "description": "Read host value",
@@ -143,7 +164,38 @@ async fn c2_frontend_tool_loop_pending_result_recorded() {
          "parameters": {"type": "object",
              "properties": {"value": {"type": "string"}},
              "required": ["value"]}}]);
-    // Agent calls the declared frontend tool; run finishes pending.
+    let host_app = app.clone();
+    let host_token = token.clone();
+    let host = tokio::spawn(async move {
+        for _ in 0..200 {
+            let (s, b) = req(
+                &host_app,
+                "GET",
+                &format!("/api/v1/conversations/{conv}/frontend-tool-calls"),
+                &host_token,
+                None,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{b}");
+            let v: Value = serde_json::from_str(&b).unwrap();
+            if let Some(call) = v["items"].as_array().and_then(|a| a.first()) {
+                assert_eq!(call["name"], "get_host_value");
+                let id = call["id"].as_str().unwrap().to_string();
+                let (s, b) = req(
+                    &host_app,
+                    "POST",
+                    &format!("/api/v1/frontend-tool-calls/{id}/result"),
+                    &host_token,
+                    Some(json!({"result": {"value": "host-value-42"}})),
+                )
+                .await;
+                assert_eq!(s, StatusCode::OK, "{b}");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("frontend tool call never queued");
+    });
     let body = run_ag_ui(
         &app,
         &token,
@@ -153,29 +205,12 @@ async fn c2_frontend_tool_loop_pending_result_recorded() {
             "tools": tools, "context": [], "forwardedProps": {}}),
     )
     .await;
-    assert!(body.contains("pendingToolCallIds"), "{body}");
+    host.await.unwrap();
     assert!(body.contains("tc-frontend-1"), "{body}");
-    // Client executes and returns the result on the follow-up run.
-    let body = run_ag_ui(
-        &app,
-        &token,
-        json!({"threadId": conv, "runId": "run-c2-2",
-            "messages": [
-                {"id": "m1", "role": "user",
-                 "content": "please use the frontend get value"},
-                {"id": "a1", "role": "assistant", "content": "",
-                 "toolCalls": [{"id": "tc-frontend-1", "type": "function",
-                     "function": {"name": "get_host_value",
-                                  "arguments": "{}"}}]},
-                {"id": "t1", "role": "tool", "toolCallId": "tc-frontend-1",
-                 "content": "{\"value\":\"host-value-42\"}"}],
-            "tools": tools, "context": [], "forwardedProps": {}}),
-    )
-    .await;
     assert!(body.contains("Frontend tool result received"), "{body}");
     assert!(body.contains("host-value-42"), "{body}");
-    // Result recorded on the original persisted tool-call part; no
-    // synthetic user message for the follow-up.
+    assert!(!body.contains("pendingToolCallIds"), "{body}");
+    // Result recorded on the persisted tool-call part, one run only.
     let rows = messages(&app, &token, conv).await;
     let part = rows
         .iter()

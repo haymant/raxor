@@ -945,6 +945,17 @@ pub async fn ensure_session(
         }
     }
     let transport = agent["transport"].as_str().unwrap_or("stdio").to_string();
+    // C2: host frontend tools are exposed to the agent as a real
+    // MCP server (this binary, `frontend-mcp`) in session setup —
+    // real agents refuse prompt-text tool catalogs (LI 2026-12-25,
+    // Copilot). Stdio agents spawn it locally; remote agents cannot
+    // run a local command, so they get no frontend MCP server.
+    let mcp_servers = if transport == "stdio" {
+        let token = st.frontend_mcp.token_for(session_record_id).await;
+        crate::frontend_mcp::mcp_servers_json(&st.cfg.bind, session_record_id, &token)
+    } else {
+        json!([])
+    };
     let handle = match transport.as_str() {
         "stdio" => {
             let command = agent["command"]
@@ -1050,7 +1061,7 @@ pub async fn ensure_session(
                 match handle
                     .request(
                         method,
-                        json!({"sessionId": prior, "cwd": cwd, "mcpServers": []}),
+                        json!({"sessionId": prior, "cwd": cwd, "mcpServers": mcp_servers}),
                     )
                     .await
                 {
@@ -1080,7 +1091,10 @@ pub async fn ensure_session(
         Some(pair) => pair,
         None => {
             let new_sess = handle
-                .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
+                .request(
+                    "session/new",
+                    json!({"cwd": cwd, "mcpServers": mcp_servers}),
+                )
                 .await?;
             let id = new_sess["sessionId"].as_str().unwrap_or("").to_string();
             (id, new_sess)
@@ -1294,11 +1308,11 @@ pub struct UpdateState {
     /// resume run's orphan tool_call_update keeps its real label.
     pub known_tools: HashMap<String, (String, String)>,
     /// C2 frontend tools declared by the host for this run
-    /// (AG-UI RunAgentInput.tools). A tool_call naming one is
-    /// client-executed: it stays pending, the run finishes with
-    /// pendingToolCallIds, and the result returns on the next run.
+    /// (AG-UI RunAgentInput.tools). The agent calls them through
+    /// the raxor-frontend MCP server mid-prompt; a tool_call naming
+    /// one is marked `frontend` on the persisted part and otherwise
+    /// settles like any agent tool call.
     pub frontend_tools: std::collections::HashSet<String>,
-    pub pending_frontend: Vec<String>,
 }
 
 impl UpdateState {
@@ -1876,24 +1890,16 @@ fn translate_update_inner(upd: &Value, message_id: &str, st: &mut UpdateState) -
             // the step without a second channel.
             let mut args = json!({"title":title,"kind":kind,
                 "status":upd["status"].as_str().unwrap_or("pending")});
-            // C2: host-declared frontend tool — client executes it
-            // (mutating ones only after an approval-style confirm in
-            // the UI); the agent must not also produce its result.
-            let is_frontend = st.frontend_tools.contains(&name)
-                && !matches!(upd["status"].as_str(), Some("completed" | "failed"));
-            if is_frontend {
-                // Args on the wire are the raw arguments object so
-                // the client's schema validation/execute see exactly
-                // what the host declared; the persisted part carries
-                // the frontend marker as a sibling field.
-                args = if upd["rawInput"].is_object() {
-                    upd["rawInput"].clone()
-                } else {
-                    json!({})
-                };
-                if !st.pending_frontend.contains(&tc) {
-                    st.pending_frontend.push(tc.clone());
-                }
+            // C2: host-declared frontend tool, called by the agent
+            // through the raxor-frontend MCP server; execution
+            // happens in the browser host (mutating tools confirm
+            // there first) and the result returns to the agent
+            // mid-prompt, so this settles like any tool call. Args
+            // on the wire are the raw arguments object; the
+            // persisted part carries the frontend marker.
+            let is_frontend = st.frontend_tools.contains(&name);
+            if is_frontend && upd["rawInput"].is_object() {
+                args = upd["rawInput"].clone();
             }
             if !upd["rawInput"].is_null() {
                 args["input"] = upd["rawInput"].clone();
@@ -1960,10 +1966,7 @@ fn translate_update_inner(upd: &Value, message_id: &str, st: &mut UpdateState) -
                     "delta":args.to_string()}));
                 ev.push(json!({"type":"TOOL_CALL_END","toolCallId":tc}));
             }
-            if st.pending_frontend.contains(&tc) {
-                // Frontend-owned call: only the client's result (next
-                // run) settles it; an agent-claimed result is ignored.
-            } else if matches!(upd["status"].as_str(), Some("completed" | "failed")) {
+            if matches!(upd["status"].as_str(), Some("completed" | "failed")) {
                 let already = st.tools.get(&tc).map(|t| t.2).unwrap_or(false);
                 if !already {
                     if let Some(t) = st.tools.get_mut(&tc) {
@@ -2598,14 +2601,7 @@ async fn drive_prompt(
                 &[json!(status), json!(now_rfc3339()), json!(run_id)],
             )
             .await;
-            // C2: pending frontend calls finish the run AG-UI-style;
-            // the client executes them and returns results next run.
-            let outcome = if upd_state.pending_frontend.is_empty() {
-                json!({"type":"success"})
-            } else {
-                json!({"type":"success",
-                    "pendingToolCallIds": upd_state.pending_frontend})
-            };
+            let outcome = json!({"type":"success"});
             emitter
                 .emit(
                     json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
@@ -2792,11 +2788,12 @@ pub fn extract_prompt(input: &Value, capabilities: &Value) -> Option<PromptInput
 }
 
 /// C2 frontend tools: host-registered client tools declared per run
-/// in AG-UI `tools`. Validated + capped here; execution is entirely
-/// client-side (mutating tools confirm in the UI first), results are
-/// recorded as tool-call parts, and no client-originated shared-state
-/// writes exist — the only return channel is the tool result on the
-/// next run.
+/// in AG-UI `tools`. Validated + capped here, registered against the
+/// ACP session in the frontend-MCP registry, and exposed to the
+/// agent as real MCP tools (frontend_mcp.rs). Execution is entirely
+/// client-side (mutating tools confirm in the UI first); results
+/// return to the agent mid-prompt and are recorded as tool-call
+/// parts. No client-originated shared-state writes exist.
 pub fn parse_frontend_tools(input: &Value) -> Result<Vec<Value>, String> {
     let Some(raw) = input.get("tools") else {
         return Ok(Vec::new());
@@ -2847,24 +2844,6 @@ pub fn frontend_tool_names(tools: &[Value]) -> std::collections::HashSet<String>
         .iter()
         .filter_map(|t| t["name"].as_str().map(str::to_string))
         .collect()
-}
-
-/// Catalog block appended to the ACP prompt so the agent knows the
-/// host's frontend tools and the call contract. ACP has no
-/// frontend-tool channel: the agent calls one by emitting a
-/// tool_call named exactly as declared (rawInput = arguments) and
-/// ending its turn; the client executes it and the result returns
-/// as a labelled prompt on the next run.
-pub fn frontend_tool_catalog(tools: &[Value]) -> String {
-    format!(
-        "\n[raxor frontend tools] The host page registered these \
-         client-side tools: {}. To call one, emit a tool_call whose \
-         name is exactly the tool name with rawInput set to the \
-         arguments object, then end your turn. The host executes it \
-         (mutating tools require user confirmation) and the result \
-         returns in the next message as [frontend tool result].",
-        Value::Array(tools.to_vec())
-    )
 }
 
 /// Trailing tool-role messages = frontend tool results returning on
@@ -3170,6 +3149,11 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     )
     .await
     .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
+    // C2: register host tools before session setup/prompt so the
+    // frontend MCP server lists them when the agent asks.
+    st.frontend_mcp
+        .register_tools(&session_record_id, &conversation_id, frontend_tools.clone())
+        .await;
     let handle = ensure_session(&st, &session_record_id)
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
@@ -3266,10 +3250,6 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
         }));
     }
 
-    if !frontend_tools.is_empty() {
-        prompt_blocks.push(json!({"type": "text",
-            "text": frontend_tool_catalog(&frontend_tools)}));
-    }
     if !tool_results.is_empty() {
         let parts: Vec<Value> = tool_results
             .iter()
@@ -3504,6 +3484,10 @@ async fn resume_run(
         .as_str()
         .unwrap_or("")
         .to_string();
+    // C2: keep the frontend MCP registry current on resume runs too.
+    st.frontend_mcp
+        .register_tools(&session_record_id, &conversation_id, frontend_tools.clone())
+        .await;
     let conv = fetch_one(
         &st.pool,
         "SELECT * FROM conversations WHERE id=?",
@@ -3786,12 +3770,7 @@ async fn drive_resume(
         &[json!(now_rfc3339()), json!(run_id)],
     )
     .await;
-    let outcome = if upd_state.pending_frontend.is_empty() {
-        json!({"type":"success"})
-    } else {
-        json!({"type":"success",
-            "pendingToolCallIds": upd_state.pending_frontend})
-    };
+    let outcome = json!({"type":"success"});
     emitter
         .emit(
             json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
@@ -4586,7 +4565,10 @@ mod tests {
              "parameters": {"type": "object", "properties": {}}}]}))
         .unwrap();
         assert_eq!(tools.len(), 1);
-        assert!(super::frontend_tool_catalog(&tools).contains("get_host_value"));
+        assert_eq!(
+            crate::frontend_mcp::mcp_tool_entry(&tools[0])["name"],
+            "get_host_value"
+        );
         for bad in [
             serde_json::json!({"tools": [{"name": "9bad"}]}),
             serde_json::json!({"tools": [{"name": "ok"}, {"name": "ok"}]}),
@@ -4601,7 +4583,7 @@ mod tests {
     }
 
     #[test]
-    fn c2_frontend_call_pending_agent_result_ignored() {
+    fn c2_frontend_call_marked_and_settles_like_tool() {
         let mut st = super::UpdateState {
             frontend_tools: ["get_host_value".to_string()].into_iter().collect(),
             ..Default::default()
@@ -4616,9 +4598,9 @@ mod tests {
         );
         assert_eq!(ev[0]["type"], "TOOL_CALL_START");
         assert_eq!(ev[0]["toolCallName"], "get_host_value");
-        assert_eq!(st.pending_frontend, ["tc-f1"]);
         assert_eq!(st.parts[0]["frontend"], true);
-        // Agent claiming the result does not settle a frontend call.
+        // The MCP result returns to the agent mid-prompt; its
+        // completed update settles the part like any tool call.
         let ev = super::translate_update(
             &serde_json::json!({"sessionUpdate": "tool_call_update",
                 "toolCallId": "tc-f1", "status": "completed",
@@ -4627,8 +4609,11 @@ mod tests {
             "m1",
             &mut st,
         );
-        assert!(ev.is_empty());
-        assert!(st.parts[0].get("result").is_none());
+        assert_eq!(ev[0]["type"], "TOOL_CALL_RESULT");
+        assert!(st.parts[0]["result"]
+            .as_str()
+            .unwrap()
+            .contains("fabricated"));
         // Undeclared tool names stay ordinary agent tools.
         let mut st = super::UpdateState::default();
         super::translate_update(
@@ -4639,7 +4624,7 @@ mod tests {
             "m1",
             &mut st,
         );
-        assert!(st.pending_frontend.is_empty());
+        assert!(st.parts[0].get("frontend").is_none());
     }
 
     #[test]

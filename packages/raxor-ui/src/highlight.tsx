@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 /**
  * B2 syntax highlighting: highlight.js core + a small language set,
@@ -48,6 +48,60 @@ function loadHljs(): Promise<Hljs> {
   return hljsPromise;
 }
 
+/** Mermaid diagrams (LI 2026-12-25: Copilot emits ```mermaid
+ *  xychart instead of a generative data part). Lazy-loaded like
+ *  the highlighter; securityLevel strict (agent text is untrusted:
+ *  no click handlers / raw HTML labels); render errors and
+ *  mid-stream partial diagrams fall back to the source block. */
+let mermaidPromise: Promise<any> | null = null;
+let mermaidSeq = 0;
+function loadMermaid(): Promise<any> {
+  mermaidPromise ??= import("mermaid").then((m) => m.default);
+  return mermaidPromise;
+}
+
+export function MermaidBlock({ code }: { code: string }) {
+  const [svg, setSvg] = useState<string | null>(null);
+  const lastGood = useRef<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    // Debounce: streaming chunks re-render at most every 300ms,
+    // and a partial diagram keeps the last good render.
+    const timer = setTimeout(() => {
+      loadMermaid().then(async (mermaid) => {
+        if (!live) return;
+        const dark = document.querySelector(
+          '.rx-root[data-theme="dark"]') !== null;
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          theme: dark ? "dark" : "default",
+        });
+        const id = `rx-mermaid-${++mermaidSeq}`;
+        const rendered = await mermaid.render(id, code);
+        if (!live) return;
+        lastGood.current = rendered.svg;
+        setSvg(rendered.svg);
+      }).catch(() => {
+        if (live && !lastGood.current) setSvg(null);
+      });
+    }, 300);
+    return () => { live = false; clearTimeout(timer); };
+  }, [code]);
+  if (!svg) {
+    return (
+      <pre className="rx-code-block rx-md-code" data-language="mermaid">
+        <code>{code}</code>
+      </pre>
+    );
+  }
+  return (
+    <div className="rx-mermaid" data-slot="mermaid-diagram"
+      role="img" aria-label="Mermaid diagram"
+      dangerouslySetInnerHTML={{ __html: svg }} />
+  );
+}
+
 export function CodeBlock({ code, language, className }: {
   code: string;
   language?: string;
@@ -55,6 +109,7 @@ export function CodeBlock({ code, language, className }: {
 }) {
   const [html, setHtml] = useState<string | null>(null);
   const lang = (language ?? "").toLowerCase();
+  if (lang === "mermaid") return <MermaidBlock code={code} />;
   useEffect(() => {
     let live = true;
     setHtml(null);

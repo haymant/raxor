@@ -8,6 +8,11 @@ export interface RaxorHttpAgentConfig {
   conversationId?: string;
   profileId?: string;
   workspaceId?: string;
+  /** C2 host frontend tool declarations (name/description/
+   *  parameters), sent as AG-UI `tools` on every run; the server
+   *  exposes them to the agent as MCP tools. */
+  frontendTools?: { name: string; description: string;
+                    parameters?: Record<string, unknown> }[];
   /** REST base for cancel/approval calls; defaults to url origin + /api/v1. */
   restBaseUrl?: string;
 }
@@ -213,7 +218,7 @@ export class RaxorHttpAgent extends HttpAgent {
         threadId: conversationId,
         runId: crypto.randomUUID(),
         messages: [],
-        tools: [],
+        tools: this.cfg.frontendTools ?? [],
         context: [],
         state: {},
         forwardedProps: this.forwardedProps({
@@ -264,6 +269,13 @@ export class RaxorHttpAgent extends HttpAgent {
   /** Bind the workspace whose root becomes the ACP session cwd. */
   setWorkspaceId(workspaceId: string | undefined): void {
     this.cfg = { ...this.cfg, workspaceId };
+  }
+
+  /** C2: update host frontend tool declarations for later runs. */
+  setFrontendTools(
+    tools: RaxorHttpAgentConfig["frontendTools"],
+  ): void {
+    this.cfg = { ...this.cfg, frontendTools: tools };
   }
 
   get workspaceId(): string | undefined {
@@ -326,8 +338,18 @@ export class RaxorHttpAgent extends HttpAgent {
     ...rest: unknown[]
   ): ReturnType<HttpAgent["runAgent"]> {
     const fork = this.takeBranchFork();
+    const declared = this.cfg.frontendTools ?? [];
+    const callerTools = ((parameters as any)?.tools ?? []) as any[];
     const merged = {
       ...parameters,
+      // C2: host frontend tools ride AG-UI `tools` (deduped by
+      // name; caller declarations win). The server registers them
+      // for the frontend MCP server the agent calls mid-prompt.
+      tools: [
+        ...callerTools,
+        ...declared.filter(
+          (t) => !callerTools.some((c) => c?.name === t.name)),
+      ],
       forwardedProps: this.forwardedProps({
         ...((parameters?.forwardedProps ?? {}) as Record<string, unknown>),
         ...(fork ? { branchFork: fork } : {}),

@@ -4,6 +4,7 @@ pub mod bridge;
 pub mod config;
 pub mod dataparts;
 pub mod db;
+pub mod frontend_mcp;
 pub mod openapi;
 pub use raxor_protocol as protocol;
 pub mod remote;
@@ -87,6 +88,8 @@ pub struct AppState {
     /// D4 git-status cache: key -> (fetched_at, response JSON).
     /// Short TTL; the endpoint is read-only host state, and the
     /// projection polls it, so caching bounds git subprocess churn.
+    /// C2 frontend tools MCP registry (host tools + pending calls).
+    pub frontend_mcp: frontend_mcp::FrontendMcpState,
     pub git_status_cache: Arc<
         std::sync::Mutex<
             std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>,
@@ -103,6 +106,7 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         pool,
         cfg: Arc::new(cfg),
         acp: crate::bridge::AcpRegistry::default(),
+        frontend_mcp: frontend_mcp::FrontendMcpState::default(),
         git_status_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     })
 }
@@ -111,6 +115,19 @@ pub fn router(state: AppState) -> Router {
     let cors = cors_layer(state.cfg.public_origin.as_deref());
     Router::new()
         .route("/ag-ui", post(bridge::ag_ui))
+        // C2 frontend-tools MCP bridge: subprocess endpoints are
+        // token-authenticated in-handler (auth middleware exempts
+        // them); browser polling/result use normal API auth.
+        .route("/api/v1/frontend-mcp/tools", post(frontend_mcp::mcp_tools))
+        .route("/api/v1/frontend-mcp/call", post(frontend_mcp::mcp_call))
+        .route(
+            "/api/v1/conversations/{id}/frontend-tool-calls",
+            get(frontend_mcp::list_pending_calls),
+        )
+        .route(
+            "/api/v1/frontend-tool-calls/{id}/result",
+            post(frontend_mcp::post_call_result),
+        )
         .route("/api/v1/health", get(routes::health))
         .route("/api/v1/readiness", get(routes::readiness))
         .route("/api/v1/openapi.json", get(routes::openapi))

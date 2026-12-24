@@ -4,6 +4,7 @@ import {
   MarkdownTextPrimitive, escapeCurrencyDollars,
 } from "@assistant-ui/react-markdown";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { MarkdownCodeHighlighter } from "./highlight.js";
 import { linkifyCitations, parseSources, type RaxorSource } from "./dataparts.js";
 
@@ -81,8 +82,36 @@ export function normalizeMathDelimiters(text: string): string {
     .join("");
 }
 
+/** Agents sometimes collapse a GFM table onto one line
+ *  ("| Item | Qty | | --- | ---: | | Apples | 12 |", LI
+ *  2026-12-25). remark-gfm needs one row per line; split a
+ *  single-line table back into rows when the second row is a
+ *  separator row. Proper multi-line tables are untouched. */
+export function normalizeInlineTable(text: string): string {
+  let inFence = false;
+  return text.split("\n").map((line) => {
+    if (/^\s*(```|~~~)/.test(line)) { inFence = !inFence; return line; }
+    if (inFence) return line;
+    const trimmed = line.trim();
+    if (!trimmed.includes("| |")) return line;
+    // Prose may precede the table on the same line ("Hello. | Item
+    // | …"): keep it as its own paragraph before the rows.
+    const start = trimmed.indexOf("|");
+    if (start < 0) return line;
+    const prefix = trimmed.slice(0, start).trim();
+    const rows = trimmed.slice(start).split("| |").map((r) =>
+      r.replace(/^\|/, "").replace(/\|$/, "").trim());
+    if (rows.length < 2) return line;
+    const separator = rows[1].split("|").map((c) => c.trim());
+    if (!separator.every((c) => /^:?-{3,}:?$/.test(c))) return line;
+    const table = rows.map((r) => `| ${r} |`).join("\n");
+    return prefix ? `${prefix}\n\n${table}` : table;
+  }).join("\n");
+}
+
 const preprocessMath = (text: string) =>
-  normalizeMathDelimiters(escapeCurrencyDollars(fenceDisplayMath(text)));
+  normalizeInlineTable(
+    normalizeMathDelimiters(escapeCurrencyDollars(fenceDisplayMath(text))));
 
 /** $…$ / $$…$$ / \(…\) / \[…\] present (cheap stream-time check). */
 export function hasMath(text: string): boolean {
@@ -112,7 +141,7 @@ export function ReasoningMarkdown({ text }: { text: string }) {
   return (
     <div className="rx-md">
       <ReactMarkdown
-        remarkPlugins={plugins?.remark}
+        remarkPlugins={[remarkGfm, ...(plugins?.remark ?? [])]}
         rehypePlugins={plugins?.rehype}
         urlTransform={(url: string) =>
           /^(https?|mailto|tel):/i.test(url) || /^[#/]/.test(url) ? url : ""}
@@ -182,7 +211,7 @@ export function AssistantMarkdown() {
         || /^(https?|mailto|tel):/i.test(url)
         || /^[#/]/.test(url) ? url : ""}
       components={components as any}
-      remarkPlugins={plugins?.remark}
+      remarkPlugins={[remarkGfm, ...(plugins?.remark ?? [])]}
       rehypePlugins={plugins?.rehype}
       preprocess={preprocess}
     />

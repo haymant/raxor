@@ -2395,3 +2395,54 @@ test("OpenCode profile template + ACP shape diagnostics + model pill", async ({ 
   await expect(diag).toContainText("configOptions");
   await expect(diag).toContainText("id=model");
 });
+
+test("real-agent shapes: mermaid + GFM/inline tables render, effort fallback pill", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 1700 });
+  // Copilot-like agent: no effort config option (fake --no-effort).
+  const headers = { authorization: `Bearer ${token}`,
+    "content-type": "application/json" };
+  await fetch(`${BASE}/api/v1/agents`, { method: "POST", headers,
+    body: JSON.stringify({ id: "fake-no-effort", name: "Fake (no effort)",
+      transport: "stdio", command: fakeBin,
+      args_json: ["--no-effort"], enabled: 1 }) });
+  await fetch(`${BASE}/api/v1/profiles`, { method: "POST", headers,
+    body: JSON.stringify({ id: "fake-no-effort", name: "Fake (no effort)",
+      agent_id: "fake-no-effort", approval_policy_id: "default" }) });
+  await login(page);
+  const dlg = await openDialog(page, "ACP service");
+  await dlg.getByLabel("Profile").selectOption("fake-no-effort");
+  await closeDialog(page, "ACP service");
+  // Effort pill always present: fallback when agent exposes none.
+  const effortFallback = page.locator('[data-slot="effort-fallback"]');
+  await expect(effortFallback).toBeVisible({ timeout: 15_000 });
+  await expect(effortFallback).toContainText("not exposed by agent");
+  await expect(page.locator('[data-slot="effort-selector"]')).toHaveCount(0);
+  // Mermaid xychart (LI's Copilot output) renders as a diagram.
+  await page.getByPlaceholder("Send a message…").fill("mermaid sample please");
+  await page.getByRole("button", { name: "Send" }).click();
+  const diagram = page.locator('[data-slot="mermaid-diagram"]');
+  await expect(diagram).toBeVisible({ timeout: 20_000 });
+  await expect(diagram.locator("svg")).toBeVisible();
+  await expect(diagram).toContainText("Monthly Samples");
+  // GFM markdown table renders as a table, not raw pipes.
+  await page.getByPlaceholder("Send a message…").fill("markdown table please");
+  await page.getByRole("button", { name: "Send" }).click();
+  const table = page.locator(".rx-md table").first();
+  await expect(table).toBeVisible({ timeout: 15_000 });
+  await expect(table.locator("th").first()).toContainText("Item");
+  await expect(table).toContainText("Apples");
+  await expect(table).toContainText("$84.00");
+  // Single-line collapsed table also renders.
+  await page.getByPlaceholder("Send a message…").fill("inline table please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.locator(".rx-md table")).toHaveCount(2,
+    { timeout: 15_000 });
+  await expect(page.locator(".rx-md table").nth(1)).toContainText("Bananas");
+  await page.locator(".rx-viewport").evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await page.waitForTimeout(300);
+  await page.screenshot({
+    path: "../../your_files/raxor-real-agent-2026-12-25.png",
+  });
+});

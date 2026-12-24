@@ -50,3 +50,31 @@ describe("TeX delimiters \\( \\) \\[ \\] (Copilot shape)", () => {
     expect(out).toContain("$w$");
   });
 });
+
+import { normalizeInlineTable } from "./math";
+describe("GFM table normalization (Copilot shape)", () => {
+  it("single-line table splits into rows", () => {
+    const out = normalizeInlineTable(
+      "| Item | Qty | Price | | --- | ---: | ---: | | Apples | 12 | $1.50 | | Bananas | 6 | $0.75 |");
+    expect(out).toBe([
+      "| Item | Qty | Price |",
+      "| --- | ---: | ---: |",
+      "| Apples | 12 | $1.50 |",
+      "| Bananas | 6 | $0.75 |",
+    ].join("\n"));
+  });
+  it("multi-line tables and non-tables untouched", () => {
+    const table = "| Item | Qty |\n| --- | ---: |\n| Apples | 12 |";
+    expect(normalizeInlineTable(table)).toBe(table);
+    expect(normalizeInlineTable("a | b | c")).toBe("a | b | c");
+    expect(normalizeInlineTable("```\n| a | | --- |\n```"))
+      .toBe("```\n| a | | --- |\n```");
+  });
+});
+describe("inline table with prose prefix", () => {
+  it("keeps prose, splits rows", () => {
+    expect(normalizeInlineTable(
+      "Hello from agent. | Item | Qty | | --- | ---: | | Apples | 12 |"))
+      .toBe("Hello from agent.\n\n| Item | Qty |\n| --- | ---: |\n| Apples | 12 |");
+  });
+});

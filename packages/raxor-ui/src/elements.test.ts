@@ -41,6 +41,20 @@ describe("C5 effort + guardrail", () => {
     expect(effortOption([{ id: "model" }])).toBeUndefined();
     expect(effortOption([{ id: "effort" }])?.id).toBe("effort");
   });
+  it("diagnostics spell out model/effort exposure + categories", () => {
+    const summary = acpShapeSummary({
+      modes: { currentModeId: "agent",
+        availableModes: [{ id: "agent", name: "Agent" }] },
+      configOptions: [
+        { id: "permissions", category: "permissions",
+          kind: { type: "select", currentValue: "allow-all",
+            options: [{ value: "allow-all" }] } },
+      ],
+    });
+    expect(summary).toContain("categories=permissions");
+    expect(summary).toContain("model=NOT exposed");
+    expect(summary).toContain("effort=NOT exposed");
+  });
   it("guardrail only when agent says so", () => {
     expect(isGuardrailNotice({ severity: "guardrail" })).toBe(true);
     expect(isGuardrailNotice({ severity: "content_filter" })).toBe(true);

@@ -2,6 +2,12 @@ use raxor_server::config::Config;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // C2: stdio MCP server for host frontend tools, spawned by the
+    // ACP agent from session/new mcpServers. Checked before tracing
+    // init: stdout is the MCP wire and must stay clean NDJSON.
+    if std::env::args().nth(1).as_deref() == Some("frontend-mcp") {
+        return raxor_server::frontend_mcp::run_stdio().await;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
