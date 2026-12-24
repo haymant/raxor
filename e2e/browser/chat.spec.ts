@@ -1930,3 +1930,27 @@ test("C5: effort via agent config option + guardrail notice", async ({ page }) =
   await notice.getByRole("button", { name: "Dismiss notice" }).click();
   await expect(notice).toHaveCount(0);
 });
+
+test("C6: approval card expands per-file diffs, gate unchanged", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("diff permission please");
+  await page.getByRole("button", { name: "Send" }).click();
+  const card = page.getByRole("alertdialog", { name: "Approval required" });
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  const files = card.locator('[data-slot="approval-diff-file"]');
+  await expect(files).toHaveCount(2);
+  await expect(files.nth(0)).toContainText("greeting.txt");
+  await expect(files.nth(0)).toContainText("+2");
+  await expect(files.nth(0)).toContainText("−1");
+  await expect(files.nth(1)).toContainText("notes.md");
+  // Collapsed by default; expanding is read-only inspection.
+  await expect(files.nth(0)).not.toHaveAttribute("open", "");
+  await files.nth(0).locator("> summary").click();
+  await expect(files.nth(0)).toContainText("-hello world");
+  await expect(files.nth(0)).toContainText("+hello RAXOR");
+  await files.nth(1).locator("> summary").click();
+  await expect(files.nth(1)).toContainText("+# Notes");
+  // Decision semantics unchanged: one gate for the whole tool call.
+  await card.getByRole("button", { name: "Allow Once" }).click();
+  await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
+});

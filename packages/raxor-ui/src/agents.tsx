@@ -8,6 +8,7 @@ import {
   useAgUiInterrupts, useAgUiSubmitInterruptResponses,
 } from "@assistant-ui/react-ag-ui";
 import { useAcpState } from "./elements.js";
+import { CodeBlock } from "./highlight.js";
 
 /**
  * Agents section of assistant-ui /elements (57–65), RAXOR-bound:
@@ -17,12 +18,132 @@ import { useAcpState } from "./elements.js";
  * 65 Artifact card live here. See docs/ASSISTANT-UI-ELEMENTS.md.
  */
 
+
+// ---------- C6 read-only per-file diff expansion ----------
+// The approval gate is unchanged (one durable decision for the whole
+// tool call); this only lets the human inspect WHAT would change,
+// per file, before deciding. Per-hunk/per-file accept would need
+// agent protocol support and is deliberately not faked.
+export interface ApprovalDiff {
+  path: string;
+  oldText?: string | null;
+  newText?: string | null;
+  /** Pre-rendered unified diff (rawInput fallback), if any. */
+  unified?: string;
+}
+
+/** ACP toolCall.content diff blocks first; rawInput unified-diff
+ *  string as fallback for agents that only send that. */
+export function extractApprovalDiffs(toolCall: any): ApprovalDiff[] {
+  const content = Array.isArray(toolCall?.content) ? toolCall.content : [];
+  const diffs = content
+    .filter((c: any) => c?.type === "diff" && c?.path)
+    .map((c: any) => ({
+      path: String(c.path),
+      oldText: c.oldText ?? null,
+      newText: c.newText ?? null,
+    }));
+  if (diffs.length) return diffs;
+  const raw = toolCall?.rawInput;
+  const unified = typeof raw?.diff === "string" ? raw.diff
+    : typeof raw?.patch === "string" ? raw.patch : "";
+  if (!unified.trim()) return [];
+  // Split a unified diff into per-file sections on diff --git / ---.
+  const sections: ApprovalDiff[] = [];
+  let current: string[] = [];
+  let path = raw?.path ?? "diff";
+  const flush = () => {
+    if (current.length) sections.push({ path, unified: current.join("\n") });
+    current = [];
+  };
+  for (const line of unified.split("\n")) {
+    const git = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+    if (git) { flush(); path = git[2]; }
+    current.push(line);
+  }
+  flush();
+  return sections;
+}
+
+/** Line diff old->new as unified text (LCS; capped, with a plain
+ *  remove/add fallback for very large inputs). */
+export function unifiedDiffText(diff: ApprovalDiff, maxLines = 400): string {
+  if (diff.unified) return diff.unified;
+  const oldLines = (diff.oldText ?? "").split("\n");
+  const newLines = (diff.newText ?? "").split("\n");
+  const out: string[] = [`--- ${diff.path}`, `+++ ${diff.path}`];
+  const push = (prefix: string, lines: string[]) => {
+    for (const l of lines) {
+      if (out.length >= maxLines) return;
+      out.push(`${prefix}${l}`);
+    }
+  };
+  if (diff.oldText == null) { push("+", newLines); }
+  else if (diff.newText == null) { push("-", oldLines); }
+  else if (oldLines.length * newLines.length > 200_000) {
+    push("-", oldLines); push("+", newLines);
+  } else {
+    const dp = Array.from({ length: oldLines.length + 1 },
+      () => new Uint32Array(newLines.length + 1));
+    for (let i = oldLines.length - 1; i >= 0; i--)
+      for (let j = newLines.length - 1; j >= 0; j--)
+        dp[i][j] = oldLines[i] === newLines[j]
+          ? dp[i + 1][j + 1] + 1
+          : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    let i = 0, j = 0;
+    while (i < oldLines.length && j < newLines.length
+        && out.length < maxLines) {
+      if (oldLines[i] === newLines[j]) { out.push(` ${oldLines[i]}`); i++; j++; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) out.push(`-${oldLines[i++]}`);
+      else out.push(`+${newLines[j++]}`);
+    }
+    push("-", oldLines.slice(i));
+    push("+", newLines.slice(j));
+  }
+  if (out.length >= maxLines) out.push("… (diff truncated)");
+  return out.join("\n");
+}
+
+export function diffStats(diff: ApprovalDiff): { added: number; removed: number } {
+  const text = unifiedDiffText(diff, Number.MAX_SAFE_INTEGER);
+  let added = 0, removed = 0;
+  for (const line of text.split("\n")) {
+    if (line.startsWith("+") && !line.startsWith("+++")) added++;
+    else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+  }
+  return { added, removed };
+}
+
+/** Expandable per-file diffs inside an approval surface (read-only). */
+export function ApprovalDiffs({ toolCall }: { toolCall: any }) {
+  const diffs = extractApprovalDiffs(toolCall);
+  if (!diffs.length) return null;
+  return (
+    <div className="rx-approval-diffs" data-slot="approval-diffs">
+      {diffs.map((d, i) => {
+        const { added, removed } = diffStats(d);
+        return (
+          <details key={`${d.path}-${i}`} className="rx-approval-diff"
+            data-slot="approval-diff-file">
+            <summary>
+              <code>{d.path}</code>
+              <span className="rx-diff-added">+{added}</span>
+              <span className="rx-diff-removed">−{removed}</span>
+            </summary>
+            <CodeBlock code={unifiedDiffText(d)} language="diff" />
+          </details>
+        );
+      })}
+    </div>
+  );
+}
+
 // ---------- 61 Approval card ----------
 export function ApprovalCard({ title, subtitle, capability, targetPath,
-  rawInput, destructive, decided, busy, onDecide, autoFocus = true,
+  rawInput, toolCall, destructive, decided, busy, onDecide, autoFocus = true,
   anchorId }: {
   title: string; subtitle?: string; capability?: string;
-  targetPath?: string; rawInput?: any; destructive?: boolean;
+  targetPath?: string; rawInput?: any; toolCall?: any; destructive?: boolean;
   decided?: string; busy?: boolean;
   onDecide: (decision: string) => void; autoFocus?: boolean;
   /** History anchor (approval:<id>) for diagram scroll-to-element. */
@@ -55,6 +176,9 @@ export function ApprovalCard({ title, subtitle, capability, targetPath,
         {capability ? <><dt>Capability</dt><dd><code>{capability}</code></dd></> : null}
         {targetPath ? <><dt>Target</dt><dd><code>{targetPath}</code></dd></> : null}
       </dl>
+      {/* C6: read-only per-file diff expansion; decision below is
+          still the single durable gate for the whole tool call. */}
+      <ApprovalDiffs toolCall={toolCall} />
       {rawInput ? (
         <pre className="rx-code">{JSON.stringify(rawInput, null, 2)}</pre>
       ) : null}
@@ -567,6 +691,7 @@ export function ApprovalInterruptCards({ filter }: {
               ?? meta.toolCall?.locations?.[0]?.path
               ?? meta.toolCall?.rawInput?.path}
             rawInput={meta.toolCall?.rawInput}
+            toolCall={meta.toolCall}
             destructive={capability === "shell.exec" || capability === "fs.write"}
             decided={ctx.decisions[i.id]}
             busy={ctx.busy}
@@ -713,6 +838,7 @@ export function ApprovalsQueue({ agent, rest, conversationId, threads,
               {target.path ? <> · <code>{target.path}</code></> : null}
               {current ? " · this conversation" : ""}
             </div>
+            <ApprovalDiffs toolCall={target.toolCall} />
             <div className="rx-approval-actions">
               <button disabled={busyId === row.id}
                 onClick={() => void decideApproval(row, "allow_once")}>

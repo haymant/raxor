@@ -68,6 +68,21 @@ fn config_options(model: &str, mode: &str, permissions: &str, effort: &str) -> V
     ])
 }
 
+/// C6 fixture: an edit tool call carrying two per-file ACP diffs.
+fn diff_tool_call() -> Value {
+    json!({"toolCallId":"tc-1","title":"Edit greeting files","kind":"edit",
+        "status":"pending",
+        "locations":[{"path":"greeting.txt"}],
+        "rawInput":{"path":"greeting.txt"},
+        "content":[
+            {"type":"diff","path":"greeting.txt",
+             "oldText":"hello world\nsecond line\n",
+             "newText":"hello RAXOR\nsecond line\nthird line\n"},
+            {"type":"diff","path":"notes.md",
+             "oldText":null,
+             "newText":"# Notes\n\nCreated by the fake agent.\n"}]})
+}
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let caps = argv
@@ -519,13 +534,19 @@ fn main() {
                         "rawInput":{"path": format!("{session_cwd}/outside.txt")}}),
                     );
                 } else if text.contains("permission") {
-                    update(
-                        &mut out,
-                        &session,
-                        json!({"sessionUpdate":"tool_call",
-                        "toolCallId":"tc-1","title":"Run shell command","kind":"execute",
-                        "status":"pending","rawInput":{"command":"echo hello"}}),
-                    );
+                    // C6: "diff permission" carries per-file ACP diff
+                    // content on the tool call the approval gates.
+                    let tc = if text.contains("diff") {
+                        diff_tool_call()
+                    } else {
+                        json!({"toolCallId":"tc-1","title":"Run shell command","kind":"execute",
+                            "status":"pending","rawInput":{"command":"echo hello"}})
+                    };
+                    let mut upd = json!({"sessionUpdate":"tool_call"});
+                    for (k, v) in tc.as_object().unwrap() {
+                        upd[k] = v.clone();
+                    }
+                    update(&mut out, &session, upd);
                 }
                 if parallel
                     || streaming
@@ -547,6 +568,8 @@ fn main() {
                                     "kind":"read","status":"pending",
                                     "locations":[{"path": format!("{session_cwd}/outside.txt")}],
                                     "rawInput":{"path": format!("{session_cwd}/outside.txt")}})
+                            } else if text.contains("diff") {
+                                diff_tool_call()
                             } else {
                                 json!({"toolCallId":"tc-1","title":"Run shell command","kind":"execute",
                                     "status":"pending","rawInput":{"command":"echo hello"}})

@@ -988,3 +988,13 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-bubble[dir="auto"], .rx-composer-input[dir="auto"],
 .rx-queued-text[dir="auto"] { unicode-bidi: plaintext; text-align: start; }
 .rx-toast-guardrail { border-color: var(--rx-danger); }
+
+/* C6 approval per-file diff expansion (read-only). */
+.rx-approval-diffs { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.rx-approval-diff { border: 1px solid var(--rx-border); border-radius: 8px;
+  padding: 6px 10px; background: var(--rx-bg); }
+.rx-approval-diff > summary { cursor: pointer; display: flex; gap: 10px;
+  align-items: baseline; font-size: 13px; }
+.rx-diff-added { color: #22c55e; font-variant-numeric: tabular-nums; }
+.rx-diff-removed { color: var(--rx-danger); font-variant-numeric: tabular-nums; }
+.rx-approval-diff .rx-code-block { margin-top: 8px; max-height: 320px; overflow: auto; }
