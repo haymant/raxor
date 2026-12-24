@@ -1002,3 +1002,6 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-diff-added { color: #22c55e; font-variant-numeric: tabular-nums; }
 .rx-diff-removed { color: var(--rx-danger); font-variant-numeric: tabular-nums; }
 .rx-approval-diff .rx-code-block { margin-top: 8px; max-height: 320px; overflow: auto; }
+.rx-prompt-row { align-items: flex-start; gap: 8px; }
+.rx-prompt-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.rx-prompt-actions { display: inline-flex; gap: 4px; flex: none; }

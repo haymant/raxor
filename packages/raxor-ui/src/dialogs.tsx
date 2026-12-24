@@ -8,7 +8,7 @@ import { Maximize2, Minimize2, Minus, Plus, X } from "lucide-react";
 
 export type RaxorDialogId =
   | "connection" | "conversations" | "workspace" | "agent"
-  | "grants" | "runs" | "workflow" | "artifacts" | "activity" | "approvals" | "ops";
+  | "grants" | "runs" | "workflow" | "artifacts" | "activity" | "approvals" | "ops" | "prompts";
 
 export interface DialogGeometry { x: number; y: number; w: number; h: number }
 

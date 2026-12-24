@@ -28,7 +28,7 @@ import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
   Activity, Archive, ArrowDown, ArrowUp, Bot, Check, ChevronLeft,
   ChevronRight, Copy, Download, Ellipsis, FolderGit2, History,
-  Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
+  BookMarked, Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
   Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2,
   Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
@@ -58,6 +58,9 @@ import {
 import { MarkdownCodeHighlighter } from "./highlight.js";
 import { AssistantMarkdown } from "./math.js";
 import { EffectsLeasesPanel, RunInspector } from "./ops.js";
+import {
+  SavedPromptsPanel, insertPromptText, type SavedPrompt,
+} from "./prompts.js";
 export type { RaxorDialogId } from "./dialogs.js";
 
 /**
@@ -400,6 +403,8 @@ interface ChatContext {
   onLiveAcp: (acp: any) => void;
   /** A6: mounted runtime's approval decider, for the queue dialog. */
   onRegisterDecider: (decide: ((id: string, d: string) => Promise<void>) | null) => void;
+  /** B7: mounted composer's text setter, for prompt-library insert. */
+  onRegisterComposer: (setText: ((text: string) => void) | null) => void;
 }
 
 /** Inside the runtime provider: lift AG-UI state (/acp) to Chat for the
@@ -486,6 +491,11 @@ class ArtifactAttachmentAdapter {
 function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const liveAcp = ctx.liveAcp;
   const composerRef = useRef<((text: string) => void) | null>(null);
+  const registerComposer = ctx.onRegisterComposer;
+  useEffect(() => {
+    registerComposer((text) => composerRef.current?.(text));
+    return () => registerComposer(null);
+  }, [registerComposer]);
   const acp = mergeAcpState(ctx.acpSeed?.acp ?? ctx.acpSeed ?? {}, liveAcp ?? {});
   // A7: approvals from a known subagent render in its task card only.
   const knownSubagents = new Set<string>([
@@ -1059,6 +1069,24 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     (decide: ((id: string, d: string) => Promise<void>) | null) => {
       deciderRef.current = decide;
     }, []);
+  // B7 prompt library: list for palette insert actions; composer
+  // setter registered by the mounted Chat.
+  const [savedPrompts, setSavedPrompts] = useState<SavedPrompt[]>([]);
+  const composerSetRef = useRef<((text: string) => void) | null>(null);
+  const registerComposer = useCallback(
+    (setText: ((text: string) => void) | null) => {
+      composerSetRef.current = setText;
+    }, []);
+  const insertSavedPrompt = useCallback((prompt: SavedPrompt) => {
+    const ta = document.querySelector<HTMLTextAreaElement>(".rx-composer-input");
+    const next = insertPromptText(ta?.value ?? "", prompt.body);
+    composerSetRef.current?.(next);
+    setTimeout(() => {
+      const el = document.querySelector<HTMLTextAreaElement>(".rx-composer-input");
+      el?.focus();
+      el?.setSelectionRange(el.value.length, el.value.length);
+    }, 30);
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -1089,6 +1117,17 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     if (init.body) headers.set("content-type", "application/json");
     return fetch(`${serverUrl.replace(/\/$/, "")}/api/v1${path}`, { ...init, headers });
   }, [serverUrl]);
+
+  const refreshSavedPrompts = useCallback(async () => {
+    try {
+      const r = await rest("/saved-prompts");
+      if (r.ok) setSavedPrompts(items(await r.json()));
+    } catch { /* palette just has no prompt actions */ }
+  }, [rest]);
+  useEffect(() => {
+    if (status === "connected") void refreshSavedPrompts();
+    else setSavedPrompts([]);
+  }, [status, refreshSavedPrompts]);
 
   const refreshThreads = useCallback(async () => {
     try {
@@ -1331,6 +1370,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
     { id: "ops", title: "Effects & leases", icon: <Wrench size={15} />, w: 460, h: 520 },
+    { id: "prompts", title: "Prompt library", icon: <BookMarked size={15} />, w: 440, h: 560 },
     { id: "approvals", title: "Approvals queue",
       icon: (<span className="rx-badge-wrap"><Inbox size={15} />
         {pendingApprovals ? (
@@ -1573,6 +1613,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     ) : notConnected,
     ops: status === "connected"
       ? <EffectsLeasesPanel rest={rest} /> : notConnected,
+    prompts: status === "connected" ? (
+      <SavedPromptsPanel rest={rest}
+        onInsert={(p) => { insertSavedPrompt(p); closeDialog("prompts"); }}
+        onChanged={() => void refreshSavedPrompts()} />
+    ) : notConnected,
     activity: status === "connected" ? (
       <div className="rx-dialog-content" aria-label="Session activity">
       <UsageTotalsPanel rest={rest} conversationId={conversationId} />
@@ -1596,6 +1641,14 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         { id: "dlg-conversations", label: "Open conversations dialog", run: () => openDialog("conversations") },
         { id: "dlg-workspace", label: "Open workspace dialog", run: () => openDialog("workspace") },
         { id: "dlg-workflow", label: "Open workflow dialog", run: () => openDialog("workflow") },
+        { id: "dlg-prompts", label: "Open prompt library", run: () => openDialog("prompts") },
+        // B7: insert a saved prompt into the composer via ⌘K
+        // (search matches title + body snippet).
+        ...savedPrompts.map((p) => ({
+          id: `prompt-${p.id}`, label: `Insert prompt: ${p.title}`,
+          hint: p.body.slice(0, 60),
+          run: () => insertSavedPrompt(p),
+        })),
         ...(status === "connected" ? [{ id: "disconnect", label: "Disconnect", run: disconnect }] : []),
         ...threads.slice(0, 10).map((t) => ({
           id: `conv-${t.id}`, label: `Open: ${t.title ?? t.id.slice(0, 8)}`,
@@ -1727,6 +1780,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
               onLiveAcp: (next: any) =>
                 setLiveAcp((prev: any) => mergeAcpState(prev ?? {}, next ?? {})),
               onRegisterDecider: registerDecider,
+              onRegisterComposer: registerComposer,
             }} />
           ) : (
             <div className="welcome">

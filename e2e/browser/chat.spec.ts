@@ -1968,3 +1968,31 @@ test("B6: usage ledger totals in session dialog match fake agent", async ({ page
   await expect(totals).toContainText("1 run");
   await closeDialog(page, "Session activity");
 });
+
+test("B7: save prompt, insert via command palette, send", async ({ page }) => {
+  await login(page);
+  const dlg = await openDialog(page, "Prompt library");
+  await dlg.getByLabel("Prompt title").fill("Zebra review");
+  await dlg.getByLabel("Prompt body").fill("zebra prompt body please");
+  await dlg.getByRole("button", { name: "Save prompt" }).click();
+  await expect(dlg.locator('[data-slot="saved-prompts"]'))
+    .toContainText("Zebra review", { timeout: 10_000 });
+  // Search narrows the library.
+  await dlg.getByLabel("Search prompts").fill("nomatch-xyz");
+  await expect(dlg.getByText("No prompts match your search.")).toBeVisible();
+  await dlg.getByLabel("Search prompts").fill("zebra");
+  await expect(dlg.locator('[data-slot="saved-prompts"]'))
+    .toContainText("Zebra review");
+  await closeDialog(page, "Prompt library");
+  // Insert via ⌘K command palette, then send the inserted text.
+  await page.keyboard.press("Control+k");
+  const palette = page.getByRole("dialog", { name: "Command palette" });
+  await expect(palette).toBeVisible();
+  await palette.getByLabel("Command search").fill("zebra");
+  await palette.getByRole("button", { name: /Insert prompt: Zebra review/ }).click();
+  const input = page.getByPlaceholder("Send a message…");
+  await expect(input).toHaveValue("zebra prompt body please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("You said: zebra prompt body please"))
+    .toBeVisible({ timeout: 15_000 });
+});

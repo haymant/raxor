@@ -145,6 +145,16 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/runs/{id}/usage", get(routes::run_usage))
         .route(
+            "/api/v1/saved-prompts",
+            get(routes::list_saved_prompts).post(routes::create_saved_prompt),
+        )
+        .route(
+            "/api/v1/saved-prompts/{id}",
+            get(routes::get_saved_prompt)
+                .patch(routes::patch_saved_prompt)
+                .delete(routes::delete_saved_prompt),
+        )
+        .route(
             "/api/v1/workflows/{id}/snapshot",
             get(routes::workflow_snapshot),
         )

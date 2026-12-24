@@ -421,7 +421,8 @@ export function CommandPalette({ actions }: { actions: PaletteAction[] }) {
   }, []);
   if (!open) return null;
   const shown = actions.filter((a) =>
-    a.label.toLowerCase().includes(query.toLowerCase()));
+    `${a.label} ${a.hint ?? ""}`.toLowerCase()
+      .includes(query.toLowerCase()));
   return (
     <div className="rx-dialog-backdrop" onClick={() => setOpen(false)}>
       <div className="rx-palette" role="dialog" aria-label="Command palette"

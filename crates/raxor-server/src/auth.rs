@@ -10,6 +10,16 @@ use axum::{
 use raxor_core::{constant_time_eq, hash_token, now_rfc3339, scope_allows};
 use serde_json::json;
 
+/// Authenticated caller identity, inserted into request extensions
+/// by the middleware (B7 per-owner resources key off `key_id`; the
+/// admin header / admin bearer maps to key_id "admin"). Handlers
+/// that need an owner must fail closed when this is absent.
+#[derive(Clone, Debug)]
+pub struct AuthIdentity {
+    pub key_id: String,
+    pub scopes: Vec<String>,
+}
+
 fn required_scope(method: &Method, path: &str) -> &'static str {
     if path.starts_with("/api/v1/api-keys") {
         "admin"
@@ -27,7 +37,7 @@ fn required_scope(method: &Method, path: &str) -> &'static str {
 
 /// Auth always on (ADR §6): every non-health endpoint needs a Bearer API key
 /// (or the admin key for api-key administration). Fail closed.
-pub async fn auth_middleware(State(st): State<AppState>, req: Request, next: Next) -> Response {
+pub async fn auth_middleware(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     if path == "/api/v1/health" || path == "/health" {
         return next.run(req).await;
@@ -42,6 +52,10 @@ pub async fn auth_middleware(State(st): State<AppState>, req: Request, next: Nex
                 .and_then(|v| v.to_str().ok()),
         ) {
             if constant_time_eq(expected, got) {
+                req.extensions_mut().insert(AuthIdentity {
+                    key_id: "admin".into(),
+                    scopes: vec!["admin".into()],
+                });
                 return next.run(req).await;
             }
         }
@@ -59,6 +73,10 @@ pub async fn auth_middleware(State(st): State<AppState>, req: Request, next: Nex
     if required == "admin" {
         if let Some(expected) = &st.cfg.admin_api_key {
             if constant_time_eq(expected, &token) {
+                req.extensions_mut().insert(AuthIdentity {
+                    key_id: "admin".into(),
+                    scopes: vec!["admin".into()],
+                });
                 return next.run(req).await;
             }
         }
@@ -97,6 +115,10 @@ pub async fn auth_middleware(State(st): State<AppState>, req: Request, next: Nex
         )
             .into_response();
     }
+    req.extensions_mut().insert(AuthIdentity {
+        key_id: row["id"].as_str().unwrap_or("").to_string(),
+        scopes: scopes.clone(),
+    });
     let pool = st.pool.clone();
     let id = row["id"].as_str().unwrap_or("").to_string();
     tokio::spawn(async move {

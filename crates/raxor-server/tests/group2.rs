@@ -238,3 +238,131 @@ async fn b6_fake_agent_usage_recorded_per_run() {
     assert_eq!(run["run"]["cost"]["amount"].as_f64().unwrap(), 0.0123);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---- B7: prompt library ----
+
+#[tokio::test]
+async fn b7_saved_prompts_crud_per_owner_no_sharing() {
+    let (_state, app, token, dir) = setup().await;
+    // Create (owner spoof in body must be ignored).
+    let (s, b) = req(
+        &app,
+        "POST",
+        "/api/v1/saved-prompts",
+        Some(&token),
+        &[],
+        Some(json!({"title": "Review checklist",
+                    "body": "Review the diff for risks",
+                    "owner_id": "someone-else"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let created: Value = serde_json::from_str(&b).unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["owner_id"], "bootstrap", "{created}");
+    let (s, _) = req(
+        &app,
+        "POST",
+        "/api/v1/saved-prompts",
+        Some(&token),
+        &[],
+        Some(json!({"title": "Standup", "body": "Summarize yesterday"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    // Validation.
+    let (s, _) = req(
+        &app,
+        "POST",
+        "/api/v1/saved-prompts",
+        Some(&token),
+        &[],
+        Some(json!({"title": " ", "body": "x"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // List + search (title and body, case-insensitive).
+    let list = get_json(&app, "/api/v1/saved-prompts", &token).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 2, "{list}");
+    let found = get_json(&app, "/api/v1/saved-prompts?q=DIFF", &token).await;
+    assert_eq!(found["items"].as_array().unwrap().len(), 1);
+    assert_eq!(found["items"][0]["title"], "Review checklist");
+    let found = get_json(&app, "/api/v1/saved-prompts?q=standup", &token).await;
+    assert_eq!(found["items"].as_array().unwrap().len(), 1);
+
+    // Patch + get.
+    let (s, b) = req(
+        &app,
+        "PATCH",
+        &format!("/api/v1/saved-prompts/{id}"),
+        Some(&token),
+        &[],
+        Some(json!({"body": "Review the diff for risks and tests"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("risks and tests"), "{b}");
+
+    // Another owner's key: list is empty, direct access 404s
+    // (no sharing, no existence leak), delete 404s.
+    let (s, b) = req(
+        &app,
+        "POST",
+        "/api/v1/api-keys",
+        Some(&token),
+        &[],
+        Some(json!({"name": "other", "scopes": ["read", "run"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let other: Value = serde_json::from_str(&b).unwrap();
+    let other_token = other["token"].as_str().unwrap().to_string();
+    let list = get_json(&app, "/api/v1/saved-prompts", &other_token).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 0, "{list}");
+    for method in ["GET", "DELETE"] {
+        let (s, _) = req(
+            &app,
+            method,
+            &format!("/api/v1/saved-prompts/{id}"),
+            Some(&other_token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{method} other owner");
+    }
+    let (s, _) = req(
+        &app,
+        "PATCH",
+        &format!("/api/v1/saved-prompts/{id}"),
+        Some(&other_token),
+        &[],
+        Some(json!({"title": "hijack"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Owner delete works; then it's gone.
+    let (s, _) = req(
+        &app,
+        "DELETE",
+        &format!("/api/v1/saved-prompts/{id}"),
+        Some(&token),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = req(
+        &app,
+        "GET",
+        &format!("/api/v1/saved-prompts/{id}"),
+        Some(&token),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    std::fs::remove_dir_all(&dir).ok();
+}

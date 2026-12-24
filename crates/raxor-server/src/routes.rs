@@ -1,7 +1,7 @@
 use crate::db::{execute, fetch_all, fetch_one};
 use crate::AppState;
 use axum::{
-    extract::{Multipart, Path, Query, State},
+    extract::{Extension, Multipart, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -1844,4 +1844,175 @@ pub async fn run_usage(State(st): State<AppState>, Path(run_id): Path<String>) -
         },
     }))
     .into_response())
+}
+
+// ---------- Wave B7: prompt library (per-owner, no sharing) ----------
+
+fn prompt_owner(
+    identity: &Option<Extension<crate::auth::AuthIdentity>>,
+) -> Result<String, ApiError> {
+    identity
+        .as_ref()
+        .map(|Extension(id)| id.key_id.clone())
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "authenticated identity required"))
+}
+
+fn validate_prompt(title: &str, body: &str) -> Result<(), ApiError> {
+    if title.trim().is_empty() {
+        return Err(bad("title is required"));
+    }
+    if title.chars().count() > 200 {
+        return Err(bad("title too long (max 200 chars)"));
+    }
+    if body.trim().is_empty() {
+        return Err(bad("body is required"));
+    }
+    if body.chars().count() > 20_000 {
+        return Err(bad("body too long (max 20000 chars)"));
+    }
+    Ok(())
+}
+
+async fn owned_prompt(st: &AppState, owner: &str, id: &str) -> Result<Value, ApiError> {
+    // Owner-scoped: another owner's prompt is indistinguishable from
+    // a missing one (no sharing, no existence leak).
+    fetch_one(
+        &st.pool,
+        "SELECT * FROM saved_prompts WHERE id = ? AND owner_id = ?",
+        &[json!(id), json!(owner)],
+    )
+    .await?
+    .ok_or_else(|| not_found("saved prompt"))
+}
+
+/// GET /api/v1/saved-prompts?q= — caller's prompts only, newest
+/// updated first; q searches title+body case-insensitively.
+pub async fn list_saved_prompts(
+    State(st): State<AppState>,
+    identity: Option<Extension<crate::auth::AuthIdentity>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let owner = prompt_owner(&identity)?;
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT * FROM saved_prompts WHERE owner_id = ? \
+         ORDER BY updated_at DESC, created_at DESC LIMIT 500",
+        &[json!(owner)],
+    )
+    .await?;
+    let needle = q
+        .get("q")
+        .map(|v| v.trim().to_lowercase())
+        .unwrap_or_default();
+    let rows: Vec<Value> = if needle.is_empty() {
+        rows
+    } else {
+        rows.into_iter()
+            .filter(|r| {
+                r["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&needle)
+                    || r["body"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&needle)
+            })
+            .collect()
+    };
+    Ok(Json(json!({ "items": rows })).into_response())
+}
+
+/// POST /api/v1/saved-prompts {title, body} — owner is always the
+/// authenticated key; any owner_id in the body is ignored.
+pub async fn create_saved_prompt(
+    State(st): State<AppState>,
+    identity: Option<Extension<crate::auth::AuthIdentity>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let owner = prompt_owner(&identity)?;
+    let title = body["title"].as_str().unwrap_or("").trim().to_string();
+    let text = body["body"].as_str().unwrap_or("").to_string();
+    validate_prompt(&title, &text)?;
+    let id = new_id();
+    let now = now_rfc3339();
+    execute(
+        &st.pool,
+        "INSERT INTO saved_prompts (id,owner_id,title,body,created_at,updated_at) \
+         VALUES (?,?,?,?,?,?)",
+        &[
+            json!(id),
+            json!(owner),
+            json!(title),
+            json!(text),
+            json!(now.clone()),
+            json!(now),
+        ],
+    )
+    .await?;
+    let row = owned_prompt(&st, &owner, &id).await?;
+    Ok((StatusCode::CREATED, Json(row)).into_response())
+}
+
+pub async fn get_saved_prompt(
+    State(st): State<AppState>,
+    identity: Option<Extension<crate::auth::AuthIdentity>>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let owner = prompt_owner(&identity)?;
+    Ok(Json(owned_prompt(&st, &owner, &id).await?).into_response())
+}
+
+pub async fn patch_saved_prompt(
+    State(st): State<AppState>,
+    identity: Option<Extension<crate::auth::AuthIdentity>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let owner = prompt_owner(&identity)?;
+    let cur = owned_prompt(&st, &owner, &id).await?;
+    let title = body["title"]
+        .as_str()
+        .map(|t| t.trim().to_string())
+        .unwrap_or_else(|| cur["title"].as_str().unwrap_or("").to_string());
+    let text = body["body"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| cur["body"].as_str().unwrap_or("").to_string());
+    validate_prompt(&title, &text)?;
+    execute(
+        &st.pool,
+        "UPDATE saved_prompts SET title=?, body=?, updated_at=? \
+         WHERE id=? AND owner_id=?",
+        &[
+            json!(title),
+            json!(text),
+            json!(now_rfc3339()),
+            json!(id.clone()),
+            json!(owner.clone()),
+        ],
+    )
+    .await?;
+    Ok(Json(owned_prompt(&st, &owner, &id).await?).into_response())
+}
+
+pub async fn delete_saved_prompt(
+    State(st): State<AppState>,
+    identity: Option<Extension<crate::auth::AuthIdentity>>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let owner = prompt_owner(&identity)?;
+    let n = execute(
+        &st.pool,
+        "DELETE FROM saved_prompts WHERE id=? AND owner_id=?",
+        &[json!(id), json!(owner)],
+    )
+    .await?;
+    if n == 0 {
+        return Err(not_found("saved prompt"));
+    }
+    Ok(Json(json!({ "deleted": true })).into_response())
 }

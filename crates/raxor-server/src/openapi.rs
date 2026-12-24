@@ -22,6 +22,8 @@ pub fn document() -> Value {
         "/api/v1/usage-events",
         "/api/v1/conversations/{id}/usage",
         "/api/v1/runs/{id}/usage",
+        "/api/v1/saved-prompts",
+        "/api/v1/saved-prompts/{id}",
         "/api/v1/profiles",
         "/api/v1/profiles/{id}",
         "/api/v1/profiles/{id}/revisions",
