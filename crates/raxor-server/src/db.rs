@@ -42,6 +42,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0009_saved_prompts",
         include_str!("../../../migrations/sqlite/0009_saved_prompts.sql"),
     ),
+    (
+        "0010_message_branches",
+        include_str!("../../../migrations/sqlite/0010_message_branches.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -79,6 +83,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0009_saved_prompts",
         include_str!("../../../migrations/postgres/0009_saved_prompts.sql"),
+    ),
+    (
+        "0010_message_branches",
+        include_str!("../../../migrations/postgres/0010_message_branches.sql"),
     ),
 ];
 

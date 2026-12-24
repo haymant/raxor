@@ -29,7 +29,7 @@ import {
   Activity, Archive, ArrowDown, ArrowUp, Bot, Check, ChevronLeft,
   ChevronRight, Copy, Download, Ellipsis, FolderGit2, History,
   BookMarked, Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
-  Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2,
+  PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2,
   Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
@@ -66,6 +66,9 @@ import { GenerativeView, SourcesView } from "./dataparts.js";
 import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
 } from "./frontendTools.js";
+import {
+  branchHeadId, branchParents, branchSessionLabel,
+} from "./branches.js";
 export type { RaxorFrontendTool } from "./frontendTools.js";
 export type { RaxorDialogId } from "./dialogs.js";
 
@@ -149,8 +152,55 @@ function MoreActions() {
 const MessageCtx = React.createContext<{ agent: RaxorHttpAgent; conversationId: string } | null>(null);
 function MessageView() {
   const { agent, conversationId } = React.useContext(MessageCtx)!;
+  const aui = useAui();
   const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
+  const [editing, setEditing] = useState(false);
+  const [editText, setEditText] = useState("");
+  // C1: branch identity + visible-path parent + plain user text.
+  const branchKey = useAuiState((st: any) => {
+    const msgs = st.thread?.messages ?? [];
+    const idx = msgs.findIndex((m: any) => m.id === st.message?.id);
+    const mine = idx >= 0 ? msgs[idx] : st.message;
+    const parentId = idx > 0 ? msgs[idx - 1].id : "";
+    const custom = mine?.metadata?.custom ?? {};
+    const text = (mine?.content ?? [])
+      .filter((part: any) => part?.type === "text")
+      .map((part: any) => part.text ?? "").join("\n");
+    return [parentId, custom.branchId ?? "", custom.editedFromMessageId ?? "",
+      custom.branchSessionMode ?? "", text].join("\u0001");
+  });
+  const [parentIdRaw, branchId, editedFrom, branchMode, userText] =
+    branchKey.split("\u0001");
+  const parentId = parentIdRaw || null;
   const messageId = useAuiState((st: any) => String(st.message?.id ?? ""));
+  const saveEdit = () => {
+    const text = editText.trim();
+    if (!text || isRunning) return;
+    setEditing(false);
+    if (text === userText.trim()) return;
+    // Fork: edited message appends as a sibling of the original
+    // (same parent); the transport declares the fork to the server
+    // on this run only, which forks branch + ACP session semantics.
+    const newBranchId = crypto.randomUUID();
+    // No parentMessageId claim: the visible parent may carry a live
+    // runtime id that differs from the persisted row id; the server
+    // derives the fork parent from the edited message itself.
+    agent.prepareBranchFork({
+      editedFromMessageId: messageId,
+      branchId: newBranchId,
+    });
+    (aui as any).thread.append({
+      parentId,
+      sourceId: messageId,
+      role: "user",
+      content: [{ type: "text", text }],
+      metadata: { custom: {
+        branchId: newBranchId,
+        editedFromMessageId: messageId,
+        parentMessageId: parentId,
+      } },
+    });
+  };
   const msgAnchor = messageId ? `message:${messageId}` : undefined;
   // B9: persisted created_at (metadata.custom) or runtime createdAt;
   // day separator when the previous message is another day; elapsed
@@ -209,10 +259,51 @@ function MessageView() {
             ),
           }} />
         </div>
-        {timeLabel ? (
-          <time className="rx-msg-time rx-msg-time-user"
-            dateTime={atIso}>{timeLabel}</time>
+        {editing ? (
+          <div className="rx-edit-box">
+            <textarea className="rx-edit-input" dir="auto" rows={3}
+              aria-label="Edit message" value={editText}
+              onChange={(e) => setEditText(e.target.value)} />
+            <div className="rx-edit-actions">
+              <span className="muted">Saving forks a new branch; the
+                original is retained.</span>
+              <button type="button" className="rx-action"
+                onClick={() => setEditing(false)}>Cancel edit</button>
+              <button type="button" className="rx-action rx-edit-save"
+                disabled={!editText.trim() || isRunning}
+                onClick={saveEdit}>Save &amp; branch</button>
+            </div>
+          </div>
         ) : null}
+        <div className="rx-user-footer">
+          {editedFrom ? (
+            <span className="rx-branch-chip" data-slot="branch-chip"
+              title={branchSessionLabel(branchMode) ?? undefined}>
+              Edited · new branch
+              {branchMode ? ` · ${branchMode}` : ""}
+            </span>
+          ) : branchId && branchId !== "main" ? (
+            <span className="rx-branch-chip" data-slot="branch-chip">
+              branch</span>
+          ) : null}
+          {timeLabel ? (
+            <time className="rx-msg-time rx-msg-time-user"
+              dateTime={atIso}>{timeLabel}</time>
+          ) : null}
+          <BranchPickerPrimitive.Root className="rx-branch" hideWhenSingleBranch>
+            <BranchPickerPrimitive.Previous className="rx-action" aria-label="Previous branch"><ChevronLeft size={14} /></BranchPickerPrimitive.Previous>
+            <BranchPickerPrimitive.Number />/<BranchPickerPrimitive.Count />
+            <BranchPickerPrimitive.Next className="rx-action" aria-label="Next branch"><ChevronRight size={14} /></BranchPickerPrimitive.Next>
+          </BranchPickerPrimitive.Root>
+          {!editing ? (
+            <button type="button" className="rx-action" aria-label="Edit message"
+              title="Edit message (forks a new branch)"
+              disabled={isRunning}
+              onClick={() => { setEditText(userText); setEditing(true); }}>
+              <PenLine size={14} />
+            </button>
+          ) : null}
+        </div>
       </MessagePrimitive.If>
       <MessagePrimitive.If assistant>
         <div className="rx-bubble rx-bubble-assistant" dir="auto" data-rx-anchor={msgAnchor}>
@@ -288,6 +379,12 @@ function MessageView() {
                   // a spec-sheet card; unknown raxor.* stays state-only.
                   if (String(part.name ?? "").startsWith("raxor.approval."))
                     return <ApprovalNote name={part.name} data={part.data} />;
+                  // C1 labelled branch/session-mode note.
+                  if (part.name === "raxor.branch")
+                    return <div className="rx-branch-note" role="note"
+                      data-slot="branch-note">
+                      {part.data?.label ?? "branch"}
+                    </div>;
                   // B8 citations: producer-sent, server-validated;
                   // malformed payloads render nothing (state-only).
                   if (part.name === "raxor.sources")
@@ -453,6 +550,33 @@ function AcpStateBridge({ onState, onSessionInfo, composerRef }: {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state]);
+  return null;
+}
+
+/** C1: persist the visible branch head (debounced, only when not
+ *  running) so BranchPicker navigation survives reload. Server runs
+ *  also update active head; this covers pure navigation. */
+function BranchHeadBridge({ agent, conversationId }: {
+  agent: RaxorHttpAgent; conversationId: string;
+}) {
+  const headKey = useAuiState((st: any) => {
+    const msgs = st.thread?.messages ?? [];
+    const last = msgs[msgs.length - 1];
+    return `${st.thread?.isRunning ? "run" : "idle"}|${last?.id ?? ""}`;
+  });
+  const lastSent = useRef("");
+  useEffect(() => {
+    const [state, headId] = headKey.split("|");
+    if (state !== "idle" || !headId || headId === lastSent.current) return;
+    const t = setTimeout(() => {
+      lastSent.current = headId;
+      void agent.rest(`/conversations/${encodeURIComponent(conversationId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ active_head_message_id: headId }),
+      }).catch(() => undefined);
+    }, 600);
+    return () => clearTimeout(t);
+  }, [headKey, agent, conversationId]);
   return null;
 }
 
@@ -733,8 +857,10 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             ? allRows.filter((r: any) =>
                 !(r.role === "assistant" && r.run_id === resumeRunId))
             : allRows;
-          // B9: run timing for per-message elapsed.
+          // B9: run timing for per-message elapsed. C1: run branch
+          // session mode for the edited-message chip.
           const runTiming = new Map<string, number>();
+          const runBranchMode = new Map<string, string>();
           try {
             const rr = await agent.rest(
               `/runs?conversation_id=${encodeURIComponent(ctx.conversationId)}`);
@@ -746,17 +872,29 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                     && end >= start) {
                   runTiming.set(run.id, end - start);
                 }
+                if (run.id && run.branch_session_mode) {
+                  runBranchMode.set(run.id, run.branch_session_mode);
+                }
               }
             }
           } catch { /* timing is best-effort */ }
-          const messages = rows
-            // Legacy rows from the CUSTOM acp.session_update era never render.
+          // C1: reopen the persisted active branch/head.
+          let activeHeadId: string | null = null;
+          try {
+            const cr = await agent.rest(
+              `/conversations/${encodeURIComponent(ctx.conversationId)}`);
+            if (cr.ok) {
+              activeHeadId = (await cr.json())?.active_head_message_id ?? null;
+            }
+          } catch { /* newest head fallback */ }
+          const visibleRows = rows
             .filter((r: any) => {
               const c = r.content_json ?? r.content ?? {};
               const text = String(c.text ?? "");
               return !String(c.name ?? "").startsWith("acp")
                 && !text.startsWith("acp.session_update");
-            })
+            });
+          const messages = visibleRows
             .map((r: any) => {
               const text = String((r.content_json ?? r.content)?.text ?? "");
               // Durable parts (reasoning/tool/approval) restore the
@@ -777,6 +915,11 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                   runId: r.run_id ?? null,
                   sequence: r.sequence ?? null,
                   elapsedMs: r.run_id ? runTiming.get(r.run_id) ?? null : null,
+                  branchId: r.branch_id ?? null,
+                  parentMessageId: r.parent_message_id ?? null,
+                  editedFromMessageId: r.edited_from_message_id ?? null,
+                  branchSessionMode: r.run_id
+                    ? runBranchMode.get(r.run_id) ?? null : null,
                 } },
                 content: parts?.length
                   ? parts
@@ -786,7 +929,16 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             .filter((m: any) => m.content.length
               && !(m.content.length === 1 && m.content[0].type === "text"
                 && !m.content[0].text));
-          const repo = ExportedMessageRepository.fromArray(messages as any);
+          // C1: branchable repository — both branches retained,
+          // BranchPicker navigates, active head reopens.
+          const keptIds = new Set(messages.map((m: any) => m.id));
+          const keptRows = visibleRows.filter((r: any) => keptIds.has(r.id));
+          const parents = branchParents(keptRows);
+          const repo = ExportedMessageRepository.fromBranchableArray(
+            messages.map((m: any) => ({
+              message: m, parentId: parents.get(m.id) ?? null,
+            })) as any,
+            { headId: branchHeadId(keptRows, activeHeadId) });
           return resumeRunId
             ? { ...repo, unstable_resume: true } as any
             : repo;
@@ -798,6 +950,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <AcpSeedContext.Provider value={ctx.acpSeed}>
+      <BranchHeadBridge agent={agent} conversationId={ctx.conversationId} />
       <AcpStateBridge onState={(next) => ctx.onLiveAcp(next)}
         onSessionInfo={ctx.onSessionInfo}
         composerRef={composerRef} />

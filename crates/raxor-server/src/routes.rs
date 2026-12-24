@@ -76,6 +76,9 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "primary_worktree_id",
                 "status",
                 "owner_id",
+                // C1: active branch/head (BranchPicker selection).
+                "active_branch_id",
+                "active_head_message_id",
             ],
         },
         "sessions" => Entity {
@@ -92,6 +95,9 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "remote_endpoint",
                 "cwd",
                 "workspace_id",
+                "branch_id",
+                "forked_from_message_id",
+                "seed_mode",
             ],
         },
         "runs" => Entity {
@@ -108,6 +114,10 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "worktree_id",
                 "parent_run_id",
                 "status",
+                "parent_message_id",
+                "branch_id",
+                "edited_from_message_id",
+                "branch_session_mode",
             ],
         },
         "profiles" => Entity {
@@ -261,6 +271,9 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "content_json",
                 "parts_json",
                 "sequence",
+                "parent_message_id",
+                "branch_id",
+                "edited_from_message_id",
                 // B9: import/seed history with original timestamps;
                 // bridge-written rows always stamp server time.
                 "created_at",

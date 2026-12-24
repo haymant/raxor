@@ -243,6 +243,18 @@ fn main() {
                     .filter_map(|b| b["text"].as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
+                // C1: a labelled branch-history seed block precedes
+                // the edited prompt when the agent has no load/resume.
+                // Strip it for trigger/echo purposes (history text must
+                // not fire tool/permission triggers) and report receipt
+                // so tests can prove the seed reached the agent.
+                let (full_text, branch_seed_len) =
+                    match full_text.split_once("[/raxor branch seed]") {
+                        Some((seed, rest)) if seed.contains("[raxor branch seed]") => {
+                            (rest.trim().to_string(), seed.len())
+                        }
+                        _ => (full_text, 0),
+                    };
                 // C2: the bridge appends a frontend-tool catalog
                 // block; triggers/echo use the user text only, tool
                 // names are parsed from the catalog JSON.
@@ -357,6 +369,13 @@ fn main() {
                                 session_cwd.clone()
                             }
                         ),
+                    );
+                }
+                if !parallel && branch_seed_len > 0 {
+                    chunk(
+                        &mut out,
+                        &session,
+                        &format!("Branch seed received ({branch_seed_len} chars). "),
                     );
                 }
                 if !parallel && resumed_sessions.contains(&session) {

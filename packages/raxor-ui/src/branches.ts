@@ -1,0 +1,89 @@
+/**
+ * C1 message edit / branching (client side). Persisted messages form
+ * a tree via parent_message_id; editing a user message appends a
+ * sibling on a new branch_id (original retained). History hydration
+ * feeds assistant-ui's branchable repository so BranchPicker can
+ * navigate both branches after reload; the conversation's
+ * active_head_message_id selects the reopened branch.
+ */
+
+export interface BranchRow {
+  id: string;
+  role: string;
+  sequence?: number;
+  parent_message_id?: string | null;
+  branch_id?: string | null;
+  edited_from_message_id?: string | null;
+  [key: string]: any;
+}
+
+/** Parent of each row: explicit parent_message_id, else legacy
+ *  linear chain (previous row) for pre-branching history. A parent
+ *  outside the visible row set falls back to the previous row so the
+ *  repository never sees an orphan. */
+export function branchParents(rows: BranchRow[]): Map<string, string | null> {
+  const ids = new Set(rows.map((r) => r.id));
+  const parents = new Map<string, string | null>();
+  rows.forEach((row, i) => {
+    const explicit = row.parent_message_id;
+    if (explicit && ids.has(explicit)) {
+      parents.set(row.id, explicit);
+    } else if (explicit) {
+      parents.set(row.id, i > 0 ? rows[i - 1].id : null);
+    } else if (row.branch_id && row.branch_id !== "main") {
+      // Fork root (edited first message): parent is null by design.
+      parents.set(row.id, null);
+    } else {
+      parents.set(row.id, i > 0 ? rows[i - 1].id : null);
+    }
+  });
+  return parents;
+}
+
+/** Head to reopen: persisted active head when visible, else the
+ *  last row (newest message overall). */
+export function branchHeadId(
+  rows: BranchRow[], activeHeadId?: string | null,
+): string | null {
+  if (activeHeadId && rows.some((r) => r.id === activeHeadId)) {
+    return activeHeadId;
+  }
+  return rows.length ? rows[rows.length - 1].id : null;
+}
+
+/** Visible path (root..head) for a head message. */
+export function branchPathIds(
+  rows: BranchRow[], headId: string | null,
+): string[] {
+  if (!headId) return [];
+  const parents = branchParents(rows);
+  const path: string[] = [];
+  const seen = new Set<string>();
+  let cur: string | null = headId;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    path.push(cur);
+    cur = parents.get(cur) ?? null;
+  }
+  return path.reverse();
+}
+
+export function branchSessionLabel(mode?: string | null): string | null {
+  switch (mode) {
+    case "resumed":
+      return "branch · ACP session resumed from source session "
+        + "(agent context may include the original branch beyond "
+        + "the fork point)";
+    case "loaded":
+      return "branch · ACP session loaded from source session "
+        + "(agent context may include the original branch beyond "
+        + "the fork point)";
+    case "seeded-history":
+      return "branch · new ACP session seeded with labelled branch "
+        + "history (summary, not the original session)";
+    case "continued":
+      return "branch · continued on this branch's ACP session";
+    default:
+      return null;
+  }
+}

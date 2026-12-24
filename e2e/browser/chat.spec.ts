@@ -2206,3 +2206,51 @@ test("C3: generative bar-chart/table render, invalid kind state-only", async ({ 
   await expect(page.locator('[data-slot="generative"]'))
     .toHaveCount(2, { timeout: 15_000 });
 });
+
+test("C1: edit forks a branch, both branches navigable after reload", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("branch alpha original");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from fake ACP agent").first())
+    .toBeVisible({ timeout: 15_000 });
+  await page.getByPlaceholder("Send a message…").fill("branch beta original");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.locator(".rx-bubble-assistant")).toHaveCount(2,
+    { timeout: 15_000 });
+
+  // Edit the second user message: forks, original retained.
+  await page.getByRole("button", { name: "Edit message" }).last().click();
+  await page.getByRole("textbox", { name: "Edit message" }).fill("branch beta edited");
+  await page.getByRole("button", { name: "Save & branch" }).click();
+  await expect(page.getByText("branch beta edited", { exact: true })).toBeVisible(
+    { timeout: 15_000 });
+  await expect(page.locator(".rx-bubble-user", { hasText: "branch beta original" })).toHaveCount(0);
+  await expect(page.locator('[data-slot="branch-chip"]'))
+    .toContainText("Edited · new branch");
+  // Fake advertises resume: labelled session continuation.
+  await expect(page.locator('[data-slot="branch-note"]'))
+    .toContainText("resumed", { timeout: 15_000 });
+  await expect(page.locator(".rx-bubble-assistant")).toHaveCount(2,
+    { timeout: 15_000 });
+
+  // BranchPicker navigates to the original branch and back.
+  await page.getByRole("button", { name: "Previous branch" }).first().click();
+  await expect(page.getByText("branch beta original", { exact: true })).toBeVisible();
+  await expect(page.locator(".rx-bubble-user", { hasText: "branch beta edited" })).toHaveCount(0);
+  await page.getByRole("button", { name: "Next branch" }).first().click();
+  await expect(page.getByText("branch beta edited", { exact: true })).toBeVisible();
+
+  // After reload both branches remain navigable (branchable history
+  // + persisted active head).
+  await page.reload();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByText("branch beta edited", { exact: true }))
+    .toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-slot="branch-chip"]'))
+    .toContainText("Edited · new branch");
+  await page.getByRole("button", { name: "Previous branch" }).first().click();
+  await expect(page.getByText("branch beta original", { exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "Next branch" }).first().click();
+  await expect(page.getByText("branch beta edited", { exact: true })).toBeVisible();
+});

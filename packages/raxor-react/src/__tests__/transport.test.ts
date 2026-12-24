@@ -103,3 +103,32 @@ describe("RaxorHttpAgent reattach (A1)", () => {
     await expect(agent.connectAgent({} as any)).rejects.toThrow(/no active run/);
   });
 });
+
+describe("RaxorHttpAgent branch fork (C1)", () => {
+  it("declares the fork on exactly one run", async () => {
+    const bodies: any[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(init.body as string));
+      return new Response(sse, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+    const agent = new RaxorHttpAgent({
+      url: "http://127.0.0.1:8787/ag-ui",
+      getAccessToken: () => "rx_test",
+      threadId: "conv-2",
+      conversationId: "conv-2",
+    });
+    agent.prepareBranchFork({
+      editedFromMessageId: "m1", branchId: "branch-1",
+      parentMessageId: null,
+    });
+    await agent.runAgent();
+    expect(bodies[0].forwardedProps.branchFork).toEqual({
+      editedFromMessageId: "m1", branchId: "branch-1",
+      parentMessageId: null,
+    });
+    await agent.runAgent();
+    expect(bodies[1].forwardedProps.branchFork).toBeUndefined();
+  });
+});

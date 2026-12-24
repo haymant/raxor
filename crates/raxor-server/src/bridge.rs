@@ -40,6 +40,108 @@ pub async fn apply_agent_title(pool: &crate::db::Db, conversation_id: &str, titl
     .await;
 }
 
+/// Wave C1 message edit / branching. The original branch is "main";
+/// editing a user message forks a new branch_id whose first message's
+/// parent is the original's parent (the original + descendants are
+/// retained untouched). Legacy NULL branch_id reads as "main".
+pub const MAIN_BRANCH: &str = "main";
+
+pub fn branch_of(row: &Value) -> String {
+    row["branch_id"]
+        .as_str()
+        .filter(|b| !b.is_empty())
+        .unwrap_or(MAIN_BRANCH)
+        .to_string()
+}
+
+/// Valid client-supplied branch id (uuid or short token).
+pub fn valid_branch_id(b: &str) -> bool {
+    !b.is_empty()
+        && b.len() <= 128
+        && b.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Ancestor path (root..=message) following parent_message_id, with
+/// legacy rows (NULL parent) chained by sequence order. Bounded and
+/// cycle-safe; unknown id yields an empty path.
+pub fn branch_path(rows: &[Value], message_id: &str) -> Vec<Value> {
+    let by_id: HashMap<&str, &Value> = rows
+        .iter()
+        .filter_map(|r| r["id"].as_str().map(|id| (id, r)))
+        .collect();
+    let mut sorted: Vec<&Value> = rows.iter().collect();
+    sorted.sort_by_key(|r| r["sequence"].as_i64().unwrap_or(0));
+    let legacy_parent = |row: &Value| -> Option<String> {
+        if let Some(p) = row["parent_message_id"].as_str().filter(|x| !x.is_empty()) {
+            return Some(p.to_string());
+        }
+        // Legacy linear history: parent is the previous sequence row,
+        // but only when this row predates branching (NULL branch).
+        if row["branch_id"].as_str().is_some() {
+            return None;
+        }
+        let seq = row["sequence"].as_i64().unwrap_or(0);
+        sorted
+            .iter()
+            .rev()
+            .find(|r| r["sequence"].as_i64().unwrap_or(0) < seq)
+            .and_then(|r| r["id"].as_str().map(str::to_string))
+    };
+    let mut path = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = by_id.get(message_id).copied();
+    while let Some(row) = cur {
+        let id = row["id"].as_str().unwrap_or("");
+        if !seen.insert(id.to_string()) || path.len() > 500 {
+            break;
+        }
+        path.push(row.clone());
+        cur = legacy_parent(row).and_then(|pid| by_id.get(pid.as_str()).copied());
+    }
+    path.reverse();
+    path
+}
+
+/// Labelled branch-history seed for a fresh ACP session (agent does
+/// not support session/load|resume, or reattach failed). Ancestors
+/// only — never the edited-away original or its descendants. This is
+/// a text summary, not a faithful replay: tool calls/results and
+/// reasoning collapse to their persisted text, attachments to their
+/// reference text, and the agent's own hidden state does not carry.
+pub fn branch_seed_text(branch_id: &str, edited_from: Option<&str>, ancestors: &[Value]) -> String {
+    let mut out = format!(
+        "[raxor branch seed] New ACP session for conversation branch          {branch_id}{}. The agent does not support session/load or          session/resume for this fork (or reattach failed), so the          branch history below is seeded as labelled text. It is a          summary of persisted messages, not the original session:          tool internals, reasoning and hidden agent state do not          carry over. Continue from this history; the next user          message is the edited prompt.\n",
+        edited_from
+            .map(|id| format!(", forked by editing message {id}"))
+            .unwrap_or_default()
+    );
+    for row in ancestors {
+        let role = row["role"].as_str().unwrap_or("message");
+        let text = row["content_json"]["text"].as_str().unwrap_or("");
+        if text.trim().is_empty() {
+            continue;
+        }
+        out.push_str(&format!("{role}: {}\n", text.trim()));
+        if out.len() > 12_000 {
+            out.push_str("[seed truncated]\n");
+            break;
+        }
+    }
+    out.push_str("[/raxor branch seed]");
+    out
+}
+
+/// Human label for how a branch run's ACP session was established.
+pub fn branch_session_label(mode: &str) -> &'static str {
+    match mode {
+        "resumed" => "branch · ACP session resumed from source session                       (agent context may include the original branch                       beyond the fork point; ACP resume has no                       fork-point parameter)",
+        "loaded" => "branch · ACP session loaded from source session                      (agent context may include the original branch                      beyond the fork point; ACP load has no                      fork-point parameter)",
+        "seeded-history" => "branch · new ACP session seeded with                              labelled branch history (summary, not                              the original session)",
+        _ => "branch",
+    }
+}
+
 /// Wave B6 record-only usage ledger: fold one ACP `usage_update`
 /// into `usage_events`, exactly as reported (used/size/cost; no
 /// pricing table, cost is never derived). Idempotent fold: replaying
@@ -465,15 +567,25 @@ pub async fn invalidate_conversation_sessions(st: &AppState, conversation_id: &s
     .await;
 }
 
-/// Pick (or create) the ACP session record for (conversation, agent)
-/// whose cwd matches the conversation's current workspace binding.
-/// A session seeded before the workspace was chosen (UI seeds on
-/// connect, cwd=lake dir) is superseded, never reused — that was the
-/// "workspace set to test3, agent ran in repo" bug.
+/// Pick (or create) the ACP session record for (conversation, agent,
+/// branch) whose cwd matches the conversation's current workspace
+/// binding. C1: each branch keeps its own session record, so
+/// navigating back to the original branch reuses its session instead
+/// of the fork's. A session seeded before the workspace was chosen
+/// (UI seeds on connect, cwd=lake dir) is superseded, never reused —
+/// that was the "workspace set to test3, agent ran in repo" bug.
+/// For a fresh fork record, the source session's ACP id is carried
+/// over as the reattach candidate: ensure_session resumes/loads it
+/// only if the agent advertises that capability, otherwise it starts
+/// session/new and the first prompt is seeded with labelled branch
+/// history (seed_mode='pending' until then).
 pub async fn resolve_session_record(
     st: &AppState,
     conversation_id: &str,
     agent_id: &str,
+    branch_id: &str,
+    forked_from_message_id: Option<&str>,
+    source_branch_id: Option<&str>,
 ) -> anyhow::Result<String> {
     let conv = fetch_one(
         &st.pool,
@@ -486,9 +598,19 @@ pub async fn resolve_session_record(
         .as_ref()
         .and_then(|c| c["primary_workspace_id"].as_str())
         .map(|s| s.to_string());
-    let sess = fetch_one(&st.pool,
-        "SELECT * FROM acp_sessions WHERE conversation_id=? AND agent_id=? AND status IN ('new','active') ORDER BY created_at DESC LIMIT 1",
-        &[json!(conversation_id), json!(agent_id)]).await?;
+    let sess = fetch_one(
+        &st.pool,
+        "SELECT * FROM acp_sessions WHERE conversation_id=? AND agent_id=? \
+         AND (branch_id=? OR (?='main' AND branch_id IS NULL)) \
+         AND status IN ('new','active') ORDER BY created_at DESC LIMIT 1",
+        &[
+            json!(conversation_id),
+            json!(agent_id),
+            json!(branch_id),
+            json!(branch_id),
+        ],
+    )
+    .await?;
     if let Some(s) = &sess {
         let recorded = s["cwd"].as_str();
         // Legacy rows (cwd NULL) predate tracking: trust them only when
@@ -498,7 +620,20 @@ pub async fn resolve_session_record(
             None => workspace_id.is_none(),
         };
         if matches {
-            return Ok(s["id"].as_str().unwrap().to_string());
+            let id = s["id"].as_str().unwrap().to_string();
+            let _ = execute(
+                &st.pool,
+                "UPDATE conversations SET active_session_id=?, \
+                 active_branch_id=?, updated_at=? WHERE id=?",
+                &[
+                    json!(id),
+                    json!(branch_id),
+                    json!(now_rfc3339()),
+                    json!(conversation_id),
+                ],
+            )
+            .await;
+            return Ok(id);
         }
         // Workspace changed since this session was created: supersede
         // it and fall through to a fresh session in the new cwd. The
@@ -532,16 +667,70 @@ pub async fn resolve_session_record(
         .map(|r| r["state_json"].clone())
         .filter(|v| v.is_object())
         .unwrap_or_else(|| json!({}));
+    // Reattach candidate: this branch's own prior ACP session, else
+    // (fresh fork) the source branch's session. ensure_session gates
+    // resume/load on advertised capabilities; without them the fork
+    // starts new and is seeded (seed_mode stays 'pending').
+    let prior_acp_id = {
+        let own = fetch_one(
+            &st.pool,
+            "SELECT acp_session_id FROM acp_sessions WHERE conversation_id=? \
+             AND agent_id=? AND (branch_id=? OR (?='main' AND branch_id IS NULL)) \
+             AND acp_session_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+            &[
+                json!(conversation_id),
+                json!(agent_id),
+                json!(branch_id),
+                json!(branch_id),
+            ],
+        )
+        .await?
+        .and_then(|r| r["acp_session_id"].as_str().map(str::to_string));
+        match own {
+            Some(v) => Some(v),
+            None if forked_from_message_id.is_some() => {
+                let source = source_branch_id.unwrap_or(MAIN_BRANCH);
+                fetch_one(
+                    &st.pool,
+                    "SELECT acp_session_id FROM acp_sessions WHERE conversation_id=? \
+                     AND agent_id=? AND (branch_id=? OR (?='main' AND branch_id IS NULL)) \
+                     AND acp_session_id IS NOT NULL ORDER BY created_at DESC LIMIT 1",
+                    &[
+                        json!(conversation_id),
+                        json!(agent_id),
+                        json!(source),
+                        json!(source),
+                    ],
+                )
+                .await?
+                .and_then(|r| r["acp_session_id"].as_str().map(str::to_string))
+            }
+            None => None,
+        }
+    };
+    let seed_mode = if forked_from_message_id.is_some() || branch_id != MAIN_BRANCH {
+        json!("pending")
+    } else {
+        Value::Null
+    };
     execute(&st.pool,
-        "INSERT INTO acp_sessions (id,conversation_id,agent_id,transport,status,cwd,workspace_id,state_json,created_at,updated_at) VALUES (?,?,?,?, 'new',?,?,?,?,?)",
+        "INSERT INTO acp_sessions (id,conversation_id,agent_id,transport,status,cwd,workspace_id,state_json,branch_id,forked_from_message_id,seed_mode,acp_session_id,created_at,updated_at) VALUES (?,?,?,?, 'new',?,?,?,?,?,?,?,?,?)",
         &[json!(id), json!(conversation_id), json!(agent_id), json!(transport),
           json!(cwd), workspace_id.map(|w| json!(w)).unwrap_or(Value::Null),
-          json!(inherited.to_string()),
+          json!(inherited.to_string()), json!(branch_id),
+          forked_from_message_id.map(|f| json!(f)).unwrap_or(Value::Null),
+          seed_mode,
+          prior_acp_id.map(|v| json!(v)).unwrap_or(Value::Null),
           json!(now), json!(now)]).await?;
     execute(
         &st.pool,
-        "UPDATE conversations SET active_session_id=?, updated_at=? WHERE id=?",
-        &[json!(id), json!(now), json!(conversation_id)],
+        "UPDATE conversations SET active_session_id=?, active_branch_id=?, updated_at=? WHERE id=?",
+        &[
+            json!(id),
+            json!(branch_id),
+            json!(now),
+            json!(conversation_id),
+        ],
     )
     .await?;
     Ok(id)
@@ -842,6 +1031,12 @@ pub async fn ensure_session(
         "priorSessionId": prior_session_id,
         "sessionSetup": "new",
         "fallbacks": [],
+        // C1 branch fork record: which branch this session serves and
+        // how it was established. Resume/load reattach the SOURCE
+        // session (ACP has no fork-point parameter), so agent context
+        // may include the original branch beyond the fork point.
+        "branchId": sess["branch_id"].clone(),
+        "forkedFromMessageId": sess["forked_from_message_id"].clone(),
     });
     let mut setup_result: Option<(String, Value)> = None;
     for step in &plan {
@@ -909,9 +1104,28 @@ pub async fn ensure_session(
         if setup_resp["configOptions"].is_array() {
             state["acp"]["configOptions"] = setup_resp["configOptions"].clone();
         }
-        state["acp"]["negotiation"] = negotiation;
+        state["acp"]["negotiation"] = negotiation.clone();
     }
     handle.persist_state().await;
+    // C1: a pending fork seed resolves to resumed/loaded when the
+    // source session reattached; session/new leaves it 'pending' so
+    // the first prompt carries the labelled branch-history seed.
+    let setup_name = negotiation["sessionSetup"].as_str().unwrap_or("new");
+    if sess["seed_mode"].as_str() == Some("pending") && matches!(setup_name, "resume" | "load") {
+        let _ = execute(
+            &st.pool,
+            "UPDATE acp_sessions SET seed_mode=? WHERE id=?",
+            &[
+                json!(if setup_name == "resume" {
+                    "resumed"
+                } else {
+                    "loaded"
+                }),
+                json!(session_record_id),
+            ],
+        )
+        .await;
+    }
     execute(&st.pool,
         "UPDATE acp_sessions SET acp_session_id=?, status='active', protocol_revision=?, cwd=?, workspace_id=?, updated_at=? WHERE id=?",
         &[json!(acp_id), json!(version.to_string()), json!(cwd),
@@ -1812,6 +2026,22 @@ async fn emit_activity(emitter: &RunEmitter, handle: &Arc<AcpHandle>) {
 /// feedback have a durable row keyed by the AG-UI message id. Parts
 /// (reasoning/tool/data) persist alongside text: reload restores the
 /// full rendered conversation, not just the prose.
+/// C1 branch context for one run: which branch it belongs to, the
+/// user message the assistant answers (its parent in the message
+/// tree), the edited-from original when this run is a fork, and how
+/// the branch ACP session was established.
+#[derive(Clone, Default)]
+pub struct BranchContext {
+    pub branch_id: String,
+    /// Parent of the prompt user message in the message tree.
+    pub prompt_parent_message_id: Option<String>,
+    /// User message the assistant answers (assistant's parent).
+    pub parent_message_id: Option<String>,
+    pub edited_from_message_id: Option<String>,
+    pub session_mode: Option<String>,
+    pub note: Option<Value>,
+}
+
 async fn persist_assistant_message(
     st: &AppState,
     conversation_id: &str,
@@ -1819,6 +2049,7 @@ async fn persist_assistant_message(
     message_id: &str,
     text: &str,
     parts: &[Value],
+    branch: &BranchContext,
 ) {
     if text.is_empty() && parts.is_empty() {
         return;
@@ -1865,15 +2096,39 @@ async fn persist_assistant_message(
         }
         None => (text.to_string(), parts.to_vec()),
     };
+    let branch_id = if branch.branch_id.is_empty() {
+        MAIN_BRANCH
+    } else {
+        branch.branch_id.as_str()
+    };
     let _ = execute(&st.pool,
-        "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,created_at) \
-         VALUES (?,?,?,'assistant',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?) \
-         ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json, parts_json=excluded.parts_json",
+        "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,parent_message_id,branch_id,created_at) \
+         VALUES (?,?,?,'assistant',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?,?,?) \
+         ON CONFLICT(id) DO UPDATE SET content_json=excluded.content_json, parts_json=excluded.parts_json, \
+           parent_message_id=COALESCE(messages.parent_message_id, excluded.parent_message_id), \
+           branch_id=COALESCE(messages.branch_id, excluded.branch_id)",
         &[json!(message_id), json!(conversation_id), json!(run_id),
           json!(json!({"text": text}).to_string()),
           json!(Value::Array(parts).to_string()),
           json!(conversation_id),
+          branch.parent_message_id.clone().map(|v| json!(v)).unwrap_or(Value::Null),
+          json!(branch_id),
           json!(now_rfc3339())]).await;
+    // Active head follows the newest assistant message so reload
+    // reopens this branch (BranchPicker can still navigate away;
+    // the UI persists that selection via PATCH conversation).
+    let _ = execute(
+        &st.pool,
+        "UPDATE conversations SET active_branch_id=?, \
+         active_head_message_id=?, updated_at=? WHERE id=?",
+        &[
+            json!(branch_id),
+            json!(message_id),
+            json!(now_rfc3339()),
+            json!(conversation_id),
+        ],
+    )
+    .await;
 }
 
 /// Artifact card source: a completed tool call carrying ACP diff
@@ -2156,6 +2411,7 @@ async fn drive_prompt(
     thread_id: String,
     prompt_blocks: Vec<Value>,
     frontend_tools: Vec<Value>,
+    branch: BranchContext,
 ) {
     let run_id = emitter.run_id.clone();
     let acp_session = handle
@@ -2184,6 +2440,14 @@ async fn drive_prompt(
     let message_id = new_id();
     let mut upd_state = UpdateState::default();
     upd_state.frontend_tools = frontend_tool_names(&frontend_tools);
+    // C1: labelled branch note (fork + session mode) as a persisted
+    // data part, live and after reload.
+    if let Some(note) = &branch.note {
+        upd_state.push_data_part("raxor.branch", note.clone());
+        emitter
+            .emit(json!({"type":"CUSTOM","name":"raxor.branch","value":note}))
+            .await;
+    }
     let mut prompt_done: Option<anyhow::Result<Value>> = None;
     let mut parked = false;
     loop {
@@ -2240,6 +2504,7 @@ async fn drive_prompt(
         &message_id,
         &upd_state.text_acc.clone(),
         &upd_state.parts.clone(),
+        &branch,
     )
     .await;
     if parked {
@@ -2737,9 +3002,126 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     .await?
     .ok_or_else(|| not_found("profile"))?;
     let agent_id = profile["agent_id"].as_str().unwrap_or("fake").to_string();
-    let session_record_id = resolve_session_record(&st, &conversation_id, &agent_id)
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
+
+    // C1 branch determination. Edit forks arrive explicitly via
+    // forwardedProps.branchFork {editedFromMessageId, branchId,
+    // parentMessageId}; normal sends infer parent/branch from the
+    // visible-path message ids in the AG-UI payload (continuing a
+    // navigated-to branch), falling back to the conversation's
+    // active head for single-message API callers. Regenerate (prompt
+    // id already persisted) keeps the prompt's branch; the new
+    // assistant is a sibling under the same user message.
+    let tool_results = extract_frontend_tool_results(&input);
+    let prompt_id_hint = extract_prompt(&input, &json!({})).and_then(|p| p.id);
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT * FROM messages WHERE conversation_id=? ORDER BY sequence",
+        &[json!(conversation_id.clone())],
+    )
+    .await?;
+    let row_by_id = |id: &str| rows.iter().find(|r| r["id"].as_str() == Some(id));
+    let legacy_parent_of = |row: &Value| -> Option<String> {
+        let path = branch_path(&rows, row["id"].as_str().unwrap_or(""));
+        if path.len() >= 2 {
+            path[path.len() - 2]["id"].as_str().map(str::to_string)
+        } else {
+            row["parent_message_id"].as_str().map(str::to_string)
+        }
+    };
+    let fork = forwarded["branchFork"].clone();
+    let mut branch = BranchContext {
+        branch_id: MAIN_BRANCH.to_string(),
+        ..Default::default()
+    };
+    let mut source_branch: Option<String> = None;
+    if fork.is_object() {
+        let edited_id = fork["editedFromMessageId"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| bad("branchFork.editedFromMessageId required"))?
+            .to_string();
+        let branch_id = fork["branchId"]
+            .as_str()
+            .filter(|v| valid_branch_id(v) && *v != MAIN_BRANCH)
+            .ok_or_else(|| bad("branchFork.branchId invalid"))?
+            .to_string();
+        let edited = row_by_id(&edited_id)
+            .ok_or_else(|| bad("branchFork edited message not in conversation"))?;
+        if edited["role"] != "user" {
+            return Err(bad("only user messages can be edited into a fork"));
+        }
+        if prompt_id_hint.as_deref() == Some(edited_id.as_str()) {
+            return Err(bad("edited prompt must be a new message id"));
+        }
+        let parent = legacy_parent_of(edited);
+        if let Some(claimed) = fork["parentMessageId"].as_str() {
+            if Some(claimed) != parent.as_deref() {
+                return Err(bad(
+                    "branchFork.parentMessageId disagrees with edited message parent",
+                ));
+            }
+        }
+        // A branch id is one fork: reuse for a different edit is a
+        // client bug, never silently merge two lineages.
+        if rows.iter().any(|r| {
+            r["branch_id"].as_str() == Some(branch_id.as_str())
+                && r["edited_from_message_id"].as_str() != Some(edited_id.as_str())
+                && r["edited_from_message_id"].as_str().is_some()
+        }) {
+            return Err(bad("branchFork.branchId already used for another edit"));
+        }
+        source_branch = Some(branch_of(edited));
+        branch.branch_id = branch_id;
+        branch.prompt_parent_message_id = parent;
+        branch.edited_from_message_id = Some(edited_id);
+    } else if let Some(existing) = prompt_id_hint
+        .as_deref()
+        .and_then(|id| row_by_id(id))
+        .filter(|_| tool_results.is_empty())
+    {
+        // Regenerate/retry of a persisted prompt.
+        branch.branch_id = branch_of(existing);
+        branch.prompt_parent_message_id = legacy_parent_of(existing);
+    } else {
+        // Last visible-path message (before the new prompt) that the
+        // server knows is the parent; its branch is continued.
+        let input_ids: Vec<String> = input["messages"]
+            .as_array()
+            .map(|ms| {
+                ms.iter()
+                    .filter_map(|m| m["id"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let parent_row = input_ids
+            .iter()
+            .rev()
+            .filter(|id| Some(id.as_str()) != prompt_id_hint.as_deref())
+            .find_map(|id| row_by_id(id))
+            .or_else(|| {
+                conv["active_head_message_id"]
+                    .as_str()
+                    .and_then(|id| row_by_id(id))
+            })
+            .or_else(|| rows.last());
+        if let Some(parent) = parent_row {
+            branch.branch_id = branch_of(parent);
+            branch.prompt_parent_message_id = parent["id"].as_str().map(str::to_string);
+        } else if let Some(active) = conv["active_branch_id"].as_str() {
+            branch.branch_id = active.to_string();
+        }
+    }
+
+    let session_record_id = resolve_session_record(
+        &st,
+        &conversation_id,
+        &agent_id,
+        &branch.branch_id,
+        branch.edited_from_message_id.as_deref(),
+        source_branch.as_deref(),
+    )
+    .await
+    .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
     let handle = ensure_session(&st, &session_record_id)
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
@@ -2749,7 +3131,6 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     // the result is recorded on the original tool-call part
     // (backfilled below) and delivered to the agent as a labelled
     // prompt, since ACP has no mid-prompt tool-result channel.
-    let tool_results = extract_frontend_tool_results(&input);
     let prompt = if tool_results.is_empty() {
         extract_prompt(&input, &capabilities).unwrap_or(PromptInput {
             id: None,
@@ -2770,10 +3151,73 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
             parts: vec![],
         }
     };
-    let prompt_msg_id = prompt.id.clone();
+    let user_msg_id = prompt.id.clone().unwrap_or_else(new_id);
+    branch.parent_message_id = if tool_results.is_empty() {
+        Some(user_msg_id.clone())
+    } else {
+        branch.prompt_parent_message_id.clone()
+    };
     let prompt_text = prompt.text.clone();
     let mut prompt_blocks = prompt.blocks.clone();
     let prompt_parts = prompt.parts.clone();
+
+    // C1 session establishment for this branch: resumed/loaded when
+    // the agent advertised load/resume and reattach succeeded;
+    // otherwise a fresh session whose first prompt carries the
+    // labelled branch-history seed (ancestors only).
+    let sess_row = fetch_one(
+        &st.pool,
+        "SELECT * FROM acp_sessions WHERE id=?",
+        &[json!(session_record_id.clone())],
+    )
+    .await?;
+    let seed_mode = sess_row
+        .as_ref()
+        .and_then(|r| r["seed_mode"].as_str().map(str::to_string));
+    let mut just_seeded = false;
+    if seed_mode.as_deref() == Some("pending") && tool_results.is_empty() {
+        let ancestors = branch
+            .prompt_parent_message_id
+            .as_deref()
+            .map(|pid| branch_path(&rows, pid))
+            .unwrap_or_default();
+        let seed = branch_seed_text(
+            &branch.branch_id,
+            branch.edited_from_message_id.as_deref(),
+            &ancestors,
+        );
+        prompt_blocks.insert(0, json!({"type": "text", "text": seed}));
+        let _ = execute(
+            &st.pool,
+            "UPDATE acp_sessions SET seed_mode='seeded-history' WHERE id=?",
+            &[json!(session_record_id.clone())],
+        )
+        .await;
+        just_seeded = true;
+    }
+    let session_mode = if just_seeded {
+        Some("seeded-history".to_string())
+    } else if branch.edited_from_message_id.is_some()
+        && matches!(seed_mode.as_deref(), Some("resumed" | "loaded"))
+    {
+        seed_mode.clone()
+    } else if branch.branch_id != MAIN_BRANCH {
+        Some("continued".to_string())
+    } else {
+        None
+    };
+    branch.session_mode = session_mode.clone();
+    if branch.edited_from_message_id.is_some() || just_seeded {
+        let mode = session_mode.as_deref().unwrap_or("continued");
+        branch.note = Some(json!({
+            "branchId": branch.branch_id,
+            "editedFromMessageId": branch.edited_from_message_id,
+            "parentMessageId": branch.prompt_parent_message_id,
+            "sessionMode": mode,
+            "label": branch_session_label(mode),
+        }));
+    }
+
     if !frontend_tools.is_empty() {
         prompt_blocks.push(json!({"type": "text",
             "text": frontend_tool_catalog(&frontend_tools)}));
@@ -2797,11 +3241,16 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     }
     let now = now_rfc3339();
     execute(&st.pool,
-        "INSERT INTO runs (id,conversation_id,acp_session_id,profile_id,profile_revision,workspace_id,worktree_id,status,created_at,started_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO runs (id,conversation_id,acp_session_id,profile_id,profile_revision,workspace_id,worktree_id,status,parent_message_id,branch_id,edited_from_message_id,branch_session_mode,created_at,started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         &[json!(run_id), json!(conversation_id), json!(session_record_id),
           json!(profile_id), profile["revision"].clone(),
           conv["primary_workspace_id"].clone(), conv["primary_worktree_id"].clone(),
-          json!("running"), json!(now), json!(now)]).await?;
+          json!("running"),
+          branch.prompt_parent_message_id.clone().map(|v| json!(v)).unwrap_or(Value::Null),
+          json!(branch.branch_id),
+          branch.edited_from_message_id.clone().map(|v| json!(v)).unwrap_or(Value::Null),
+          session_mode.clone().map(|v| json!(v)).unwrap_or(Value::Null),
+          json!(now), json!(now)]).await?;
     let workflow_id = create_projection(&st, &run_id).await?;
     execute(
         &st.pool,
@@ -2812,15 +3261,33 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     move_token(&st, &run_id, "running", "active").await;
     if !prompt_text.is_empty() || !prompt_parts.is_empty() {
         // A5: user parts (text/image/file) persist so attachments
-        // render back after reload, not just the prose.
+        // render back after reload, not just the prose. C1: parent /
+        // branch / edited-from persist with the forked message; the
+        // original row is never mutated.
         execute(&st.pool,
-            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,created_at) \
-             VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?) \
+            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,parent_message_id,branch_id,edited_from_message_id,created_at) \
+             VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?,?,?,?) \
              ON CONFLICT(id) DO NOTHING",
-            &[json!(prompt_msg_id.unwrap_or_else(new_id)), json!(conversation_id), json!(run_id),
+            &[json!(user_msg_id), json!(conversation_id), json!(run_id),
               json!(json!({"text": prompt_text}).to_string()),
               json!(Value::Array(prompt_parts).to_string()),
-              json!(conversation_id), json!(now)]).await?;
+              json!(conversation_id),
+              branch.prompt_parent_message_id.clone().map(|v| json!(v)).unwrap_or(Value::Null),
+              json!(branch.branch_id),
+              branch.edited_from_message_id.clone().map(|v| json!(v)).unwrap_or(Value::Null),
+              json!(now)]).await?;
+        let _ = execute(
+            &st.pool,
+            "UPDATE conversations SET active_branch_id=?, \
+             active_head_message_id=?, updated_at=? WHERE id=?",
+            &[
+                json!(branch.branch_id),
+                json!(user_msg_id),
+                json!(now_rfc3339()),
+                json!(conversation_id),
+            ],
+        )
+        .await;
     }
     st.acp
         .lock()
@@ -2836,11 +3303,21 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
         sequence: Arc::new(AtomicI64::new(0)),
     };
     let folded = handle.session_state.lock().await.clone();
+    let mut acp_snapshot = folded["acp"].clone();
+    if !acp_snapshot.is_object() {
+        acp_snapshot = json!({});
+    }
+    acp_snapshot["branch"] = json!({
+        "branchId": branch.branch_id,
+        "editedFromMessageId": branch.edited_from_message_id,
+        "sessionMode": session_mode,
+        "label": session_mode.as_deref().map(branch_session_label),
+    });
     let snapshot = json!({
         "conversationId": conversation_id, "workspaceId": conv["primary_workspace_id"],
         "worktreeId": conv["primary_worktree_id"],
         "plan": folded["plan"].clone(), "artifacts": [],
-        "acp": folded["acp"].clone()
+        "acp": acp_snapshot
     });
     tokio::spawn(async move {
         emitter
@@ -2858,6 +3335,7 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
             thread_id,
             prompt_blocks,
             frontend_tools,
+            branch,
         )
         .await;
     });
@@ -2984,12 +3462,42 @@ async fn resume_run(
         &[json!(conversation_id.clone())],
     )
     .await?;
+    // C1: continuation run inherits the parked run's branch triple.
+    let parent_run_row = fetch_one(
+        &st.pool,
+        "SELECT * FROM runs WHERE id=?",
+        &[json!(parent_run.clone())],
+    )
+    .await
+    .ok()
+    .flatten();
+    let branch = BranchContext {
+        branch_id: parent_run_row
+            .as_ref()
+            .map(|r| branch_of(r))
+            .unwrap_or_else(|| MAIN_BRANCH.to_string()),
+        prompt_parent_message_id: parent_run_row
+            .as_ref()
+            .and_then(|r| r["parent_message_id"].as_str().map(str::to_string)),
+        parent_message_id: None,
+        edited_from_message_id: parent_run_row
+            .as_ref()
+            .and_then(|r| r["edited_from_message_id"].as_str().map(str::to_string)),
+        session_mode: parent_run_row
+            .as_ref()
+            .and_then(|r| r["branch_session_mode"].as_str().map(str::to_string)),
+        note: None,
+    };
     let now = now_rfc3339();
     execute(&st.pool,
-        "INSERT INTO runs (id,conversation_id,acp_session_id,parent_run_id,workspace_id,worktree_id,status,created_at,started_at) VALUES (?,?,?,?,?,?, 'running',?,?)",
+        "INSERT INTO runs (id,conversation_id,acp_session_id,parent_run_id,workspace_id,worktree_id,status,parent_message_id,branch_id,edited_from_message_id,branch_session_mode,created_at,started_at) VALUES (?,?,?,?,?,?, 'running',?,?,?,?,?,?)",
         &[json!(run_id), json!(conversation_id), json!(session_record_id), json!(parent_run),
           conv.as_ref().map(|c| c["primary_workspace_id"].clone()).unwrap_or(Value::Null),
           conv.as_ref().map(|c| c["primary_worktree_id"].clone()).unwrap_or(Value::Null),
+          branch.prompt_parent_message_id.clone().map(|v| json!(v)).unwrap_or(Value::Null),
+          json!(branch.branch_id),
+          branch.edited_from_message_id.clone().map(|v| json!(v)).unwrap_or(Value::Null),
+          branch.session_mode.clone().map(|v| json!(v)).unwrap_or(Value::Null),
           json!(now), json!(now)]).await?;
     let workflow_id = create_projection(&st, &run_id).await?;
     execute(
@@ -3070,6 +3578,7 @@ async fn resume_run(
             decision_notes,
             resume_message_id,
             frontend_tools,
+            branch,
         )
         .await;
     });
@@ -3089,6 +3598,7 @@ async fn drive_resume(
     decision_notes: Vec<(String, Value)>,
     resume_message_id: Option<String>,
     frontend_tools: Vec<Value>,
+    branch: BranchContext,
 ) {
     let run_id = emitter.run_id.clone();
     // Live continuation needs a fresh message id: react-ag-ui drops
@@ -3191,6 +3701,20 @@ async fn drive_resume(
     for event in upd_state.finish(&message_id) {
         emitter.emit(event).await;
     }
+    // Assistant parent = parked message's parent (the user prompt),
+    // when the parked row is known; branch comes from the parent run.
+    let mut branch = branch;
+    if branch.parent_message_id.is_none() {
+        branch.parent_message_id = fetch_one(
+            &st.pool,
+            "SELECT parent_message_id FROM messages WHERE id=?",
+            &[json!(persist_message_id.clone())],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r["parent_message_id"].as_str().map(str::to_string));
+    }
     persist_assistant_message(
         &st,
         &conversation_id,
@@ -3198,6 +3722,7 @@ async fn drive_resume(
         &persist_message_id,
         &upd_state.text_acc.clone(),
         &upd_state.parts.clone(),
+        &branch,
     )
     .await;
     backfill_tool_results(&st, &conversation_id, &persist_message_id, &upd_state.parts).await;
@@ -3380,9 +3905,21 @@ async fn ensure_conversation_session_ws(
     .await?
     .ok_or_else(|| not_found("profile"))?;
     let agent_id = profile["agent_id"].as_str().unwrap_or("fake").to_string();
-    let session_record_id = resolve_session_record(st, conversation_id, &agent_id)
-        .await
-        .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
+    // Seed/mode/config act on the conversation's active branch.
+    let active_branch = fetch_one(
+        &st.pool,
+        "SELECT active_branch_id FROM conversations WHERE id=?",
+        &[json!(conversation_id)],
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|r| r["active_branch_id"].as_str().map(str::to_string))
+    .unwrap_or_else(|| MAIN_BRANCH.to_string());
+    let session_record_id =
+        resolve_session_record(st, conversation_id, &agent_id, &active_branch, None, None)
+            .await
+            .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
     ensure_session(st, &session_record_id)
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))
@@ -3478,6 +4015,38 @@ pub async fn acp_set_config(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn c1_branch_path_and_seed_ancestors_only() {
+        let rows = vec![
+            serde_json::json!({"id":"u1","role":"user","sequence":1,
+                "branch_id":"main","content_json":{"text":"alpha"}}),
+            serde_json::json!({"id":"a1","role":"assistant","sequence":2,
+                "parent_message_id":"u1","branch_id":"main",
+                "content_json":{"text":"reply alpha"}}),
+            serde_json::json!({"id":"u2","role":"user","sequence":3,
+                "parent_message_id":"a1","branch_id":"main",
+                "content_json":{"text":"beta original"}}),
+            serde_json::json!({"id":"u2e","role":"user","sequence":4,
+                "parent_message_id":"a1","branch_id":"b1",
+                "edited_from_message_id":"u2",
+                "content_json":{"text":"beta edited"}}),
+        ];
+        let path = super::branch_path(&rows, "u2e");
+        let ids: Vec<&str> = path.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(ids, ["u1", "a1", "u2e"]);
+        // Seed for the fork contains ancestors of the edited message
+        // only — never the edited-away original.
+        let ancestors = super::branch_path(&rows, "a1");
+        let seed = super::branch_seed_text("b1", Some("u2"), &ancestors);
+        assert!(seed.contains("[raxor branch seed]"));
+        assert!(seed.contains("alpha"));
+        assert!(!seed.contains("beta original"));
+        assert!(seed.contains("not the original session"));
+        assert!(super::valid_branch_id("b1-2_x.y"));
+        assert!(!super::valid_branch_id("bad branch!"));
+        assert!(super::branch_session_label("resumed").contains("may include the original branch"));
+    }
+
     #[test]
     fn cursor_roundtrip() {
         assert_eq!(super::parse_cursor(&super::make_cursor(42)), Some(42));

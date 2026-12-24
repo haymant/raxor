@@ -12,6 +12,13 @@ export interface RaxorHttpAgentConfig {
   restBaseUrl?: string;
 }
 
+/** C1 edit fork: declared to the server on the next run only. */
+export interface RaxorBranchFork {
+  editedFromMessageId: string;
+  branchId: string;
+  parentMessageId?: string | null;
+}
+
 export interface RaxorActiveRun {
   runId: string;
   cursor?: string;
@@ -34,6 +41,7 @@ export class RaxorHttpAgent extends HttpAgent {
   lastEventCursor: string | undefined;
   private cfg: RaxorHttpAgentConfig;
   private pendingReattach: RaxorActiveRun | undefined;
+  private pendingBranchFork: RaxorBranchFork | undefined;
 
   constructor(cfg: RaxorHttpAgentConfig) {
     super({
@@ -88,6 +96,13 @@ export class RaxorHttpAgent extends HttpAgent {
   clearActiveRun(): void {
     this.storeActiveRun(undefined);
     this.pendingReattach = undefined;
+  }
+
+  /** Arm the next run as a C1 edit fork (consumed once). The UI
+   *  appends the edited message as a sibling of the original; the
+   *  server forks branch/session semantics from this declaration. */
+  prepareBranchFork(fork: RaxorBranchFork): void {
+    this.pendingBranchFork = fork;
   }
 
   /** Arm the next connect() to reattach this run (history load
@@ -228,6 +243,15 @@ export class RaxorHttpAgent extends HttpAgent {
     };
   }
 
+  /** Consume a pending C1 fork for the run being started. Only
+   *  runAgent (a real new run) consumes it — reattach/resume paths
+   *  must not steal the declaration. */
+  private takeBranchFork(): RaxorBranchFork | undefined {
+    const fork = this.pendingBranchFork;
+    this.pendingBranchFork = undefined;
+    return fork;
+  }
+
   /** Switch the ACP profile (agent) used by subsequent runs. */
   setProfileId(profileId: string | undefined): void {
     this.cfg = { ...this.cfg, profileId };
@@ -301,11 +325,13 @@ export class RaxorHttpAgent extends HttpAgent {
     subscriber?: Parameters<HttpAgent["runAgent"]>[1],
     ...rest: unknown[]
   ): ReturnType<HttpAgent["runAgent"]> {
+    const fork = this.takeBranchFork();
     const merged = {
       ...parameters,
-      forwardedProps: this.forwardedProps(
-        (parameters?.forwardedProps ?? {}) as Record<string, unknown>,
-      ),
+      forwardedProps: this.forwardedProps({
+        ...((parameters?.forwardedProps ?? {}) as Record<string, unknown>),
+        ...(fork ? { branchFork: fork } : {}),
+      }),
     };
     return (super.runAgent as (...args: unknown[]) => ReturnType<HttpAgent["runAgent"]>)(
       merged, subscriber, ...rest,
