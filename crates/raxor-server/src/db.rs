@@ -30,6 +30,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0006_title_source",
         include_str!("../../../migrations/sqlite/0006_title_source.sql"),
     ),
+    (
+        "0007_effect_resolution_audit",
+        include_str!("../../../migrations/sqlite/0007_effect_resolution_audit.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -55,6 +59,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0006_title_source",
         include_str!("../../../migrations/postgres/0006_title_source.sql"),
+    ),
+    (
+        "0007_effect_resolution_audit",
+        include_str!("../../../migrations/postgres/0007_effect_resolution_audit.sql"),
     ),
 ];
 

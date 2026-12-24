@@ -143,6 +143,26 @@ pub fn router(state: AppState) -> Router {
             get(routes::workflow_snapshot),
         )
         .route(
+            "/api/v1/workflow-effects",
+            get(routes::list_effects).post(routes::create_effect),
+        )
+        .route(
+            "/api/v1/workflow-effects/{id}/resolve",
+            post(routes::resolve_effect),
+        )
+        .route(
+            "/api/v1/workflow-effects/{id}/resolutions",
+            get(routes::list_effect_resolutions),
+        )
+        .route(
+            "/api/v1/workflow-leases",
+            get(routes::list_leases).post(routes::create_lease),
+        )
+        .route(
+            "/api/v1/workflow-leases/{id}/release",
+            post(routes::release_lease),
+        )
+        .route(
             "/api/v1/approvals/{id}/decision",
             post(routes::approval_decision),
         )

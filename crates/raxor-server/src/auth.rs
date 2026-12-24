@@ -13,7 +13,10 @@ use serde_json::json;
 fn required_scope(method: &Method, path: &str) -> &'static str {
     if path.starts_with("/api/v1/api-keys") {
         "admin"
-    } else if path.contains("/decision") || path.contains("/elicitations/") {
+    } else if path.contains("/decision")
+        || path.contains("/elicitations/")
+        || path.ends_with("/resolve")
+    {
         "approve"
     } else if *method == Method::GET {
         "read"

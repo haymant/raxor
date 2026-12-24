@@ -348,3 +348,116 @@ export function RunInspector({ rest, run, conversationId }: {
     </div>
   );
 }
+
+/** D3: effects/leases ops panel. Unknown effects get operator
+ *  resolution (exactly once server-side, audited); leases listed
+ *  with owner/expiry/fencing and release. */
+export function EffectsLeasesPanel({ rest }: { rest: RestFn }) {
+  const [effects, setEffects] = useState<any[]>([]);
+  const [leases, setLeases] = useState<any[]>([]);
+  const [note, setNote] = useState("");
+  const [error, setError] = useState("");
+  const [busyId, setBusyId] = useState("");
+  const refresh = React.useCallback(async () => {
+    try {
+      const [er, lr] = await Promise.all([
+        rest("/workflow-effects"), rest("/workflow-leases"),
+      ]);
+      if (er.ok) setEffects(items(await er.json()));
+      if (lr.ok) setLeases(items(await lr.json()));
+    } catch { /* keep last */ }
+  }, [rest]);
+  useEffect(() => {
+    void refresh();
+    const t = setInterval(() => void refresh(), 5000);
+    return () => clearInterval(t);
+  }, [refresh]);
+  const resolve = async (id: string, resolution: string) => {
+    setBusyId(id); setError("");
+    try {
+      const r = await rest(`/workflow-effects/${id}/resolve`, {
+        method: "POST",
+        body: JSON.stringify({
+          resolution, note: note || undefined, decided_by: "operator",
+          idempotency_key: `ui-${id}-${resolution}`,
+        }),
+      });
+      if (!r.ok) {
+        const body = await r.json().catch(() => ({}));
+        setError(body.error ?? `resolve failed (${r.status})`);
+      }
+      await refresh();
+    } finally { setBusyId(""); }
+  };
+  const release = async (lease: any) => {
+    setBusyId(lease.id); setError("");
+    try {
+      const r = await rest(`/workflow-leases/${lease.id}/release`, {
+        method: "POST",
+        body: JSON.stringify({ owner_id: lease.owner_id }),
+      });
+      if (!r.ok) setError(`release failed (${r.status})`);
+      await refresh();
+    } finally { setBusyId(""); }
+  };
+  return (
+    <div className="rx-dialog-content rx-ops-panel" aria-label="Effects and leases">
+      <div className="rx-inspector-head"><strong>Effects</strong>
+        <span className="muted">{effects.length} recorded</span></div>
+      <label className="field">
+        <span>Resolution note</span>
+        <input aria-label="Resolution note" value={note}
+          onChange={(e) => setNote(e.target.value)}
+          placeholder="why (audited)" />
+      </label>
+      {effects.length ? effects.map((e) => (
+        <div key={e.id} className="rx-queue-row" data-slot="effect-row"
+          data-status={e.status}>
+          <div className="rx-queue-head">
+            <code>{e.idempotency_key}</code>
+            <span className={`rx-status-chip rx-status-${e.status}`}>{e.status}</span>
+            {e.transition_id ? <span className="muted">{e.transition_id}</span> : null}
+          </div>
+          {e.status === "unknown" ? (
+            <div className="rx-approval-actions">
+              <span className="muted">Operator resolution:</span>
+              <button disabled={busyId === e.id}
+                onClick={() => void resolve(e.id, "succeeded")}>
+                Mark succeeded</button>
+              <button className="rx-danger" disabled={busyId === e.id}
+                onClick={() => void resolve(e.id, "failed")}>
+                Mark failed</button>
+            </div>
+          ) : e.resolved_by ? (
+            <div className="muted">
+              resolved by {e.resolved_by}
+              {e.resolution_note ? ` · ${e.resolution_note}` : ""}
+            </div>
+          ) : null}
+        </div>
+      )) : <p className="hint">No workflow effects recorded.</p>}
+      <div className="rx-inspector-head"><strong>Leases</strong>
+        <span className="muted">{leases.length} recorded</span></div>
+      {leases.length ? leases.map((l) => (
+        <div key={l.id} className="rx-queue-row" data-slot="lease-row"
+          data-status={l.status}>
+          <div className="rx-queue-head">
+            <code>{l.token_id} · {l.transition_id}</code>
+            <span className={`rx-status-chip rx-status-${l.status}`}>{l.status}</span>
+          </div>
+          <div className="muted">
+            owner {l.owner_id} · fencing {l.fencing_epoch}
+            {" "}· expires {String(l.lease_expires_at ?? "").slice(0, 19).replace("T", " ")}
+          </div>
+          {l.status === "active" ? (
+            <div className="rx-approval-actions">
+              <button disabled={busyId === l.id}
+                onClick={() => void release(l)}>Release lease</button>
+            </div>
+          ) : null}
+        </div>
+      )) : <p className="hint">No workflow leases recorded.</p>}
+      {error ? <p className="rx-error" role="alert">{error}</p> : null}
+    </div>
+  );
+}

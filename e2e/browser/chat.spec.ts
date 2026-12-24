@@ -1571,3 +1571,32 @@ test("D1/D2: trace waterfall + run inspector replay (read-only)", async ({ page 
   await expect(inspector.locator(".rx-event-log")).toContainText("RUN_STARTED");
   await page.screenshot({ path: "test-results/d1-trace.png" });
 });
+
+test("D3: effects/leases ops panel resolves unknown effect", async ({ page }) => {
+  await login(page);
+  const suffix = Math.random().toString(36).slice(2, 8);
+  const eff = await fetch(`${BASE}/api/v1/workflow-effects`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ idempotency_key: `pw-${suffix}`, status: "unknown",
+      transition_id: "tool" }),
+  });
+  expect(eff.ok).toBeTruthy();
+  const lease = await fetch(`${BASE}/api/v1/workflow-leases`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ token_id: `tok-${suffix}`, transition_id: "tool",
+      owner_id: "pw-worker", lease_expires_at: "2999-01-01T00:00:00Z" }),
+  });
+  expect(lease.ok).toBeTruthy();
+  const ops = await openDialog(page, "Effects & leases");
+  const row = ops.locator('[data-slot="effect-row"]', { hasText: `pw-${suffix}` });
+  await expect(row).toContainText("unknown");
+  await expect(ops.locator('[data-slot="lease-row"]', { hasText: `tok-${suffix}` }))
+    .toContainText("pw-worker");
+  await ops.getByLabel("Resolution note").fill("provider confirmed");
+  await row.getByRole("button", { name: "Mark succeeded" }).click();
+  await expect(row).toContainText("succeeded", { timeout: 15_000 });
+  await expect(row).toContainText("provider confirmed");
+  await page.screenshot({ path: "test-results/d3-ops.png" });
+});

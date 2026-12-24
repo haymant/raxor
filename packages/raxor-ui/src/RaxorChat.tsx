@@ -29,7 +29,7 @@ import {
   ChevronRight, Copy, Download, Ellipsis, FolderGit2, History,
   Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
   Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2,
-  Workflow as WorkflowIcon, X,
+  Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
 import {
@@ -54,7 +54,7 @@ import {
   type DialogBounds, type DialogGeometry, type RaxorDialogId,
 } from "./dialogs.js";
 import { MarkdownCodeHighlighter } from "./highlight.js";
-import { RunInspector } from "./ops.js";
+import { EffectsLeasesPanel, RunInspector } from "./ops.js";
 export type { RaxorDialogId } from "./dialogs.js";
 
 /**
@@ -1272,6 +1272,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "workflow", title: "Workflow", icon: <WorkflowIcon size={15} />, w: 780, h: 600 },
     { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
+    { id: "ops", title: "Effects & leases", icon: <Wrench size={15} />, w: 460, h: 520 },
     { id: "approvals", title: "Approvals queue",
       icon: (<span className="rx-badge-wrap"><Inbox size={15} />
         {pendingApprovals ? (
@@ -1511,6 +1512,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           closeDialog("approvals");
         }} />
     ) : notConnected,
+    ops: status === "connected"
+      ? <EffectsLeasesPanel rest={rest} /> : notConnected,
     activity: activityLog.length
       ? <SessionActivityView log={activityLog} />
       : <p className="hint">No session updates yet — title, commands,

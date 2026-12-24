@@ -1252,6 +1252,306 @@ pub async fn delete_artifact(State(st): State<AppState>, Path(id): Path<String>)
     Ok(Json(json!({"deleted": true})).into_response())
 }
 
+
+// ---------- Wave D3: scheduler/effects/leases ops (ADR §12) ----------
+
+fn query_filter(
+    q: &HashMap<String, String>,
+    allowed: &[&str],
+) -> (Vec<String>, Vec<Value>) {
+    let mut clauses = Vec::new();
+    let mut binds = Vec::new();
+    for col in allowed {
+        if let Some(v) = q.get(*col) {
+            clauses.push(format!("{col} = ?"));
+            binds.push(json!(v));
+        }
+    }
+    (clauses, binds)
+}
+
+pub async fn list_effects(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let (clauses, binds) = query_filter(&q, &["status", "run_id", "transition_id"]);
+    let mut sql = "SELECT * FROM workflow_effects".to_string();
+    if !clauses.is_empty() {
+        sql.push_str(&format!(" WHERE {}", clauses.join(" AND ")));
+    }
+    sql.push_str(" ORDER BY created_at DESC LIMIT 500");
+    let rows = fetch_all(&st.pool, &sql, &binds).await?;
+    Ok(Json(json!({ "items": rows })).into_response())
+}
+
+/// Record an effect intent/outcome. Idempotent on idempotency_key:
+/// replay returns the existing row, never a duplicate effect.
+pub async fn create_effect(
+    State(st): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let key = body["idempotency_key"]
+        .as_str()
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| bad("idempotency_key required"))?;
+    if let Some(existing) = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_effects WHERE idempotency_key = ?",
+        &[json!(key)],
+    )
+    .await?
+    {
+        return Ok(Json(existing).into_response());
+    }
+    let status = body["status"].as_str().unwrap_or("intent");
+    if !matches!(status, "intent" | "unknown" | "succeeded" | "failed") {
+        return Err(bad("status must be intent|unknown|succeeded|failed"));
+    }
+    let id = new_id();
+    let now = now_rfc3339();
+    execute(
+        &st.pool,
+        "INSERT INTO workflow_effects (id,idempotency_key,run_id,token_id,transition_id,attempt,status,intent_json,result_json,provider_correlation_id,lease_owner,started_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        &[
+            json!(id),
+            json!(key),
+            body["run_id"].clone(),
+            body["token_id"].clone(),
+            body["transition_id"].clone(),
+            json!(body["attempt"].as_i64().unwrap_or(1)),
+            json!(status),
+            json!(body
+                .get("intent")
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "{}".into())),
+            body.get("result").map(|v| json!(v.to_string())).unwrap_or(Value::Null),
+            body["provider_correlation_id"].clone(),
+            body["lease_owner"].clone(),
+            json!(now.clone()),
+            json!(now),
+        ],
+    )
+    .await?;
+    let row = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_effects WHERE id = ?",
+        &[json!(id)],
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(row.unwrap_or(json!({})))).into_response())
+}
+
+/// Operator resolution of an `unknown` effect (ADR §12: ambiguous
+/// effects never silently become success). Exactly once: the
+/// conditional UPDATE wins once; later attempts are rejected (409)
+/// and audited. Replay with the accepted idempotency_key returns
+/// the original outcome without a second audit row.
+pub async fn resolve_effect(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let resolution = body["resolution"]
+        .as_str()
+        .ok_or_else(|| bad("resolution required"))?;
+    if !matches!(resolution, "succeeded" | "failed") {
+        return Err(bad("resolution must be succeeded|failed"));
+    }
+    let effect = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_effects WHERE id = ?",
+        &[json!(id.clone())],
+    )
+    .await?
+    .ok_or_else(|| not_found("workflow effect"))?;
+    let idem = body["idempotency_key"].as_str().map(|s| s.to_string());
+    if let Some(key) = &idem {
+        let prior = fetch_one(
+            &st.pool,
+            "SELECT * FROM workflow_effect_resolutions WHERE effect_id = ? AND idempotency_key = ? AND outcome = 'accepted'",
+            &[json!(id.clone()), json!(key)],
+        )
+        .await?;
+        if let Some(prior) = prior {
+            if prior["resolution"].as_str() == Some(resolution) {
+                return Ok(Json(effect).into_response());
+            }
+            return Err(err(
+                StatusCode::CONFLICT,
+                "idempotency_key already used for a different resolution",
+            ));
+        }
+    }
+    let now = now_rfc3339();
+    let decided_by = body["decided_by"].as_str().unwrap_or("operator");
+    let n = execute(
+        &st.pool,
+        "UPDATE workflow_effects SET status=?, resolved_at=?, resolved_by=?, resolution_note=?, completed_at=? WHERE id=? AND status='unknown'",
+        &[
+            json!(resolution),
+            json!(now.clone()),
+            json!(decided_by),
+            body["note"].clone(),
+            json!(now.clone()),
+            json!(id.clone()),
+        ],
+    )
+    .await?;
+    let outcome = if n == 1 { "accepted" } else { "rejected" };
+    execute(
+        &st.pool,
+        "INSERT INTO workflow_effect_resolutions (id,effect_id,resolution,outcome,note,decided_by,idempotency_key,created_at) VALUES (?,?,?,?,?,?,?,?)",
+        &[
+            json!(new_id()),
+            json!(id.clone()),
+            json!(resolution),
+            json!(outcome),
+            body["note"].clone(),
+            json!(decided_by),
+            idem.map(|k| json!(k)).unwrap_or(Value::Null),
+            json!(now),
+        ],
+    )
+    .await?;
+    if n == 0 {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!(
+                "effect is not unknown (status={}); resolution rejected and audited",
+                effect["status"].as_str().unwrap_or("?")
+            ),
+        ));
+    }
+    let row = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_effects WHERE id = ?",
+        &[json!(id)],
+    )
+    .await?;
+    Ok(Json(row.unwrap_or(json!({}))).into_response())
+}
+
+pub async fn list_effect_resolutions(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT * FROM workflow_effect_resolutions WHERE effect_id = ? ORDER BY created_at",
+        &[json!(id)],
+    )
+    .await?;
+    Ok(Json(json!({ "items": rows })).into_response())
+}
+
+pub async fn list_leases(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let (clauses, binds) =
+        query_filter(&q, &["status", "owner_id", "token_id", "transition_id"]);
+    let mut sql = "SELECT * FROM workflow_leases".to_string();
+    if !clauses.is_empty() {
+        sql.push_str(&format!(" WHERE {}", clauses.join(" AND ")));
+    }
+    sql.push_str(" ORDER BY created_at DESC LIMIT 500");
+    let rows = fetch_all(&st.pool, &sql, &binds).await?;
+    Ok(Json(json!({ "items": rows })).into_response())
+}
+
+/// Claim a lease. An active unexpired lease for the same
+/// token+transition held by another owner conflicts; an expired
+/// lease is reclaimed with a bumped fencing epoch.
+pub async fn create_lease(
+    State(st): State<AppState>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    for req in ["token_id", "transition_id", "owner_id", "lease_expires_at"] {
+        if body[req].as_str().filter(|v| !v.is_empty()).is_none() {
+            return Err(bad(format!("{req} required")));
+        }
+    }
+    let now = now_rfc3339();
+    let existing = fetch_all(
+        &st.pool,
+        "SELECT * FROM workflow_leases WHERE token_id = ? AND transition_id = ? AND status = 'active' ORDER BY fencing_epoch DESC",
+        &[body["token_id"].clone(), body["transition_id"].clone()],
+    )
+    .await?;
+    let mut fencing = body["fencing_epoch"].as_i64().unwrap_or(1);
+    for lease in &existing {
+        let expires = lease["lease_expires_at"].as_str().unwrap_or("");
+        if expires > now.as_str() && lease["owner_id"] != body["owner_id"] {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "active lease held by another owner",
+            ));
+        }
+        if expires <= now.as_str() {
+            execute(
+                &st.pool,
+                "UPDATE workflow_leases SET status='expired' WHERE id = ?",
+                &[lease["id"].clone()],
+            )
+            .await?;
+            fencing = fencing.max(lease["fencing_epoch"].as_i64().unwrap_or(1) + 1);
+        }
+    }
+    let id = new_id();
+    execute(
+        &st.pool,
+        "INSERT INTO workflow_leases (id,token_id,transition_id,owner_id,status,lease_expires_at,heartbeat_at,attempt,fencing_epoch,created_at) VALUES (?,?,?,?,'active',?,?,?,?,?)",
+        &[
+            json!(id),
+            body["token_id"].clone(),
+            body["transition_id"].clone(),
+            body["owner_id"].clone(),
+            body["lease_expires_at"].clone(),
+            json!(now.clone()),
+            json!(body["attempt"].as_i64().unwrap_or(1)),
+            json!(fencing),
+            json!(now),
+        ],
+    )
+    .await?;
+    let row = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_leases WHERE id = ?",
+        &[json!(id)],
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(row.unwrap_or(json!({})))).into_response())
+}
+
+pub async fn release_lease(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let owner = body["owner_id"]
+        .as_str()
+        .ok_or_else(|| bad("owner_id required"))?;
+    let n = execute(
+        &st.pool,
+        "UPDATE workflow_leases SET status='released' WHERE id = ? AND owner_id = ? AND status = 'active'",
+        &[json!(id.clone()), json!(owner)],
+    )
+    .await?;
+    if n == 0 {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "lease not active or not owned by owner_id",
+        ));
+    }
+    let row = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_leases WHERE id = ?",
+        &[json!(id)],
+    )
+    .await?;
+    Ok(Json(row.unwrap_or(json!({}))).into_response())
+}
+
 pub async fn health() -> Response {
     Json(json!({"status": "ok", "service": "raxor-server"})).into_response()
 }
