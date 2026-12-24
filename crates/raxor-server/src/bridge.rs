@@ -2115,13 +2115,11 @@ pub fn extract_prompt(input: &Value, capabilities: &Value) -> Option<PromptInput
                     } else {
                         strip_data_url(&raw)
                     };
-                    let mime = mime
-                        .or(url_mime)
-                        .unwrap_or_else(|| match kind {
-                            "image" => "image/png".into(),
-                            "audio" => "audio/mpeg".into(),
-                            _ => "application/octet-stream".into(),
-                        });
+                    let mime = mime.or(url_mime).unwrap_or_else(|| match kind {
+                        "image" => "image/png".into(),
+                        "audio" => "audio/mpeg".into(),
+                        _ => "application/octet-stream".into(),
+                    });
                     let is_image = kind == "image" || mime.starts_with("image/");
                     let is_audio = kind == "audio" || mime.starts_with("audio/");
                     // Persisted UI part: render back as image/file.
@@ -2214,8 +2212,7 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
                 // Bounded tail: prompt timeout is 180s; approval
                 // parks flip status to waiting_approval (settled for
                 // this stream — resume is a new run).
-                let deadline = tokio::time::Instant::now()
-                    + std::time::Duration::from_secs(600);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(600);
                 loop {
                     let rows = fetch_all(
                         &pool,
@@ -2252,8 +2249,7 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
                     .and_then(|r| r["status"].as_str().map(|s| s.to_string()));
                     let settled = matches!(
                         status.as_deref(),
-                        Some("completed" | "failed" | "cancelled" | "waiting_approval")
-                            | None
+                        Some("completed" | "failed" | "cancelled" | "waiting_approval") | None
                     );
                     if settled && !had_rows {
                         break;

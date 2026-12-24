@@ -559,7 +559,11 @@ pub async fn patch_entity(
             .unwrap_or(false);
         obj.insert(
             "title_source".into(),
-            if user_owned { json!("user") } else { Value::Null },
+            if user_owned {
+                json!("user")
+            } else {
+                Value::Null
+            },
         );
     }
     let mut sets = Vec::new();

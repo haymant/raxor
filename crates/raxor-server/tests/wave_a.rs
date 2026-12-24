@@ -117,7 +117,10 @@ async fn cors_dev_default_loopback_only() {
         &[
             ("origin", "http://localhost:5173"),
             ("access-control-request-method", "POST"),
-            ("access-control-request-headers", "authorization,content-type"),
+            (
+                "access-control-request-headers",
+                "authorization,content-type",
+            ),
         ],
         None,
     )
@@ -167,16 +170,20 @@ async fn cors_dev_default_loopback_only() {
         "http://localhost.evil.example.com",
         &[]
     ));
-    assert!(!raxor_server::origin_allowed("http://127.0.0.1.evil.com", &[]));
+    assert!(!raxor_server::origin_allowed(
+        "http://127.0.0.1.evil.com",
+        &[]
+    ));
     assert!(raxor_server::origin_allowed("http://[::1]:5173", &[]));
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]
 async fn cors_public_origin_allowlist() {
-    let (app, _token, dir) =
-        setup_with_origin(Some("https://chat.example.com, https://admin.example.com/".into()))
-            .await;
+    let (app, _token, dir) = setup_with_origin(Some(
+        "https://chat.example.com, https://admin.example.com/".into(),
+    ))
+    .await;
     let (s, hdrs, _) = req(
         &app,
         "OPTIONS",
@@ -287,12 +294,7 @@ async fn attachments_reach_agent_as_acp_blocks() {
         "{text}"
     );
     // User message parts persist image/file for render-back on reload.
-    let msgs = get_json(
-        &app,
-        "/api/v1/messages?conversation_id=conv-att-1",
-        &token,
-    )
-    .await;
+    let msgs = get_json(&app, "/api/v1/messages?conversation_id=conv-att-1", &token).await;
     let user = msgs["items"]
         .as_array()
         .unwrap()
@@ -358,7 +360,10 @@ async fn subagent_permission_tagged_and_resumes() {
     let interrupt = ev.iter().find(|e| e["type"] == "RUN_FINISHED").unwrap();
     assert_eq!(interrupt["outcome"]["type"], "interrupt", "{ev:?}");
     let intr = &interrupt["outcome"]["interrupts"][0];
-    assert_eq!(intr["metadata"]["subagentSessionId"], "fake-child-1", "{intr}");
+    assert_eq!(
+        intr["metadata"]["subagentSessionId"], "fake-child-1",
+        "{intr}"
+    );
     let approval_id = intr["id"].as_str().unwrap().to_string();
     // Durable row carries the tag too (queue badge / reload).
     let pending = get_json(&app, "/api/v1/approvals?status=pending", &token).await;
@@ -414,10 +419,8 @@ async fn queue_lists_all_conversations_and_resumes_only_decided() {
         .await;
         assert_eq!(s, StatusCode::OK, "{body}");
         let ev = events(&body);
-        let intr = ev
-            .iter()
-            .find(|e| e["type"] == "RUN_FINISHED")
-            .unwrap()["outcome"]["interrupts"][0]
+        let intr = ev.iter().find(|e| e["type"] == "RUN_FINISHED").unwrap()["outcome"]
+            ["interrupts"][0]
             .clone();
         approval_ids.push(intr["id"].as_str().unwrap().to_string());
     }
@@ -429,7 +432,10 @@ async fn queue_lists_all_conversations_and_resumes_only_decided() {
         .iter()
         .filter_map(|r| r["conversation_id"].as_str())
         .collect();
-    assert!(convs.contains(&"conv-q-1") && convs.contains(&"conv-q-2"), "{convs:?}");
+    assert!(
+        convs.contains(&"conv-q-1") && convs.contains(&"conv-q-2"),
+        "{convs:?}"
+    );
 
     // Decide conv-q-1 from the queue (resumeGate shape: fresh runId,
     // forwarded conversationId of the *other* conversation).
@@ -521,10 +527,7 @@ async fn reattach_replays_then_live_tails() {
     // the stream ends with the run's RUN_FINISHED, not a truncation.
     assert!(text.contains("Stream part two."), "{text}");
     assert_eq!(ev.last().unwrap()["type"], "RUN_FINISHED", "{ev:?}");
-    assert!(
-        ev.iter().any(|e| e["type"] == "TOOL_CALL_START"),
-        "{ev:?}"
-    );
+    assert!(ev.iter().any(|e| e["type"] == "TOOL_CALL_START"), "{ev:?}");
     let (s, _orig) = original.await.unwrap();
     assert_eq!(s, StatusCode::OK);
 

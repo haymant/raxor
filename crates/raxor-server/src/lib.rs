@@ -8,12 +8,12 @@ pub use raxor_protocol as protocol;
 pub mod remote;
 pub mod routes;
 
+use axum::http::{header, HeaderValue, Method};
 use axum::{
     middleware,
     routing::{delete, get, post},
     Router,
 };
-use axum::http::{header, HeaderValue, Method};
 use config::Config;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, CorsLayer};
