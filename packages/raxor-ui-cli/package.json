@@ -1,15 +1,27 @@
 {
-  "name": "@raxor.ai/ui",
+  "name": "@raxor.ai/cli",
   "version": "0.1.0",
   "license": "MIT OR Apache-2.0",
   "type": "module",
-  "bin": { "raxor-ui": "dist/cli.js" },
-  "files": ["dist"],
+  "bin": {
+    "raxor-cli": "dist/cli.js"
+  },
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "lint": "tsc -p tsconfig.json --noEmit",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },
-  "devDependencies": { "@types/node": "24.0.0", "typescript": "7.1.2", "vitest": "5.1.2" }
+  "devDependencies": {
+    "@types/node": "24.0.0",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  },
+  "description": "RAXOR CLI: launch raxor-server locally and open the RAXOR UI",
+  "publishConfig": {
+    "access": "public"
+  }
 }

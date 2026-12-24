@@ -18,9 +18,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @raxor.ai/react build
       - run: pnpm --filter @raxor.ai/ui build
-      # Requires npm trusted-publisher config for @raxor.ai/react + @raxor.ai/ui
+      - run: pnpm --filter @raxor.ai/cli build
+      # Requires npm trusted-publisher config for @raxor.ai/react + @raxor.ai/ui + @raxor.ai/cli
       # pointing at this repo/workflow (docs/RELEASE-SETUP.md).
       - run: npm publish --provenance --access public
         working-directory: packages/raxor-react
+      - run: npm publish --provenance --access public
+        working-directory: packages/raxor-ui
       - run: npm publish --provenance --access public
         working-directory: packages/raxor-ui-cli

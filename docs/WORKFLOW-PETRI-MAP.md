@@ -191,19 +191,30 @@ Observability projection only — nothing evaluates guards or fires
 transitions; the net is derived from persisted parts/approvals.
 
 - **Conversation context = one colored token** in a `context` place,
-  color set `context`. The color is **versioned and append-only**:
-  v0 → v1 → v2 …, each version recording what enriched it (provenance),
-  so (a)'s history loss does not apply.
-- **Enriching tool call** (read/search/fetch) = transition with a
-  **read arc** from the context place (option (b), simulated
-  consume+produce) plus an output arc producing the next context-token
-  version. Arc label: `read+enrich v{n}→v{n+1}`.
-- **Transforming tool call** (edit/generate/compute) = consume/produce:
-  the token color is rewritten, not merely extended.
-- **Side-effect tool call** (shell/write/network) = transition with a
-  **guard** (capability policy) and an **error arc** to `tool_failed`.
-- **Observing tool call** (status/list) = read arc only, **no version
-  bump**: context inspected, unchanged.
+  color set `context`, with an append-only provenance log.
+  **Version definition (LI correction, 2026-12-24): version counts
+  state-changing writes only.** The initial prompt initializes
+  `context v0`; transform/side-effect writes bump v{n}→v{n+1}.
+  Readonly incorporation, reasoning, intermediate response and the
+  final response append provenance **without** bumping — a
+  20-read investigation stays at `context v0` with 20 incorporated
+  sources in provenance, it does not become v20.
+- **Enriching tool call** (read/search/fetch) = readonly transition
+  with a **test-arc pair** (option (b), simulated consume+produce of
+  the *same* token) to/from the **same context place and version**;
+  the incorporated source is appended to the token's provenance /
+  incorporated-sources list. Arc label:
+  `readonly · enrich · v{n} unchanged`, out arc
+  `OUT context v{n} · provenance +source`.
+- **Transforming tool call** (edit/generate/compute) = consume/produce
+  write: new context place `context v{n+1}` (Detailed) / version
+  range on the arc (Concise).
+- **Side-effect tool call** (shell/write/network) = write transition
+  with a **guard** (capability policy) and an **error arc** to
+  `tool_failed`; bumps the version like transform.
+- **Observing tool call** (status/list) = readonly test-arc pair,
+  **no version bump, not incorporated**: context inspected only
+  (`inspected:` provenance entry, arc bound `incorporated=no`).
 - **HITL approval = guard predicate evaluated by a human.** The guard
   "script" is the annotation `capability + target + policy revision`;
   the transition is enabled only when a human makes the predicate true
@@ -227,17 +238,18 @@ ACP kind first, title heuristics as fallback (agents vary).
 
 | Class | ACP kinds / titles | Arc semantics |
 |---|---|---|
-| enrich-context | read/search/fetch; read/find/grep/load/query… | read arc + enriched version out |
-| transform-token | edit; write/generate/refactor/compute… | consume/produce |
-| side-effect | execute/delete/move; run/shell/install/send… | guard + error arc |
-| observe | status/list/show/check/inspect… | read arc only, no version bump |
+| enrich-context | read/search/fetch; read/find/grep/load/query… | readonly test-arc pair, same place/version; source incorporated into provenance |
+| transform-token | edit; write/generate/refactor/compute… | consume/produce write, version +1 |
+| side-effect | execute/delete/move; run/shell/install/send… | guard + error arc, version +1 |
+| observe | status/list/show/check/inspect… | readonly test-arc pair, inspected only, no version bump |
 
 ### What shipped this refinement
 
 - **Tool-level granularity toggle** (Run level / Tool level) in the
   Workflow panel. Tool level derives the net above from persisted
   `messages.parts_json` tool parts + approval rows (last 24 tool
-  calls): versioned `context v{n}` places, one transition per tool
+  calls): `context v{n}` places only at write boundaries (readonly
+  transitions loop back to the same place), one transition per tool
   call labelled with its class, read arcs (blue dotted), guard arcs
   (amber dashed), error arcs, final context token.
 - **HITL-as-guard**: approvals render as guard transitions before the
@@ -285,8 +297,10 @@ expand restores the prior geometry.
 
 | Chat history item | Net item | Element (in chat; diagram click scrolls to it) |
 |---|---|---|
-| User / assistant message (text) | token color update on `context` place; run-level `prompt`/`complete` transition | MarkdownText |
-| Reasoning chunk | guard/annotation on the agent transition; provenance of context version | Reasoning (collapsible) |
+| Initial prompt (user message) | `user input` source place → **Prompt transition** → `context v0` token (start) | User bubble |
+| Reasoning chunk | **Reasoning transition** (test-arc pair, version unchanged, plan provenance) fanning out via **plan arcs** to the tool transitions it plans | Reasoning (collapsible) |
+| Intermediate response | Response transition, provenance append, version unchanged | MarkdownText |
+| Final response | **Final response (complete) transition** → `done · answer` place with answer token | Assistant message |
 | Tool call | transition (class: enrich/transform/side-effect/observe) | Tool timeline step (19/21) with args/result, Terminal/Diff |
 | Approval request/decision | HITL guard transition + guard arc | Approval card (61) receipt |
 | Elicitation question/answer | HITL guard transition binding free variables | Option list (62) / Question flow (63) |
@@ -302,16 +316,39 @@ expand restores the prior geometry.
 ### Concise by default (shipped)
 
 - **Concise** (default at Tool level): repeated tool transitions
-  aggregated by class+kind+verb (`Read ×12 ENRICH-CONTEXT`), guard
-  transitions grouped (`approve: shell.exec ×2`), the whole context
-  version chain collapsed to one place (`context v0…v{n}` with version
-  count). Node count bounded (≤ 2 places + 2×8 transitions) regardless
-  of history length — unit-tested at 600 tool calls. Aggregation is
-  global by key (first-seen order); interleaving order lives in chat
-  history and Detailed mode.
-- **Detailed** (toggle): full version chain, one transition per tool
-  call (last 24), as before.
-- Run level was already a fixed concise projection.
+  aggregated by source+class+kind+verb (`Viewing ×18 ENRICH-CONTEXT`),
+  guard transitions grouped (`approve: shell.exec ×2`), context
+  collapsed to one place — `context v0` when there are no writes
+  (sublabel: incorporated count · 0 writes), else `context v0` / `context v0…v{n}` (writes)
+  where n = writes. Prompt / aggregated Reasoning (plan fan-out to
+  tool groups) / aggregated Response / Final response transitions
+  complete the net. Node count bounded regardless of history length
+  — unit-tested at 600 tool calls. Aggregation is global by key
+  (first-seen order); interleaving order lives in chat history and
+  Detailed mode.
+- **Detailed** (toggle): one transition per tool call (last 24),
+  reasoning segments chained in stream order each fanning plan arcs
+  to its following tools, new context place only at write boundaries.
+- Run level was already a fixed concise projection; its
+  input/prompt/approval/complete/done items now carry the selected
+  prompt unit's history anchors.
+
+### Prompt filter + forest (LI, 2026-12-24)
+
+Multi-prompt conversations: a **prompt filter dropdown** in the
+Workflow dialog title bar — **Latest prompt** (default), **All
+prompts (forest)**, or a specific prompt `#n <truncated label>`.
+Selection persists per conversation (localStorage). History is
+segmented into prompt units (user message + following assistant
+parts; approvals allocated by run_id, then occurrence order).
+Forest = one concise subnet per prompt (latest 6, bounded; older
+prompts reachable via the dropdown), id-prefixed, laid out one row
+per prompt, with **classified source places shared** across subnets
+(fusion places — one worktree/lake/web/external/session/user place,
+token never consumed by reads). Run level follows the same
+selection (latest run / forest of run nets / the selected prompt's
+run). Forest subnets are concise even in Detailed density; Detailed
+applies to a single selected/latest prompt.
 
 ### Click = scroll-to-element (shipped; supersedes element detail pane)
 
@@ -350,7 +387,9 @@ different tokens. Suggestion adopted, with one refinement:
 - **Observe vs enrich** is decided by incorporation, not by tool name
   alone: observe = result inspected, not incorporated into the context
   color (no version bump, arc bound `incorporated=no`); enrich =
-  result incorporated as the next context-token version
+  result incorporated into the context token's provenance list at
+  the **same version** (LI correction: readonly out-arcs must not
+  lead to a new context version)
   (`incorporated=yes`). Same source, same dashed arc, different
   context-token effect — formally a read/test arc in both cases, with
   the output arc expression differing.

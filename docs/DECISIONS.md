@@ -97,3 +97,18 @@
   wire. SDK v2 schema (unstable_protocol_v2) is compile-checked behind
   raxor-protocol's acp-v2-preview cargo feature (default off, unwired);
   a real v2 bridge needs its own wave behind negotiation.
+- 2026-12-24 CLI name (LI): CLI becomes `@raxor.ai/cli` (bin
+  `raxor-cli`, `npx @raxor.ai/cli`); component library keeps
+  `@raxor.ai/ui`. Resolves WAVES A2; publish workflow publishes
+  react + ui + cli. First publish still needs LI npm auth.
+- 2026-12-24 Petri completeness + readonly version (LI): initial
+  prompt = user source place -> Prompt transition -> context v0;
+  reasoning = transition fanning plan arcs to tool transitions;
+  final response = complete transition -> done/answer token; all
+  click-scroll to history. Prompt filter dropdown (Latest / All
+  forest / #n) in workflow title bar, persisted per conversation;
+  forest = concise subnets (latest 6) sharing source places.
+  **Context version = state-changing writes only**: readonly
+  enrich/observe return to the same context place/version
+  (test-arc pair), incorporated sources append to provenance;
+  reasoning/response/final likewise provenance/answer, no bump.

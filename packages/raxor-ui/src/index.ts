@@ -19,6 +19,8 @@ export {
 } from "./elements.js";
 export {
   WorkflowPanel, WorkflowDiagram, WorkflowTitleControls,
+  buildConciseToolNet, buildForestToolNet, buildToolNet, derivePromptUnits,
+  type PromptUnit, type WorkflowPromptOption,
   type WorkflowViewState, type WorkflowMode, type WorkflowGranularity,
   type WorkflowDensity,
 } from "./workflow.js";

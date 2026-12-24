@@ -684,6 +684,7 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-workflow-flow .react-flow__edge.rx-wf-edge-readonly .react-flow__edge-path { stroke:#14b8a6; stroke-dasharray:7 5; stroke-width:1.5; }
 .rx-workflow-flow .react-flow__edge.rx-wf-edge-read .react-flow__edge-path { stroke:#3b82f6; stroke-dasharray:2 4; stroke-width:1.5; }
 .rx-workflow-flow .react-flow__edge.rx-wf-edge-guard .react-flow__edge-path { stroke:#f59e0b; stroke-dasharray:6 3; stroke-width:1.5; }
+.rx-workflow-flow .react-flow__edge.rx-wf-edge-plan .react-flow__edge-path { stroke:#a855f7; stroke-dasharray:2 5; stroke-width:1.5; }
 .rx-wf-elements { display:flex; flex-direction:column; gap:8px; margin-top:6px; }
 .rx-wf-elements .rx-tool-timeline { margin:0; }
 .rx-workflow-flow .react-flow__edge.selected .react-flow__edge-path { stroke:var(--rx-accent); stroke-width:2.5; }
@@ -767,7 +768,8 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-popup-maximised { border-radius: 12px; }
 .rx-popup-maximised .rx-popup-titlebar { cursor: default; }
 /* Compact segmented toggles (dialog title bar). */
-.rx-wf-title-controls { display: inline-flex; gap: 6px; align-items: center; }
+.rx-wf-title-controls { display: inline-flex; gap: 6px; align-items: center; min-width: 0; }
+.rx-wf-prompt-select { max-width: 168px; min-width: 0; height: 24px; border: 1px solid var(--rx-border); border-radius: 999px; background: var(--rx-bg); color: var(--rx-text); font: inherit; font-size: 11px; padding: 0 6px; text-overflow: ellipsis; }
 .rx-seg {
   display: inline-flex; flex: none; padding: 2px; gap: 2px;
   border: 1px solid var(--rx-border); border-radius: 999px;

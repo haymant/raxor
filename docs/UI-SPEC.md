@@ -142,7 +142,7 @@ packages/raxor-react/        # publishes as @raxor.ai/react
   dependencies: @ag-ui/client, @ag-ui/core (exact pins)
 ```
 
-`apps/raxor-ui` consumes it for the full workspace; `@raxor.ai/ui` CLI and
+`apps/raxor-ui` consumes it for the full workspace; `@raxor.ai/cli` CLI and
 Tauri shell wrap the same app. No server code in the package; transport is
 plain HTTPS/SSE to `raxor-server`, so web, Tauri, and embedded hosts share
 one path.

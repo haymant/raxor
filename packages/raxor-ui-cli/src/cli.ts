@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// @raxor.ai/ui — launch raxor-server locally and open the RAXOR UI.
-// Usage: npx @raxor.ai/ui [--port 8787] [--lake DIR] [--no-open]
+// @raxor.ai/cli — launch raxor-server locally and open the RAXOR UI.
+// Usage: npx @raxor.ai/cli [--port 8787] [--lake DIR] [--no-open]
 //        [--server-bin PATH] [--ui-url URL]
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, createWriteStream, chmodSync } from "node:fs";
@@ -31,7 +31,7 @@ export function parseArgs(argv: string[]): CliOptions {
     else if (a === "--server-bin") opts.serverBin = argv[++i];
     else if (a === "--ui-url") opts.uiUrl = argv[++i];
     else if (a === "--help" || a === "-h") {
-      console.log("Usage: npx @raxor.ai/ui [--port 8787] [--lake DIR] [--no-open] [--server-bin PATH] [--ui-url URL]");
+      console.log("Usage: npx @raxor.ai/cli [--port 8787] [--lake DIR] [--no-open] [--server-bin PATH] [--ui-url URL]");
       process.exit(0);
     } else {
       throw new Error(`unknown argument: ${a}`);

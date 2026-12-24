@@ -46,7 +46,8 @@ import {
   SubagentApprovalCards,
 } from "./agents.js";
 import {
-  WorkflowPanel, WorkflowTitleControls, type WorkflowViewState,
+  WorkflowPanel, WorkflowTitleControls, type WorkflowPromptOption,
+  type WorkflowViewState,
 } from "./workflow.js";
 import {
   PopupDialog, clampGeometry, dialogGeometryKey, loadDialogGeometry,
@@ -963,11 +964,29 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   // dialog title bar (left of maximise/close), not as body rows.
   const [workflowView, setWorkflowView] = useState<WorkflowViewState>({
     mode: "petri", granularity: "run", density: "concise",
+    promptSelection: "latest",
   });
   const [workflowMeta, setWorkflowMeta] = useState("");
+  const [workflowPrompts, setWorkflowPrompts] =
+    useState<WorkflowPromptOption[]>([]);
   const patchWorkflowView = useCallback(
-    (patch: Partial<WorkflowViewState>) =>
-      setWorkflowView((v) => ({ ...v, ...patch })), []);
+    (patch: Partial<WorkflowViewState>) => {
+      if (patch.promptSelection != null) {
+        try {
+          localStorage.setItem(
+            `rx-wf-prompt:${conversationId}`, patch.promptSelection);
+        } catch { /* selection still applies for the session */ }
+      }
+      setWorkflowView((v) => ({ ...v, ...patch }));
+    }, [conversationId]);
+  // Prompt filter selection persists per conversation (panel also
+  // writes it; host restores on conversation switch).
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(`rx-wf-prompt:${conversationId}`);
+      setWorkflowView((v) => ({ ...v, promptSelection: saved ?? "latest" }));
+    } catch { /* default latest */ }
+  }, [conversationId]);
   const [renaming, setRenaming] = useState<{ id: string; value: string; source: "header" | "list" } | null>(null);
   // User renames win over agent session_info titles (which would
   // otherwise revert the name on the next state update).
@@ -1497,7 +1516,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     workflow: status === "connected"
       ? <WorkflowPanel rest={rest} conversationId={conversationId} bare
           view={workflowView} onViewChange={patchWorkflowView}
-          onMetaChange={setWorkflowMeta} />
+          onMetaChange={setWorkflowMeta}
+          onPromptOptionsChange={setWorkflowPrompts} />
       : notConnected,
     artifacts: status === "connected"
       ? <ArtifactsPanel rest={rest} conversationId={conversationId} bare />
@@ -1629,7 +1649,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             titleTooltip={id === "workflow" ? workflowMeta : undefined}
             titleBarControls={id === "workflow" && status === "connected"
               ? <WorkflowTitleControls view={workflowView}
-                  onChange={patchWorkflowView} />
+                  onChange={patchWorkflowView} prompts={workflowPrompts} />
               : undefined}>
             {dialogContent[id]}
           </PopupDialog>

@@ -52,6 +52,15 @@ export function artifactAnchor(a: any): string | null {
   const id = a?.artifactId ?? a?.id;
   return id ? `artifact:${id}` : null;
 }
+export function messageAnchor(m: any): string | null {
+  return m?.id ? `message:${m.id}` : null;
+}
+export function partAnchor(part: any): string | null {
+  if (!part?.__messageId || !["reasoning", "text"].includes(part?.type)) {
+    return null;
+  }
+  return `part:${part.__messageId}:${part.type}:${part.__partIndex ?? ""}`;
+}
 export function anchorsForDetail(d?: NetDetail | null): string[] {
   if (!d) return [];
   const out = [
@@ -85,6 +94,21 @@ export function scrollToHistoryAnchors(
       els.forEach((el) => { if (!found.includes(el)) found.push(el); });
     }
     else if (anchor.startsWith("tool:")) missingTools.push(anchor);
+    else if (anchor.startsWith("message-role:")) {
+      // Live runtime message ids can differ from persisted row ids;
+      // fall back to the nth bubble of that role in history order.
+      const [, role, ord] = anchor.split(":");
+      const bubbles = viewport.querySelectorAll<HTMLElement>(
+        role === "user" ? ".rx-bubble-user" : ".rx-bubble-assistant");
+      const el = bubbles[Number(ord)];
+      if (el && !found.includes(el)) found.push(el);
+    } else if (anchor.startsWith("part-role:")) {
+      const [, kind, ord] = anchor.split(":");
+      const els = viewport.querySelectorAll<HTMLElement>(
+        `[data-rx-anchor*=":${kind}:"]`);
+      const el = els[Number(ord)];
+      if (el && !found.includes(el)) found.push(el);
+    }
   }
   // Live assistant message ids can differ from persisted row ids
   // (tool-first streams, resumed runs), so qualified anchors may
@@ -107,6 +131,13 @@ export function scrollToHistoryAnchors(
     & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
   if (!found.length) return 0;
   for (const el of found) {
+    // Reasoning/tool detail may sit inside a collapsed <details>;
+    // open ancestors so the highlight is actually visible.
+    let anc: HTMLElement | null = el;
+    while (anc) {
+      if (anc instanceof HTMLDetailsElement) anc.open = true;
+      anc = anc.parentElement;
+    }
     el.classList.remove("rx-anchor-highlight");
     // Restart the flash animation on repeat clicks.
     void el.offsetWidth;
@@ -122,6 +153,7 @@ interface NetPlace {
   color_set?: string; is_start?: boolean; is_end?: boolean;
   /** Classified source (fusion/read) place, rendered dashed. */
   source?: SourceKind; sublabel?: string;
+  subnet?: string;
   detail?: NetDetail;
 }
 interface NetTransition {
@@ -138,15 +170,17 @@ interface NetTransition {
   tool_class?: ToolClass;
   source?: SourceKind;
   guard_detail?: [string, string][];
+  subnet?: string;
   detail?: NetDetail;
 }
 interface NetArc {
   from: string; to: string;
   expression?: string; label?: string; is_error?: boolean;
-  /** read = test arc (context inspected, version advances by enrichment);
+  /** read = test arc pair (context inspected/enriched by provenance
+   *  append, version unchanged — LI correction 2026-12-24);
    *  readonly = dashed source arc (no token consumed from the source
    *  place); guard = HITL predicate arc. */
-  arc_kind?: "read" | "readonly" | "guard" | "consume" | "produce";
+  arc_kind?: "read" | "readonly" | "guard" | "consume" | "produce" | "plan";
   detail?: NetDetail & { bound?: [string, string][] };
 }
 interface Net {
@@ -155,6 +189,9 @@ interface Net {
   arcs?: NetArc[]; color_sets?: string[];
   /** Concise hub layout: one context place, aggregated transitions. */
   hub?: boolean; concise?: boolean;
+  /** Forest of per-prompt subnets (shared source places). */
+  forest?: boolean; forestNote?: string;
+  subnets?: { id: string; label: string }[];
 }
 export interface WfToken {
   placeKey: string; state: string; id?: string;
@@ -166,8 +203,9 @@ const items = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
 /**
  * Tool-call classification taxonomy for the tool-level projection
  * (observability only; see docs/WORKFLOW-PETRI-MAP.md):
- * - enrich-context: reads/searches/fetches; read arc from the context
- *   place, produces a new context-token version (append-only provenance)
+ * - enrich-context: reads/searches/fetches; readonly test-arc pair
+ *   to/from the SAME context place/version; incorporated sources are
+ *   appended to token provenance, never a version bump
  * - transform-token: edit/generate/compute; consume/produce
  * - side-effect: shell/write/network; guard + error arc
  * - observe: status/list; read arc only, no version bump
@@ -200,10 +238,10 @@ export function classifyToolCall(kind: string, title: string): ToolClass {
 }
 
 const CLASS_ARC: Record<ToolClass, { label: string; kind: NetArc["arc_kind"] }> = {
-  "enrich-context": { label: "read+enrich", kind: "read" },
+  "enrich-context": { label: "readonly · enrich", kind: "read" },
   "transform-token": { label: "transform", kind: "consume" },
   "side-effect": { label: "effect", kind: "consume" },
-  "observe": { label: "observe", kind: "read" },
+  "observe": { label: "readonly · observe", kind: "read" },
 };
 
 /**
@@ -226,6 +264,178 @@ export const SOURCE_LABEL: Record<SourceKind, string> = {
 
 export interface ProjectionOptions {
   workspaceRoot?: string; workspaceName?: string; branch?: string;
+  /** Prompt unit being projected (prompt/reasoning/final mapping).
+   *  Absent = legacy parts-only projection (unit tests, standalone). */
+  promptUnit?: PromptUnit;
+}
+
+/** One user prompt + the assistant turn(s) answering it: the unit a
+ *  per-prompt Petri subnet projects. Multi-prompt conversations are
+ *  a forest of these subnets (shared source places), filterable to
+ *  latest / all / one prompt in the workflow title bar. */
+export interface PromptMessage {
+  id: string; role: string; text?: string;
+  sequence?: number; run_id?: string;
+}
+export interface PromptUnit {
+  id: string; index: number; label: string;
+  userMessage?: PromptMessage;
+  assistantMessages: PromptMessage[];
+  parts: any[]; approvals: any[];
+  userOrdinal: number; assistantOrdinal: number;
+}
+
+const truncateLabel = (s: string, n = 42) =>
+  s.length > n ? `${s.slice(0, n - 1)}…` : s;
+
+/** Segment linear history into prompt units. Parts are annotated
+ *  with __partIndex (anchor identity) and global reasoning/text
+ *  ordinals (live-id fallback anchors); approvals are allocated to
+ *  the tool occurrence that raised them (tool ids repeat per run,
+ *  so allocation is by occurrence order, never shared across units).
+ *  Assistant text with no persisted parts (pre-parts rows) becomes a
+ *  synthetic final-text part so the answer still maps. */
+export function derivePromptUnits(
+  messages: PromptMessage[], parts: any[], approvals: any[],
+): PromptUnit[] {
+  const sorted = [...messages].sort((a, b) =>
+    (a.sequence ?? 0) - (b.sequence ?? 0));
+  const partsByMessage = new Map<string, any[]>();
+  const orphanParts: any[] = [];
+  for (const part of parts) {
+    if (part?.__messageId) {
+      const arr = partsByMessage.get(part.__messageId) ?? [];
+      arr.push(part);
+      partsByMessage.set(part.__messageId, arr);
+    } else orphanParts.push(part);
+  }
+  const units: PromptUnit[] = [];
+  let userOrdinal = -1;
+  let assistantOrdinal = -1;
+  let reasoningOrdinal = -1;
+  let textOrdinal = -1;
+  const annotate = (unit: PromptUnit, msg: PromptMessage) => {
+    let raw = partsByMessage.get(msg.id) ?? [];
+    if (!raw.length && msg.role === "assistant" && msg.text?.trim()) {
+      raw = [{ type: "text", text: msg.text, __syntheticText: true }];
+    }
+    raw.forEach((part, i) => {
+      const copy = { ...part, __messageId: msg.id,
+        __partIndex: part.__partIndex ?? i };
+      if (copy.type === "reasoning") copy.__reasoningOrdinal = ++reasoningOrdinal;
+      if (copy.type === "text") copy.__textOrdinal = ++textOrdinal;
+      unit.parts.push(copy);
+    });
+  };
+  for (const msg of sorted) {
+    if (msg.role === "user") {
+      userOrdinal += 1;
+      const unit: PromptUnit = {
+        id: msg.id, index: units.length,
+        label: truncateLabel((msg.text ?? "").trim().replace(/\s+/g, " "))
+          || `Prompt ${units.length + 1}`,
+        userMessage: msg, assistantMessages: [], parts: [], approvals: [],
+        userOrdinal, assistantOrdinal: assistantOrdinal + 1,
+      };
+      units.push(unit);
+      annotate(unit, msg);
+    } else if (msg.role === "assistant") {
+      assistantOrdinal += 1;
+      if (!units.length) {
+        units.push({
+          id: msg.id, index: 0, label: "Prompt 1",
+          assistantMessages: [], parts: [], approvals: [],
+          userOrdinal: 0, assistantOrdinal,
+        });
+      }
+      const unit = units[units.length - 1];
+      if (!unit.assistantMessages.length) unit.assistantOrdinal = assistantOrdinal;
+      unit.assistantMessages.push(msg);
+      annotate(unit, msg);
+    }
+  }
+  if (!units.length && orphanParts.length) {
+    units.push({
+      id: "prompt-1", index: 0, label: "Prompt 1",
+      assistantMessages: [], parts: [], approvals: [],
+      userOrdinal: 0, assistantOrdinal: 0,
+    });
+  }
+  if (orphanParts.length && units.length) {
+    const unit = units[units.length - 1];
+    orphanParts.forEach((part, i) => {
+      const copy = { ...part, __partIndex: part.__partIndex ?? i };
+      if (copy.type === "reasoning") copy.__reasoningOrdinal = ++reasoningOrdinal;
+      if (copy.type === "text") copy.__textOrdinal = ++textOrdinal;
+      unit.parts.push(copy);
+    });
+  }
+  // Allocate approvals to their tool occurrence: prefer the unit
+  // whose assistant run_id matches the approval row (tool ids repeat
+  // across runs), else occurrence order.
+  const pool = [...approvals];
+  for (const unit of units) {
+    const runIds = new Set(unit.assistantMessages
+      .map((m) => m.run_id).filter(Boolean));
+    for (const part of unit.parts) {
+      if (part?.type !== "tool-call") continue;
+      let i = pool.findIndex((a) =>
+        String(a?.tool_call_id ?? "") === String(part.toolCallId ?? "")
+        && a?.run_id && runIds.has(a.run_id));
+      if (i < 0 && !runIds.size) {
+        i = pool.findIndex((a) =>
+          String(a?.tool_call_id ?? "") === String(part.toolCallId ?? "")
+          && !a?.run_id);
+      }
+      if (i >= 0) unit.approvals.push(pool.splice(i, 1)[0]);
+    }
+  }
+  // Approvals whose run is unknown to history (legacy rows) fall
+  // back to occurrence order across remaining tool calls.
+  for (const unit of units) {
+    for (const part of unit.parts) {
+      if (part?.type !== "tool-call") continue;
+      if (unit.approvals.some((a) =>
+        String(a?.tool_call_id ?? "") === String(part.toolCallId ?? ""))) {
+        continue;
+      }
+      const i = pool.findIndex((a) =>
+        String(a?.tool_call_id ?? "") === String(part.toolCallId ?? ""));
+      if (i >= 0) unit.approvals.push(pool.splice(i, 1)[0]);
+    }
+  }
+  return units;
+}
+
+/** Prompt/reasoning/final anchors for a unit (primary persisted id +
+ *  live-runtime fallback by role/part ordinal). */
+export function promptAnchors(unit?: PromptUnit | null): string[] {
+  if (!unit?.userMessage) return [];
+  return [messageAnchor(unit.userMessage)!,
+    `message-role:user:${unit.userOrdinal}`];
+}
+export function reasoningAnchors(parts: any[]): string[] {
+  return parts.flatMap((part) => [
+    partAnchor(part),
+    part.__reasoningOrdinal != null
+      ? `part-role:reasoning:${part.__reasoningOrdinal}` : null,
+  ].filter((x): x is string => !!x));
+}
+export function textAnchors(part: any, unit?: PromptUnit | null): string[] {
+  const out = [partAnchor(part),
+    part?.__textOrdinal != null ? `part-role:text:${part.__textOrdinal}` : null,
+  ].filter((x): x is string => !!x);
+  const msg = unit?.assistantMessages.find((m) => m.id === part?.__messageId)
+    ?? unit?.assistantMessages[unit.assistantMessages.length - 1];
+  if (msg) {
+    out.push(messageAnchor(msg)!);
+    if (unit) {
+      const ord = unit.assistantOrdinal
+        + Math.max(0, unit.assistantMessages.indexOf(msg));
+      out.push(`message-role:assistant:${ord}`);
+    }
+  }
+  return [...new Set(out)];
 }
 
 const READONLY_CLASSES: ToolClass[] = ["enrich-context", "observe"];
@@ -417,53 +627,199 @@ const approvalTarget = (a: any): string => {
   } catch { return ""; }
 };
 
+/** Ordered history segments of a prompt unit: reasoning / text /
+ *  tool-call parts in stream order (data parts ride with tools).
+ *  The last non-empty text segment is the final response. */
+export interface HistorySegment {
+  kind: "reasoning" | "text" | "tool";
+  part: any; final?: boolean;
+}
+export function historySegments(parts: any[]): HistorySegment[] {
+  const segs: HistorySegment[] = [];
+  for (const part of parts) {
+    if (part?.type === "reasoning" && String(part.text ?? "").trim()) {
+      segs.push({ kind: "reasoning", part });
+    } else if (part?.type === "text" && String(part.text ?? "").trim()) {
+      segs.push({ kind: "text", part });
+    } else if (part?.type === "tool-call"
+      && !String(part.toolName ?? "").startsWith("acp.")) {
+      segs.push({ kind: "tool", part });
+    }
+  }
+  for (let i = segs.length - 1; i >= 0; i--) {
+    if (segs[i].kind === "text") { segs[i].final = true; break; }
+  }
+  return segs;
+}
+
 export function buildToolNet(parts: any[], approvals: any[],
   opts: ProjectionOptions = {}):
   { net: Net; tokens: WfToken[] } | null {
-  const tools = parts.filter((p) => p?.type === "tool-call"
-    && !String(p.toolName ?? "").startsWith("acp.")).slice(-24);
-  if (!tools.length) return null;
+  const unit = opts.promptUnit;
+  const allSegments = historySegments(parts);
+  const allTools = allSegments.filter((s) => s.kind === "tool")
+    .map((s) => s.part);
+  if (!allSegments.length && !unit?.userMessage) return null;
+  // Detailed chain is bounded to the last 24 tool calls; prompt,
+  // reasoning and final response always map (LI completeness).
+  const keptTools = new Set(allTools.slice(-24));
+  const segments = allSegments.filter((s) =>
+    s.kind !== "tool" || keptTools.has(s.part));
+  const tools = segments.filter((s) => s.kind === "tool").map((s) => s.part);
   const byTool = new Map<string, any>();
   for (const a of approvals) {
     if (a?.tool_call_id) byTool.set(String(a.tool_call_id), a);
   }
+  const artifacts = artifactsByTool(parts);
   const places: NetPlace[] = [];
   const transitions: NetTransition[] = [];
   const arcs: NetArc[] = [];
   const sources = new Map<SourceKind, SourceAcc>();
   const worktree = deriveWorktreeToken(tools, opts);
+  const accFor = (source: SourceKind) => {
+    const acc = sources.get(source)
+      ?? { parts: [], targets: [], artifacts: [] };
+    sources.set(source, acc);
+    return acc;
+  };
   let version = 0;
   let cur = "ctx0";
-  places.push({ id: cur, name: "context v0", color_set: "context", is_start: true });
-  tools.forEach((p, i) => {
+  // Provenance appends (readonly incorporation, reasoning, response)
+  // never bump version; writes snapshot it into the new place.
+  const provenance: string[] = unit?.userMessage
+    ? [`prompt: ${unit.label}`] : [];
+  const incorporated: string[] = [];
+  places.push({ id: cur, name: "context v0", color_set: "context",
+    is_start: !unit?.userMessage,
+    detail: { anchors: promptAnchors(unit), count: tools.length,
+      versions: 0, provenance: [...provenance] } });
+  // Initial prompt = start transition: user source place -> prompt
+  // transition -> context v0 token.
+  if (unit?.userMessage) {
+    const acc = accFor("user");
+    acc.targets.push(unit.label);
+    transitions.push({
+      id: "prompt", name: `Prompt: ${unit.label}`.slice(0, 48),
+      class: "semantic", action: "prompt",
+      inputs: ["source:user"], outputs: [cur],
+      description: `initial prompt · ${(unit.userMessage.text ?? "").slice(0, 160)}`,
+      detail: { anchors: promptAnchors(unit), count: 1 },
+    });
+    arcs.push({ from: "source:user", to: "prompt", label: "prompt",
+      arc_kind: "readonly",
+      detail: { anchors: promptAnchors(unit),
+        bound: [["prompt", unit.label]] } });
+    arcs.push({ from: "prompt", to: cur, label: "OUT context v0",
+      arc_kind: "produce",
+      detail: { anchors: promptAnchors(unit) } });
+  }
+  // Reasoning fan-out: plan arcs to every tool transition until the
+  // next reasoning/text segment (token flow itself stays a chain).
+  const toolTid = new Map<any, string>();
+  segments.forEach((s, i) => {
+    if (s.kind === "tool") toolTid.set(s.part, `tool${i}`);
+  });
+  let finalPlace: string | null = null;
+  let finalPart: any = null;
+  segments.forEach((seg, i) => {
+    const part = seg.part;
+    if (seg.kind === "reasoning") {
+      // Reasoning appends plan provenance; version unchanged.
+      provenance.push(`reasoning: ${String(part.text).slice(0, 80)}`);
+      const tid = `reasoning${i}`;
+      transitions.push({
+        id: tid, name: "Reasoning", class: "semantic", action: "reasoning",
+        inputs: [cur], outputs: [cur],
+        description: `reasoning plans tools, provenance append `
+          + `(context v${version} unchanged) · ${String(part.text).slice(0, 160)}`,
+        detail: { anchors: reasoningAnchors([part]), count: 1 },
+      });
+      arcs.push({ from: cur, to: tid,
+        label: `think · v${version} unchanged`, arc_kind: "read",
+        detail: { anchors: reasoningAnchors([part]),
+          bound: [["context", `v${version} unchanged`],
+            ["provenance", "+plan"]] } });
+      arcs.push({ from: tid, to: cur,
+        label: `OUT context v${version} · provenance +plan`,
+        arc_kind: "read",
+        detail: { anchors: reasoningAnchors([part]) } });
+      for (let j = i + 1; j < segments.length; j++) {
+        if (segments[j].kind !== "tool") break;
+        arcs.push({ from: tid, to: toolTid.get(segments[j].part)!,
+          label: "plan", arc_kind: "plan",
+          detail: { anchors: reasoningAnchors([part]),
+            bound: [["plans", String(
+              segments[j].part.args?.title ?? "tool call")]] } });
+      }
+      return;
+    }
+    if (seg.kind === "text") {
+      const anchors = textAnchors(part, unit);
+      if (seg.final) {
+        provenance.push("final response → answer token");
+        finalPlace = "done";
+        finalPart = part;
+        places.push({ id: "done", name: "done · answer",
+          color_set: "answer", is_end: true,
+          detail: { anchors, count: 1,
+            provenance: [String(part.text).slice(0, 160)] } });
+        transitions.push({
+          id: `final${i}`, name: "Final response", class: "semantic",
+          action: "complete", inputs: [cur], outputs: ["done"],
+          description: `complete token · ${String(part.text).slice(0, 160)}`,
+          detail: { anchors, count: 1 },
+        });
+        arcs.push({ from: cur, to: `final${i}`, label: "complete",
+          arc_kind: "consume", detail: { anchors } });
+        arcs.push({ from: `final${i}`, to: "done", label: "OUT answer",
+          arc_kind: "produce", detail: { anchors } });
+        cur = "done";
+      } else {
+        provenance.push(`response: ${String(part.text).slice(0, 80)}`);
+        transitions.push({
+          id: `response${i}`, name: "Response", class: "semantic",
+          action: "response", inputs: [cur], outputs: [cur],
+          description: `intermediate response, provenance append `
+            + `(context v${version} unchanged) · ${String(part.text).slice(0, 160)}`,
+          detail: { anchors, count: 1 },
+        });
+        arcs.push({ from: cur, to: `response${i}`,
+          label: `respond · v${version} unchanged`, arc_kind: "read",
+          detail: { anchors,
+            bound: [["context", `v${version} unchanged`]] } });
+        arcs.push({ from: `response${i}`, to: cur,
+          label: `OUT context v${version} · provenance +response`,
+          arc_kind: "read", detail: { anchors } });
+      }
+      return;
+    }
+    // Tool segment (existing mapping, unchanged semantics).
+    const p = part;
     const args = p.args ?? {};
     const title = String(args.title ?? p.toolName ?? "Tool call");
     const kind = String(args.kind ?? "other");
     const cls = classifyToolCall(kind, title);
     const { source, target } = classifyToolSource(p, opts);
-    const acc = sources.get(source)
-      ?? { parts: [], targets: [], artifacts: [] };
+    const acc = accFor(source);
     acc.parts.push(p);
     if (target) acc.targets.push(target);
-    acc.artifacts.push(
-      ...(artifactsByTool(parts).get(String(p.toolCallId ?? "")) ?? []));
-    sources.set(source, acc);
+    acc.artifacts.push(...(artifacts.get(String(p.toolCallId ?? "")) ?? []));
     const status = String(args.status ?? (p.isError ? "failed" : "completed"));
     const approval = byTool.get(String(p.toolCallId ?? ""));
     let input = cur;
     if (approval) {
       const gid = `guard${i}`;
       const approved = `approved${i}`;
-      const target = approvalTarget(approval);
+      const atarget = approvalTarget(approval);
       places.push({ id: approved, name: "guard ✓", color_set: "context" });
       transitions.push({
         id: gid, name: `approve: ${approval.capability ?? "tool"}`,
         class: "semantic", action: "hitl", inputs: [cur], outputs: [approved],
         assignee: approval.decided_by ?? "human",
         guard: `human evaluates: ${approval.capability ?? "?"}`
-          + (target ? ` on ${target}` : ""),
+          + (atarget ? ` on ${atarget}` : ""),
         guard_detail: [
-          ["predicate", `${approval.capability ?? "?"}${target ? ` on ${target}` : ""}`],
+          ["predicate", `${approval.capability ?? "?"}${atarget ? ` on ${atarget}` : ""}`],
           ["policy", `revision ${approval.policy_revision ?? 1}`],
           ["decision", String(approval.status ?? "pending")
             + (approval.scope ? ` (${approval.scope})` : "")],
@@ -481,39 +837,69 @@ export function buildToolNet(parts: any[], approvals: any[],
         detail: { anchors: anchorsForDetail({ approvals: [approval] }) } });
       input = approved;
     }
-    const bump = cls !== "observe";
-    if (bump) version += 1;
-    const next = `ctx${i + 1}`;
-    places.push({
-      id: next, name: `context v${version}`, color_set: "context",
-      is_end: i === tools.length - 1,
-    });
-    const tid = `tool${i}`;
+    // LI correction: readonly (enrich/observe) returns to the SAME
+    // context place/version (test-arc pair); enrichment is a
+    // provenance append. Only transform/side-effect writes bump.
+    const readonly = READONLY_CLASSES.includes(cls);
+    const bump = !readonly;
+    if (cls === "enrich-context") {
+      const inc = target || title;
+      incorporated.push(inc);
+      provenance.push(`incorporated: ${inc}`);
+    } else if (cls === "observe") {
+      provenance.push(`inspected: ${target || title}`);
+    }
+    if (bump) {
+      version += 1;
+      provenance.push(`write v${version}: ${target || title}`);
+    }
+    const next = bump ? `ctx${i + 1}` : cur;
+    if (bump) {
+      places.push({
+        id: next, name: `context v${version}`, color_set: "context",
+        detail: { versions: version, provenance: [...provenance] },
+      });
+    }
+    const tid = toolTid.get(p)!;
     transitions.push({
       id: tid, name: title.slice(0, 42), class: "semantic", action: "tool",
       tool_class: cls, source, inputs: [input], outputs: [next],
       description: `${cls} · source=${SOURCE_LABEL[source]}`
-        + `${target ? ` · ${target}` : ""} · ACP kind=${kind} · status=${status}`,
+        + `${target ? ` · ${target}` : ""} · ACP kind=${kind} · status=${status}`
+        + (readonly
+          ? ` · readonly: context v${version} unchanged, `
+            + (cls === "observe" ? "inspected only"
+              : "source incorporated into provenance")
+          : ` · write: context v${version - 1}→v${version}`),
       guard: cls === "side-effect"
         ? "side effect: capability policy / HITL guard applies" : undefined,
       error_place: status === "failed" ? "tool_failed" : undefined,
       detail: {
         parts: [p], count: 1,
-        artifacts: artifactsByTool(parts).get(String(p.toolCallId ?? "")) ?? [],
+        artifacts: artifacts.get(String(p.toolCallId ?? "")) ?? [],
         approvals: approval ? [approval] : [],
       },
     });
     arcs.push({
       from: input, to: tid, arc_kind: CLASS_ARC[cls].kind,
-      label: `${CLASS_ARC[cls].label} v${bump ? version - 1 : version}→v${version}`,
-      detail: { anchors: anchorsForDetail({ parts: [p] }) },
+      label: readonly
+        ? `${CLASS_ARC[cls].label} · v${version} unchanged`
+        : `${CLASS_ARC[cls].label} v${version - 1}→v${version}`,
+      detail: { anchors: anchorsForDetail({ parts: [p] }),
+        bound: [["context", readonly
+          ? `v${version} unchanged (readonly)`
+          : `v${version - 1}→v${version} (write)`],
+          ...(cls === "enrich-context"
+            ? [["incorporated", target || title] as [string, string]] : [])] },
     });
-    arcs.push({ from: tid, to: next, label: "OUT context", arc_kind: "produce",
+    arcs.push({ from: tid, to: next,
+      label: readonly
+        ? `OUT context v${version} · `
+          + (cls === "observe" ? "inspected" : "provenance +source")
+        : `OUT context v${version}`,
+      arc_kind: readonly ? "read" : "produce",
       detail: { anchors: anchorsForDetail({ parts: [p] }) } });
     if (READONLY_CLASSES.includes(cls)) {
-      // Dashed readonly arc: source token inspected, never consumed.
-      // Observe = result not incorporated (no context version bump);
-      // enrich = result incorporated into the next context color.
       arcs.push({
         from: `source:${source}`, to: tid, arc_kind: "readonly",
         label: cls === "observe" ? "readonly · observe" : "readonly",
@@ -537,24 +923,47 @@ export function buildToolNet(parts: any[], approvals: any[],
     }
     cur = next;
   });
+  // Refresh the terminal context place with full provenance (readonly
+  // appends after the last write live here, version unchanged).
+  {
+    const ctxPlace = [...places].reverse()
+      .find((pl) => pl.color_set === "context" && pl.id.startsWith("ctx"));
+    if (ctxPlace) {
+      ctxPlace.detail = { ...ctxPlace.detail, versions: version,
+        count: tools.length, provenance: [...provenance] };
+      if (!finalPlace) ctxPlace.is_end = true;
+    }
+  }
   if (transitions.some((t) => t.error_place)) {
     places.push({ id: "tool_failed", name: "tool_failed", color_set: "context", is_end: true });
   }
-  const lastFailed = tools.some((p) => p.isError || p.args?.status === "failed");
+  const anyFailed = tools.some((p) => p.isError || p.args?.status === "failed");
   const sourceTokens: WfToken[] = [];
   for (const [source, acc] of sources) {
     const built = sourcePlace(source, acc, opts, worktree);
+    if (source === "user" && unit) {
+      built.place.detail = { ...built.place.detail,
+        anchors: promptAnchors(unit), count: 1,
+        provenance: [unit.label] };
+      built.place.sublabel = unit.label.slice(0, 28);
+    }
     places.push(built.place);
     sourceTokens.push(built.token);
   }
   return {
     net: {
       id: "tool-projection", revision: 1, places, transitions, arcs,
-      color_sets: ["context", ...sources.keys()],
+      color_sets: ["context", ...(finalPlace ? ["answer"] : []),
+        ...sources.keys()],
     },
     tokens: [{
-      placeKey: cur, state: lastFailed ? "failed" : "done",
-      id: "context", payload: { version, tools: tools.length },
+      placeKey: finalPlace ?? cur,
+      state: finalPlace ? "done" : anyFailed ? "failed" : "active",
+      id: finalPlace ? "answer" : "context",
+      payload: { version, writes: version, tools: tools.length,
+        incorporated: [...incorporated],
+        provenance: [...provenance],
+        ...(finalPart ? { answer: String(finalPart.text).slice(0, 160) } : {}) },
     }, ...sourceTokens],
   };
 }
@@ -564,9 +973,11 @@ export function buildToolNet(parts: any[], approvals: any[],
  * history, not a second copy of it. Repeated tool transitions are
  * aggregated by class+kind+verb ("Read ×12 ENRICH-CONTEXT"), guard
  * transitions grouped, and the whole context version chain collapses
- * to ONE place ("context v0…v{n}"). Node count is bounded
- * (<= 8 places incl. classified sources + 2*MAX_CONCISE_GROUPS
- * transitions) regardless of
+ * to ONE place ("context v0" when no writes, else "context
+ * v0…v{n}" where n = state-changing writes only), plus prompt / aggregated
+ * reasoning / final-response transitions. Node count is bounded
+ * (<= 9 places incl. classified sources + done/failed, and
+ * <= 2*MAX_CONCISE_GROUPS + 4 transitions) regardless of
  * history length; detail panes render the grouped history items with
  * the same assistant-ui elements as chat. Detailed mode = buildToolNet.
  */
@@ -577,22 +988,36 @@ interface ToolGroup {
   source?: SourceKind; targets: string[];
   parts: any[]; approvals: any[]; artifacts: any[];
   versionFrom: number; versionTo: number; failed: number;
+  writes: number; incorporated: string[];
 }
 
 export function buildConciseToolNet(parts: any[], approvals: any[],
   opts: ProjectionOptions = {}):
   { net: Net; tokens: WfToken[] } | null {
-  const tools = parts.filter((p) => p?.type === "tool-call"
-    && !String(p.toolName ?? "").startsWith("acp."));
-  if (!tools.length) return null;
+  const unit = opts.promptUnit;
+  const segments = historySegments(parts);
+  const tools = segments.filter((s) => s.kind === "tool").map((s) => s.part);
+  const reasoningParts = segments.filter((s) => s.kind === "reasoning")
+    .map((s) => s.part);
+  const responseParts = segments.filter((s) => s.kind === "text" && !s.final)
+    .map((s) => s.part);
+  const finalPart = segments.find((s) => s.final)?.part ?? null;
+  if (!segments.length && !unit?.userMessage) return null;
   const byTool = new Map<string, any>();
   for (const a of approvals) {
     if (a?.tool_call_id) byTool.set(String(a.tool_call_id), a);
   }
   const artifacts = artifactsByTool(parts);
+  // VERSION = state-changing writes only (LI correction): prompt
+  // initializes v0; readonly enrich/observe, reasoning, intermediate
+  // response append provenance; final produces the answer token.
+  // Only transform/side-effect tool writes bump the version.
   let version = 0;
+  const incorporated: string[] = [];
   let groups: ToolGroup[] = [];
-  for (const p of tools) {
+  for (const seg of segments) {
+    if (seg.kind !== "tool") continue;
+    const p = seg.part;
     const args = p.args ?? {};
     const title = String(args.title ?? p.toolName ?? "Tool call");
     const kind = String(args.kind ?? "other");
@@ -601,19 +1026,27 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
     const verb = (title.match(/[A-Za-z]+/)?.[0] ?? "Tool")
       .replace(/^./, (c) => c.toUpperCase());
     const key = `${source}|${cls}|${kind}|${verb}`;
+    const readonly = READONLY_CLASSES.includes(cls);
     const from = version;
-    if (cls !== "observe") version += 1;
+    if (!readonly) version += 1;
     const approval = byTool.get(String(p.toolCallId ?? ""));
     const last = groups[groups.length - 1];
     const group: ToolGroup = last?.key === key ? last : {
       key, cls, kind, verb, source, targets: [],
       parts: [], approvals: [], artifacts: [],
       versionFrom: from, versionTo: version, failed: 0,
+      writes: 0, incorporated: [],
     };
     if (group !== last) groups.push(group);
     group.parts.push(p);
     if (target) group.targets.push(target);
     group.versionTo = version;
+    if (!readonly) group.writes += 1;
+    if (cls === "enrich-context") {
+      const inc = target || title;
+      group.incorporated.push(inc);
+      incorporated.push(inc);
+    }
     if (approval) group.approvals.push(approval);
     group.artifacts.push(...(artifacts.get(String(p.toolCallId ?? "")) ?? []));
     if (p.isError || args.status === "failed") group.failed += 1;
@@ -630,6 +1063,9 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       m.approvals.push(...g.approvals);
       m.artifacts.push(...g.artifacts);
       m.failed += g.failed;
+      m.writes += g.writes;
+      m.incorporated.push(...g.incorporated);
+      m.versionFrom = Math.min(m.versionFrom, g.versionFrom);
       m.versionTo = Math.max(m.versionTo, g.versionTo);
     }
     groups = [...merged.values()];
@@ -646,27 +1082,53 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       versionFrom: Math.min(...rest.map((g) => g.versionFrom)),
       versionTo: Math.max(...rest.map((g) => g.versionTo)),
       failed: rest.reduce((n, g) => n + g.failed, 0),
+      writes: rest.reduce((n, g) => n + g.writes, 0),
+      incorporated: rest.flatMap((g) => g.incorporated),
     };
     groups = [...keep, other];
   }
   const anyFailed = groups.some((g) => g.failed > 0);
   const places: NetPlace[] = [{
-    id: "context", name: `context v0…v${version}`, color_set: "context",
+    id: "context",
+    name: version === 0 ? "context v0" : `context v0…v${version}`,
+    sublabel: version === 0
+      ? `${incorporated.length} incorporated · 0 writes`
+      : `${version} write${version === 1 ? "" : "s"} · `
+        + `${incorporated.length} incorporated`,
+    color_set: "context",
     is_start: true, is_end: true,
     detail: {
       versions: version, count: tools.length,
-      anchors: anchorsForDetail({ parts: tools, approvals }),
-      provenance: groups.map((g) =>
-        `${g.verb} ×${g.parts.length} (${g.cls ?? "mixed"}) `
-        + `v${g.versionFrom}→v${g.versionTo}`),
+      anchors: [...promptAnchors(unit), ...reasoningAnchors(reasoningParts),
+        ...anchorsForDetail({ parts: tools, approvals }),
+        ...(finalPart ? textAnchors(finalPart, unit) : [])],
+      provenance: [
+        ...(unit?.userMessage ? [`prompt: ${unit.label}`] : []),
+        ...(reasoningParts.length
+          ? [`Reasoning ×${reasoningParts.length} (plan fan-out)`] : []),
+        ...groups.map((g) =>
+          `${g.verb} ×${g.parts.length} (${g.cls ?? "mixed"}) `
+          + (g.cls && READONLY_CLASSES.includes(g.cls)
+            ? `readonly · version unchanged`
+              + (g.incorporated.length
+                ? ` · incorporated: ${[...new Set(g.incorporated)]
+                    .slice(0, 6).join(", ")}` : "")
+            : `v${g.versionFrom}→v${g.versionTo} (${g.writes} writes)`)),
+        ...(finalPart ? ["final response → answer token"] : []),
+      ],
     },
   }];
+  if (finalPart) {
+    places.push({ id: "done", name: "done · answer", color_set: "answer",
+      is_end: true,
+      detail: { anchors: textAnchors(finalPart, unit), count: 1,
+        provenance: [String(finalPart.text).slice(0, 160)] } });
+  }
   if (anyFailed) {
     places.push({ id: "tool_failed", name: "tool_failed",
       color_set: "context", is_end: true });
   }
-  // Classified source places: at most one per SourceKind (6), so the
-  // concise bound becomes <= 8 places + 2*MAX_CONCISE_GROUPS transitions.
+  // Classified source places: at most one per SourceKind (6).
   const worktree = deriveWorktreeToken(tools, opts);
   const sourceTokens: WfToken[] = [];
   {
@@ -680,14 +1142,79 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       acc.artifacts.push(...g.artifacts);
       accs.set(g.source, acc);
     }
+    if (unit?.userMessage && !accs.has("user")) {
+      accs.set("user", { parts: [], targets: [unit.label], artifacts: [] });
+    }
     for (const [source, acc] of accs) {
       const built = sourcePlace(source, acc, opts, worktree);
+      if (source === "user" && unit) {
+        built.place.detail = { ...built.place.detail,
+          anchors: promptAnchors(unit), count: 1,
+          provenance: [unit.label] };
+        built.place.sublabel = unit.label.slice(0, 28);
+      }
       places.push(built.place);
       sourceTokens.push(built.token);
     }
   }
   const transitions: NetTransition[] = [];
   const arcs: NetArc[] = [];
+  // Prompt start, aggregated reasoning (plan fan-out to tool groups),
+  // aggregated intermediate response — concise index, same anchors.
+  if (unit?.userMessage) {
+    transitions.push({
+      id: "prompt", name: `Prompt: ${unit.label}`.slice(0, 48),
+      class: "semantic", action: "prompt",
+      inputs: ["source:user"], outputs: ["context"],
+      description: `initial prompt · ${(unit.userMessage.text ?? "").slice(0, 160)}`,
+      detail: { anchors: promptAnchors(unit), count: 1 },
+    });
+    arcs.push({ from: "source:user", to: "prompt", label: "prompt",
+      arc_kind: "readonly",
+      detail: { anchors: promptAnchors(unit),
+        bound: [["prompt", unit.label]] } });
+    arcs.push({ from: "prompt", to: "context", label: "OUT context v0",
+      arc_kind: "produce", detail: { anchors: promptAnchors(unit) } });
+  }
+  if (reasoningParts.length) {
+    const anchors = reasoningAnchors(reasoningParts);
+    transitions.push({
+      id: "reasoning",
+      name: reasoningParts.length > 1
+        ? `Reasoning ×${reasoningParts.length}` : "Reasoning",
+      class: "semantic", action: "reasoning",
+      inputs: ["context"], outputs: ["context"],
+      description: "reasoning appends plan provenance (context version "
+        + "unchanged) and plans the tool transitions it fans out to",
+      detail: { anchors, count: reasoningParts.length },
+    });
+    arcs.push({ from: "context", to: "reasoning",
+      label: "think · version unchanged",
+      arc_kind: "read", detail: { anchors,
+        bound: [["segments", String(reasoningParts.length)],
+          ["context", "version unchanged (provenance +plan)"]] } });
+    arcs.push({ from: "reasoning", to: "context",
+      label: "OUT context · provenance +plan",
+      arc_kind: "read", detail: { anchors } });
+  }
+  if (responseParts.length) {
+    const anchors = responseParts.flatMap((part) => textAnchors(part, unit));
+    transitions.push({
+      id: "response",
+      name: responseParts.length > 1
+        ? `Response ×${responseParts.length}` : "Response",
+      class: "semantic", action: "response",
+      inputs: ["context"], outputs: ["context"],
+      description: "intermediate response segments append provenance (version unchanged)",
+      detail: { anchors, count: responseParts.length },
+    });
+    arcs.push({ from: "context", to: "response",
+      label: "respond · version unchanged",
+      arc_kind: "read", detail: { anchors } });
+    arcs.push({ from: "response", to: "context",
+      label: "OUT context · provenance +response",
+      arc_kind: "read", detail: { anchors } });
+  }
   groups.forEach((g, i) => {
     const n = g.parts.length;
     if (g.approvals.length) {
@@ -730,25 +1257,46 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       description: `${g.cls ?? "mixed"}`
         + `${g.source ? ` · source=${SOURCE_LABEL[g.source]}` : ""}`
         + ` · ACP kind=${g.kind} · ${n} call${n === 1 ? "" : "s"}`
-        + (g.failed ? ` · ${g.failed} failed` : ""),
+        + (g.failed ? ` · ${g.failed} failed` : "")
+        + (g.cls && READONLY_CLASSES.includes(g.cls)
+          ? " · readonly: context version unchanged, "
+            + (g.cls === "observe" ? "inspected only"
+              : `${g.incorporated.length} source(s) incorporated `
+                + "into provenance")
+          : ` · ${g.writes} write(s): context `
+            + `v${g.versionFrom}→v${g.versionTo}`),
       guard: g.cls === "side-effect"
         ? "side effect: capability policy / HITL guard applies" : undefined,
       error_place: g.failed ? "tool_failed" : undefined,
       detail: { parts: g.parts, approvals: g.approvals,
         artifacts: g.artifacts, count: n },
     });
+    const gReadonly = !!g.cls && READONLY_CLASSES.includes(g.cls);
     arcs.push({
       from: "context", to: `tool${i}`,
       arc_kind: g.cls ? CLASS_ARC[g.cls].kind : "consume",
-      label: g.cls ? CLASS_ARC[g.cls].label : "tool",
+      label: g.cls
+        ? gReadonly ? `${CLASS_ARC[g.cls].label} · version unchanged`
+          : `${CLASS_ARC[g.cls].label} v${g.versionFrom}→v${g.versionTo}`
+        : "tool",
       detail: { anchors: anchorsForDetail({ parts: g.parts }),
-        bound: [["context", `v${g.versionFrom}→v${g.versionTo}`],
-        ["calls", String(n)]] },
+        bound: [["context", gReadonly
+          ? "version unchanged (readonly)"
+          : `v${g.versionFrom}→v${g.versionTo} (${g.writes} writes)`],
+        ["calls", String(n)],
+        ...(g.incorporated.length
+          ? [["incorporated", [...new Set(g.incorporated)]
+              .slice(0, 6).join(", ")] as [string, string]] : [])] },
     });
     arcs.push({ from: `tool${i}`, to: "context",
-      arc_kind: "produce",
+      arc_kind: gReadonly ? "read" : "produce",
+      label: gReadonly
+        ? "OUT context · "
+          + (g.cls === "observe" ? "inspected" : "provenance +sources")
+        : `OUT context v${g.versionTo}`,
       detail: { anchors: anchorsForDetail({ parts: g.parts }),
-        bound: [["context", `v${g.versionTo}`]] } });
+        bound: [["context", gReadonly
+          ? "same version (readonly)" : `v${g.versionTo}`]] } });
     if (g.source && g.cls && READONLY_CLASSES.includes(g.cls)) {
       arcs.push({
         from: `source:${g.source}`, to: `tool${i}`, arc_kind: "readonly",
@@ -780,17 +1328,205 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
           bound: [["failed", String(g.failed)]] } });
     }
   });
+  if (reasoningParts.length) {
+    const anchors = reasoningAnchors(reasoningParts);
+    groups.forEach((g, i) => {
+      arcs.push({ from: "reasoning", to: `tool${i}`, label: "plan",
+        arc_kind: "plan",
+        detail: { anchors,
+          bound: [["plans", `${g.verb} ×${g.parts.length}`]] } });
+    });
+  }
+  if (finalPart) {
+    const anchors = textAnchors(finalPart, unit);
+    transitions.push({
+      id: "final", name: "Final response", class: "semantic",
+      action: "complete", inputs: ["context"], outputs: ["done"],
+      description: `complete token · ${String(finalPart.text).slice(0, 160)}`,
+      detail: { anchors, count: 1 },
+    });
+    arcs.push({ from: "context", to: "final", label: "complete",
+      arc_kind: "consume", detail: { anchors } });
+    arcs.push({ from: "final", to: "done", label: "OUT answer",
+      arc_kind: "produce", detail: { anchors } });
+  }
   return {
     net: {
       id: "tool-projection-concise", revision: 1, places, transitions,
       arcs, hub: true, concise: true,
-      color_sets: ["context",
+      color_sets: ["context", ...(finalPart ? ["answer"] : []),
         ...places.filter((pl) => pl.source).map((pl) => pl.source!)],
     },
     tokens: [{
-      placeKey: "context", state: anyFailed ? "failed" : "done",
-      id: "context", payload: { version, tools: tools.length },
+      placeKey: finalPart ? "done" : "context",
+      state: finalPart ? "done" : anyFailed ? "failed" : "active",
+      id: finalPart ? "answer" : "context",
+      payload: { version, writes: version, tools: tools.length,
+        incorporated: [...incorporated],
+        ...(finalPart
+          ? { answer: String(finalPart.text).slice(0, 160) } : {}) },
     }, ...sourceTokens],
+  };
+}
+
+
+/** Forest cap: latest N prompt subnets; older prompts remain
+ *  reachable via the prompt filter dropdown (bounded node count). */
+export const MAX_FOREST_PROMPTS = 6;
+
+/** Merge per-prompt concise nets into one forest: subnets are
+ *  id-prefixed, classified source places are shared (fusion places),
+ *  context/done/prompt/reasoning/final stay per-prompt. */
+export function buildForestToolNet(
+  units: PromptUnit[], opts: ProjectionOptions = {},
+): { net: Net; tokens: WfToken[] } | null {
+  const shown = units.slice(-MAX_FOREST_PROMPTS);
+  if (!shown.length) return null;
+  const places: NetPlace[] = [];
+  const transitions: NetTransition[] = [];
+  const arcs: NetArc[] = [];
+  const tokens: WfToken[] = [];
+  const seenSources = new Set<string>();
+  const subnets: { id: string; label: string }[] = [];
+  for (const unit of shown) {
+    const built = buildConciseToolNet(unit.parts, unit.approvals,
+      { ...opts, promptUnit: unit });
+    if (!built) continue;
+    const prefix = `u${unit.index}:`;
+    const subnet = `prompt-${unit.index}`;
+    subnets.push({ id: subnet, label: `#${unit.index + 1} ${unit.label}` });
+    const mapId = (id: string) =>
+      id.startsWith("source:") ? id : `${prefix}${id}`;
+    for (const pl of built.net.places) {
+      if (pl.source) {
+        if (seenSources.has(pl.id)) continue;
+        seenSources.add(pl.id);
+        places.push(pl);
+      } else {
+        places.push({ ...pl, id: mapId(pl.id), subnet });
+      }
+    }
+    for (const tr of built.net.transitions) {
+      transitions.push({ ...tr, id: mapId(tr.id), subnet,
+        inputs: tr.inputs.map(mapId), outputs: tr.outputs.map(mapId),
+        error_place: tr.error_place ? mapId(tr.error_place) : undefined });
+    }
+    for (const arc of built.net.arcs ?? []) {
+      arcs.push({ ...arc, from: mapId(arc.from), to: mapId(arc.to) });
+    }
+    for (const tok of built.tokens) {
+      if (tok.placeKey.startsWith("source:")) {
+        if (!tokens.some((x) => x.placeKey === tok.placeKey)) tokens.push(tok);
+      } else {
+        tokens.push({ ...tok, placeKey: mapId(tok.placeKey) });
+      }
+    }
+  }
+  if (!subnets.length) return null;
+  return {
+    net: {
+      id: "tool-projection-forest", revision: 1, places, transitions, arcs,
+      hub: true, concise: true, forest: true, subnets,
+      forestNote: units.length > shown.length
+        ? `latest ${shown.length} of ${units.length} prompts`
+        : `${shown.length} prompt${shown.length === 1 ? "" : "s"}`,
+      color_sets: [...new Set(places.map((pl) =>
+        pl.source ?? pl.color_set ?? "context"))],
+    },
+    tokens,
+  };
+}
+
+/** Annotate a server run-projection net with the prompt unit it
+ *  answers, so prompt/complete/approval nodes click through to the
+ *  exact history elements (not just the latest slice). */
+export function annotateRunNet(net: Net, unit?: PromptUnit | null): Net {
+  if (!unit) return net;
+  const tools = unit.parts.filter((part) => part?.type === "tool-call");
+  const reasoning = unit.parts.filter((part) => part?.type === "reasoning");
+  const final = [...unit.parts].reverse()
+    .find((part) => part?.type === "text" && String(part.text ?? "").trim());
+  const byId: Record<string, string[]> = {
+    input: promptAnchors(unit),
+    prompt: [...promptAnchors(unit), ...reasoningAnchors(reasoning)],
+    approval: anchorsForDetail({ approvals: unit.approvals }),
+    waiting_approval: anchorsForDetail({ approvals: unit.approvals }),
+    complete: final ? textAnchors(final, unit) : [],
+    done: final ? textAnchors(final, unit) : [],
+    fail: anchorsForDetail({ parts: tools.filter(
+      (part) => part.isError || part.args?.status === "failed") }),
+    failed: anchorsForDetail({ parts: tools.filter(
+      (part) => part.isError || part.args?.status === "failed") }),
+    running: anchorsForDetail({ parts: tools }),
+  };
+  const withAnchors = <T extends { id: string; detail?: NetDetail }>(x: T): T =>
+    byId[x.id]?.length
+      ? { ...x, detail: { ...x.detail, anchors: byId[x.id] } } : x;
+  return { ...net,
+    places: net.places.map(withAnchors),
+    transitions: net.transitions.map(withAnchors) };
+}
+
+/** Forest of server run-projection nets (one subnet per prompt run). */
+export function mergeRunNets(
+  entries: { net: Net; tokens: WfToken[]; enabled: string[];
+    unit?: PromptUnit | null }[],
+): { net: Net; tokens: WfToken[]; enabled: string[] } | null {
+  const shown = entries.slice(-MAX_FOREST_PROMPTS);
+  if (!shown.length) return null;
+  if (shown.length === 1) {
+    return { net: annotateRunNet(shown[0].net, shown[0].unit),
+      tokens: shown[0].tokens, enabled: shown[0].enabled };
+  }
+  const places: NetPlace[] = [];
+  const transitions: NetTransition[] = [];
+  const arcs: NetArc[] = [];
+  const tokens: WfToken[] = [];
+  const enabled: string[] = [];
+  const subnets: { id: string; label: string }[] = [];
+  shown.forEach((entry, i) => {
+    const unit = entry.unit;
+    const idx = unit?.index ?? i;
+    const prefix = `u${idx}:`;
+    const subnet = `prompt-${idx}`;
+    subnets.push({ id: subnet,
+      label: `#${idx + 1} ${unit?.label ?? "run"}` });
+    const net = annotateRunNet(entry.net, unit);
+    const mapId = (id: string) => `${prefix}${id}`;
+    for (const pl of net.places) {
+      places.push({ ...pl, id: mapId(pl.id), subnet });
+    }
+    for (const tr of net.transitions) {
+      transitions.push({ ...tr, id: mapId(tr.id), subnet,
+        inputs: tr.inputs.map(mapId), outputs: tr.outputs.map(mapId),
+        error_place: tr.error_place ? mapId(tr.error_place) : undefined });
+    }
+    const rawArcs: NetArc[] = net.arcs?.length ? net.arcs
+      : net.transitions.flatMap((tr) => [
+        ...tr.inputs.map((input) => ({ from: input, to: tr.id })),
+        ...tr.outputs.map((output) => ({ from: tr.id, to: output })),
+        ...(tr.error_place
+          ? [{ from: tr.id, to: tr.error_place, label: "error",
+              is_error: true }] : []),
+      ]);
+    for (const arc of rawArcs) {
+      arcs.push({ ...arc, from: mapId(arc.from), to: mapId(arc.to) });
+    }
+    for (const tok of entry.tokens) {
+      tokens.push({ ...tok, placeKey: mapId(tok.placeKey) });
+    }
+    enabled.push(...entry.enabled.map(mapId));
+  });
+  return {
+    net: {
+      id: "run-projection-forest", revision: 1, places, transitions, arcs,
+      forest: true, subnets,
+      forestNote: entries.length > shown.length
+        ? `latest ${shown.length} of ${entries.length} prompts`
+        : `${shown.length} prompts`,
+      color_sets: ["run"],
+    },
+    tokens, enabled,
   };
 }
 
@@ -1203,8 +1939,12 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       rawEdges = [];
       if (net.concise) {
         // Aggregated transitions in history order (shared context
-        // place would make a complete graph — not concise).
+        // place would make a complete graph — not concise). Forest
+        // subnets chain only within themselves.
         for (let i = 0; i + 1 < net.transitions.length; i++) {
+          if (net.transitions[i].subnet !== net.transitions[i + 1].subnet) {
+            continue;
+          }
           rawEdges.push({ from: `t:${net.transitions[i].id}`,
             to: `t:${net.transitions[i + 1].id}` });
         }
@@ -1218,7 +1958,59 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       }
     }
     const pos = layoutLayers(rawNodes, rawEdges);
-    if (net.hub && mode === "petri") {
+    if (net.forest && net.subnets?.length) {
+      // Forest: one row per prompt subnet, shared source places in
+      // the left column. Tool subnets are hub-shaped (context ->
+      // stacked transitions -> done); run subnets keep their local
+      // layered layout, offset per row.
+      const subnetOf = new Map<string, string>();
+      for (const pl of net.places) {
+        if (pl.subnet) subnetOf.set(`p:${pl.id}`, pl.subnet);
+      }
+      for (const tr of net.transitions) {
+        if (tr.subnet) subnetOf.set(`t:${tr.id}`, tr.subnet);
+      }
+      let rowY = 0;
+      const rowCenters: number[] = [];
+      for (const subnet of net.subnets) {
+        const nodesHere = rawNodes.filter(
+          (n) => subnetOf.get(n.id) === subnet.id);
+        const ts = nodesHere.filter((n) => n.type === "transition");
+        if (net.hub && mode === "petri") {
+          const rowH = Math.max(240, ts.length * 88 + 32);
+          ts.forEach((n, i) => pos.set(n.id, { x: 640, y: rowY + i * 88 }));
+          for (const n of nodesHere) {
+            if (n.type !== "place") continue;
+            const isDone = n.id.endsWith(":done")
+              || n.id.endsWith(":tool_failed");
+            pos.set(n.id, { x: isDone ? 940 : 320,
+              y: rowY + rowH / 2 - 40
+                + (n.id.endsWith(":tool_failed") ? 110 : 0) });
+          }
+          rowCenters.push(rowY + rowH / 2);
+          rowY += rowH + 44;
+        } else {
+          const local = layoutLayers(nodesHere,
+            rawEdges.filter((e) => subnetOf.get(e.from) === subnet.id
+              && subnetOf.get(e.to) === subnet.id));
+          const maxY = Math.max(0,
+            ...[...local.values()].map((v) => v.y));
+          for (const n of nodesHere) {
+            const lp = local.get(n.id) ?? { x: 0, y: 0 };
+            pos.set(n.id, { x: lp.x + (mode === "petri" ? 160 : 0),
+              y: lp.y + rowY });
+          }
+          rowCenters.push(rowY + maxY / 2);
+          rowY += maxY + 220;
+        }
+      }
+      const midY = rowCenters.length
+        ? rowCenters.reduce((a, b) => a + b, 0) / rowCenters.length : 0;
+      const srcs = rawNodes.filter((n) => n.type === "place"
+        && (n.data as PlaceData).source);
+      srcs.forEach((n, i) => pos.set(n.id,
+        { x: 0, y: midY + (i - (srcs.length - 1) / 2) * 118 - 44 }));
+    } else if (net.hub && mode === "petri") {
       // One collapsed context place (left, centered), aggregated
       // transitions stacked right; arcs read left->right and produce
       // back into the same place (versioned token color).
@@ -1232,7 +2024,9 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       for (const n of rawNodes) {
         if (n.type === "place" && !(n.data as PlaceData).source) {
           pos.set(n.id, n.id === "p:tool_failed"
-            ? { x: 940, y: midY } : { x: 320, y: midY });
+            ? { x: 940, y: midY + 110 }
+            : n.id === "p:done" ? { x: 940, y: midY }
+            : { x: 320, y: midY });
         }
       }
     }
@@ -1245,7 +2039,8 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       className: e.arc?.is_error ? "rx-wf-edge-error"
         : e.arc?.arc_kind === "readonly" ? "rx-wf-edge-readonly"
         : e.arc?.arc_kind === "read" ? "rx-wf-edge-read"
-        : e.arc?.arc_kind === "guard" ? "rx-wf-edge-guard" : "rx-wf-edge",
+        : e.arc?.arc_kind === "guard" ? "rx-wf-edge-guard"
+        : e.arc?.arc_kind === "plan" ? "rx-wf-edge-plan" : "rx-wf-edge",
       markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
       data: { arc: e.arc },
     }));
@@ -1394,7 +2189,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
           {place?.sublabel ? <div>{place.sublabel}</div> : null}
           {place?.color_set ? <div>color set: {place.color_set}</div> : null}
           {place?.detail?.versions != null
-            ? <div>context token · {place.detail.versions} versions · {place.detail.count ?? 0} tool calls</div>
+            ? <div>context token · v{place.detail.versions} ({place.detail.versions} state-changing writes; readonly/reasoning append provenance) · {place.detail.count ?? 0} tool calls</div>
             : null}
           {place?.detail?.provenance?.length
             ? <div className="muted">{place.detail.provenance.slice(-4).join(" · ")}</div>
@@ -1511,7 +2306,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         <span><i className="rx-wf-dot rx-wf-dot-active" /> token / active</span>
         <span><i className="rx-wf-dot rx-wf-dot-done" /> done</span>
         <span><i className="rx-wf-dot rx-wf-dot-pending" /> pending</span>
-        <span>○ place · ╌○ source (readonly) · ▭ transition · drag nodes · hover for formal card · click scrolls history</span>
+        <span>○ place · ╌○ source (readonly) · ▭ transition · version = writes only (readonly = provenance) · drag nodes · click scrolls history</span>
       </div>
       {navStatus ? (
         <div className="rx-wf-nav-status muted" role="status"
@@ -1529,14 +2324,18 @@ export interface WorkflowViewState {
   mode: WorkflowMode;
   granularity: WorkflowGranularity;
   density: WorkflowDensity;
+  /** "latest" (default) | "all" (forest) | prompt unit id. */
+  promptSelection: string;
 }
+export interface WorkflowPromptOption { value: string; label: string; }
 
 /** Compact segmented toggles for the dialog title bar (left of the
  *  maximise/close buttons) so the diagram body wastes no rows on
  *  chrome. Labels stay short; full names ride aria-label/tooltip. */
-export function WorkflowTitleControls({ view, onChange }: {
+export function WorkflowTitleControls({ view, onChange, prompts = [] }: {
   view: WorkflowViewState;
   onChange: (patch: Partial<WorkflowViewState>) => void;
+  prompts?: WorkflowPromptOption[];
 }) {
   const seg = <T extends string>(
     label: string,
@@ -1558,6 +2357,16 @@ export function WorkflowTitleControls({ view, onChange }: {
   );
   return (
     <span className="rx-wf-title-controls">
+      <select className="rx-wf-prompt-select" aria-label="Prompt filter"
+        title="Prompt filter: latest, all prompts (forest), or one prompt"
+        value={view.promptSelection ?? "latest"}
+        onChange={(e) => onChange({ promptSelection: e.target.value })}>
+        <option value="latest">Latest prompt</option>
+        <option value="all">All prompts (forest)</option>
+        {prompts.map((o) => (
+          <option key={o.value} value={o.value}>{o.label}</option>
+        ))}
+      </select>
       {seg("Diagram mode", [
         { value: "petri" as const, label: "Petri", title: "Petri net" },
         { value: "dag" as const, label: "DAG", title: "DAG" },
@@ -1580,27 +2389,49 @@ export function WorkflowTitleControls({ view, onChange }: {
  *  one compact control row itself. View state may be controlled by
  *  the host (dialog title bar) or internal. */
 export function WorkflowPanel({ rest, conversationId, bare = false,
-  view: controlledView, onViewChange, onMetaChange }: {
+  view: controlledView, onViewChange, onMetaChange,
+  onPromptOptionsChange }: {
   rest: RestFn; conversationId: string; bare?: boolean;
   view?: WorkflowViewState;
   onViewChange?: (patch: Partial<WorkflowViewState>) => void;
   /** Net meta (mode · rev · color sets · enabled) for the host's
    *  dialog-title tooltip, replacing the old meta row. */
   onMetaChange?: (meta: string) => void;
+  /** Prompt units for the host's title-bar filter dropdown. */
+  onPromptOptionsChange?: (prompts: WorkflowPromptOption[]) => void;
 }) {
   const [internalView, setInternalView] = useState<WorkflowViewState>({
     mode: "petri", granularity: "run",
     // Concise by default: aggregated index; Detailed expands the
     // full version chain (bounded to the last 24 tool calls).
     density: "concise",
+    promptSelection: "latest",
   });
   const view = controlledView ?? internalView;
   const { mode, granularity, density } = view;
+  const promptSelection = view.promptSelection ?? "latest";
   const patchView = useCallback((patch: Partial<WorkflowViewState>) => {
+    if (patch.promptSelection != null) {
+      try {
+        localStorage.setItem(
+          `rx-wf-prompt:${conversationId}`, patch.promptSelection);
+      } catch { /* selection still applies for the session */ }
+    }
     if (onViewChange) onViewChange(patch);
     else setInternalView((v) => ({ ...v, ...patch }));
-  }, [onViewChange]);
-  const [snap, setSnap] = useState<any>(null);
+  }, [onViewChange, conversationId]);
+  // Restore persisted prompt selection per conversation (standalone
+  // panel; controlled hosts do the same in RaxorChat).
+  useEffect(() => {
+    if (controlledView) return;
+    try {
+      const saved = localStorage.getItem(`rx-wf-prompt:${conversationId}`);
+      if (saved) {
+        setInternalView((v) => ({ ...v, promptSelection: saved }));
+      }
+    } catch { /* default latest */ }
+  }, [conversationId, controlledView]);
+  const [snaps, setSnaps] = useState<any[]>([]);
   const [toolData, setToolData] = useState<{
     parts: any[]; approvals: any[]; messages: any[];
   }>({ parts: [], approvals: [], messages: [] });
@@ -1615,6 +2446,8 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
   const onDraggingChange = useCallback((d: boolean) => {
     draggingRef.current = d;
   }, []);
+  const toolDataRef = useRef(toolData);
+  toolDataRef.current = toolData;
   const sigRef = useRef({ tool: "", proj: "", snap: "" });
   useEffect(() => {
     sigRef.current = { tool: "", proj: "", snap: "" };
@@ -1639,12 +2472,17 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
           // anchors match the history elements exactly (tool ids
           // repeat across runs).
           return Array.isArray(arr)
-            ? arr.map((part: any) => ({ ...part, __messageId: r.id }))
+            ? arr.map((part: any, i: number) => (
+              { ...part, __messageId: r.id, __partIndex: i }))
             : [];
         });
         const nextTool = {
           parts,
-          messages: rows.map((r: any) => ({ id: r.id, role: r.role })),
+          messages: rows.map((r: any) => ({
+            id: r.id, role: r.role, sequence: r.sequence,
+            run_id: r.run_id,
+            text: String((r.content_json ?? r.content)?.text ?? ""),
+          })),
           approvals: ar.ok ? items(await ar.json()) : [],
         };
         const sig = JSON.stringify(nextTool);
@@ -1685,65 +2523,123 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
       } catch { /* projection degrades to relative-path heuristics */ }
       const r = await rest(`/runs?conversation_id=${cid}`);
       if (!r.ok) return;
-      const runs = items(await r.json());
-      const wfId = runs.find((x: any) => x.workflow_id)?.workflow_id;
-      if (!wfId) {
+      // Runs list is newest-first; prompt units are chronological.
+      // Selection maps to run(s): latest / forest (latest N) / the
+      // run answering the selected prompt unit.
+      const runs = items(await r.json())
+        .filter((x: any) => x.workflow_id).reverse();
+      let chosen = runs.slice(-1);
+      if (promptSelection === "all") {
+        chosen = runs.slice(-MAX_FOREST_PROMPTS);
+      } else if (promptSelection !== "latest") {
+        // Unit index from freshly fetched history (toolData state
+        // may lag this load); runs align with prompts by order.
+        const rows = toolDataRef.current.messages;
+        const idx = derivePromptUnits(rows, [], [])
+          .find((u) => u.id === promptSelection)?.index;
+        if (idx != null && runs[idx]) chosen = [runs[idx]];
+      }
+      if (!chosen.length) {
         if (apply() && sigRef.current.snap !== "null") {
           sigRef.current.snap = "null";
-          setSnap(null);
+          setSnaps([]);
         }
         return;
       }
-      const s = await rest(`/workflows/${wfId}/snapshot`);
-      if (s.ok) {
-        const nextSnap = await s.json();
-        const sig = JSON.stringify(nextSnap);
-        if (apply() && sig !== sigRef.current.snap) {
-          sigRef.current.snap = sig;
-          setSnap(nextSnap);
-        }
+      const fetched = await Promise.all(chosen.map(async (run: any) => {
+        const s = await rest(`/workflows/${run.workflow_id}/snapshot`);
+        return s.ok ? { ...(await s.json()), __runId: run.id } : null;
+      }));
+      const nextSnaps = fetched.filter(Boolean);
+      const sig = JSON.stringify(nextSnaps);
+      if (apply() && sig !== sigRef.current.snap) {
+        sigRef.current.snap = sig;
+        setSnaps(nextSnaps);
       }
     };
     void load();
     const t = setInterval(load, 4000);
     return () => { live = false; clearInterval(t); };
-  }, [rest, conversationId]);
+  }, [rest, conversationId, promptSelection]);
 
-  const net: Net | null = useMemo(() => {
-    try {
-      const g = snap?.revision?.graph_json;
-      return g ? (typeof g === "string" ? JSON.parse(g) : g) : null;
-    } catch { return null; }
-  }, [snap]);
-  const tokens: WfToken[] = useMemo(() => {
-    const placeKey = new Map<string, string>(
-      (snap?.places ?? []).map((p: any) => [p.id, p.place_key]));
-    return (snap?.tokens ?? []).map((t: any) => ({
-      placeKey: placeKey.get(t.place_id) ?? t.place_id,
-      state: t.state ?? "active",
-      id: t.token_key,
-      payload: t.provenance_json,
-      created_at: t.created_at,
-      updated_at: t.updated_at,
-    }));
-  }, [snap]);
-  // Memoized: a fresh []/array identity here would rebuild the
-  // layout (and every node object) on each poll render.
-  const enabled: string[] = useMemo(
-    () => snap?.enabled_transitions ?? [], [snap]);
-  const toolNet = useMemo(
-    () => density === "concise"
-      ? buildConciseToolNet(toolData.parts, toolData.approvals, projOpts)
-      : buildToolNet(toolData.parts, toolData.approvals, projOpts),
-    [toolData, density, projOpts]);
-  const shownNet = granularity === "tool" ? toolNet?.net ?? null : net;
+  const units = useMemo(
+    () => derivePromptUnits(toolData.messages, toolData.parts,
+      toolData.approvals),
+    [toolData]);
+  const promptOptions = useMemo<WorkflowPromptOption[]>(() =>
+    units.map((u) => ({ value: u.id, label: `#${u.index + 1} ${u.label}` })),
+  [units]);
+  const promptOptionsRef = useRef("");
+  useEffect(() => {
+    const sig = JSON.stringify(promptOptions);
+    if (promptOptionsRef.current !== sig) {
+      promptOptionsRef.current = sig;
+      onPromptOptionsChange?.(promptOptions);
+    }
+  }, [promptOptions, onPromptOptionsChange]);
+  const selectedUnit = promptSelection === "latest"
+    ? units[units.length - 1]
+    : promptSelection === "all" ? null
+    : units.find((u) => u.id === promptSelection) ?? units[units.length - 1];
+  // Stale persisted selection (other conversation / deleted prompt)
+  // resets to latest once history is known.
+  useEffect(() => {
+    if (units.length && promptSelection !== "latest"
+      && promptSelection !== "all"
+      && !units.some((u) => u.id === promptSelection)) {
+      patchView({ promptSelection: "latest" });
+    }
+  }, [units, promptSelection, patchView]);
+
+  const runNet = useMemo(() => {
+    const entries = snaps.map((snap: any, i: number) => {
+      let net: Net | null = null;
+      try {
+        const g = snap?.revision?.graph_json;
+        net = g ? (typeof g === "string" ? JSON.parse(g) : g) : null;
+      } catch { net = null; }
+      if (!net) return null;
+      const placeKey = new Map<string, string>(
+        (snap?.places ?? []).map((pl: any) => [pl.id, pl.place_key]));
+      const unit = promptSelection === "all"
+        ? units[units.length - snaps.length + i]
+        : selectedUnit ?? undefined;
+      return {
+        net,
+        tokens: (snap?.tokens ?? []).map((tok: any) => ({
+          placeKey: placeKey.get(tok.place_id) ?? tok.place_id,
+          state: tok.state ?? "active", id: tok.token_key,
+          payload: tok.provenance_json,
+          created_at: tok.created_at, updated_at: tok.updated_at,
+        })) as WfToken[],
+        enabled: (snap?.enabled_transitions ?? []) as string[],
+        unit: unit ?? null,
+      };
+    }).filter(Boolean) as any[];
+    return mergeRunNets(entries);
+  }, [snaps, units, promptSelection, selectedUnit]);
+  const toolNet = useMemo(() => {
+    if (promptSelection === "all") {
+      // Forest subnets are concise per prompt (bounded); Detailed
+      // applies to a single selected/latest prompt.
+      return buildForestToolNet(units, projOpts);
+    }
+    if (!selectedUnit) return null;
+    const opts = { ...projOpts, promptUnit: selectedUnit };
+    return density === "concise"
+      ? buildConciseToolNet(selectedUnit.parts, selectedUnit.approvals, opts)
+      : buildToolNet(selectedUnit.parts, selectedUnit.approvals, opts);
+  }, [units, selectedUnit, promptSelection, density, projOpts]);
+  const shownNet = granularity === "tool" ? toolNet?.net ?? null
+    : runNet?.net ?? null;
   const shownTokens = granularity === "tool"
-    ? toolNet?.tokens ?? NO_TOKENS : tokens;
-  const shownEnabled = granularity === "tool" ? NO_ENABLED : enabled;
-  // Dragged positions persist per conversation + net + granularity
-  // (+ density at tool level) + Petri/DAG mode.
+    ? toolNet?.tokens ?? NO_TOKENS : runNet?.tokens ?? NO_TOKENS;
+  const shownEnabled = granularity === "tool"
+    ? NO_ENABLED : runNet?.enabled ?? NO_ENABLED;
+  // Dragged positions persist per conversation + prompt selection +
+  // net + granularity (+ density at tool level) + Petri/DAG mode.
   const layoutKey = shownNet
-    ? [conversationId, granularity,
+    ? [conversationId, promptSelection, granularity,
       granularity === "tool" ? density : "run", mode,
       shownNet.id, shownNet.revision].join("|")
     : undefined;
@@ -1754,6 +2650,10 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
       + (shownNet.color_sets?.length
         ? ` · color sets: ${shownNet.color_sets.join(", ")}` : "")
       + (shownEnabled.length ? ` · enabled: ${shownEnabled.join(", ")}` : "")
+      + (shownNet.forestNote ? ` · forest: ${shownNet.forestNote}` : "")
+      + ` · prompt: ${promptSelection === "all" ? "all (forest)"
+        : selectedUnit ? `#${selectedUnit.index + 1} ${selectedUnit.label}`
+        : promptSelection}`
     : "";
   const metaRef = useRef("");
   useEffect(() => {
@@ -1769,7 +2669,7 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
       {bare ? null : (
         <div className="rx-panel-head">
           <h2><WorkflowIcon size={14} aria-hidden /> Workflow</h2>
-          <WorkflowTitleControls view={view} onChange={patchView} />
+          <WorkflowTitleControls view={view} onChange={patchView} prompts={promptOptions} />
         </div>
       )}
       {shownNet ? (
@@ -1778,8 +2678,9 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
           layoutKey={layoutKey} onDraggingChange={onDraggingChange} />
       ) : (
         <p className="hint">{granularity === "tool"
-          ? "No tool calls yet — the tool-level net projects persisted "
-            + "tool parts onto a versioned context token."
+          ? "No prompt yet — the tool-level net projects the prompt, "
+            + "reasoning, tool parts and final response onto a "
+            + "versioned context token."
           : "No workflow yet — send a message; each run "
             + "projects onto the canonical Petri net."}</p>
       )}

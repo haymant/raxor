@@ -711,8 +711,15 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   // Classified source places with dashed readonly arcs
   await expect(diagram.locator('[data-source="worktree"]')).toBeVisible();
   await expect(diagram.locator(".rx-wf-edge-readonly").first()).toBeVisible();
-  await expect(diagram).toContainText("enrich-context");
   await expect(diagram).toContainText("side-effect");
+  // Latest prompt (permission) has no readonly enrich; forest shows
+  // earlier prompts' enrich transitions, then back to latest.
+  await wfDlg.getByLabel("Prompt filter").selectOption("all");
+  await expect(diagram).toContainText("enrich-context", { timeout: 15_000 });
+  await expect(diagram).toContainText("version unchanged");
+  await wfDlg.getByLabel("Prompt filter").selectOption("latest");
+  await expect(diagram.locator('[data-node^="t:Prompt: permission"]'))
+    .toBeVisible({ timeout: 15_000 });
   const nodeCount = await diagram.locator("[data-node]").count();
   expect(nodeCount).toBeLessThanOrEqual(24);
   const guardNode = diagram.locator('[data-node^="t:approve:"]').first();
@@ -735,7 +742,7 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
     .toBeAttached();
   // Context place highlights grouped history; hover card shows versions
   await diagram.locator('[data-node^="p:context v0…v"]').hover();
-  await expect(tip).toContainText("versions");
+  await expect(tip).toContainText("state-changing writes");
   await diagram.locator('[data-node^="p:context v0…v"]').click();
   await expect(diagram.locator('[data-slot="workflow-nav-status"]'))
     .toContainText("highlighted");
@@ -773,6 +780,86 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await page.getByRole("button", { name: "Maximise Workflow" }).click();
   await expect(wfDlg).toHaveAttribute("data-maximised", "true");
   await page.screenshot({ path: "test-results/agents-workflow.png", fullPage: true });
+});
+
+test("workflow completeness: prompt/reasoning/final, filter + forest", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await login(page);
+  const send = async (text: string) => {
+    await page.getByPlaceholder("Send a message…").fill(text);
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByText("Hello from fake ACP agent").last())
+      .toBeVisible({ timeout: 15_000 });
+  };
+  await send("first summarize tool please");
+  await send("second check tool please");
+  const wfDlg = await openDialog(page, "Workflow");
+  const diagram = page.locator('[data-slot="workflow-diagram"]');
+  await page.getByRole("button", { name: "Tool level" }).click();
+  const filter = wfDlg.getByLabel("Prompt filter");
+  await expect(filter).toHaveValue("latest");
+  // Default latest: prompt start, reasoning, final answer mapped;
+  // readonly reads do not bump context version (fake also runs a
+  // shell write, so exactly the write versions show).
+  await expect(diagram.locator('[data-node^="t:Prompt: second"]'))
+    .toBeVisible({ timeout: 15_000 });
+  await expect(diagram.locator('[data-node="t:Reasoning"]')).toBeVisible();
+  await expect(diagram.locator('[data-node="t:Final response"]')).toBeVisible();
+  await expect(diagram.locator('[data-node="p:done · answer"]')).toBeVisible();
+  await expect(diagram).toContainText("readonly · enrich");
+  await expect(diagram).toContainText("version unchanged");
+  // Click prompt / reasoning / final scroll+highlight history.
+  await diagram.locator('[data-node^="t:Prompt: second"]').click();
+  await expect(page.locator(
+    '.rx-viewport [data-rx-anchor^="message:"].rx-anchor-highlight').first())
+    .toBeAttached();
+  await diagram.locator('[data-node="t:Reasoning"]').click();
+  await expect(page.locator(
+    '.rx-viewport [data-rx-anchor*=":reasoning:"].rx-anchor-highlight').first())
+    .toBeAttached();
+  await diagram.locator('[data-node="t:Final response"]').click();
+  await expect(page.locator(
+    '.rx-viewport .rx-anchor-highlight').first()).toBeAttached();
+  await expect(diagram.locator('[data-slot="workflow-nav-status"]'))
+    .toContainText("highlighted");
+  // Specific prompt #1.
+  const opts = await filter.locator("option").allTextContents();
+  expect(opts.some((o) => o.startsWith("#1 first summarize"))).toBe(true);
+  expect(opts.some((o) => o.startsWith("#2 second check"))).toBe(true);
+  const firstValue = await filter.locator("option")
+    .filter({ hasText: "#1 first summarize" }).getAttribute("value");
+  await filter.selectOption(firstValue!);
+  await expect(diagram.locator('[data-node^="t:Prompt: first"]'))
+    .toBeVisible({ timeout: 15_000 });
+  await expect(diagram.locator('[data-node^="t:Prompt: second"]'))
+    .toHaveCount(0);
+  // Forest: both subnets, shared worktree source place.
+  await filter.selectOption("all");
+  await expect(diagram.locator('[data-node^="t:Prompt:"]'))
+    .toHaveCount(2, { timeout: 15_000 });
+  await expect(diagram.locator('[data-node="t:Final response"]'))
+    .toHaveCount(2);
+  await expect(diagram.locator('[data-source="worktree"]')).toHaveCount(1);
+  await page.getByRole("button", { name: "Maximise Workflow" }).click();
+  await expect(wfDlg).toHaveAttribute("data-maximised", "true");
+  await diagram.getByRole("button", { name: /fit view/i }).click()
+    .catch(() => diagram.locator(".react-flow__controls-fitview").click());
+  await page.waitForTimeout(600);
+  await page.screenshot({
+    path: "../../your_files/raxor-petri-complete-2026-12-24.png" });
+  await page.getByRole("button", { name: "Restore Workflow" }).click();
+  // Selection persists across reload + reconnect.
+  await page.reload();
+  await expect(page.getByPlaceholder("Send a message…"))
+    .toBeVisible({ timeout: 15_000 }).catch(async () => {
+      await page.getByLabel("API key").fill(token);
+      await page.getByRole("button", { name: "Connect" }).click();
+      await expect(page.getByPlaceholder("Send a message…"))
+        .toBeVisible({ timeout: 15_000 });
+    });
+  const wf2 = await openDialog(page, "Workflow");
+  await expect(wf2.getByLabel("Prompt filter")).toHaveValue("all",
+    { timeout: 15_000 });
 });
 
 test("shell: tiny header, popup dialogs drag/resize/persist, dblclick rename", async ({ page }) => {
@@ -1362,13 +1449,14 @@ test("diagram click scrolls history to element + highlights (tool + guard)", asy
         && r.right > 0 && r.left < window.innerWidth;
     });
 
-  // Aggregated side-effect node: scrolls to first, highlights all.
+  // Side-effect node (latest prompt unit by default): scrolls +
+  // highlights its grouped step(s).
   await diagram.locator('[data-node^="t:"]').filter({ hasText: "side-effect" })
     .first().click();
   const highlightedSteps = page.locator(
     '.rx-viewport [data-slot="tool-timeline-step"].rx-anchor-highlight');
   await expect(highlightedSteps.first()).toBeAttached({ timeout: 10_000 });
-  expect(await highlightedSteps.count()).toBeGreaterThanOrEqual(2);
+  expect(await highlightedSteps.count()).toBeGreaterThanOrEqual(1);
   await expect.poll(() => inViewport(highlightedSteps.first()),
     { timeout: 10_000 }).toBe(true);
   await expect(diagram.locator(".rx-workflow-detail")).toHaveCount(0);

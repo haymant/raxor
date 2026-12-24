@@ -31,15 +31,24 @@ describe("tool-level projection net", () => {
     target_json: JSON.stringify({ path: "/tmp/ws" }),
   }];
 
-  it("versions the context token; observe does not bump", () => {
+  it("version = writes only; readonly enrich/observe keep version", () => {
     const built = buildToolNet(parts, approvals)!;
     const names = built.net.places.map((p) => p.name);
     expect(names).toContain("context v0");
-    expect(names).toContain("context v2"); // enrich + side-effect bump
-    expect(built.tokens[0].payload.version).toBe(2);
-    const labels = built.net.arcs!.map((a) => a.label);
-    expect(labels.some((l) => l?.startsWith("read+enrich"))).toBe(true);
-    expect(labels.some((l) => l?.startsWith("observe"))).toBe(true);
+    expect(names).toContain("context v1"); // only the side-effect bumps
+    expect(names).not.toContain("context v2");
+    expect(built.tokens[0].payload.version).toBe(1);
+    expect(built.tokens[0].payload.incorporated.length).toBeGreaterThan(0);
+    const labels = built.net.arcs!.map((a) => a.label ?? "");
+    expect(labels.some((l) => l.startsWith("readonly · enrich")
+      && l.includes("unchanged"))).toBe(true);
+    expect(labels.some((l) => l.startsWith("readonly · observe"))).toBe(true);
+    expect(labels.some((l) => /v\d+→v\d+/.test(l)
+      && l.includes("enrich"))).toBe(false);
+    // Readonly transition returns to the same context place.
+    const enrich = built.net.transitions
+      .find((tr) => tr.tool_class === "enrich-context")!;
+    expect(enrich.outputs).toEqual(enrich.inputs);
   });
 
   it("HITL approval is a guard transition with predicate detail", () => {
@@ -81,8 +90,8 @@ describe("concise tool net (diagram as index over history)", () => {
     expect(names).toContain("Write ×5");
     expect(built.net.places.filter((pl) => !pl.source)).toHaveLength(1);
     expect(built.net.places.some((pl) => pl.source === "worktree")).toBe(true);
-    expect(built.net.places[0].name).toBe("context v0…v18");
-    expect(built.net.places[0].detail?.versions).toBe(18);
+    expect(built.net.places[0].name).toBe("context v0…v6"); // 5 edits + 1 exec writes; 12 reads readonly
+    expect(built.net.places[0].detail?.versions).toBe(6);
     const guard = built.net.transitions.find((t) => t.action === "hitl")!;
     expect(guard.detail?.approvals).toHaveLength(1);
     const read = built.net.transitions.find((t) => t.name === "Read ×12")!;
@@ -112,7 +121,26 @@ describe("concise tool net (diagram as index over history)", () => {
   it("observe does not bump the collapsed version count", () => {
     const built = buildConciseToolNet(
       [mk(1, "other", "Check status"), mk(2, "other", "List sessions")], [])!;
-    expect(built.net.places[0].name).toBe("context v0…v0");
+    expect(built.net.places[0].name).toBe("context v0");
+  });
+
+  it("20 readonly reads keep context v0; provenance lists incorporated", () => {
+    const parts = [
+      ...Array.from({ length: 18 }, (_, i) =>
+        mk(i, "read", `Viewing file-${i}.md`)),
+      mk(30, "search", "Finding files"), mk(31, "search", "Finding tests"),
+    ];
+    const built = buildConciseToolNet(parts, [])!;
+    expect(built.net.places[0].name).toBe("context v0");
+    expect(built.net.places[0].detail?.versions).toBe(0);
+    expect(built.tokens[0].payload.version).toBe(0);
+    expect(built.tokens[0].payload.incorporated).toHaveLength(20);
+    const labels = built.net.arcs!.map((a) => a.label ?? "");
+    expect(labels.some((l) => l.includes("readonly · enrich")
+      && l.includes("version unchanged"))).toBe(true);
+    expect(labels.some((l) => /v0→v/.test(l))).toBe(false);
+    expect(built.net.places[0].detail?.provenance?.join(" "))
+      .toContain("incorporated");
   });
 });
 
@@ -230,5 +258,125 @@ describe("diagram scroll-to-element anchors", () => {
     expect(anchorsForDetail(ctx.detail)).toContain("approval:ap1");
     const ro = built.net.arcs!.find((a) => a.arc_kind === "readonly")!;
     expect(anchorsForDetail(ro.detail)).toHaveLength(3);
+  });
+});
+
+import {
+  anchorsForDetail as anchors2, buildForestToolNet, derivePromptUnits,
+} from "./workflow";
+
+describe("prompt completeness: prompt/reasoning/final mapped", () => {
+  const messages = [
+    { id: "u1", role: "user", sequence: 1, text: "Summarize this workspace" },
+    { id: "a1", role: "assistant", sequence: 2, run_id: "run1", text: "Done summary" },
+    { id: "u2", role: "user", sequence: 3, text: "Now run tests" },
+    { id: "a2", role: "assistant", sequence: 4, run_id: "run2", text: "Tests pass" },
+  ];
+  const parts = [
+    { type: "reasoning", text: "Plan reads", __messageId: "a1", __partIndex: 0 },
+    { type: "tool-call", toolCallId: "tc-1", __messageId: "a1", __partIndex: 1,
+      args: { title: "Viewing README.md", kind: "read", status: "completed",
+        input: { path: "README.md" } } },
+    { type: "tool-call", toolCallId: "tc-2", __messageId: "a1", __partIndex: 2,
+      args: { title: "Finding files", kind: "search", status: "completed" } },
+    { type: "text", text: "Done summary", __messageId: "a1", __partIndex: 3 },
+    { type: "reasoning", text: "Plan tests", __messageId: "a2", __partIndex: 0 },
+    { type: "tool-call", toolCallId: "tc-1", __messageId: "a2", __partIndex: 1,
+      args: { title: "Run shell command", kind: "execute", status: "completed" } },
+    { type: "text", text: "Tests pass", __messageId: "a2", __partIndex: 2 },
+  ];
+  const approvals = [{
+    id: "ap2", tool_call_id: "tc-1", run_id: "run2", capability: "shell.exec",
+    status: "approved", target_json: "{}",
+  }];
+
+  it("segments units; approval allocated to second tc-1 occurrence", () => {
+    const units = derivePromptUnits(messages, parts, approvals);
+    expect(units).toHaveLength(2);
+    expect(units[0].label).toBe("Summarize this workspace");
+    expect(units[0].approvals).toHaveLength(0);
+    expect(units[1].approvals).toHaveLength(1);
+    expect(units[1].parts[0].__reasoningOrdinal).toBe(1);
+  });
+
+  it("detailed: prompt start, reasoning fan-out plan arcs, final answer token", () => {
+    const [unit] = derivePromptUnits(messages, parts, approvals);
+    const built = buildToolNet(unit.parts, unit.approvals,
+      { promptUnit: unit, workspaceRoot: "/ws" })!;
+    const names = built.net.transitions.map((t) => t.name);
+    expect(names[0]).toContain("Prompt: Summarize");
+    expect(names).toContain("Reasoning");
+    expect(names[names.length - 1]).toBe("Final response");
+    expect(built.net.places.some((pl) => pl.id === "done"
+      && pl.name.includes("answer"))).toBe(true);
+    expect(built.tokens[0].placeKey).toBe("done");
+    expect(built.tokens[0].state).toBe("done");
+    const plan = built.net.arcs!.filter((a) => a.arc_kind === "plan");
+    expect(plan).toHaveLength(2); // reasoning fans out to both tools
+    const prompt = built.net.transitions.find((t) => t.id === "prompt")!;
+    expect(anchors2(prompt.detail)).toContain("message:u1");
+    const reasoning = built.net.transitions
+      .find((t) => t.action === "reasoning")!;
+    expect(anchors2(reasoning.detail))
+      .toContain("part:a1:reasoning:0");
+    const final = built.net.transitions
+      .find((t) => t.action === "complete")!;
+    expect(anchors2(final.detail)).toContain("part:a1:text:3");
+    expect(anchors2(final.detail)).toContain("message:a1");
+  });
+
+  it("concise: prompt/reasoning/final aggregated, still bounded", () => {
+    const [unit] = derivePromptUnits(messages, parts, approvals);
+    const built = buildConciseToolNet(unit.parts, unit.approvals,
+      { promptUnit: unit, workspaceRoot: "/ws" })!;
+    const names = built.net.transitions.map((t) => t.name);
+    expect(names[0]).toContain("Prompt:");
+    expect(names).toContain("Reasoning");
+    expect(names[names.length - 1]).toBe("Final response");
+    expect(built.net.arcs!.some((a) => a.arc_kind === "plan")).toBe(true);
+    expect(built.tokens[0].placeKey).toBe("done");
+    const nodes = built.net.places.length + built.net.transitions.length;
+    expect(nodes).toBeLessThanOrEqual(9 + 2 * MAX_CONCISE_GROUPS + 4);
+  });
+
+  it("no-tool prompt still maps prompt -> reasoning -> final", () => {
+    const units = derivePromptUnits(
+      [{ id: "u", role: "user", sequence: 1, text: "hi" },
+       { id: "a", role: "assistant", sequence: 2, text: "hello" }],
+      [{ type: "reasoning", text: "think", __messageId: "a", __partIndex: 0 },
+       { type: "text", text: "hello", __messageId: "a", __partIndex: 1 }],
+      []);
+    const built = buildConciseToolNet(units[0].parts, [],
+      { promptUnit: units[0] })!;
+    expect(built.net.transitions.map((t) => t.action))
+      .toEqual(["prompt", "reasoning", "complete"]);
+  });
+
+  it("forest: shared sources, per-prompt subnets, capped", () => {
+    const units = derivePromptUnits(messages, parts, approvals);
+    const built = buildForestToolNet(units, { workspaceRoot: "/ws" })!;
+    expect(built.net.forest).toBe(true);
+    expect(built.net.subnets).toHaveLength(2);
+    expect(built.net.places.filter((pl) => pl.source === "worktree"))
+      .toHaveLength(1);
+    expect(built.net.places.filter((pl) => pl.id.endsWith(":context")))
+      .toHaveLength(2);
+    expect(built.net.transitions.filter((t) => t.action === "prompt"))
+      .toHaveLength(2);
+    expect(built.net.transitions.filter((t) => t.action === "complete"))
+      .toHaveLength(2);
+    expect(built.tokens.filter((t) => t.placeKey.endsWith(":done")))
+      .toHaveLength(2);
+    const many = derivePromptUnits(
+      Array.from({ length: 20 }, (_, i) => ([
+        { id: `u${i}`, role: "user", sequence: i * 2 + 1, text: `p${i}` },
+        { id: `a${i}`, role: "assistant", sequence: i * 2 + 2, text: "ok" },
+      ])).flat(),
+      Array.from({ length: 20 }, (_, i) => ({
+        type: "text", text: "ok", __messageId: `a${i}`, __partIndex: 0,
+      })), []);
+    const capped = buildForestToolNet(many)!;
+    expect(capped.net.subnets).toHaveLength(6);
+    expect(capped.net.forestNote).toContain("latest 6 of 20");
   });
 });

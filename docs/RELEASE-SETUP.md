@@ -5,7 +5,7 @@ Nothing here blocks local development; each item gates only its publish path.
    (connector push returned 403 "Resource not accessible by integration"),
    or push the delivered archive/patches from your Mac.
 2. **npm**: org `raxor.ai` reserved. Configure trusted publishing (OIDC) for
-   `@raxor.ai/react` and `@raxor.ai/ui` -> repo `haymant/raxor`, workflow
+   `@raxor.ai/react`, `@raxor.ai/ui` (library) and `@raxor.ai/cli` (CLI, `npx @raxor.ai/cli`) -> repo `haymant/raxor`, workflow
    `publish-npm.yml`. No NPM_TOKEN needed after that. Tag `vX.Y.Z` publishes.
 3. **crates.io**: claim names raxor-core/protocol/workflow/fake-agent/server;
    configure trusted publishing -> workflow `publish-crates.yml`.
