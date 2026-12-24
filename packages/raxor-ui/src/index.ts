@@ -17,4 +17,8 @@ export {
   SessionActivity, SessionStatusStrip, SubagentList, SubagentListView,
   ToolTimelineStep,
 } from "./elements.js";
-export { WorkflowPanel, WorkflowDiagram } from "./workflow.js";
+export {
+  WorkflowPanel, WorkflowDiagram, WorkflowTitleControls,
+  type WorkflowViewState, type WorkflowMode, type WorkflowGranularity,
+  type WorkflowDensity,
+} from "./workflow.js";

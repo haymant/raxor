@@ -626,15 +626,14 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-artifact-title { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .rx-artifact-meta { font-family:ui-monospace,monospace; font-size:11px; color:var(--rx-muted); }
 .rx-panel-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-.rx-workflow-bar { display:flex; align-items:center; gap:6px; margin:6px 0; font-size:12px; }
-.rx-wf-reset-layout { margin-left:auto; }
-.rx-wf-reset-layout:disabled { opacity:.45; cursor:default; }
-.rx-workflow-flow { position:relative; height:300px; border:1px solid var(--rx-border); border-radius:12px; overflow:hidden; background:var(--rx-bg); }
+.rx-workflow { display:flex; flex-direction:column; flex:1; min-height:0; }
+.rx-workflow-panel { height:100%; min-height:0; }
+.rx-workflow-flow { position:relative; flex:1 0 300px; min-height:240px; border:1px solid var(--rx-border); border-radius:12px; overflow:hidden; background:var(--rx-bg); }
 .rx-workflow-flow .react-flow__node { cursor:grab; }
 .rx-workflow-flow .react-flow__node.dragging { cursor:grabbing; }
 .rx-workflow-flow .react-flow__pane { cursor:grab; }
 .rx-workflow-flow .react-flow__pane.dragging { cursor:grabbing; }
-.rx-workflow-tall { height:520px; }
+.rx-workflow-tall { flex-basis:520px; }
 .rx-workflow-flow .react-flow__attribution { display:none; }
 .rx-wf-handle { opacity:0; pointer-events:none; }
 .rx-wf-place { width:76px; height:76px; border-radius:50%; border:2px solid var(--rx-muted); background:var(--rx-surface); color:var(--rx-text); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; font-family:ui-monospace,monospace; font-size:10px; text-align:center; padding:6px; cursor:grab; }
@@ -730,18 +729,56 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   box-shadow: 0 18px 52px rgb(0 0 0 / .38); overflow: hidden;
 }
 .rx-popup-titlebar {
-  display: flex; align-items: center; gap: 8px; flex: none;
-  padding: 8px 8px 8px 14px; cursor: grab; user-select: none;
+  display: flex; align-items: center; gap: 6px; flex: none;
+  padding: 6px 8px 6px 14px; cursor: grab; user-select: none;
   touch-action: none; border-bottom: 1px solid var(--rx-border);
   background: var(--rx-surface); color: var(--rx-muted);
 }
 .rx-popup-titlebar:active { cursor: grabbing; }
 .rx-popup-title {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; font-size: 12px; font-weight: 700;
   letter-spacing: .08em; text-transform: uppercase; color: var(--rx-text);
 }
-.rx-popup-close { width: 28px; height: 28px; flex: none; }
+.rx-popup-title-controls {
+  margin-left: auto; flex: 0 1 auto; min-width: 0; display: flex;
+  align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none;
+}
+.rx-popup-title-controls::-webkit-scrollbar { display: none; }
+.rx-popup-maximise, .rx-popup-close {
+  width: 32px; height: 32px; flex: none; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--rx-border); border-radius: 8px;
+  background: var(--rx-bg); color: var(--rx-text); cursor: pointer;
+}
+.rx-popup-maximise:hover { background: var(--rx-surface); }
+.rx-popup-close { border-color: color-mix(in srgb, var(--rx-danger, #e5484d) 45%, var(--rx-border)); }
+.rx-popup-close:hover {
+  background: var(--rx-danger, #e5484d); color: #fff;
+  border-color: var(--rx-danger, #e5484d);
+}
+.rx-popup-maximised { border-radius: 12px; }
+.rx-popup-maximised .rx-popup-titlebar { cursor: default; }
+/* Compact segmented toggles (dialog title bar). */
+.rx-wf-title-controls { display: inline-flex; gap: 6px; align-items: center; }
+.rx-seg {
+  display: inline-flex; flex: none; padding: 2px; gap: 2px;
+  border: 1px solid var(--rx-border); border-radius: 999px;
+  background: var(--rx-bg);
+}
+.rx-seg button {
+  border: 0; background: none; color: var(--rx-muted); font: inherit;
+  font-size: 11px; line-height: 1; padding: 5px 9px; border-radius: 999px;
+  cursor: pointer; white-space: nowrap;
+}
+.rx-seg button:hover { color: var(--rx-text); }
+.rx-seg button.rx-seg-active {
+  background: var(--rx-text); color: var(--rx-bg); font-weight: 600;
+}
+@media (max-width: 560px) {
+  .rx-seg button { padding: 5px 6px; font-size: 10px; }
+  .rx-popup-titlebar { padding-left: 10px; gap: 4px; }
+}
 .rx-popup-body { flex: 1; min-height: 0; overflow-y: auto; padding: 14px; }
 .rx-popup-resize {
   position: absolute; right: 0; bottom: 0; width: 18px; height: 18px;
@@ -761,4 +798,12 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 @media (max-width: 560px) {
   .rx-popup-dialog { border-radius: 12px; }
   .rx-popup-body { padding: 12px; }
+}
+
+/* Auto-layout tiny icon in the xyflow zoom toolbar. */
+.rx-workflow-flow .react-flow__controls-button.rx-wf-auto-layout {
+  display:flex; align-items:center; justify-content:center;
+}
+.rx-workflow-flow .react-flow__controls-button.rx-wf-auto-layout:hover {
+  background: var(--rx-surface);
 }

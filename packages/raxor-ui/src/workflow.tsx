@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Workflow as WorkflowIcon } from "lucide-react";
+import { LayoutGrid, Workflow as WorkflowIcon } from "lucide-react";
 import {
-  Background, Controls, Handle, MarkerType, MiniMap, Position, ReactFlow,
+  Background, ControlButton, Controls, Handle, MarkerType, MiniMap,
+  Position, ReactFlow,
   type Edge, type Node, type NodeChangeset, type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
@@ -814,7 +815,7 @@ function transitionRows(t: NetTransition): [string, string][] {
 
 /** User-dragged node positions, persisted per net/mode/conversation
  *  (layoutKey) in localStorage; auto-layout is the fallback and
- *  "Reset layout" clears the overrides. */
+ *  "Auto-layout" clears the overrides. */
 export type NodePositions = Record<string, { x: number; y: number }>;
 
 export function parseNodePositions(raw: string | null): NodePositions {
@@ -1246,19 +1247,6 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
 
   return (
     <div className="rx-workflow" data-slot="workflow-diagram">
-      <div className="rx-workflow-bar">
-        <span className="muted">
-          {mode === "petri" ? "Petri net" : "DAG"} · rev {net.revision}
-          {net.color_sets?.length ? ` · color sets: ${net.color_sets.join(", ")}` : ""}
-          {enabled.length ? ` · enabled: ${enabled.join(", ")}` : ""}
-        </span>
-        <button type="button" className="ghost-btn rx-wf-reset-layout"
-          disabled={!Object.keys(overrides).length}
-          title="Restore auto-layout (clear dragged node positions)"
-          onClick={resetLayout}>
-          Reset layout
-        </button>
-      </div>
       <div className={`rx-workflow-flow${tall ? " rx-workflow-tall" : ""}${dark ? " dark" : ""}`}
         aria-label={`${mode} workflow diagram with ${nodes.length} nodes`}>
         <ReactFlow
@@ -1299,7 +1287,14 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
           proOptions={{ hideAttribution: true }}
         >
           <Background gap={18} size={1} />
-          <Controls showInteractive={false} />
+          <Controls showInteractive={false}>
+            <ControlButton className="rx-wf-auto-layout"
+              aria-label="Auto-layout"
+              title="Auto-layout (clear dragged node positions and refit)"
+              onClick={resetLayout}>
+              <LayoutGrid size={14} />
+            </ControlButton>
+          </Controls>
           {tall ? <MiniMap pannable zoomable /> : null}
         </ReactFlow>
         {hover && hover !== selected && !dragging ? (
@@ -1310,7 +1305,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         <span><i className="rx-wf-dot rx-wf-dot-active" /> token / active</span>
         <span><i className="rx-wf-dot rx-wf-dot-done" /> done</span>
         <span><i className="rx-wf-dot rx-wf-dot-pending" /> pending</span>
-        <span>○ place · ╌○ source place (readonly) · ▭ transition · drag nodes to arrange (saved) · drag background to pan · hover for card · click node/arc for element detail</span>
+        <span>○ place · ╌○ source (readonly) · ▭ transition · drag nodes · hover/click for detail</span>
       </div>
       {selected ? (
         <div className="rx-workflow-detail">{card(selected, true)}</div>
@@ -1321,25 +1316,90 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
   );
 }
 
-/** Sidebar panel: latest run's workflow, Petri/DAG toggle, live poll. */
-export function WorkflowPanel({ rest, conversationId, bare = false }: {
-  rest: RestFn; conversationId: string; bare?: boolean;
+export type WorkflowMode = "petri" | "dag";
+export type WorkflowGranularity = "run" | "tool";
+export type WorkflowDensity = "concise" | "detailed";
+
+export interface WorkflowViewState {
+  mode: WorkflowMode;
+  granularity: WorkflowGranularity;
+  density: WorkflowDensity;
+}
+
+/** Compact segmented toggles for the dialog title bar (left of the
+ *  maximise/close buttons) so the diagram body wastes no rows on
+ *  chrome. Labels stay short; full names ride aria-label/tooltip. */
+export function WorkflowTitleControls({ view, onChange }: {
+  view: WorkflowViewState;
+  onChange: (patch: Partial<WorkflowViewState>) => void;
 }) {
-  // In its popup dialog the diagram shows immediately; standalone
-  // (composable export) it stays collapsed until asked.
-  const [open, setOpen] = useState(bare);
-  const [mode, setMode] = useState<"petri" | "dag">("petri");
-  const [granularity, setGranularity] = useState<"run" | "tool">("run");
-  // Diagram concise by default: aggregated index; Detailed expands
-  // the full version chain (bounded to the last 24 tool calls).
-  const [density, setDensity] = useState<"concise" | "detailed">("concise");
+  const seg = <T extends string>(
+    label: string,
+    options: { value: T; label: string; title: string }[],
+    current: T,
+    apply: (v: T) => void,
+  ) => (
+    <span className="rx-seg" role="group" aria-label={label}>
+      {options.map((o) => (
+        <button key={o.value} type="button"
+          className={current === o.value ? "rx-seg-active" : undefined}
+          aria-label={o.title} title={o.title}
+          aria-pressed={current === o.value}
+          onClick={() => apply(o.value)}>
+          {o.label}
+        </button>
+      ))}
+    </span>
+  );
+  return (
+    <span className="rx-wf-title-controls">
+      {seg("Diagram mode", [
+        { value: "petri" as const, label: "Petri", title: "Petri net" },
+        { value: "dag" as const, label: "DAG", title: "DAG" },
+      ], view.mode, (mode) => onChange({ mode }))}
+      {seg("Granularity", [
+        { value: "run" as const, label: "Run", title: "Run level" },
+        { value: "tool" as const, label: "Tool", title: "Tool level" },
+      ], view.granularity, (granularity) => onChange({ granularity }))}
+      {view.granularity === "tool" ? seg("Density", [
+        { value: "concise" as const, label: "Concise", title: "Concise" },
+        { value: "detailed" as const, label: "Detailed", title: "Detailed" },
+      ], view.density, (density) => onChange({ density })) : null}
+    </span>
+  );
+}
+
+/** Latest run's workflow diagram, live poll. In its popup dialog
+ *  (`bare`) the host renders WorkflowTitleControls in the dialog
+ *  title bar and the panel is pure diagram; standalone it renders
+ *  one compact control row itself. View state may be controlled by
+ *  the host (dialog title bar) or internal. */
+export function WorkflowPanel({ rest, conversationId, bare = false,
+  view: controlledView, onViewChange, onMetaChange }: {
+  rest: RestFn; conversationId: string; bare?: boolean;
+  view?: WorkflowViewState;
+  onViewChange?: (patch: Partial<WorkflowViewState>) => void;
+  /** Net meta (mode · rev · color sets · enabled) for the host's
+   *  dialog-title tooltip, replacing the old meta row. */
+  onMetaChange?: (meta: string) => void;
+}) {
+  const [internalView, setInternalView] = useState<WorkflowViewState>({
+    mode: "petri", granularity: "run",
+    // Concise by default: aggregated index; Detailed expands the
+    // full version chain (bounded to the last 24 tool calls).
+    density: "concise",
+  });
+  const view = controlledView ?? internalView;
+  const { mode, granularity, density } = view;
+  const patchView = useCallback((patch: Partial<WorkflowViewState>) => {
+    if (onViewChange) onViewChange(patch);
+    else setInternalView((v) => ({ ...v, ...patch }));
+  }, [onViewChange]);
   const [snap, setSnap] = useState<any>(null);
   const [toolData, setToolData] = useState<{ parts: any[]; approvals: any[] }>(
     { parts: [], approvals: [] });
   const [projOpts, setProjOpts] = useState<ProjectionOptions>({});
-  const [expanded, setExpanded] = useState(false);
   useEffect(() => {
-    if (!open) return;
     let live = true;
     const load = async () => {
       const cid = encodeURIComponent(conversationId);
@@ -1399,7 +1459,7 @@ export function WorkflowPanel({ rest, conversationId, bare = false }: {
     void load();
     const t = setInterval(load, 4000);
     return () => { live = false; clearInterval(t); };
-  }, [open, rest, conversationId]);
+  }, [rest, conversationId]);
 
   const net: Net | null = useMemo(() => {
     try {
@@ -1429,84 +1489,47 @@ export function WorkflowPanel({ rest, conversationId, bare = false }: {
   const shownTokens = granularity === "tool" ? toolNet?.tokens ?? [] : tokens;
   const shownEnabled = granularity === "tool" ? [] : enabled;
   // Dragged positions persist per conversation + net + granularity
-  // (+ density at tool level) + Petri/DAG mode; inline and expanded
-  // instances share the scope and stay in sync.
+  // (+ density at tool level) + Petri/DAG mode.
   const layoutKey = shownNet
     ? [conversationId, granularity,
       granularity === "tool" ? density : "run", mode,
       shownNet.id, shownNet.revision].join("|")
     : undefined;
 
+  // Net meta for the dialog-title tooltip (was a wasted body row).
+  const meta = shownNet
+    ? `${mode === "petri" ? "Petri net" : "DAG"} · rev ${shownNet.revision}`
+      + (shownNet.color_sets?.length
+        ? ` · color sets: ${shownNet.color_sets.join(", ")}` : "")
+      + (shownEnabled.length ? ` · enabled: ${shownEnabled.join(", ")}` : "")
+    : "";
+  const metaRef = useRef("");
+  useEffect(() => {
+    if (metaRef.current !== meta) {
+      metaRef.current = meta;
+      onMetaChange?.(meta);
+    }
+  }, [meta, onMetaChange]);
+
   return (
-    <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Workflow"}>
-      <div className="rx-panel-head">
-        {bare ? <span /> : <h2><WorkflowIcon size={14} aria-hidden /> Workflow</h2>}
-        <button type="button" className="ghost-btn" aria-expanded={open}
-          onClick={() => setOpen(!open)}>
-          {open ? "Hide diagram" : "Show diagram"}
-        </button>
-      </div>
-      {open ? (
-        <>
-          <div className="rx-chip-row" role="group" aria-label="Diagram mode">
-            {(["petri", "dag"] as const).map((m) => (
-              <button key={m} type="button"
-                className={`rx-chip${mode === m ? " rx-chip-active" : ""}`}
-                aria-pressed={mode === m} onClick={() => setMode(m)}>
-                {m === "petri" ? "Petri net" : "DAG"}
-              </button>
-            ))}
-            {granularity === "tool"
-              ? (["concise", "detailed"] as const).map((d) => (
-                <button key={d} type="button"
-                  className={`rx-chip${density === d ? " rx-chip-active" : ""}`}
-                  aria-pressed={density === d}
-                  onClick={() => setDensity(d)}>
-                  {d === "concise" ? "Concise" : "Detailed"}
-                </button>
-              )) : null}
-            {(["run", "tool"] as const).map((g) => (
-              <button key={g} type="button"
-                className={`rx-chip${granularity === g ? " rx-chip-active" : ""}`}
-                aria-pressed={granularity === g}
-                onClick={() => setGranularity(g)}>
-                {g === "run" ? "Run level" : "Tool level"}
-              </button>
-            ))}
-          </div>
-          {shownNet ? (
-            <>
-              <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode} enabled={shownEnabled} detailContext={toolData} layoutKey={layoutKey} />
-              <button type="button" className="ghost-btn"
-                onClick={() => setExpanded(true)}>Expand diagram</button>
-              {expanded ? (
-                <div className="rx-dialog-backdrop" onClick={() => setExpanded(false)}>
-                  <div className="rx-workflow-dialog" role="dialog"
-                    aria-label="Workflow diagram expanded"
-                    onClick={(e) => e.stopPropagation()}>
-                    <div className="rx-panel-head">
-                      <strong>Workflow — {mode === "petri" ? "Petri net" : "DAG"}</strong>
-                      <button type="button" className="ghost-btn"
-                        onClick={() => setExpanded(false)}>Close</button>
-                    </div>
-                    <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode}
-                      enabled={shownEnabled} tall detailContext={toolData}
-                      layoutKey={layoutKey} />
-                  </div>
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <p className="hint">{granularity === "tool"
-              ? "No tool calls yet — the tool-level net projects persisted "
-                + "tool parts onto a versioned context token."
-              : "No workflow yet — send a message; each run "
-                + "projects onto the canonical Petri net."}</p>
-          )}
-        </>
+    <section className={bare ? "rx-dialog-content rx-workflow-panel" : "card"}
+      aria-label={bare ? undefined : "Workflow"}>
+      {bare ? null : (
+        <div className="rx-panel-head">
+          <h2><WorkflowIcon size={14} aria-hidden /> Workflow</h2>
+          <WorkflowTitleControls view={view} onChange={patchView} />
+        </div>
+      )}
+      {shownNet ? (
+        <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode}
+          enabled={shownEnabled} detailContext={toolData}
+          layoutKey={layoutKey} />
       ) : (
-        <p className="hint">Petri-net / DAG view of the latest run, with
-          live token marking.</p>
+        <p className="hint">{granularity === "tool"
+          ? "No tool calls yet — the tool-level net projects persisted "
+            + "tool parts onto a versioned context token."
+          : "No workflow yet — send a message; each run "
+            + "projects onto the canonical Petri net."}</p>
       )}
     </section>
   );

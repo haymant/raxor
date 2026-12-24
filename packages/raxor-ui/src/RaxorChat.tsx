@@ -42,7 +42,9 @@ import {
 import {
   ApprovalCard, ArtifactCard, ElicitationCards, RecommendationCards,
 } from "./agents.js";
-import { WorkflowPanel } from "./workflow.js";
+import {
+  WorkflowPanel, WorkflowTitleControls, type WorkflowViewState,
+} from "./workflow.js";
 import {
   PopupDialog, clampGeometry, loadDialogGeometry, saveDialogGeometry,
   type DialogGeometry, type RaxorDialogId,
@@ -748,6 +750,15 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     setOpenDialogs((open) => open.includes(id)
       ? [...open.filter((d) => d !== id), id] : [...open, id]);
   }, []);
+  // Workflow view state lives here so its toggles render in the
+  // dialog title bar (left of maximise/close), not as body rows.
+  const [workflowView, setWorkflowView] = useState<WorkflowViewState>({
+    mode: "petri", granularity: "run", density: "concise",
+  });
+  const [workflowMeta, setWorkflowMeta] = useState("");
+  const patchWorkflowView = useCallback(
+    (patch: Partial<WorkflowViewState>) =>
+      setWorkflowView((v) => ({ ...v, ...patch })), []);
   const [renaming, setRenaming] = useState<{ id: string; value: string; source: "header" | "list" } | null>(null);
   // User renames win over agent session_info titles (which would
   // otherwise revert the name on the next state update).
@@ -1234,7 +1245,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       ? <RunsPanel rest={rest} conversationId={conversationId} bare />
       : notConnected,
     workflow: status === "connected"
-      ? <WorkflowPanel rest={rest} conversationId={conversationId} bare />
+      ? <WorkflowPanel rest={rest} conversationId={conversationId} bare
+          view={workflowView} onViewChange={patchWorkflowView}
+          onMetaChange={setWorkflowMeta} />
       : notConnected,
     artifacts: status === "connected"
       ? <ArtifactsPanel rest={rest} conversationId={conversationId} bare />
@@ -1348,7 +1361,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           <PopupDialog key={id} id={id} title={def.title} icon={def.icon}
             geometry={geometryFor(id)} zIndex={60 + i}
             onGeometry={setGeometry} onClose={closeDialog}
-            onFocus={focusDialog}>
+            onFocus={focusDialog}
+            titleTooltip={id === "workflow" ? workflowMeta : undefined}
+            titleBarControls={id === "workflow" && status === "connected"
+              ? <WorkflowTitleControls view={workflowView}
+                  onChange={patchWorkflowView} />
+              : undefined}>
             {dialogContent[id]}
           </PopupDialog>
         );

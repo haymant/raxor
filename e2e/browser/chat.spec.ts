@@ -653,15 +653,23 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await page.getByRole("button", { name: "Allow Once" }).click();
   await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
 
-  // Workflow diagram dialog: Petri + DAG from latest run snapshot
-  await openDialog(page, "Workflow");
+  // Workflow diagram dialog: Petri + DAG from latest run snapshot.
+  // Controls live in the dialog title bar; net meta in its tooltip.
+  const wfDlg = await openDialog(page, "Workflow");
   const diagram = page.locator('[data-slot="workflow-diagram"]');
   await expect(diagram).toBeVisible({ timeout: 15_000 });
   await expect(diagram.locator('[data-node="p:done"]')).toBeVisible();
   await expect(diagram.locator('[data-node="t:prompt"]')).toBeVisible();
   // xyflow canvas + edges rendered
   await expect(diagram.locator(".react-flow__edge").first()).toBeVisible();
-  await expect(diagram).toContainText("color sets: run");
+  await expect(wfDlg.locator(".rx-popup-title"))
+    .toHaveAttribute("title", /color sets: run/);
+  await expect(wfDlg.locator(".rx-popup-titlebar")
+    .getByRole("button", { name: "Petri net" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Hide diagram" }))
+    .toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Reset layout" }))
+    .toHaveCount(0);
   // Hover tooltip card: transition guard/action/retry/timeout
   await diagram.locator('[data-node="t:prompt"]').hover();
   const tip = diagram.locator('.rx-wf-tooltip [data-slot="workflow-tooltip"]');
@@ -678,14 +686,18 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await diagram.locator('[data-node="p:done"]').hover();
   await expect(tip).toContainText("Place done");
   await page.getByRole("button", { name: "DAG", exact: true }).click();
-  await expect(diagram).toContainText("DAG");
+  await expect.poll(async () =>
+    wfDlg.locator(".rx-popup-title").getAttribute("title"))
+    .toContain("DAG · rev");
   await expect(diagram.locator('[data-node="t:complete"]')).toBeVisible();
   await page.getByRole("button", { name: "Petri net" }).click();
   // Tool-level granularity, concise by default: diagram is an index
   // over chat history — aggregated transitions, ONE collapsed context
   // place, bounded node count; detail renders the same elements.
   await page.getByRole("button", { name: "Tool level" }).click();
-  await expect(diagram).toContainText("color sets: context", { timeout: 15_000 });
+  await expect.poll(async () =>
+    wfDlg.locator(".rx-popup-title").getAttribute("title"),
+    { timeout: 15_000 }).toContain("color sets: context");
   await expect(diagram.locator('[data-node^="p:context v0…v"]')).toBeVisible();
   // Classified source places with dashed readonly arcs
   await expect(diagram.locator('[data-source="worktree"]')).toBeVisible();
@@ -718,30 +730,32 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await expect(detail).toContainText("source place");
   await expect(detail.locator('[data-slot="tool-timeline-step"]').first())
     .toBeVisible();
-  await page.getByRole("button", { name: "Expand diagram" }).click();
-  const dialog2 = page.getByRole("dialog", { name: "Workflow diagram expanded" });
-  await expect(dialog2).toBeVisible();
+  await page.getByRole("button", { name: "Maximise Workflow" }).click();
+  await expect(wfDlg).toHaveAttribute("data-maximised", "true");
+  const maxBox = (await wfDlg.boundingBox())!;
+  expect(maxBox.width).toBeGreaterThan(1200);
   await page.screenshot({ path: "test-results/petri-concise.png" });
-  await dialog2.locator('[data-node^="t:approve:"]').first().click();
-  await expect(dialog2.locator('[data-slot="approval-card"]').first()).toBeVisible();
-  await dialog2.locator(".rx-workflow-detail").scrollIntoViewIfNeeded();
+  await wfDlg.locator('[data-node^="t:approve:"]').first().click();
+  await expect(wfDlg.locator('[data-slot="approval-card"]').first()).toBeVisible();
+  await wfDlg.locator(".rx-workflow-detail").scrollIntoViewIfNeeded();
   await page.screenshot({ path: "test-results/petri-concise-detail.png" });
-  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Restore Workflow" }).click();
+  await expect(wfDlg).not.toHaveAttribute("data-maximised", "true");
   // Detailed expands the full version chain on demand
   await page.getByRole("button", { name: "Detailed" }).click();
   await expect(diagram.locator('[data-node="p:context v0"]')).toBeVisible();
   await page.getByRole("button", { name: "Concise" }).click();
   await expect(diagram.locator('[data-node^="p:context v0…v"]')).toBeVisible();
-  await page.getByRole("button", { name: "Expand diagram" }).click();
-  await expect(page.getByRole("dialog", { name: "Workflow diagram expanded" }))
-    .toBeVisible();
+  await page.getByRole("button", { name: "Maximise Workflow" }).click();
+  await expect(wfDlg).toHaveAttribute("data-maximised", "true");
   await page.screenshot({ path: "test-results/petri-refine-tool-level.png", fullPage: true });
-  await page.getByRole("button", { name: "Close", exact: true }).click();
+  await page.getByRole("button", { name: "Restore Workflow" }).click();
   await page.getByRole("button", { name: "Run level" }).click();
-  await expect(diagram).toContainText("color sets: run");
-  await page.getByRole("button", { name: "Expand diagram" }).click();
-  await expect(page.getByRole("dialog", { name: "Workflow diagram expanded" }))
-    .toBeVisible();
+  await expect.poll(async () =>
+    wfDlg.locator(".rx-popup-title").getAttribute("title"))
+    .toContain("color sets: run");
+  await page.getByRole("button", { name: "Maximise Workflow" }).click();
+  await expect(wfDlg).toHaveAttribute("data-maximised", "true");
   await page.screenshot({ path: "test-results/agents-workflow.png", fullPage: true });
 });
 
@@ -901,8 +915,12 @@ test("workflow nodes draggable, positions persist, reset restores", async ({ pag
   const transition = diagram.locator('[data-node="t:prompt"]');
   const place0 = await rel(diagram, place);
   const trans0 = await rel(diagram, transition);
-  await expect(diagram.getByRole("button", { name: "Reset layout" }))
-    .toBeDisabled();
+  await expect(diagram.getByRole("button", { name: "Auto-layout" }))
+    .toBeVisible();
+  await expect(page.getByRole("button", { name: "Reset layout" }))
+    .toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Hide diagram" }))
+    .toHaveCount(0);
 
   // Drag a place and a transition; edges follow, no detail pinned.
   await dragNode(place, -70, 55);
@@ -915,7 +933,7 @@ test("workflow nodes draggable, positions persist, reset restores", async ({ pag
     .toBeGreaterThan(25);
   await expect(diagram.locator(".rx-workflow-detail")).toHaveCount(0);
   await expect(diagram.locator(".react-flow__edge").first()).toBeVisible();
-  await expect(diagram.getByRole("button", { name: "Reset layout" }))
+  await expect(diagram.getByRole("button", { name: "Auto-layout" }))
     .toBeEnabled();
   // Positions persisted to localStorage under a scoped key.
   const stored = await page.evaluate(() =>
@@ -933,14 +951,15 @@ test("workflow nodes draggable, positions persist, reset restores", async ({ pag
   expect(Math.hypot(place2.x - place0.x, place2.y - place0.y))
     .toBeGreaterThan(20);
 
-  // Reset restores auto-layout and clears persistence.
-  await diagram.getByRole("button", { name: "Reset layout" }).click();
+  // Auto-layout icon restores auto-layout and clears persistence.
+  await diagram.getByRole("button", { name: "Auto-layout" }).click();
   await page.waitForTimeout(300);
   const place3 = await rel(diagram, diagram.locator('[data-node="p:done"]'));
   expect(Math.hypot(place3.x - place0.x, place3.y - place0.y))
     .toBeLessThan(15);
-  await expect(diagram.getByRole("button", { name: "Reset layout" }))
-    .toBeDisabled();
+  const storedAfter = await page.evaluate(() =>
+    Object.keys(localStorage).filter((k) => k.startsWith("rx-wf-layout:")));
+  expect(storedAfter.length).toBe(0);
 
   // DAG mode nodes draggable too.
   await page.getByRole("button", { name: "DAG", exact: true }).click();
@@ -951,4 +970,69 @@ test("workflow nodes draggable, positions persist, reset restores", async ({ pag
   const dag1 = await rel(diagram, dagNode);
   expect(Math.hypot(dag1.x - dag0.x, dag1.y - dag0.y)).toBeGreaterThan(25);
   await page.screenshot({ path: "test-results/workflow-draggable.png" });
+});
+
+test("dialog chrome: maximise/restore, visible close, workflow controls in title bar", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await login(page);
+  await page.getByPlaceholder(/Send a message/).fill("hi tool");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/)).toBeVisible({ timeout: 15_000 });
+
+  const wf = await openDialog(page, "Workflow");
+  const diagram = page.locator('[data-slot="workflow-diagram"]');
+  await expect(diagram.locator('[data-node="p:done"]')).toBeVisible({ timeout: 15_000 });
+  // No wasted body rows: no Hide/Reset/Expand buttons anywhere.
+  for (const name of ["Hide diagram", "Reset layout", "Expand diagram"]) {
+    await expect(page.getByRole("button", { name })).toHaveCount(0);
+  }
+  // Toggles are compact segmented controls in the title bar,
+  // left of maximise/close.
+  const titlebar = wf.locator(".rx-popup-titlebar");
+  for (const name of ["Petri net", "DAG", "Run level", "Tool level"]) {
+    await expect(titlebar.getByRole("button", { name })).toBeVisible();
+  }
+  const toolBtn = titlebar.getByRole("button", { name: "Tool level" });
+  const maxBtn = titlebar.getByRole("button", { name: "Maximise Workflow" });
+  const closeBtn = titlebar.getByRole("button", { name: "Close Workflow" });
+  expect((await toolBtn.boundingBox())!.x)
+    .toBeLessThan((await maxBtn.boundingBox())!.x);
+  expect((await maxBtn.boundingBox())!.x)
+    .toBeLessThan((await closeBtn.boundingBox())!.x);
+  // Close is plainly visible: >=30px hit target with a border.
+  const closeBox = (await closeBtn.boundingBox())!;
+  expect(closeBox.width).toBeGreaterThanOrEqual(30);
+  expect(closeBox.height).toBeGreaterThanOrEqual(30);
+  await expect(closeBtn).toBeVisible();
+  // Auto-layout tiny icon sits in the xyflow zoom toolbar.
+  await expect(diagram.locator(".react-flow__controls")
+    .getByRole("button", { name: "Auto-layout" })).toBeVisible();
+  await page.screenshot({
+    path: "../../your_files/raxor-dialog-chrome-2026-12-24.png" });
+
+  // Maximise fills below the header; restore returns prior geometry.
+  const before = (await wf.boundingBox())!;
+  await maxBtn.click();
+  await expect(wf).toHaveAttribute("data-maximised", "true");
+  const maxed = (await wf.boundingBox())!;
+  expect(maxed.width).toBeGreaterThan(1200);
+  expect(maxed.height).toBeGreaterThan(800);
+  await page.getByRole("button", { name: "Restore Workflow" }).click();
+  await expect(wf).not.toHaveAttribute("data-maximised", "true");
+  const restored = (await wf.boundingBox())!;
+  expect(Math.abs(restored.width - before.width)).toBeLessThan(2);
+  expect(Math.abs(restored.x - before.x)).toBeLessThan(2);
+
+  // Narrow: title-bar controls fit without overflowing the dialog.
+  await page.setViewportSize({ width: 420, height: 800 });
+  await toolBtn.click();
+  await expect(titlebar.getByRole("button", { name: "Concise" }))
+    .toBeVisible();
+  const fits = await titlebar.evaluate(
+    (el) => el.scrollWidth <= el.clientWidth + 1);
+  expect(fits).toBe(true);
+  const wfBox = (await wf.boundingBox())!;
+  expect(wfBox.x + wfBox.width).toBeLessThanOrEqual(421);
+  await closeBtn.click();
+  await expect(wf).toBeHidden();
 });
