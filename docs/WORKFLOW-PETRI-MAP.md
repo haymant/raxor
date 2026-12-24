@@ -142,10 +142,116 @@ timeouts/delays, apply IO mappings, invoke sub-workflows, or execute
 tool/message/llm/retriever actions. The server moves one projection
 token per run; it does not run the reducer over authored nets.
 
+
+## CPN refinement: context enrichment, tool classes, HITL-as-guard (2026-12-24)
+
+LI: "hitl to approve is like guard script, tool calls can be mapped to
+edge functions or transition deps on whether the toolcalls are to
+enrich/transform token or enrich context etc although i am not sure how
+these intermediate context enrichment should be modelled in petri net.
+does petri net ever allow?"
+
+### Does Petri net allow modelling intermediate context enrichment? Yes — that is what Colored Petri Nets are for
+
+Plain place/transition nets only count tokens; they cannot say *what* a
+token carries. **Colored Petri Nets (CPN, Jensen)** extend them with
+exactly the three mechanisms needed here:
+
+1. **Token colors** — each place has a color set (a type); tokens carry
+   values of that type. A conversation context is a token whose color is
+   the context value (messages, retrieved chunks, file contents,
+   provenance).
+2. **Arc inscriptions / expressions** — arcs are labelled with
+   expressions over variables; firing binds variables to the consumed
+   token colors and computes the produced token colors. This is the
+   formal home of "edge functions": an arc expression can transform the
+   value flowing through it.
+3. **Transition guards** — a boolean expression over the bound
+   variables; the transition is enabled only for bindings that make the
+   guard true. Guards + arc expressions together are where CPN puts
+   conditional, data-dependent behaviour.
+
+So intermediate enrichment is not an abuse of the formalism; a context
+that grows step by step is a token whose color is rewritten by successive
+transition firings, with arc expressions stating what each step adds.
+
+### Options for modelling context enrichment, with tradeoffs
+
+| Option | Mechanism | Tradeoff |
+|---|---|---|
+| (a) Token-color transformation | Transition consumes context token, produces enriched color | Simplest, fully classic CPN. History is lost unless the color itself is an append-only log (then nothing is lost, color grows) |
+| (b) Dedicated context place + read/test arc | Double-headed arc: transition tests/inspects the context token without consuming it. Classic CPN has no pure read arc; simulate with consume+produce of the *same* token in one firing | Models "look but don't change" and shared read access; the simulation is atomic so no interleaving hazard in the projection, but purists note it is not a primitive |
+| (c) Fusion places | One place shared across subnets/pages (hierarchical CPN) | Right model for context shared by subagents/sub-workflows; needs hierarchy support in the view |
+| (d) Inhibitor arcs | Transition enabled only when a place is empty (extension beyond classic CPN; makes nets Turing-complete) | Models negative conditions ("no pending approval", "not cancelled"); beyond CPN, use sparingly and label as extension |
+| (e) Hierarchical substitution transitions | A transition stands for a whole subnet, with port/socket place fusion | Right model for subagent runs and multi-step tools; detail on demand |
+
+### Recommended RAXOR projection model (adopted)
+
+Observability projection only — nothing evaluates guards or fires
+transitions; the net is derived from persisted parts/approvals.
+
+- **Conversation context = one colored token** in a `context` place,
+  color set `context`. The color is **versioned and append-only**:
+  v0 → v1 → v2 …, each version recording what enriched it (provenance),
+  so (a)'s history loss does not apply.
+- **Enriching tool call** (read/search/fetch) = transition with a
+  **read arc** from the context place (option (b), simulated
+  consume+produce) plus an output arc producing the next context-token
+  version. Arc label: `read+enrich v{n}→v{n+1}`.
+- **Transforming tool call** (edit/generate/compute) = consume/produce:
+  the token color is rewritten, not merely extended.
+- **Side-effect tool call** (shell/write/network) = transition with a
+  **guard** (capability policy) and an **error arc** to `tool_failed`.
+- **Observing tool call** (status/list) = read arc only, **no version
+  bump**: context inspected, unchanged.
+- **HITL approval = guard predicate evaluated by a human.** The guard
+  "script" is the annotation `capability + target + policy revision`;
+  the transition is enabled only when a human makes the predicate true
+  (Allow Once / Always Allow), and the decision (status, scope,
+  decided_by, decided_at) is recorded in the token color / audit —
+  formally the same slot a CPN guard expression occupies, with a human
+  as the evaluator. Auto-granted approvals are guards already proven
+  true by a prior binding (capability grant).
+- **Elicitation = guard binding free variables**: the question flow
+  binds the variables the guard/arc expressions need before the
+  transition can fire.
+- Subagents remain substitution transitions (e) with fusion-place
+  context sharing (c) as the documented future refinement; inhibitor
+  arcs (d) are reserved for "no pending gate" style conditions and
+  would be labelled as an extension if projected.
+
+### Tool-call classification taxonomy (shipped)
+
+`classifyToolCall(kind, title)` in `apps/raxor-ui/src/workflow.tsx`:
+ACP kind first, title heuristics as fallback (agents vary).
+
+| Class | ACP kinds / titles | Arc semantics |
+|---|---|---|
+| enrich-context | read/search/fetch; read/find/grep/load/query… | read arc + enriched version out |
+| transform-token | edit; write/generate/refactor/compute… | consume/produce |
+| side-effect | execute/delete/move; run/shell/install/send… | guard + error arc |
+| observe | status/list/show/check/inspect… | read arc only, no version bump |
+
+### What shipped this refinement
+
+- **Tool-level granularity toggle** (Run level / Tool level) in the
+  Workflow panel. Tool level derives the net above from persisted
+  `messages.parts_json` tool parts + approval rows (last 24 tool
+  calls): versioned `context v{n}` places, one transition per tool
+  call labelled with its class, read arcs (blue dotted), guard arcs
+  (amber dashed), error arcs, final context token.
+- **HITL-as-guard**: approvals render as guard transitions before the
+  tool they gate; tooltip/detail shows `guard.predicate`,
+  `guard.policy`, `guard.decision`, `guard.decided_by`,
+  `guard.decided_at`.
+- Unit tests for the taxonomy + projection builder
+  (`apps/raxor-ui/src/workflow.test.ts`); Playwright covers the toggle,
+  context places, class labels and guard tooltip.
+
 ## Discussion items for LI
 
-1. Projection granularity: one token per run today — project tool calls /
-   subagents as transitions+tokens too, or keep run-level?
+1. Projection granularity: run-level + tool-level both shipped; project
+   subagents as substitution transitions with fusion-place context next?
 2. Which observed attributes matter most in tooltip/detail (guard, retry,
    timeout, cost, model)?
 3. Color sets beyond `run` (tool, approval, artifact tokens)?

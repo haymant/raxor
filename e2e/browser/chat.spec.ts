@@ -603,6 +603,13 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await page.getByRole("button", { name: "Toggle theme" }).click();
   await page.screenshot({ path: "test-results/agents-dark.png", fullPage: true });
 
+  // Approval so the tool-level net has a HITL guard transition
+  await send("permission please");
+  await expect(page.getByRole("alertdialog", { name: "Approval required" }))
+    .toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Allow Once" }).click();
+  await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
+
   // Workflow diagram: Petri + DAG from latest run snapshot
   await page.getByRole("button", { name: "Show diagram" }).click();
   const diagram = page.locator('[data-slot="workflow-diagram"]');
@@ -631,6 +638,25 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await expect(diagram).toContainText("DAG");
   await expect(diagram.locator('[data-node="t:complete"]')).toBeVisible();
   await page.getByRole("button", { name: "Petri net" }).click();
+  // Tool-level granularity: versioned context token, tool classes,
+  // HITL approval as guard transition with predicate tooltip
+  await page.getByRole("button", { name: "Tool level" }).click();
+  await expect(diagram).toContainText("color sets: context", { timeout: 15_000 });
+  await expect(diagram.locator('[data-node="p:context v0"]')).toBeVisible();
+  await expect(diagram).toContainText("enrich-context");
+  await expect(diagram).toContainText("side-effect");
+  const guardNode = diagram.locator('[data-node^="t:approve:"]').first();
+  await expect(guardNode).toBeVisible();
+  await guardNode.hover();
+  await expect(tip).toContainText("guard.predicate", { timeout: 10_000 });
+  await expect(tip).toContainText("guard.decision");
+  await page.getByRole("button", { name: "Expand diagram" }).click();
+  await expect(page.getByRole("dialog", { name: "Workflow diagram expanded" }))
+    .toBeVisible();
+  await page.screenshot({ path: "test-results/petri-refine-tool-level.png", fullPage: true });
+  await page.getByRole("button", { name: "Close" }).click();
+  await page.getByRole("button", { name: "Run level" }).click();
+  await expect(diagram).toContainText("color sets: run");
   await page.getByRole("button", { name: "Expand diagram" }).click();
   await expect(page.getByRole("dialog", { name: "Workflow diagram expanded" }))
     .toBeVisible();

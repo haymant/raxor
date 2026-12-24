@@ -678,3 +678,6 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-wf-dot-pending { background:transparent; border:1px dashed var(--rx-muted); }
 .rx-workflow-detail { margin-top:8px; }
 .rx-workflow-dialog { background:var(--rx-surface); color:var(--rx-text); border:1px solid var(--rx-border); border-radius:16px; padding:16px; width:min(1080px,96vw); max-height:92vh; overflow:auto; }
+
+.rx-workflow-flow .react-flow__edge.rx-wf-edge-read .react-flow__edge-path { stroke:#3b82f6; stroke-dasharray:2 4; stroke-width:1.5; }
+.rx-workflow-flow .react-flow__edge.rx-wf-edge-guard .react-flow__edge-path { stroke:#f59e0b; stroke-dasharray:6 3; stroke-width:1.5; }

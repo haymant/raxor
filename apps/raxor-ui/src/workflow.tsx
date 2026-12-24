@@ -34,10 +34,16 @@ interface NetTransition {
   error_place?: string; assignee?: string; sub_workflow?: string;
   input_mapping?: Record<string, string>;
   output_mapping?: Record<string, string>;
+  /** Tool-level projection (docs/WORKFLOW-PETRI-MAP.md §CPN refinement). */
+  tool_class?: ToolClass;
+  guard_detail?: [string, string][];
 }
 interface NetArc {
   from: string; to: string;
   expression?: string; label?: string; is_error?: boolean;
+  /** read = test arc (context inspected, version advances by enrichment);
+   *  guard = HITL predicate arc. */
+  arc_kind?: "read" | "guard" | "consume" | "produce";
 }
 interface Net {
   id: string; revision: number;
@@ -50,6 +56,155 @@ export interface WfToken {
 }
 
 const items = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
+
+/**
+ * Tool-call classification taxonomy for the tool-level projection
+ * (observability only; see docs/WORKFLOW-PETRI-MAP.md):
+ * - enrich-context: reads/searches/fetches; read arc from the context
+ *   place, produces a new context-token version (append-only provenance)
+ * - transform-token: edit/generate/compute; consume/produce
+ * - side-effect: shell/write/network; guard + error arc
+ * - observe: status/list; read arc only, no version bump
+ * ACP kind first, title heuristics as fallback (agents vary).
+ */
+export type ToolClass =
+  | "enrich-context" | "transform-token" | "side-effect" | "observe";
+
+export function classifyToolCall(kind: string, title: string): ToolClass {
+  const k = (kind || "").toLowerCase();
+  const t = (title || "").toLowerCase();
+  if (["execute", "delete", "move"].includes(k)) return "side-effect";
+  if (k === "edit") return "transform-token";
+  if (["read", "search", "fetch"].includes(k)) {
+    return /\b(status|list|show|check|inspect|view)\b/.test(t)
+      && !/\b(read|search|find|fetch|grep|scan)\b/.test(t)
+      ? "observe" : "enrich-context";
+  }
+  if (/\b(run|shell|exec|command|install|deploy|send|post|delete|remove|mkdir|chmod|kill)\b/.test(t)) {
+    return "side-effect";
+  }
+  if (/\b(edit|write|create|generate|refactor|format|compute|calculate|transform|convert|patch)\b/.test(t)) {
+    return "transform-token";
+  }
+  if (/\b(status|list|show|check|inspect|view|ping|health)\b/.test(t)) return "observe";
+  if (/\b(read|search|find|fetch|grep|scan|load|open|get|query|lookup)\b/.test(t)) {
+    return "enrich-context";
+  }
+  return "transform-token";
+}
+
+const CLASS_ARC: Record<ToolClass, { label: string; kind: NetArc["arc_kind"] }> = {
+  "enrich-context": { label: "read+enrich", kind: "read" },
+  "transform-token": { label: "transform", kind: "consume" },
+  "side-effect": { label: "effect", kind: "consume" },
+  "observe": { label: "observe", kind: "read" },
+};
+
+/**
+ * Tool-level projection net derived from persisted message parts +
+ * approval rows. Conversation context is one colored token whose color
+ * is versioned (ctx v0 -> v1 -> ...); each tool call is a transition;
+ * an approval is a HITL guard transition whose guard annotation is the
+ * predicate a human evaluated (capability + target + policy + decision).
+ * Projection only — nothing here executes.
+ */
+export function buildToolNet(parts: any[], approvals: any[]):
+  { net: Net; tokens: WfToken[] } | null {
+  const tools = parts.filter((p) => p?.type === "tool-call"
+    && !String(p.toolName ?? "").startsWith("acp.")).slice(-24);
+  if (!tools.length) return null;
+  const byTool = new Map<string, any>();
+  for (const a of approvals) {
+    if (a?.tool_call_id) byTool.set(String(a.tool_call_id), a);
+  }
+  const places: NetPlace[] = [];
+  const transitions: NetTransition[] = [];
+  const arcs: NetArc[] = [];
+  let version = 0;
+  let cur = "ctx0";
+  places.push({ id: cur, name: "context v0", color_set: "context", is_start: true });
+  tools.forEach((p, i) => {
+    const args = p.args ?? {};
+    const title = String(args.title ?? p.toolName ?? "Tool call");
+    const kind = String(args.kind ?? "other");
+    const cls = classifyToolCall(kind, title);
+    const status = String(args.status ?? (p.isError ? "failed" : "completed"));
+    const approval = byTool.get(String(p.toolCallId ?? ""));
+    let input = cur;
+    if (approval) {
+      const gid = `guard${i}`;
+      const approved = `approved${i}`;
+      const target = (() => {
+        try {
+          const tj = typeof approval.target_json === "string"
+            ? JSON.parse(approval.target_json) : approval.target_json;
+          return tj?.path ?? tj?.toolCall?.title ?? "";
+        } catch { return ""; }
+      })();
+      places.push({ id: approved, name: "guard ✓", color_set: "context" });
+      transitions.push({
+        id: gid, name: `approve: ${approval.capability ?? "tool"}`,
+        class: "semantic", action: "hitl", inputs: [cur], outputs: [approved],
+        assignee: approval.decided_by ?? "human",
+        guard: `human evaluates: ${approval.capability ?? "?"}`
+          + (target ? ` on ${target}` : ""),
+        guard_detail: [
+          ["predicate", `${approval.capability ?? "?"}${target ? ` on ${target}` : ""}`],
+          ["policy", `revision ${approval.policy_revision ?? 1}`],
+          ["decision", String(approval.status ?? "pending")
+            + (approval.scope ? ` (${approval.scope})` : "")],
+          ["decided_by", String(approval.decided_by ?? "—")],
+          ["decided_at", String(approval.decided_at ?? "—")],
+        ],
+        description: "HITL approval as guard script: the transition is "
+          + "enabled only when a human makes the predicate true; the "
+          + "decision is recorded in the token color.",
+      });
+      arcs.push({ from: cur, to: gid, label: "guard?", arc_kind: "guard" });
+      arcs.push({ from: gid, to: approved, label: "decision", arc_kind: "produce" });
+      input = approved;
+    }
+    const bump = cls !== "observe";
+    if (bump) version += 1;
+    const next = `ctx${i + 1}`;
+    places.push({
+      id: next, name: `context v${version}`, color_set: "context",
+      is_end: i === tools.length - 1,
+    });
+    const tid = `tool${i}`;
+    transitions.push({
+      id: tid, name: title.slice(0, 42), class: "semantic", action: "tool",
+      tool_class: cls, inputs: [input], outputs: [next],
+      description: `${cls} · ACP kind=${kind} · status=${status}`,
+      guard: cls === "side-effect"
+        ? "side effect: capability policy / HITL guard applies" : undefined,
+      error_place: status === "failed" ? "tool_failed" : undefined,
+    });
+    arcs.push({
+      from: input, to: tid, arc_kind: CLASS_ARC[cls].kind,
+      label: `${CLASS_ARC[cls].label} v${bump ? version - 1 : version}→v${version}`,
+    });
+    arcs.push({ from: tid, to: next, label: "OUT context", arc_kind: "produce" });
+    if (status === "failed") {
+      arcs.push({ from: tid, to: "tool_failed", label: "error", is_error: true });
+    }
+    cur = next;
+  });
+  if (transitions.some((t) => t.error_place)) {
+    places.push({ id: "tool_failed", name: "tool_failed", color_set: "context", is_end: true });
+  }
+  const lastFailed = tools.some((p) => p.isError || p.args?.status === "failed");
+  return {
+    net: {
+      id: "tool-projection", revision: 1, places, transitions, arcs,
+      color_sets: ["context"],
+    },
+    tokens: [{
+      placeKey: cur, state: lastFailed ? "failed" : "done",
+      id: "context", payload: { version, tools: tools.length },
+    }],
+  };
+}
 
 /** Layered layout: x = longest path from a source, y = slot in layer. */
 export function layoutLayers(
@@ -69,11 +224,16 @@ export function layoutLayers(
   }
   const perLayer = new Map<number, number>();
   const pos = new Map<string, { x: number; y: number }>();
+  // Snake-wrap deep chains (tool-level nets) into rows of 8 layers so
+  // fitView stays readable instead of one long horizontal strip.
+  const COLS = 8;
   for (const n of nodes) {
     const l = layer.get(n.id) ?? 0;
     const slot = perLayer.get(l) ?? 0;
     perLayer.set(l, slot + 1);
-    pos.set(n.id, { x: l * 190, y: slot * 110 });
+    const row = Math.floor(l / COLS);
+    const col = row % 2 === 0 ? l % COLS : COLS - 1 - (l % COLS);
+    pos.set(n.id, { x: col * 190, y: slot * 110 + row * 190 });
   }
   return pos;
 }
@@ -136,8 +296,10 @@ function transitionRows(t: NetTransition): [string, string][] {
       `${t.inputs.join(", ") || "∅"} → ${t.outputs.join(", ") || "∅"}`],
     ["join / failure", `${t.join ?? "all"} / ${t.failure ?? "wait_for_all"}`],
   ];
+  if (t.tool_class) rows.push(["tool class", t.tool_class]);
   if (t.description) rows.push(["description", t.description]);
   if (t.guard) rows.push(["guard", t.guard]);
+  for (const [k, v] of t.guard_detail ?? []) rows.push([`guard.${k}`, v]);
   if (t.assignee) rows.push(["assignee (HITL)", t.assignee]);
   if (t.sub_workflow) rows.push(["sub-workflow", t.sub_workflow]);
   const retry = t.retry?.max_attempts ?? t.max_attempts;
@@ -201,7 +363,8 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false 
         ...net.transitions.map((t): Node => ({
           id: `t:${t.id}`, type: "transition", position: { x: 0, y: 0 },
           data: {
-            label: t.name, cls: t.class, action: t.action ?? "auto",
+            label: t.name, cls: t.class,
+            action: t.tool_class ?? t.action ?? "auto",
             state: tState(t), enabled: enabled.includes(t.id), transition: t,
           } satisfies TransitionData,
         })),
@@ -231,7 +394,9 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false 
       source: e.from, target: e.to,
       label: e.arc?.label ?? e.arc?.expression,
       animated: e.arc?.is_error ? false : undefined,
-      className: e.arc?.is_error ? "rx-wf-edge-error" : "rx-wf-edge",
+      className: e.arc?.is_error ? "rx-wf-edge-error"
+        : e.arc?.arc_kind === "read" ? "rx-wf-edge-read"
+        : e.arc?.arc_kind === "guard" ? "rx-wf-edge-guard" : "rx-wf-edge",
       markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
     }));
     return { nodes: ns, edges: es };
@@ -329,14 +494,36 @@ export function WorkflowPanel({ rest, conversationId }: {
 }) {
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<"petri" | "dag">("petri");
+  const [granularity, setGranularity] = useState<"run" | "tool">("run");
   const [snap, setSnap] = useState<any>(null);
+  const [toolData, setToolData] = useState<{ parts: any[]; approvals: any[] }>(
+    { parts: [], approvals: [] });
   const [expanded, setExpanded] = useState(false);
   useEffect(() => {
     if (!open) return;
     let live = true;
     const load = async () => {
-      const r = await rest(
-        `/runs?conversation_id=${encodeURIComponent(conversationId)}`);
+      const cid = encodeURIComponent(conversationId);
+      const [mr, ar] = await Promise.all([
+        rest(`/messages?conversation_id=${cid}`),
+        rest(`/approvals?conversation_id=${cid}`),
+      ]);
+      if (live && mr.ok) {
+        const rows = items(await mr.json())
+          .sort((a: any, b: any) => (a.sequence ?? 0) - (b.sequence ?? 0));
+        const parts = rows.flatMap((r: any) => {
+          const raw = r.parts_json ?? r.parts;
+          const arr = typeof raw === "string"
+            ? (() => { try { return JSON.parse(raw); } catch { return []; } })()
+            : raw;
+          return Array.isArray(arr) ? arr : [];
+        });
+        setToolData({
+          parts,
+          approvals: ar.ok ? items(await ar.json()) : [],
+        });
+      }
+      const r = await rest(`/runs?conversation_id=${cid}`);
       if (!r.ok) return;
       const runs = items(await r.json());
       const wfId = runs.find((x: any) => x.workflow_id)?.workflow_id;
@@ -368,6 +555,11 @@ export function WorkflowPanel({ rest, conversationId }: {
     }));
   }, [snap]);
   const enabled: string[] = snap?.enabled_transitions ?? [];
+  const toolNet = useMemo(
+    () => buildToolNet(toolData.parts, toolData.approvals), [toolData]);
+  const shownNet = granularity === "tool" ? toolNet?.net ?? null : net;
+  const shownTokens = granularity === "tool" ? toolNet?.tokens ?? [] : tokens;
+  const shownEnabled = granularity === "tool" ? [] : enabled;
 
   return (
     <section className="card" aria-label="Workflow">
@@ -388,10 +580,18 @@ export function WorkflowPanel({ rest, conversationId }: {
                 {m === "petri" ? "Petri net" : "DAG"}
               </button>
             ))}
+            {(["run", "tool"] as const).map((g) => (
+              <button key={g} type="button"
+                className={`rx-chip${granularity === g ? " rx-chip-active" : ""}`}
+                aria-pressed={granularity === g}
+                onClick={() => setGranularity(g)}>
+                {g === "run" ? "Run level" : "Tool level"}
+              </button>
+            ))}
           </div>
-          {net ? (
+          {shownNet ? (
             <>
-              <WorkflowDiagram net={net} tokens={tokens} mode={mode} enabled={enabled} />
+              <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode} enabled={shownEnabled} />
               <button type="button" className="ghost-btn"
                 onClick={() => setExpanded(true)}>Expand diagram</button>
               {expanded ? (
@@ -404,15 +604,18 @@ export function WorkflowPanel({ rest, conversationId }: {
                       <button type="button" className="ghost-btn"
                         onClick={() => setExpanded(false)}>Close</button>
                     </div>
-                    <WorkflowDiagram net={net} tokens={tokens} mode={mode}
-                      enabled={enabled} tall />
+                    <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode}
+                      enabled={shownEnabled} tall />
                   </div>
                 </div>
               ) : null}
             </>
           ) : (
-            <p className="hint">No workflow yet — send a message; each run
-              projects onto the canonical Petri net.</p>
+            <p className="hint">{granularity === "tool"
+              ? "No tool calls yet — the tool-level net projects persisted "
+                + "tool parts onto a versioned context token."
+              : "No workflow yet — send a message; each run "
+                + "projects onto the canonical Petri net."}</p>
           )}
         </>
       ) : (
