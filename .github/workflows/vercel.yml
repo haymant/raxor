@@ -1,8 +1,9 @@
 name: vercel-ui
 on:
+  workflow_dispatch:
   push:
     branches: [main]
-    paths: ["apps/raxor-ui/**", "packages/raxor-react/**"]
+    paths: ["apps/raxor-ui/**", "packages/raxor-ui/**", "packages/raxor-react/**", "pnpm-lock.yaml", "package.json", ".github/workflows/vercel.yml"]
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -12,8 +13,15 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 24 }
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @raxor.ai/react build && pnpm --filter @raxor/ui-app build
       # Static SPA only; raxor-server is never hosted on Vercel (ADR).
+      # VITE_RAXOR_SERVER (repo variable) is baked into the build;
+      # unset = UI defaults to http://127.0.0.1:8787 (user-overridable
+      # in the connection dialog). The server must allow the deployed
+      # origin via RAXOR_SERVER_PUBLIC_ORIGIN. See RELEASE-SETUP E5.
+      - name: Build static UI
+        env:
+          VITE_RAXOR_SERVER: ${{ vars.VITE_RAXOR_SERVER }}
+        run: pnpm --filter @raxor.ai/react build && pnpm --filter @raxor.ai/ui build && pnpm --filter @raxor/ui-app build
       # Requires VERCEL_TOKEN / VERCEL_ORG_ID / VERCEL_PROJECT_ID secrets.
       - name: Deploy static UI to Vercel
         env:

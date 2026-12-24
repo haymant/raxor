@@ -23,5 +23,11 @@
   "description": "RAXOR CLI: launch raxor-server locally and open the RAXOR UI",
   "publishConfig": {
     "access": "public"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/haymant/raxor.git",
+    "directory": "packages/raxor-ui-cli"
+  },
+  "homepage": "https://github.com/haymant/raxor"
 }

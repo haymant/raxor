@@ -6,22 +6,50 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
-    "./headless": { "types": "./dist/headless.d.ts", "import": "./dist/headless.js" },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./headless": {
+      "types": "./dist/headless.d.ts",
+      "import": "./dist/headless.js"
+    },
     "./styles.css": "./src/styles.css"
   },
-  "files": ["dist", "src/styles.css"],
+  "files": [
+    "dist",
+    "src/styles.css"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "lint": "tsc -p tsconfig.json --noEmit",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },
-  "dependencies": { "@ag-ui/client": "1.0.7", "@ag-ui/core": "1.0.7" },
-  "peerDependencies": { "react": "^19.0.0", "react-dom": "^19.0.0" },
+  "dependencies": {
+    "@ag-ui/client": "1.0.7",
+    "@ag-ui/core": "1.0.7"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
   "devDependencies": {
-    "@types/react": "19.3.0", "@types/react-dom": "19.3.0",
-    "react": "19.3.1", "react-dom": "19.3.1",
-    "typescript": "7.1.2", "vitest": "5.1.2"
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  },
+  "description": "RAXOR headless React runtime (AG-UI transport to raxor-server)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/haymant/raxor.git",
+    "directory": "packages/raxor-react"
+  },
+  "homepage": "https://github.com/haymant/raxor",
+  "publishConfig": {
+    "access": "public"
   }
 }

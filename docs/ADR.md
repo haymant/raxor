@@ -31,17 +31,44 @@ note: its final-verification counts predate later passes),
 | Approvals (§9) | Allow Once / Always Allow / Deny, durable | As specified, plus: permission **option selection by kind** (not index), **approval auto-resume** of the same prompt (single user message), approval notes, auto-grant shield notes in timeline, grants panel with revoke. REST decision authoritative; AG-UI interrupt+resume validated against it. |
 | Workspace (§7/§8) | one absolute root per conversation, optional worktree | **Reusable registered workspaces** (host-scoped canonical root, `UNIQUE(host_id, root_path)`, `execution_hosts`); per-conversation worktree under `RAXOR_LAKE_DIR/worktrees/<workspace_id>/<worktree_id>`; runs/approvals snapshot workspace+worktree; `capability_grants` extended (no `workspace_grants`). **Workspace binding supersedes ACP session cwd** (relative-cwd bug fixed); permission targets outside the bound root go through HITL. |
 | Persistence (§5/§7) | conversations/sessions/runs/events | Plus: ordered message **parts** persisted (`messages.parts_json`, migration 0003 — reasoning/tool/approval parts restore on reload; reasoning retention decided by LI expectation), **folded session state** (`acp_sessions.state_json`; `session_info_update` title/usage/commands/mode/plan survive reload/restart), **session activity log** with monotonic session state, feedback rows, draft restore. Postgres keeps TEXT/INTEGER logical types identical to SQLite (one sqlx Any-pool path; no JSONB/TIMESTAMPTZ). |
-| Reconnect (§5/§13) | client reconnects with run ID + cursor, replay/snapshot | Server side as specified (persisted events, per-run sequence, SSE id = cursor, same `runId`+`eventCursor` = attach/replay only). **UI resumable-stream reattach into the assistant-ui runtime path is NOT yet wired** — the one open ADR promise in normal use (`docs/WAVES.md` Wave A). |
+| Reconnect (§5/§13) | client reconnects with run ID + cursor, replay/snapshot | Server side as specified (persisted events, per-run sequence, SSE id = cursor, same `runId`+`eventCursor` = attach/replay only). **UI resumable-stream reattach is wired** (Wave A1, 2026-12-24: transport persists runId+cursor, reload mid-run reattaches with exactly-once replay). |
 | Petri / workflow (§10–§12) | canonical schema; reducer/projection/deterministic execution first release; hosted stateless world | Schema + `crates/raxor-workflow` reducer (joins/fan-out/effects/leases/fencing/retry/cancel) exist and are tested, but per **LI constraint the shipped Petri layer is observability-only projection**: it must not bloat the execution engine; the agent/worker executes, the net visualises. Formal conceptual mapping (CPN context model: tokens carry context colour; tool classes; HITL-as-guard; source places with readonly edges; worktree token whose commits are versions) in WORKFLOW-PETRI-MAP.md. xyflow diagram: places = circles with token dots, transitions = rectangles, concise diagram as index + element-populated detail, draggable nodes with persisted layout + reset. No authored nets, no firing transitions from UI, no hosted stateless execution of semantic nodes (deterministic handler refuses semantic). |
-| Config (§6/§8) | `DATABASE_URL`/`RAXOR_LAKE_DIR` required | Default to `./.raxor-lake` for local first-run ergonomics; env overrides; hosted must set explicitly. Auth always on incl. local bootstrap (0600 key file in lake) as specified. CORS currently permissive (`Any`) for local dev — tighten to `RAXOR_SERVER_PUBLIC_ORIGIN` before hosted exposure. |
-| Tests (§18) | CI must prove … | At HEAD: cargo 35 runnable tests (37 `#[test]` attrs − 2 ignored live-gated), Playwright 19 browser tests, vitest in react/cli/ui packages, deterministic fake ACP agent in CI, Postgres via CI service container. Live Copilot verified manually on LI's Mac; live tunnel, macOS signing, registry publishing remain external (`docs/RELEASE-SETUP.md`). |
+| Config (§6/§8) | `DATABASE_URL`/`RAXOR_LAKE_DIR` required | Default to `./.raxor-lake` for local first-run ergonomics; env overrides; hosted must set explicitly. Auth always on incl. local bootstrap (0600 key file in lake) as specified. CORS tightened (Wave A4, 2026-12-24): `RAXOR_SERVER_PUBLIC_ORIGIN` exact-origin allowlist, loopback-only by default, never `Any`. |
+| Tests (§18) | CI must prove … | Counts at the original revision: cargo 35 runnable tests, Playwright 19 browser tests (both since grown — final WAVES gate counts in `docs/WAVES.md` header, 2026-12-24); vitest in react/cli/ui packages, deterministic fake ACP agent in CI, Postgres via CI service container. Live Copilot verified manually on LI's Mac; live tunnel, macOS signing, registry publishing remain external (`docs/RELEASE-SETUP.md`). |
 
-Decisions recorded but **not** yet folded into the sections below (dictation,
-feedback identity, attachments semantics, mention/slash registry, i18n/RTL
-scope, queue-vs-steer, branching/edit, generative-UI producer) remain
-PROPOSED in `docs/ASSISTANT-UI-ADR-MAP.md` §3 and are inventoried with
-proposed defaults in `docs/WAVES.md`; several shipped anyway (dictation,
-feedback, mentions/slash) and are noted as such there.
+The §3 proposals inventoried in `docs/WAVES.md` were all decided by LI
+on 2026-12-24 (all WAVES defaults accepted): Waves A/B/D and the
+buildable C/E items are implemented; four items are closed
+decided-not-building (below); only the five external items E1–E5
+(npm/crates.io first publish, Tauri signing, live tunnel verification,
+Vercel) remain, each gated on LI auth/Mac/accounts — see
+`docs/WAVES.md` header and `docs/RELEASE-SETUP.md`.
+
+### Closed decided-not-building (LI, 2026-12-24, all WAVES defaults accepted)
+
+- **C4 Generated follow-up suggestions — not built.** RAXOR generates
+  no follow-ups; suggestions come only from the agent
+  (`prompt_suggestions_update` → recommendation/suggestion cards,
+  dismissible, never auto-sent). Static empty-state starter chips are
+  not generated follow-ups and remain. Revisit only if agents do not
+  emit suggestions or LI reverses.
+- **C7 Duplex voice conversation — out for v1.** Browser dictation
+  (speech recognition; audio never reaches `raxor-server`) and
+  read-aloud (speech synthesis) remain separate manual controls.
+  No listen→speak→listen loop, no ACP voice channel, no server-side
+  ASR/TTS (browser STT/TTS quality/latency).
+- **E6 Hosted stateless world — deferred.** No hosted handlers +
+  external durable queue until a hosted deployment is actually
+  wanted; the local in-process world is the product. The
+  deterministic handler in `raxor-workflow` (refuses semantic
+  transitions) is unwired library code, not a hosted deployment.
+- **E7 Workflow authoring / Petri engine — projection-only
+  permanently.** Formal conceptual mapping for
+  visualisation/observability only: no authored nets, no firing
+  transitions from the UI, no full execution semantics, no engine
+  bloat. The `raxor-workflow` schema/reducer exist and are tested
+  but do not drive run execution. Revisit only on explicit LI
+  reversal.
 
 
 ## 1. Executive decision
@@ -52,7 +79,7 @@ The UI does not implement ACP and does not own execution state. `raxor-ui` and `
 
 The workflow model is canonical Petri-net data from day one, primarily for observability and high-level planning. Full editable graph authoring and complete Petri execution semantics may be staged, but places, transitions, tokens, provenance, fan-out, merge, join, retry, failure, and cancellation cannot be postponed or replaced with an opaque custom DAG. **[SUPERSEDED in scope by LI constraint: shipped Petri is observability-only projection over the run/tool history; schema+reducer exist, execution stays with agent/worker — see Revision and WORKFLOW-PETRI-MAP.md.]**
 
-Local/Tauri execution uses an in-process Rust/Tokio/Axum world with SQLx (SQLite + Postgres) and a persistent headless server/worker. Hosted execution uses Postgres plus an external durable queue and stateless transition handlers. Vercel may host the static SPA and stateless API facade; it must not host persistent ACP subprocesses, WebSocket daemons, or schedulers.
+Local/Tauri execution uses an in-process Rust/Tokio/Axum world with SQLx (SQLite + Postgres) and a persistent headless server/worker. Hosted execution would use Postgres plus an external durable queue and stateless transition handlers — **deferred (E6, LI 2026-12-24): not built until a hosted deployment is actually wanted; the local in-process world is the product.** Vercel may host the static SPA only; it must not host persistent ACP subprocesses, WebSocket daemons, or schedulers.
 
 ## 2. Reviewed inputs and non-negotiable corrections
 
@@ -337,7 +364,7 @@ Fan-out creates one child token per planned item with parent provenance and dete
 
 A hybrid plan is supported: a macro skeleton may be persisted up front while a running transition creates a versioned micro-subgraph for dynamic fan-out. Expansion is append-only for an execution revision. Graph edits create a new revision and never rewrite historical events.
 
-The UI initially renders a read-only projection. Full editable workflow graphs and complete Petri execution semantics may be deferred, but schemas, reducer interfaces, projections, and deterministic tests are first-release requirements. **[SUPERSEDED scope (LI): projection/observability only, permanently unless LI decides otherwise — formal CPN mapping, tool classes, HITL-as-guard, source places with readonly edges, concise xyflow diagram + element detail, draggable persisted layout. The reducer exists and is tested but does not drive run execution. See Revision / WORKFLOW-PETRI-MAP.md.]**
+The UI initially renders a read-only projection. Full editable workflow graphs and complete Petri execution semantics may be deferred, but schemas, reducer interfaces, projections, and deterministic tests are first-release requirements. **[SUPERSEDED scope (LI, E7 closed 2026-12-24): projection/observability only, permanently unless LI explicitly reverses — formal CPN mapping, tool classes, HITL-as-guard, source places with readonly edges, concise xyflow diagram + element detail, draggable persisted layout. The reducer exists and is tested but does not drive run execution. See Revision / WORKFLOW-PETRI-MAP.md.]**
 
 ### Migration-level schema baseline
 
@@ -431,7 +458,7 @@ trait WorkflowExecutor { /* deterministic and semantic nodes */ }
 
 **In-process world:** local/Tauri `raxor-server` uses Axum + SQLx (SQLite), a Tokio worker pool, in-memory channels/snapshots, durable checkpoints, and a headless process that survives UI detachment. This is the default local and future offline mode.
 
-**Stateless hosted world:** hosted handlers use Postgres and an external durable queue. Each handler hydrates a token/transition, performs one idempotent step, records effect/result, updates the snapshot, and exits. The same reducer and policies apply in both worlds. **[NOT IMPLEMENTED as a deployment: only a deterministic stateless handler exists in `raxor-workflow` (refuses semantic nodes); no external queue, no hosted execution. See `docs/WAVES.md`.]**
+**Stateless hosted world:** hosted handlers use Postgres and an external durable queue. Each handler hydrates a token/transition, performs one idempotent step, records effect/result, updates the snapshot, and exits. The same reducer and policies apply in both worlds. **[CLOSED — DEFERRED (E6, LI 2026-12-24): not implemented as a deployment and not to be built until a hosted deployment is actually wanted. Only a deterministic handler exists in `raxor-workflow` (refuses semantic nodes, unwired); no external queue, no hosted execution. See `docs/WAVES.md` / `docs/DECISIONS.md`.]**
 
 The workflow engine must not assume Vercel Functions provide persistent workers. A separate persistent service is required for live ACP and long-running local/remote daemon behavior.
 
@@ -475,6 +502,16 @@ workspace files (bound workspace, capped list); selecting inserts a
 directive reference into the prompt text. Neither registry is
 persisted server-side; agent commands re-arrive via session updates
 and the folded session state seed.
+
+**Suggestions and voice (C4/C7 closed, LI 2026-12-24).** RAXOR
+generates no follow-up suggestions: suggestion/recommendation cards
+render only agent-sent `prompt_suggestions_update` (dismissible,
+never auto-sent); the static empty-state starter chips are not
+generated follow-ups. Duplex voice conversation is out for v1:
+dictation (browser speech recognition, audio never reaches the
+server) and read-aloud (browser speech synthesis) are separate
+manual controls — no voice loop, no ACP voice channel, no
+server-side ASR/TTS.
 
 First desktop target is macOS. Windows/Linux builds are later. Offline mode means local-only stdio ACP + SQLite + local lake; the local architecture must permit it, but offline UX/sync/migration is deferred.
 

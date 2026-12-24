@@ -7,7 +7,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       # Gated: requires ACP_TUNNEL_TOKEN + RAXOR_REMOTE_ACP_URL secrets.
-      # Never required for ordinary CI/PRs.
+      # Never required for ordinary CI/PRs. NOTE: live_acp tests are
+      # currently stubs (assert env/copilot presence); the live
+      # initialize/session/prompt/cancel drive is still to implement
+      # once a tunnel exists. See docs/RELEASE-SETUP.md E4.
       - name: Live Dev Tunnel ACP test
         env:
           ACP_TUNNEL_TOKEN: ${{ secrets.ACP_TUNNEL_TOKEN }}

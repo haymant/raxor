@@ -35,7 +35,8 @@
 - Artifacts upload is multipart/form-data field `file` (100MiB default cap).
 - 2026-12-24 npm scope correction (LI): org reserved is `raxor.ai`
   (npmjs.com/settings/raxor.ai/packages). Published packages are
-  `@raxor.ai/react` and `@raxor.ai/ui` (npx @raxor.ai/ui), superseding the
+  `@raxor.ai/react` and `@raxor.ai/ui` (CLI later renamed
+  `@raxor.ai/cli`, see below), superseding the
   ADR's `@raxtor/*` scope. Internal dirs (packages/raxor-react,
   packages/raxor-ui-cli) and Rust crate names unchanged. Historical ADR /
   ADR-REVIEW copies retain original @raxtor wording.
@@ -170,3 +171,53 @@
   stripped). No arbitrary component names and no HTML from the
   agent — strings render as text. Unknown kind/oversize/invalid
   degrades to state-only and never renders.
+- 2026-12-24 WAVES defaults accepted (LI): group 4 built as proposed —
+  C1 message edit forks a branch (parent/branch ids on messages+runs,
+  original retained, per-branch ACP session: resume/load reattach when
+  the agent advertises it, else a new session seeded with labelled
+  ancestor-only branch history) and D5 subagent substitution
+  transitions with fusion-place context in the tool-level Petri
+  projection (observability only; context read readonly, result
+  returns as provenance, no version bump; `web`/`external` source
+  places stay distinct and tool-level only).
+- 2026-12-24 WAVES defaults accepted (LI) — C4 CLOSED,
+  decided-not-building: RAXOR generates no follow-up suggestions.
+  Suggestions come only from the agent (`prompt_suggestions_update`
+  -> recommendation/suggestion cards, dismissible, never auto-sent);
+  the static empty-state starter chips are not generated follow-ups
+  and remain. Revisit only if agents do not emit suggestions or LI
+  reverses. No generator code exists or is to be added under this
+  decision.
+- 2026-12-24 WAVES defaults accepted (LI) — C7 CLOSED,
+  decided-not-building: duplex voice conversation is out for v1
+  (browser STT/TTS quality/latency, no ACP voice channel). Dictation
+  (browser speech recognition, audio never reaches raxor-server) and
+  read-aloud (browser speech synthesis) remain separate manual
+  controls; there is no listen->speak->listen loop and no
+  server-side ASR/TTS.
+- 2026-12-24 WAVES defaults accepted (LI) — E6 CLOSED, deferred:
+  the hosted stateless world (hosted handlers + external durable
+  queue) is not built until a hosted deployment is actually wanted;
+  the local in-process world is the product. The deterministic
+  handler in `raxor-workflow` (refuses semantic transitions) is
+  unwired library code, not a hosted deployment: no external queue,
+  no hosted execution.
+- 2026-12-24 WAVES defaults accepted (LI) — E7 CLOSED, permanent:
+  Petri/workflow is projection-only permanently — formal conceptual
+  mapping for visualisation/observability only, no authored nets,
+  no firing transitions from the UI, no full execution semantics,
+  no engine bloat. The schema/reducer in `raxor-workflow` exist and
+  are tested but do not drive run execution; the agent/worker
+  executes, the net visualises. Revisit only on explicit LI
+  reversal.
+- 2026-12-24 release preparation (no publish): npm publish order is
+  `@raxor.ai/react` -> `@raxor.ai/ui` -> `@raxor.ai/cli` and must go
+  through `pnpm publish` (it rewrites `@raxor.ai/ui`'s
+  `workspace:*` dependency on `@raxor.ai/react` to the release
+  version; plain `npm publish` would ship `workspace:*` verbatim).
+  First publish of each npm package and crate is manual with LI's
+  own auth (trusted publishing can only be configured once the
+  package/crate exists), then OIDC via the tag workflows; see
+  docs/RELEASE-SETUP.md. `raxor-server`'s internal dependencies now
+  carry `version = "0.1.0"` alongside `path` so `cargo package`
+  accepts the manifest.

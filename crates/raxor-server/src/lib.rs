@@ -251,7 +251,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
 }
 
 /// In-process deterministic worker: expire pending approvals past deadline.
-/// (Hosted deployments run the same deterministic step statelessly.)
+/// (Local in-process only; hosted stateless world deferred, E6 2026-12-24.)
 pub fn spawn_maintenance(state: AppState) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(30));

@@ -2438,8 +2438,10 @@ async fn drive_prompt(
         });
     }
     let message_id = new_id();
-    let mut upd_state = UpdateState::default();
-    upd_state.frontend_tools = frontend_tool_names(&frontend_tools);
+    let mut upd_state = UpdateState {
+        frontend_tools: frontend_tool_names(&frontend_tools),
+        ..Default::default()
+    };
     // C1: labelled branch note (fork + session mode) as a persisted
     // data part, live and after reload.
     if let Some(note) = &branch.note {
@@ -3076,7 +3078,7 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
         branch.edited_from_message_id = Some(edited_id);
     } else if let Some(existing) = prompt_id_hint
         .as_deref()
-        .and_then(|id| row_by_id(id))
+        .and_then(row_by_id)
         .filter(|_| tool_results.is_empty())
     {
         // Regenerate/retry of a persisted prompt.
@@ -3097,12 +3099,8 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
             .iter()
             .rev()
             .filter(|id| Some(id.as_str()) != prompt_id_hint.as_deref())
-            .find_map(|id| row_by_id(id))
-            .or_else(|| {
-                conv["active_head_message_id"]
-                    .as_str()
-                    .and_then(|id| row_by_id(id))
-            })
+            .find_map(|id| row_by_id(id.as_str()))
+            .or_else(|| conv["active_head_message_id"].as_str().and_then(row_by_id))
             .or_else(|| rows.last());
         if let Some(parent) = parent_row {
             branch.branch_id = branch_of(parent);
@@ -3474,7 +3472,7 @@ async fn resume_run(
     let branch = BranchContext {
         branch_id: parent_run_row
             .as_ref()
-            .map(|r| branch_of(r))
+            .map(branch_of)
             .unwrap_or_else(|| MAIN_BRANCH.to_string()),
         prompt_parent_message_id: parent_run_row
             .as_ref()
@@ -3607,8 +3605,10 @@ async fn drive_resume(
     // single assistant message for the whole prompt.
     let message_id = new_id();
     let persist_message_id = resume_message_id.unwrap_or_else(|| message_id.clone());
-    let mut upd_state = UpdateState::default();
-    upd_state.frontend_tools = frontend_tool_names(&frontend_tools);
+    let mut upd_state = UpdateState {
+        frontend_tools: frontend_tool_names(&frontend_tools),
+        ..Default::default()
+    };
     // The decision itself is part of the durable record (muted note in
     // the timeline, live and after reload).
     for (note_name, note) in decision_notes {
@@ -4521,8 +4521,10 @@ mod tests {
 
     #[test]
     fn c2_frontend_call_pending_agent_result_ignored() {
-        let mut st = super::UpdateState::default();
-        st.frontend_tools = ["get_host_value".to_string()].into_iter().collect();
+        let mut st = super::UpdateState {
+            frontend_tools: ["get_host_value".to_string()].into_iter().collect(),
+            ..Default::default()
+        };
         let ev = super::translate_update(
             &serde_json::json!({"sessionUpdate": "tool_call",
                 "toolCallId": "tc-f1", "name": "get_host_value",

@@ -21,8 +21,11 @@ jobs:
           mkdir -p apps/raxor-desktop/src-tauri/binaries
           TRIPLE=$(rustc -vV | sed -n 's/host: //p')
           cp target/release/raxor-server "apps/raxor-desktop/src-tauri/binaries/raxor-server-$TRIPLE"
-      # Unsigned draft until Apple signing secrets are configured
-      # (APPLE_CERTIFICATE, APPLE_SIGNING_IDENTITY, notarization creds).
+      # Unsigned draft until Apple signing is configured: add repo
+      # secrets APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD,
+      # APPLE_SIGNING_IDENTITY, APPLE_ID, APPLE_PASSWORD,
+      # APPLE_TEAM_ID and map them into this step's env (deliberately
+      # unmapped while unset). See docs/RELEASE-SETUP.md E3.
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

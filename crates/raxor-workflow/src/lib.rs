@@ -1,7 +1,10 @@
 //! Canonical Petri-net workflow: schema, reducer, deterministic-node
-//! execution, effect ledger, leases with fencing. Semantic execution stays
-//! in the ACP agent; this crate records it. Deterministic transitions run
-//! here (in-process worker locally, stateless handler when hosted).
+//! handler, effect ledger, leases with fencing. Semantic execution stays
+//! in the ACP agent; this crate records it. Per LI decision 2026-12-24
+//! (E6 deferred, E7 projection-only permanently) the shipped Petri layer
+//! is observability-only: this reducer/handler is tested library code and
+//! does not drive run execution; there is no hosted stateless world or
+//! external durable queue until a hosted deployment is actually wanted.
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -571,7 +574,8 @@ impl WorkflowStore for InMemoryStore {
     }
 }
 
-/// Hosted stateless deterministic handler; semantic transitions refused.
+/// Deterministic handler (unwired; E6 hosted world deferred 2026-12-24);
+/// semantic transitions refused.
 pub fn handle_deterministic(
     transition: &Transition,
     inputs: &[serde_json::Value],

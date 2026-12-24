@@ -468,6 +468,9 @@ function MessageView() {
   );
 }
 
+// Static empty-state starter chips only — NOT generated follow-ups.
+// C4 closed 2026-12-24: RAXOR generates no follow-up suggestions;
+// suggestion cards render only agent-sent prompt_suggestions_update.
 const SUGGESTIONS = ["Summarize this workspace", "Run the tests", "Explain the workflow"];
 
 async function downloadArtifact(agent: RaxorHttpAgent, id: string, name: string) {
@@ -786,6 +789,9 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
     unstable_enableMessageQueue: true,
     adapters: {
       attachments: new ArtifactAttachmentAdapter(agent, ctx.conversationId) as any,
+      // C7 closed 2026-12-24: duplex voice out for v1. Dictation
+      // (browser STT) and read-aloud (browser TTS) are separate
+      // manual controls; no voice loop, no server ASR/TTS.
       dictation: new WebSpeechDictationAdapter(),
       speech: new WebSpeechSynthesisAdapter(),
       feedback: {

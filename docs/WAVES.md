@@ -1,28 +1,98 @@
-# RAXOR remaining waves — not-yet-implemented inventory
+# RAXOR waves — final status (2026-12-24)
 
-Date: 2026-12-24. Baseline: local main `00675f1`. Wave A built 2026-12-24 on `87189e0` (A1/A3/A4/A5/A6/A7 done; A2 decided by LI 2026-12-24 — CLI `@raxor.ai/cli` — and implemented). Sources: `docs/ADR.md`
-(incl. Revision 2026-12-24), `docs/ASSISTANT-UI-ADR-MAP.md` §3–§4,
-`docs/ASSISTANT-UI-ELEMENTS.md` (151 elements + discussion items),
-`docs/WORKFLOW-PETRI-MAP.md` discussion items, `docs/DECISIONS.md`,
-`docs/RELEASE-SETUP.md`; each item spot-checked against HEAD code/docs.
-Already-shipped items from those maps (elicitation gate, Agents 57–65,
-dictation, feedback, mentions/slash, usage ring, plan/todo, prompt
-suggestions, parts/folded-state persistence, grants panel, Petri
-projection) are **not** listed here.
+**Final: 40 items — 31 done, 4 closed decided-not-building, 5 external
+remaining (E1–E5, LI action each below). Nothing else is open.**
+LI accepted all WAVES defaults 2026-12-24. By wave: A 7/7 done ·
+S1 done · B 10/10 done · C 5 done + C4/C7 closed · D 6/6 done ·
+E: E8/E9 done, E6/E7 closed, E1–E5 external. Every B/C/D item is
+done or closed-decided. Closed (dated LI 2026-12-24, recorded in
+`docs/DECISIONS.md` + `docs/ADR.md`): **C4** no RAXOR-generated
+follow-ups (agent `prompt_suggestions_update` only; static
+empty-state starters remain), **C7** duplex voice out for v1
+(dictation + read-aloud stay separate manual controls), **E6**
+hosted stateless world deferred until a hosted deployment is
+actually wanted (local in-process world is the product), **E7**
+Petri projection-only permanently (observability/formal mapping
+only; revisit only on explicit LI reversal).
 
-Classification: **H** = implementable here (this VM/repo, fake agent + CI
-prove it) · **X** = external-blocked (LI auth / Mac / accounts) ·
-**D** = needs LI decision first (proposed default given; silence ≠ approval).
-Counts: **40 items — 16 H, 19 D, 5 X** (S1 LI refinement added 2026-12-24).
-Wave B H (B2/B4/B5/B9/B10), Wave D H (D1/D2/D3), S1 and E9 done 2026-12-24
-(local commits, not pushed); remaining H: none. LI accepted all WAVES
-defaults 2026-12-24; group 1 (B1/B3/E8/C5/C6) done 2026-12-24 on top of
-`4ac260b`; group 2 (B6/B7/D4/D6) done 2026-12-24 on top of
-`7b5d939`; group 3 (B8/C2/C3) built 2026-12-24 on top of `bb7f9e8`;
-group 4 (C1/D5) built 2026-12-24 on top of `2cb265b`.
-Remaining D/X items await their waves / LI external steps.
-Status field per item: `not-started` unless noted. Waves ordered by
-value/dependency; within a wave, order is suggested sequence.
+External remaining — exact LI action per item (full checklists in
+`docs/RELEASE-SETUP.md`; nothing below was pushed/published/signed/
+deployed from this VM, no tokens used):
+
+- **E1 npm first publish:** log in to npm as a `raxor.ai` org owner
+  (2FA), build, and first-publish manually in order
+  `@raxor.ai/react` → `@raxor.ai/ui` → `@raxor.ai/cli` with
+  `pnpm publish --access public --no-git-checks` in each package dir
+  (pnpm rewrites ui's `workspace:*` dep; plain `npm publish` would
+  ship it verbatim). Then configure a trusted publisher per package
+  (repo `haymant/raxor`, workflow `publish-npm.yml`, allow
+  `npm publish`), bump versions, and tag `vX.Y.Z` for OIDC publishes
+  thereafter; clean-room `npm i` smoke. Dry-run verified 2026-12-24:
+  `npm pack --dry-run` passes for all three packages.
+- **E2 crates.io first publish:** log in to crates.io, create a
+  short-lived API token (`publish-new`), and first-publish manually
+  in order `raxor-core` → `raxor-protocol` → `raxor-workflow` →
+  `raxor-fake-agent` → `raxor-server` (`cargo publish -p <crate>
+  --locked`, waiting for the index between dependent crates). Then
+  configure a trusted publisher per crate (repo `haymant/raxor`,
+  workflow `publish-crates.yml`), revoke the token, bump the
+  workspace version, and tag `vX.Y.Z` for OIDC publishes thereafter.
+  Dry-run verified 2026-12-24: `cargo package --list` passes for all
+  five crates and full offline `cargo package` verification passes
+  for core/protocol/workflow/fake-agent; `raxor-server` packaging
+  itself (even `--no-verify`) still resolves its internal
+  dependencies against the crates.io index, so it cannot package
+  until raxor-core/protocol/workflow are published first (registry
+  check — verified: offline resolution fails with "no matching
+  package named `raxor-core` found").
+- **E3 Tauri macOS sign/notarize:** provide an Apple Developer ID
+  certificate + notarization credentials as repo secrets
+  (`APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`,
+  `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`,
+  `APPLE_TEAM_ID`), map them into the `macos.yml` tauri-action step
+  env, then run that workflow (`workflow_dispatch` or a `v*` tag)
+  and verify the signed/notarized/stapled `.app`/dmg launches, the
+  sidecar server starts, and chat connects. Until then the workflow
+  produces an unsigned draft only.
+- **E4 Remote ACP live verification:** expose a real ACP agent via
+  Dev Tunnel and set repo secrets `ACP_TUNNEL_TOKEN` +
+  `RAXOR_REMOTE_ACP_URL`, then dispatch `live-acp.yml`. Note: the
+  current `live_acp` tests are stubs (they assert the env vars /
+  `copilot` binary are present, they do not yet drive
+  initialize/session/prompt/cancel or elicitation against the
+  tunnel) — that live drive still has to be implemented and run
+  once a tunnel exists; it is not claimed done.
+- **E5 Vercel static deployment:** create the Vercel project, set
+  repo secrets `VERCEL_TOKEN` / `VERCEL_ORG_ID` /
+  `VERCEL_PROJECT_ID` and repo variable `VITE_RAXOR_SERVER` (a
+  reachable HTTPS `raxor-server` URL baked into the static build),
+  set that server's `RAXOR_SERVER_PUBLIC_ORIGIN` to the deployed
+  Vercel origin, then push to `main` or dispatch `vercel.yml` and
+  verify the deployed UI connects (static SPA only; the server
+  never runs on Vercel).
+
+Final gates 2026-12-24 (this VM, fake agent): `cargo test
+--workspace` 73 passed / 2 ignored (live-gated), `cargo fmt --check`
+clean, `cargo clippy --workspace --all-targets -- -D warnings`
+clean; `pnpm -r build` + `pnpm -r typecheck` clean, `pnpm -r test`
+87 passed (86 vitest + 1 e2e node); Playwright full suite 49/49
+passed. Screenshot (LaTeX + queued chips while streaming):
+`~/workspace/your_files/raxor-waves-defaults-2026-12-24.png`
+(outside the repo).
+
+History: baseline local main `00675f1`; Wave A + S1 + Wave B/D H
+items + E9 built 2026-12-24; defaults groups 1 (B1/B3/E8/C5/C6),
+2 (B6/B7/D4/D6), 3 (B8/C2/C3), 4 (C1/D5) built 2026-12-24 on top of
+`4ac260b` (Petri export/import); final group closed C4/C7/E6/E7 and
+prepared E1–E5 (dry-runs + workflow/checklist fixes) 2026-12-24.
+Classification as originally assigned: **H** = implementable here ·
+**X** = external-blocked (LI auth / Mac / accounts) · **D** = needed
+LI decision first (all decided 2026-12-24). Original counts:
+40 items — 16 H, 19 D, 5 X. Sources: `docs/ADR.md` (incl. Revision
+2026-12-24), `docs/ASSISTANT-UI-ADR-MAP.md` §3–§4,
+`docs/ASSISTANT-UI-ELEMENTS.md`, `docs/WORKFLOW-PETRI-MAP.md`,
+`docs/DECISIONS.md`, `docs/RELEASE-SETUP.md`. Already-shipped items
+from those maps are not listed here.
 
 ## Wave A — close ADR promises & correctness gaps
 
@@ -64,10 +134,10 @@ value/dependency; within a wave, order is suggested sequence.
 | C1 | Message edit / branching | D | BranchPicker renders; server semantics undecided (map §3.3). **Proposed default:** edit forks a new branch (parent message id + branch id on messages/runs), original retained, ACP session continues from fork point only if agent supports load/resume — else new session seeded with branch history, labelled. | Cargo branch persistence; Playwright edit→fork→both branches navigable after reload. | done — LI accepted defaults 2026-12-24. Migration 0010 (sqlite+postgres): `parent_message_id`/`branch_id`/`edited_from_message_id` on messages+runs (+`branch_session_mode`), `active_branch_id`/`active_head_message_id` on conversations, per-branch `acp_sessions` (`branch_id`/`forked_from_message_id`/`seed_mode`). Edit UI on user messages appends a sibling (same parent) and declares the fork once via transport `forwardedProps.branchFork` (server-validated: edited user message in conversation, parent derived server-side, branch id single-fork); original + descendants retained untouched. Per-branch ACP session records: fork reattaches the source session only when the agent advertises `session/resume`/`session/load` (labelled `resumed`/`loaded` — ACP has no fork-point parameter, so agent context may include the original branch beyond the fork point; this fidelity caveat is in the UI note), else `session/new` seeded on first prompt with labelled ancestor-only branch history (`seeded-history`, a persisted-text summary — tool internals/reasoning/hidden state do not carry). Branch note data part + edited chip; history hydrates via `fromBranchableArray` with persisted active head, BranchPicker on user+assistant, navigation head persisted (debounced PATCH). Continuing a navigated-to branch infers parent/branch from visible-path ids and reuses that branch's session; regenerate keeps the prompt's branch with a sibling assistant. Cargo group4 C1 (resumed fork, seeded fork with `--caps=none`, invalid fork) + unit branch path/seed; unit branches/transport fork; Playwright C1 edit→fork→navigate→reload→navigate. |
 | C2 | Frontend tools / interactables in `@raxor.ai/ui` | D | Headless `@raxor.ai/react` has frontend-tool loop + static generative registry; the library exposes neither, and client-originated state mutation is undecided (map §3.12). **Proposed default:** expose registration prop on `<RaxorChat/>`, tools run client-side with approval-style confirm for mutating tools, results recorded as tool parts; no silent shared-state writes. | Playwright host page registers tool → agent (fake) calls it → result part persisted; mutating tool requires confirm. | done — LI accepted defaults 2026-12-24. `frontendTools` registration prop on `<RaxorChat/>` (`RaxorFrontendTool`: name/description/JSON-Schema parameters/mutating/handler/render). Declared per run in AG-UI `tools`, server-validated (≤32, name pattern, schema ≤16KiB, malformed = 400), catalogued to the agent in the ACP prompt; agent calls by emitting a tool_call with the declared name and ending its turn (ACP has no mid-prompt tool-result channel — turn-boundary calls, run finishes `pendingToolCallIds`; agent-claimed results for frontend-owned calls ignored). Client-side execution in the host handler; mutating tools require an approval-style confirm card (decline → error result, handler never runs); results recorded as persisted tool-call parts (`frontend:true`, backfilled on the follow-up run) and returned to the agent as a labelled prompt. No client-originated shared-state writes. Cargo bridge C2 unit + group3 loop test; unit name validation; Playwright C2 host page (`?host=frontend-tools`: read executes, result persisted, mutating confirm gate + decline). |
 | C3 | Generative UI producer contract (chart/table/cards) | D | Data-part table/spec-sheet/bar-chart renderers shipped; no producer contract (who emits, allowlist, validation). **Proposed default:** static allowlist only (`table`, `spec-sheet`, `bar-chart` v1 schemas, server-validated, size-capped); no arbitrary component/HTML from agent. | Cargo schema validation rejects oversize/unknown; fake agent chart renders; invalid part state-only. | done — LI accepted defaults 2026-12-24. `raxor.generative` v1 in `dataparts.rs`, same producer channels as B8 (agent `raxor_data_part` / tool `_meta`): exactly `table` (≤12 cols, ≤100 rows, scalar cells, width-checked), `spec-sheet` (≤64 label/value entries), `bar-chart` (≤64 labelled finite points, optional unit); ≤32KiB part, unknown fields stripped, strings render as text — no arbitrary component names, no HTML. Unknown kind/oversize/invalid → state-only (`/acp/lastUpdate`), never renders; renderer re-validates defensively. Cargo dataparts C3 validation (unknown/oversize/custom-html rejected) + group3 fake-chart persisted/invalid state-only; unit parseGenerative; Playwright C3 (chart+table render, invalid kind state-only, reload persists). |
-| C4 | Generated follow-up suggestions | D | Agent `prompt_suggestions_update` shipped (element 64); RAXOR-generated follow-ups undecided (map §3.5). **Proposed default:** none — suggestions only from agent; revisit if agents don't emit them. | Decision recorded in DECISIONS; if built: suggestions labelled generated, dismissible, never auto-sent. | not-started |
+| C4 | Generated follow-up suggestions | D | Agent `prompt_suggestions_update` shipped (element 64); RAXOR-generated follow-ups undecided (map §3.5). **Proposed default:** none — suggestions only from agent; revisit if agents don't emit them. | Decision recorded in DECISIONS; if built: suggestions labelled generated, dismissible, never auto-sent. | closed — decided-not-building (LI 2026-12-24, all WAVES defaults accepted; DECISIONS.md + ADR.md §14). RAXOR generates no follow-ups: suggestion/recommendation cards render only agent-sent `prompt_suggestions_update` (dismissible, never auto-sent — verified in code: bridge folds agent suggestions only, no generator exists); static empty-state starter chips are not generated follow-ups and remain. Revisit only if agents do not emit suggestions or LI reverses. |
 | C5 | Reasoning effort + guardrail notice | D | No effort field in profile/ACP negotiation; bridge emits no content-filter status. **Proposed default:** effort only via agent config options (B5 mechanism), no RAXOR-invented parameter; guardrail notice renders if agent sends notice with guardrail severity. | Fake agent config/notice fixtures render; no dead controls when absent. | done — effort only via agent config options: category/id effort\|thought_level\|reasoning_effort renders a labelled Effort select inline (Mode+Model+Effort, rest overflow) round-tripping set_config_option (B5 mechanism), absent → no control, no RAXOR-invented parameter. Guardrail: notice with guardrail/content_filter severity renders as a persistent role=alert guardrail notice (ShieldAlert, dismiss-only, no auto-expire); bridge already folds/deltas notice severity verbatim, RAXOR fabricates no filter status. Fake fixtures: effort config option (low/medium/high) + "guardrail" notice. Unit isEffortOption/isGuardrailNotice; Playwright C5. |
 | C6 | Diff review as durable gate | D | Reviewable-diff currently = approval card, not inline per-file accept/reject. **Proposed default:** keep approval gate; add read-only per-file diff expansion in card. Per-hunk accept needs agent protocol support — out unless LI wants it. | Playwright approval card expands file diffs; decision semantics unchanged. | done — approval gate unchanged (one durable decision per tool call); card + approvals-queue rows expand read-only per-file diffs from ACP toolCall.content diff blocks (rawInput unified-diff fallback split per file), collapsed by default with +n/−m stats, LCS line diff capped at 400 lines, diff-grammar highlighting. Per-hunk/per-file accept not faked (needs agent protocol support). Fake "diff permission" fixture (2 files). Unit extract/unified/stats; Playwright C6 expand + Allow Once resumes. |
-| C7 | Voice conversation (duplex) | D | Dictation + read-aloud shipped; duplex voice undecided. **Proposed default:** out for v1 (browser STT/TTS quality/latency, no ACP voice channel). | Decision recorded; no code. | not-started |
+| C7 | Voice conversation (duplex) | D | Dictation + read-aloud shipped; duplex voice undecided. **Proposed default:** out for v1 (browser STT/TTS quality/latency, no ACP voice channel). | Decision recorded; no code. | closed — decided-not-building (LI 2026-12-24; DECISIONS.md + ADR.md §14). Duplex voice out for v1: dictation (browser speech recognition, audio never reaches raxor-server) and read-aloud (browser speech synthesis) remain separate manual controls — verified in code: the two adapters are wired independently, no listen/speak loop, no ACP voice channel, no server ASR/TTS. |
 
 ## Wave D — observability & operations
 
@@ -84,13 +154,13 @@ value/dependency; within a wave, order is suggested sequence.
 
 | # | Item | Class | Scope | Acceptance tests | Status |
 |---|---|---|---|---|---|
-| E1 | npm first publish (`@raxor.ai/react`, `@raxor.ai/ui`, `@raxor.ai/cli`) | X | LI npm auth for first publish (trusted publishing only after package exists), then OIDC via `publish-npm.yml`. A2 resolved 2026-12-24. | Packages resolve on npm; clean-room `npm i` + import `<RaxorChat/>` smoke. | not-started (LI) |
-| E2 | crates.io publish | X | Claim raxor-core/protocol/workflow/fake-agent/server names + trusted publishing (`publish-crates.yml`). | `cargo add` smoke from crates.io; docs.rs builds. | not-started (LI) |
-| E3 | Tauri macOS build/sign/notarize | X | Scaffold + unsigned-draft workflow exist; real build/sign needs LI Mac + Apple Developer ID/notarization secrets. | Signed `.app`/dmg launches, sidecar server starts, chat connects. | not-started (LI Mac) |
-| E4 | Remote ACP live verification (tunnel) | X | remote-ws/http implemented vs fake; live Dev Tunnel + `ACP_TUNNEL_TOKEN` unverified. Also live-verify elicitation emission by a real agent. | Gated live-acp workflow green: initialize/session/prompt/update/cancel + elicitation if agent emits. | not-started (LI token) |
-| E5 | Vercel static deployment | X | `vercel.yml` skips without secrets; static SPA only, server never on Vercel. Needs LI Vercel project/secrets + A4 CORS. | Deployed UI connects to a reachable raxor-server; no server code in deployment. | not-started (LI) |
-| E6 | Hosted stateless world | D | ADR §11 hosted handlers + external durable queue: only deterministic handler exists. **Proposed default:** defer until a hosted deployment is actually wanted; local in-process world is the product. | Decision recorded; if built: queue redelivery idempotency + fencing tests vs Postgres. | not-started |
-| E7 | Workflow authoring / Petri engine | D | Authored nets, firing transitions, full execution semantics. **Proposed default:** projection-only permanently (LI constraint: no engine bloat); revisit only on explicit LI reversal. | Decision recorded in DECISIONS/ADR; no code. | not-started |
+| E1 | npm first publish (`@raxor.ai/react`, `@raxor.ai/ui`, `@raxor.ai/cli`) | X | LI npm auth for first publish (trusted publishing only after package exists), then OIDC via `publish-npm.yml`. A2 resolved 2026-12-24. | Packages resolve on npm; clean-room `npm i` + import `<RaxorChat/>` smoke. | external remaining (LI) — prepared 2026-12-24: `npm pack --dry-run` passes for all three packages; publish workflow fixed to `pnpm publish` in react→ui→cli order (rewrites `workspace:*`). LI action: manual first publish with npm org-owner auth, then trusted-publisher config per package, version bump + `vX.Y.Z` tag for OIDC thereafter (header + RELEASE-SETUP.md). |
+| E2 | crates.io publish | X | Claim raxor-core/protocol/workflow/fake-agent/server names + trusted publishing (`publish-crates.yml`). | `cargo add` smoke from crates.io; docs.rs builds. | external remaining (LI) — prepared 2026-12-24: `cargo package --list` all five crates; offline `cargo package` verify passes core/protocol/workflow/fake-agent; raxor-server packaging blocked on registry resolution until its internal deps exist on crates.io (manifest now carries version+path; even `--no-verify` resolves against the index). LI action: manual first publish in dependency order with a short-lived token, then trusted-publisher config per crate, revoke token, version bump + tag (header + RELEASE-SETUP.md). |
+| E3 | Tauri macOS build/sign/notarize | X | Scaffold + unsigned-draft workflow exist; real build/sign needs LI Mac + Apple Developer ID/notarization secrets. | Signed `.app`/dmg launches, sidecar server starts, chat connects. | external remaining (LI Mac / Apple) — scaffold + unsigned-draft workflow verified current 2026-12-24. LI action: Apple Developer ID + notarization secrets (exact names in header/RELEASE-SETUP.md), map into macos.yml env, run workflow, verify signed/notarized app + sidecar + chat. |
+| E4 | Remote ACP live verification (tunnel) | X | remote-ws/http implemented vs fake; live Dev Tunnel + `ACP_TUNNEL_TOKEN` unverified. Also live-verify elicitation emission by a real agent. | Gated live-acp workflow green: initialize/session/prompt/update/cancel + elicitation if agent emits. | external remaining (LI token) — remote-ws/http implemented vs fake; live tests are stubs asserting env/copilot presence only (not a live drive). LI action: Dev Tunnel to a real ACP agent + `ACP_TUNNEL_TOKEN`/`RAXOR_REMOTE_ACP_URL` secrets + dispatch live-acp.yml; the initialize/session/prompt/cancel + elicitation live drive still has to be implemented/run against that tunnel (header + RELEASE-SETUP.md). |
+| E5 | Vercel static deployment | X | `vercel.yml` skips without secrets; static SPA only, server never on Vercel. Needs LI Vercel project/secrets + A4 CORS. | Deployed UI connects to a reachable raxor-server; no server code in deployment. | external remaining (LI) — workflow verified/fixed 2026-12-24 (paths incl. packages/raxor-ui, builds react+ui+app, `VITE_RAXOR_SERVER` repo variable, workflow_dispatch; skips without secrets). LI action: Vercel project + secrets + variable + server CORS origin, then push/dispatch and verify (header + RELEASE-SETUP.md). |
+| E6 | Hosted stateless world | D | ADR §11 hosted handlers + external durable queue: only deterministic handler exists. **Proposed default:** defer until a hosted deployment is actually wanted; local in-process world is the product. | Decision recorded; if built: queue redelivery idempotency + fencing tests vs Postgres. | closed — deferred (LI 2026-12-24; DECISIONS.md + ADR.md §11). No hosted handlers/external durable queue until a hosted deployment is actually wanted; local in-process world is the product. Verified in code: `handle_deterministic` in raxor-workflow is unwired library code refusing semantic transitions; no queue/hosted execution exists. |
+| E7 | Workflow authoring / Petri engine | D | Authored nets, firing transitions, full execution semantics. **Proposed default:** projection-only permanently (LI constraint: no engine bloat); revisit only on explicit LI reversal. | Decision recorded in DECISIONS/ADR; no code. | closed — permanent (LI 2026-12-24; DECISIONS.md + ADR.md §10). Projection-only permanently: formal mapping for visualisation/observability only, no authored nets/firing/full execution semantics, no engine bloat; revisit only on explicit LI reversal. Verified in code: workflow UI is projection-only (substitution/fusion observability, D5), reducer does not drive run execution. |
 | E8 | i18n / RTL | D | No i18n framework or RTL handling at HEAD (map §3.10). **Proposed default:** out for v1; add `dir="auto"` on message/composer text only so mixed-direction content renders sanely. | Playwright RTL text fixture renders readable; decision recorded. | done — dir="auto" + unicode-bidi:plaintext/text-align:start on user/assistant bubbles, composer input and queued chips; direction is per-message (RTL user bubble rtl, Latin assistant reply ltr in same thread). No i18n framework or full RTL shell layout for v1 (decision in DECISIONS.md). Playwright E8 Arabic composer+bubble rtl. |
 | E9 | ACP v2 + `session/load`/`session/resume` | H | v2 gated (`RAXOR_ACP_V2=1`, SDK `unstable_protocol_v2` not enabled); load/resume capability-gated paths unimplemented — needed for C1 fork fidelity and restart-continue. Implement against fake agent first. | Cargo fake-agent load/resume + v2 negotiation tests; v1 path unchanged. | done — restart-continue in `ensure_session`: durable `acp_session_id` reattached capability-gated resume (`sessionCapabilities.resume`) > load (`loadSession`, history replay folded into state only, never re-persisted) > `session/new`, falling through on agent error with reasons recorded; cwd mismatch never resumes. Negotiation recorded (`acp_sessions.protocol_revision` + folded `acp.negotiation`: requested/negotiated, v2-preview flag, load/resume advertisement, setup path, fallbacks). v2: `RAXOR_ACP_V2=1` is a recorded preview opt-in only — bridge offers/accepts v1 wire only and rejects a v2 answer (no fake v2 wire); SDK v2 schema compile-checked behind raxor-protocol `acp-v2-preview` cargo feature (default off, unwired). Fake advertises both by default (`--caps=`, `--reject-*`, `--protocol=2` variants). Cargo wave_e9 5 restart tests + 2 unit. |
 
