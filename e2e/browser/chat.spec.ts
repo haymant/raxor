@@ -1737,3 +1737,98 @@ test("D3: effects/leases ops panel resolves unknown effect", async ({ page }) =>
   await expect(row).toContainText("provider confirmed");
   await page.screenshot({ path: "test-results/d3-ops.png" });
 });
+
+test("petri export/import: self-contained JSON renders after switch", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await login(page);
+  await page.getByPlaceholder(/Send a message/).fill("hi tool export probe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/).last())
+    .toBeVisible({ timeout: 15_000 });
+  const dlg = await openDialog(page, "Workflow");
+  await dlg.getByRole("button", { name: "Tool level" }).click();
+  const diagram = page.locator('[data-slot="workflow-diagram"]');
+  await expect(diagram.locator(".react-flow__node").first())
+    .toBeVisible({ timeout: 15_000 });
+  const snapshot = async () => ({
+    nodes: await diagram.locator(".react-flow__node").count(),
+    edges: await diagram.locator(".react-flow__edge").count(),
+    labels: (await diagram.locator(
+      ".rx-wf-place-label, .rx-wf-transition-label").allTextContents())
+      .map((s) => s.trim()).sort(),
+  });
+  const before = await snapshot();
+  expect(before.nodes).toBeGreaterThan(3);
+  const flowBox = (await diagram.locator(".rx-workflow-flow")
+    .boundingBox())!;
+  const nodeBox = (await diagram.locator(".react-flow__node").first()
+    .boundingBox())!;
+  const relBefore = { x: nodeBox.x - flowBox.x, y: nodeBox.y - flowBox.y };
+
+  // Export downloads versioned self-contained JSON.
+  const downloadPromise = page.waitForEvent("download");
+  await diagram.getByRole("button", { name: "Export diagram JSON" }).click();
+  const download = await downloadPromise;
+  const exportPath = "test-results/petri-export.json";
+  await download.saveAs(exportPath);
+  await expect(dlg.locator('[data-slot="workflow-export-status"]'))
+    .toContainText("Exported");
+  const exported = JSON.parse(readFileSync(exportPath, "utf8"));
+  expect(exported.schema).toBe("raxor.petri-export/v1");
+  expect(exported.net.places.length + exported.net.transitions.length)
+    .toBe(before.nodes);
+  expect(exported.history.parts.length).toBeGreaterThan(0);
+  expect(exported.history.messages.length).toBeGreaterThan(0);
+  expect(Object.keys(exported.positions).length).toBe(before.nodes);
+  expect(JSON.stringify(exported)).not.toContain(token);
+
+  // Switch to a fresh conversation (original no longer attached),
+  // then import: same visuals from the file alone.
+  await page.getByRole("button", { name: "New conversation", exact: true })
+    .click();
+  await page.waitForTimeout(600);
+  await dlg.locator('input[type="file"]').setInputFiles(exportPath);
+  await expect(dlg.locator("[data-slot=\"workflow-import-banner\"]"))
+    .toContainText("Imported snapshot — conversation not attached",
+      { timeout: 15_000 });
+  await expect(diagram.locator(".react-flow__node"))
+    .toHaveCount(before.nodes);
+  const after = await snapshot();
+  expect(after.edges).toBe(before.edges);
+  expect(after.labels).toEqual(before.labels);
+  // Flow-coordinate positions are exact (screen fit may rescale
+  // when the import banner shrinks the flow height).
+  const transforms = await diagram.locator(".react-flow__node")
+    .evaluateAll((els) => els.map((el) => {
+      const m = /translate\((-?[\d.]+)px,\s*(-?[\d.]+)px\)/
+        .exec((el as HTMLElement).style.transform);
+      return m ? [Number(m[1]), Number(m[2])] : null;
+    }));
+  for (const pos of Object.values(exported.positions) as any[]) {
+    expect(transforms.some((t: any) => t
+      && Math.abs(t[0] - pos.x) < 1 && Math.abs(t[1] - pos.y) < 1))
+      .toBeTruthy();
+  }
+  void relBefore;
+
+  // Click detail resolves from embedded history, not the chat.
+  await diagram.locator(".rx-wf-transition").first().click();
+  await expect(diagram.locator('[data-slot="workflow-imported-detail"]'))
+    .toBeVisible();
+  await page.screenshot({ path: "test-results/petri-export.png" });
+
+  // Invalid file: human-readable error, snapshot stays.
+  await dlg.locator('input[type="file"]').setInputFiles({
+    name: "bad.json", mimeType: "application/json",
+    buffer: Buffer.from(JSON.stringify({ schema: "nope/v9" })),
+  });
+  await expect(dlg.locator("[data-slot=\"workflow-import-error\"]"))
+    .toContainText("Unsupported schema");
+  await expect(diagram.locator(".react-flow__node"))
+    .toHaveCount(before.nodes);
+
+  // Exit import returns to the live (empty) conversation net.
+  await dlg.getByRole("button", { name: "Exit import" }).click();
+  await expect(dlg.locator("[data-slot=\"workflow-import-banner\"]"))
+    .toHaveCount(0);
+});

@@ -517,6 +517,22 @@ persisted history (unit-tested); causal dependence and true
 parallel overlap are inferred from adjacency and labelled as such
 on the arcs themselves.
 
+## Export / import (self-contained JSON)
+
+The diagram toolbar exports `raxor.petri-export/v1` JSON and imports
+it back (file picker or drag-drop onto the diagram). The file is
+self-contained: net graph (places/transitions/arcs with detail
+annotations), token marking + enabled transitions, view state
+(Petri/DAG, run/tool, concise/detailed, prompt selection), effective
+node positions, and the embedded linear history (messages, parts,
+approvals) that click-detail resolves against — so it renders the
+same visuals after the original conversation is deleted, with no
+server attached. Credential-shaped fields are stripped on export.
+Import validates schema/version, net ids, arc references and finite
+positions with human-readable errors; the imported snapshot is
+read-only (banner + Exit import returns to the live net) and node
+clicks list the embedded history items instead of scrolling chat.
+
 ## Discussion items for LI
 
 1. Projection granularity: run-level + tool-level both shipped; project

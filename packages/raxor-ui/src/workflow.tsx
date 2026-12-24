@@ -1,5 +1,7 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LayoutGrid, Workflow as WorkflowIcon } from "lucide-react";
+import {
+  Download, LayoutGrid, Upload, Workflow as WorkflowIcon, X,
+} from "lucide-react";
 import {
   Background, ControlButton, Controls, Handle, MarkerType, MiniMap,
   Position, ReactFlow,
@@ -7,6 +9,14 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { type RestFn } from "./elements.js";
+import {
+  buildPetriExport, parsePetriExport, serializePetriExport,
+  type PetriExport,
+} from "./petriExport.js";
+export {
+  PETRI_EXPORT_SCHEMA, buildPetriExport, parsePetriExport,
+  serializePetriExport, type PetriExport, type PetriExportView,
+} from "./petriExport.js";
 
 /**
  * DAG / Petri-net workflow diagram on xyflow (@xyflow/react, app-only).
@@ -2090,8 +2100,72 @@ function storeNodePositions(layoutKey: string, pos: NodePositions | null) {
   window.dispatchEvent(new CustomEvent(LAYOUT_EVENT, { detail: { layoutKey } }));
 }
 
+/** Resolve history anchors against embedded export history for
+ *  imported-snapshot detail (chat may be deleted). */
+export function embeddedDetailItems(
+  anchors: string[],
+  ctx?: { parts: any[]; approvals: any[]; messages?: any[] },
+): { key: string; title: string; body: string }[] {
+  const parts = ctx?.parts ?? [];
+  const approvals = ctx?.approvals ?? [];
+  const messages = ctx?.messages ?? [];
+  const textOf = (v: any): string => {
+    if (v == null) return "";
+    if (typeof v === "string") return v;
+    return String(v.text ?? v.content ?? JSON.stringify(v));
+  };
+  const out: { key: string; title: string; body: string }[] = [];
+  const seen = new Set<string>();
+  const push = (key: string, title: string, body: string) => {
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ key, title, body: body.slice(0, 600) });
+  };
+  for (const anchor of anchors) {
+    if (anchor.startsWith("message:")) {
+      const m = messages.find((x: any) => `message:${x.id}` === anchor);
+      if (m) push(anchor, `${m.role ?? "message"} message`
+        + (m.created_at ? ` · ${m.created_at}` : ""), textOf(m.text ?? m));
+    } else if (anchor.startsWith("message-role:")) {
+      const [, role, ord] = anchor.split(":");
+      const m = messages.filter((x: any) => x.role === role)[Number(ord)];
+      if (m) push(anchor, `${role} message`, textOf(m.text ?? m));
+    } else if (anchor.startsWith("tool:")) {
+      const tc = anchor.split(":").pop();
+      const part = parts.find((p: any) => toolAnchor(p) === anchor)
+        ?? parts.find((p: any) => p?.type === "tool-call"
+          && String(p.toolCallId ?? p.tool_call_id) === tc);
+      if (part) {
+        push(anchor, part.args?.title ?? part.toolName ?? "Tool call",
+          [part.args?.kind, part.args?.status,
+            textOf(part.result ?? part.output ?? part.args)]
+            .filter(Boolean).join(" · "));
+      }
+    } else if (anchor.startsWith("approval:")) {
+      const a = approvals.find((x: any) => approvalAnchor(x) === anchor);
+      if (a) push(anchor, `Approval ${a.capability ?? ""}`.trim(),
+        [a.status, a.scope, a.decided_by, a.decided_at]
+          .filter(Boolean).join(" · "));
+    } else if (anchor.startsWith("part:")) {
+      const part = parts.find((p: any) => partAnchor(p) === anchor);
+      if (part) push(anchor, part.type, textOf(part));
+    } else if (anchor.startsWith("part-role:")) {
+      const [, kind, ord] = anchor.split(":");
+      const part = parts.filter((p: any) => p?.type === kind)[Number(ord)];
+      if (part) push(anchor, kind, textOf(part));
+    } else if (anchor.startsWith("artifact:")) {
+      const part = parts.find((p: any) =>
+        JSON.stringify(p).includes(anchor.slice("artifact:".length)));
+      if (part) push(anchor, "Artifact", textOf(part.data ?? part));
+    }
+  }
+  return out;
+}
+
 export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
-  detailContext, layoutKey, onDraggingChange }: {
+  detailContext, layoutKey, onDraggingChange,
+  initialPositions, snapshot = false,
+  onExport, onImportRequest, onImportFile }: {
   net: Net;
   tokens: WfToken[];
   mode: "petri" | "dag";
@@ -2105,6 +2179,19 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
   /** Drag start/stop, so the host can pause its live poll: a poll
    *  landing mid-drag must not rebuild the net under the pointer. */
   onDraggingChange?: (dragging: boolean) => void;
+  /** Imported snapshot positions (win over auto-layout; locally
+   *  dragged/persisted positions for the scope win over these). */
+  initialPositions?: NodePositions;
+  /** Imported read-only snapshot: click detail resolves against
+   *  the embedded history list, not the (possibly deleted) chat. */
+  snapshot?: boolean;
+  /** Export button: host downloads self-contained JSON; receives
+   *  the effective node positions currently rendered. */
+  onExport?: (positions: NodePositions) => void;
+  /** Import button: host opens its file picker. */
+  onImportRequest?: () => void;
+  /** Drag-dropped import file onto the diagram. */
+  onImportFile?: (file: File) => void;
 }) {
   const [hover, setHover] = useState<string>("");
   const [selected, setSelected] = useState<string>("");
@@ -2112,8 +2199,10 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
   const dark = typeof document !== "undefined"
     && document.documentElement.dataset.theme === "dark";
   const scope = layoutKey ?? `net:${net.id}:${net.revision}:${mode}`;
+  const initialPositionsRef = useRef(initialPositions);
+  initialPositionsRef.current = initialPositions;
   const [overrides, setOverrides] = useState<NodePositions>(
-    () => loadNodePositions(scope));
+    () => ({ ...(initialPositions ?? {}), ...loadNodePositions(scope) }));
   const overridesRef = useRef(overrides);
   overridesRef.current = overrides;
   const [dragging, setDragging] = useState<string>("");
@@ -2145,7 +2234,8 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
   // Reload overrides when the scope changes (mode/granularity/
   // conversation switch) or another instance of this net saves.
   useEffect(() => {
-    setOverrides(loadNodePositions(scope));
+    setOverrides({ ...(initialPositionsRef.current ?? {}),
+      ...loadNodePositions(scope) });
     const sync = (e: Event) => {
       // Another instance saving must not move nodes under our drag.
       if (draggingRef.current) return;
@@ -2554,7 +2644,21 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         ...msgAnchors("assistant").slice(-1)];
     return anchorsForDetail({ parts: toolParts, approvals: ctxApprovals });
   };
+  const [snapshotDetail, setSnapshotDetail] = useState<
+    { label: string; items: { key: string; title: string; body: string }[] }
+    | null>(null);
   const navigate = (anchors: string[], label: string) => {
+    if (snapshot) {
+      // Conversation may be deleted: resolve against the history
+      // embedded in the export and list it under the diagram.
+      const items = embeddedDetailItems(anchors, detailContext);
+      setSnapshotDetail({ label, items });
+      setNavStatus(items.length
+        ? `${label}: ${items.length} embedded history item`
+          + `${items.length === 1 ? "" : "s"}`
+        : `${label}: no embedded history item in this snapshot`);
+      return;
+    }
     const found = scrollToHistoryAnchors(anchors, diagramRef.current);
     setNavStatus(found
       ? `${label}: highlighted ${found} history item${found === 1 ? "" : "s"}`
@@ -2616,7 +2720,13 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
   return (
     <div className="rx-workflow" data-slot="workflow-diagram" ref={diagramRef}>
       <div className={`rx-workflow-flow${tall ? " rx-workflow-tall" : ""}${dark ? " dark" : ""}`}
-        aria-label={`${mode} workflow diagram with ${nodes.length} nodes`}>
+        aria-label={`${mode} workflow diagram with ${nodes.length} nodes`}
+        onDragOver={onImportFile ? (e) => e.preventDefault() : undefined}
+        onDrop={onImportFile ? (e) => {
+          e.preventDefault();
+          const file = e.dataTransfer.files?.[0];
+          if (file) onImportFile(file);
+        } : undefined}>
         <ReactFlow
           key={flowEpoch}
           nodes={nodes} edges={edges} nodeTypes={nodeTypes}
@@ -2683,6 +2793,28 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
               <LayoutGrid size={14} />
             </ControlButton>
           </Controls>
+          {onExport || onImportRequest ? (
+            <Controls position="top-right" showZoom={false}
+              showFitView={false} showInteractive={false}>
+              {onExport ? (
+                <ControlButton className="rx-wf-export"
+                  aria-label="Export diagram JSON"
+                  title="Export diagram as self-contained JSON"
+                  onClick={() => onExport(Object.fromEntries(
+                    nodes.map((n) => [n.id, { ...n.position }])))} >
+                  <Download size={14} />
+                </ControlButton>
+              ) : null}
+              {onImportRequest ? (
+                <ControlButton className="rx-wf-import"
+                  aria-label="Import diagram JSON"
+                  title="Import diagram JSON (or drop the file on the diagram)"
+                  onClick={onImportRequest}>
+                  <Upload size={14} />
+                </ControlButton>
+              ) : null}
+            </Controls>
+          ) : null}
           {tall ? <MiniMap pannable zoomable /> : null}
         </ReactFlow>
         {hover && hover !== selected && !dragging ? (
@@ -2698,6 +2830,27 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       {navStatus ? (
         <div className="rx-wf-nav-status muted" role="status"
           data-slot="workflow-nav-status">{navStatus}</div>
+      ) : null}
+      {snapshot && snapshotDetail ? (
+        <div className="rx-wf-imported-detail"
+          data-slot="workflow-imported-detail">
+          <div className="rx-wf-imported-detail-head">
+            <strong>{snapshotDetail.label}</strong>
+            <button type="button" className="rx-icon-btn"
+              aria-label="Close imported detail"
+              onClick={() => setSnapshotDetail(null)}>
+              <X size={13} />
+            </button>
+          </div>
+          {snapshotDetail.items.length
+            ? snapshotDetail.items.map((item) => (
+              <div key={item.key} className="rx-wf-imported-item">
+                <div>{item.title}</div>
+                {item.body ? <div className="muted">{item.body}</div> : null}
+              </div>
+            ))
+            : <div className="muted">No embedded history item.</div>}
+        </div>
       ) : null}
     </div>
   );
@@ -2823,6 +2976,23 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
     parts: any[]; approvals: any[]; messages: any[];
   }>({ parts: [], approvals: [], messages: [] });
   const [projOpts, setProjOpts] = useState<ProjectionOptions>({});
+  // Imported self-contained snapshot (export/import JSON): renders
+  // without the original conversation; live poll keeps running
+  // underneath and Exit import returns to it.
+  const [imported, setImported] = useState<PetriExport | null>(null);
+  const [importError, setImportError] = useState("");
+  const [exportStatus, setExportStatus] = useState("");
+  const importInputRef = useRef<HTMLInputElement>(null);
+  const importFile = useCallback(async (file: File) => {
+    const result = parsePetriExport(await file.text());
+    if (!result.ok) {
+      setImportError(result.error);
+      return;
+    }
+    setImportError("");
+    setImported(result.value);
+    patchView(result.value.view);
+  }, [patchView]);
   // Poll discipline (drag stability): (1) paused while a node drag
   // is active — results landing mid-drag are dropped, the next
   // tick after drag-stop refreshes; (2) unchanged payloads are not
@@ -2971,12 +3141,12 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
   // Stale persisted selection (other conversation / deleted prompt)
   // resets to latest once history is known.
   useEffect(() => {
-    if (units.length && promptSelection !== "latest"
+    if (!imported && units.length && promptSelection !== "latest"
       && promptSelection !== "all"
       && !units.some((u) => u.id === promptSelection)) {
       patchView({ promptSelection: "latest" });
     }
-  }, [units, promptSelection, patchView]);
+  }, [units, promptSelection, patchView, imported]);
 
   const runNet = useMemo(() => {
     const entries = snaps.map((snap: any, i: number) => {
@@ -3017,23 +3187,72 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
       ? buildConciseToolNet(selectedUnit.parts, selectedUnit.approvals, opts)
       : buildToolNet(selectedUnit.parts, selectedUnit.approvals, opts);
   }, [units, selectedUnit, promptSelection, density, projOpts]);
-  const shownNet = granularity === "tool" ? toolNet?.net ?? null
+  const liveNet = granularity === "tool" ? toolNet?.net ?? null
     : runNet?.net ?? null;
-  const shownTokens = granularity === "tool"
-    ? toolNet?.tokens ?? NO_TOKENS : runNet?.tokens ?? NO_TOKENS;
-  const shownEnabled = granularity === "tool"
-    ? NO_ENABLED : runNet?.enabled ?? NO_ENABLED;
+  const shownNet = imported ? imported.net as Net : liveNet;
+  const shownTokens = imported ? imported.tokens as WfToken[]
+    : granularity === "tool"
+      ? toolNet?.tokens ?? NO_TOKENS : runNet?.tokens ?? NO_TOKENS;
+  const shownEnabled = imported ? imported.enabled
+    : granularity === "tool"
+      ? NO_ENABLED : runNet?.enabled ?? NO_ENABLED;
   // Dragged positions persist per conversation + prompt selection +
   // net + granularity (+ density at tool level) + Petri/DAG mode.
+  // Imported snapshots get their own scope so dragging one never
+  // moves the live conversation's nodes (and vice versa).
   const layoutKey = shownNet
-    ? [conversationId, promptSelection, granularity,
-      granularity === "tool" ? density : "run", mode,
-      shownNet.id, shownNet.revision].join("|")
+    ? imported
+      ? ["imported", imported.exportedAt, promptSelection, granularity,
+        granularity === "tool" ? density : "run", mode,
+        shownNet.id, shownNet.revision].join("|")
+      : [conversationId, promptSelection, granularity,
+        granularity === "tool" ? density : "run", mode,
+        shownNet.id, shownNet.revision].join("|")
     : undefined;
+  const importedPositions = imported
+    && imported.view.mode === mode
+    && imported.view.granularity === granularity
+    && imported.view.density === density
+    && imported.view.promptSelection === promptSelection
+    ? imported.positions : undefined;
+
+  const exportDiagram = useCallback((positions: NodePositions) => {
+    if (!shownNet) return;
+    const exp = buildPetriExport({
+      title: imported?.title
+        ?? (selectedUnit
+          ? `#${selectedUnit.index + 1} ${selectedUnit.label}`
+          : "RAXOR Petri net"),
+      meta: imported?.meta,
+      view: { mode, granularity, density, promptSelection },
+      net: shownNet,
+      tokens: shownTokens,
+      enabled: shownEnabled,
+      positions,
+      history: imported ? imported.history : toolData,
+      projection: imported?.projection ?? (projOpts as any),
+    });
+    const text = serializePetriExport(exp);
+    const blob = new Blob([text], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `raxor-petri-${shownNet.id}-rev${shownNet.revision}.json`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    // Best-effort clipboard copy alongside the download.
+    void navigator.clipboard?.writeText(text).catch(() => undefined);
+    setExportStatus(`Exported ${exp.net.places.length} places, `
+      + `${exp.net.transitions.length} transitions, `
+      + `${exp.history.parts.length} history parts `
+      + `(${Math.max(1, Math.round(text.length / 1024))} KB JSON).`);
+  }, [shownNet, shownTokens, shownEnabled, imported, selectedUnit,
+    mode, granularity, density, promptSelection, toolData, projOpts]);
 
   // Net meta for the dialog-title tooltip (was a wasted body row).
   const meta = shownNet
-    ? `${mode === "petri" ? "Petri net" : "DAG"} · rev ${shownNet.revision}`
+    ? (imported ? `Imported snapshot · ${imported.title} · ` : "")
+      + `${mode === "petri" ? "Petri net" : "DAG"} · rev ${shownNet.revision}`
       + (shownNet.color_sets?.length
         ? ` · color sets: ${shownNet.color_sets.join(", ")}` : "")
       + (shownEnabled.length ? ` · enabled: ${shownEnabled.join(", ")}` : "")
@@ -3059,17 +3278,69 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
           <WorkflowTitleControls view={view} onChange={patchView} prompts={promptOptions} />
         </div>
       )}
+      <input ref={importInputRef} type="file" accept=".json,application/json"
+        aria-label="Import diagram JSON file" hidden
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file) void importFile(file);
+        }} />
+      {imported ? (
+        <div className="rx-wf-import-banner" role="status"
+          data-slot="workflow-import-banner">
+          <span>Imported snapshot — conversation not attached
+            {" · "}{imported.title}
+            {" · exported "}{imported.exportedAt}</span>
+          <button type="button" onClick={() => setImported(null)}>
+            Exit import
+          </button>
+        </div>
+      ) : null}
+      {importError ? (
+        <div className="rx-wf-import-error" role="alert"
+          data-slot="workflow-import-error">
+          <span>Import failed: {importError}</span>
+          <button type="button" className="rx-icon-btn"
+            aria-label="Dismiss import error"
+            onClick={() => setImportError("")}>
+            <X size={13} />
+          </button>
+        </div>
+      ) : null}
+      {exportStatus ? (
+        <div className="rx-wf-export-status muted" role="status"
+          data-slot="workflow-export-status">{exportStatus}</div>
+      ) : null}
       {shownNet ? (
-        <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode}
-          enabled={shownEnabled} detailContext={toolData}
-          layoutKey={layoutKey} onDraggingChange={onDraggingChange} />
+        <WorkflowDiagram key={imported ? layoutKey : "live"}
+          net={shownNet} tokens={shownTokens} mode={mode}
+          enabled={shownEnabled}
+          detailContext={imported ? imported.history : toolData}
+          layoutKey={layoutKey} onDraggingChange={onDraggingChange}
+          initialPositions={importedPositions} snapshot={!!imported}
+          onExport={exportDiagram}
+          onImportRequest={() => importInputRef.current?.click()}
+          onImportFile={(file) => void importFile(file)} />
       ) : (
-        <p className="hint">{granularity === "tool"
-          ? "No prompt yet — the tool-level net projects the prompt, "
-            + "reasoning, tool parts and final response onto a "
-            + "versioned context token."
-          : "No workflow yet — send a message; each run "
-            + "projects onto the canonical Petri net."}</p>
+        <div className="rx-wf-empty"
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => {
+            e.preventDefault();
+            const file = e.dataTransfer.files?.[0];
+            if (file) void importFile(file);
+          }}>
+          <p className="hint">{granularity === "tool"
+            ? "No prompt yet — the tool-level net projects the prompt, "
+              + "reasoning, tool parts and final response onto a "
+              + "versioned context token."
+            : "No workflow yet — send a message; each run "
+              + "projects onto the canonical Petri net."}</p>
+          <button type="button"
+            onClick={() => importInputRef.current?.click()}>
+            <Upload size={14} /> Import diagram JSON
+          </button>
+          <p className="hint">…or drop an exported diagram JSON here.</p>
+        </div>
       )}
     </section>
   );

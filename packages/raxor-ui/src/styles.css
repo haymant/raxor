@@ -822,6 +822,30 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-workflow-flow .react-flow__controls-button.rx-wf-auto-layout:hover {
   background: var(--rx-surface);
 }
+/* Export/import self-contained diagram JSON. */
+.rx-workflow-flow .react-flow__controls-button.rx-wf-export,
+.rx-workflow-flow .react-flow__controls-button.rx-wf-import {
+  display:flex; align-items:center; justify-content:center;
+}
+.rx-wf-import-banner, .rx-wf-import-error {
+  display:flex; align-items:center; justify-content:space-between; gap:10px;
+  border:1px solid var(--rx-border); border-radius:10px;
+  padding:6px 10px; margin-bottom:6px; font-size:12px;
+  background:var(--rx-surface); color:var(--rx-text);
+}
+.rx-wf-import-error { border-color:var(--rx-danger,#dc2626); }
+.rx-wf-export-status { font-size:11px; margin-bottom:6px; }
+.rx-wf-empty button { display:inline-flex; align-items:center; gap:6px; }
+.rx-wf-imported-detail {
+  border:1px solid var(--rx-border); border-radius:10px;
+  padding:8px 10px; margin-top:6px; max-height:180px; overflow:auto;
+  background:var(--rx-surface); font-size:12px;
+}
+.rx-wf-imported-detail-head {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+}
+.rx-wf-imported-item { padding:6px 0; border-top:1px solid var(--rx-border); }
+.rx-wf-imported-item:first-of-type { border-top:0; }
 
 /* Wave A6/A7: approvals queue + subagent approval + header badge */
 .rx-badge-wrap { position: relative; display: inline-flex; }

@@ -20,6 +20,9 @@ export {
 export {
   WorkflowPanel, WorkflowDiagram, WorkflowTitleControls,
   buildConciseToolNet, buildForestToolNet, buildToolNet, derivePromptUnits,
+  PETRI_EXPORT_SCHEMA, buildPetriExport, parsePetriExport,
+  serializePetriExport,
+  type PetriExport, type PetriExportView,
   type PromptUnit, type WorkflowPromptOption,
   type WorkflowViewState, type WorkflowMode, type WorkflowGranularity,
   type WorkflowDensity,
