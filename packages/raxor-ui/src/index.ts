@@ -22,3 +22,4 @@ export {
   type WorkflowViewState, type WorkflowMode, type WorkflowGranularity,
   type WorkflowDensity,
 } from "./workflow.js";
+export { CodeBlock } from "./highlight.js";

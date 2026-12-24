@@ -6,6 +6,7 @@ import {
   useAui,
   useAuiState,
 } from "@assistant-ui/react";
+import { CodeBlock, guessCodeLanguage } from "./highlight.js";
 
 /**
  * RAXOR exploitation of assistant-ui /elements patterns (see
@@ -21,23 +22,18 @@ export function looksLikeDiff(text: string): boolean {
   return /^diff --git /m.test(text) || (/^@@ /m.test(text) && /^[+-]/m.test(text));
 }
 export function DiffView({ text }: { text: string }) {
+  // hljs diff grammar: addition/deletion/hunk token classes styled
+  // in styles.css; plain fallback keeps the text readable.
   return (
-    <pre className="rx-diff" aria-label="Code diff">
-      {text.split("\n").map((line, i) => (
-        <span key={i} className={
-          line.startsWith("+") && !line.startsWith("+++") ? "rx-diff-add"
-          : line.startsWith("-") && !line.startsWith("---") ? "rx-diff-del"
-          : line.startsWith("@@") ? "rx-diff-hunk" : undefined}>
-          {line}{"\n"}
-        </span>
-      ))}
-    </pre>
+    <div aria-label="Code diff">
+      <CodeBlock code={text} language="diff" className="rx-diff" />
+    </div>
   );
 }
 export function TerminalView({ text, status }: { text: string; status?: string }) {
   return (
     <div className="rx-terminal">
-      <pre>{text}</pre>
+      <CodeBlock code={text} language="bash" className="rx-terminal-code" />
       {status ? <div className="rx-terminal-status">exit · {status}</div> : null}
     </div>
   );
@@ -170,7 +166,8 @@ export function ToolTimelineStep(props: any) {
       <div className="rx-tool-detail">
         {request ? (looksLikeDiff(request)
           ? <DiffView text={request} />
-          : <pre className="rx-code">{request}</pre>) : null}
+          : <CodeBlock code={request}
+              language={guessCodeLanguage(request)} />) : null}
         {props.result !== undefined ? (() => {
           const text = typeof props.result === "string" ? props.result
             : JSON.stringify(props.result, null, 2);
@@ -193,14 +190,16 @@ export function ToolTimelineStep(props: any) {
                 {hint ? <div className="muted">{hint}</div> : null}
                 {message !== text ? (
                   <details><summary>Details</summary>
-                    <pre className="rx-code">{text}</pre></details>
+                    <CodeBlock code={text}
+                      language={guessCodeLanguage(text)} /></details>
                 ) : null}
               </div>
             );
           }
           if (looksLikeDiff(text)) return <DiffView text={text} />;
           if (kind === "execute") return <TerminalView text={text} status={status} />;
-          return <pre className="rx-code">{text}</pre>;
+          return <CodeBlock code={text}
+            language={guessCodeLanguage(text)} />;
         })() : null}
       </div>
     </details>

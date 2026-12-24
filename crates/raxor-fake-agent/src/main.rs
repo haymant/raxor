@@ -471,6 +471,10 @@ fn main() {
                             "text":"# RAXOR\n"}}]}),
                     );
                     chunk(&mut out, &session, "Tool finished.");
+                } else if text.contains("code sample") {
+                    // B2: fenced code (known + unknown language).
+                    chunk(&mut out, &session,
+                        "Here:\n\n```rust\nfn main() { let answer = 42; println!(\"{answer}\"); }\n```\n\n```nosuchlang\nplain fallback text\n```");
                 } else {
                     chunk(&mut out, &session, &format!("You said: {text}"));
                 }

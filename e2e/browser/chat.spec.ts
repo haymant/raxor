@@ -1390,3 +1390,34 @@ test("diagram click scrolls history to element + highlights (tool + guard)", asy
   await approvalCard.getByRole("button", { name: "Allow Once" }).click();
   await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
 });
+
+test("B2: syntax highlighting lazy, themed, plain fallback", async ({ page }) => {
+  await page.goto("/?theme=dark");
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  await page.getByPlaceholder(/Send a message/).fill("code sample please");
+  await page.getByRole("button", { name: "Send" }).click();
+  const rust = page.locator('.rx-code-block[data-language="rust"]');
+  await expect(rust).toBeVisible({ timeout: 15_000 });
+  await expect(rust).toHaveAttribute("data-highlighted", "true", { timeout: 15_000 });
+  await expect(rust.locator(".hljs-keyword").first()).toBeVisible();
+  await expect(rust).toContainText("fn main()");
+  // Unknown language: plain-text fallback, no highlight attr.
+  const unknown = page.locator('.rx-code-block[data-language="nosuchlang"]');
+  await expect(unknown).toContainText("plain fallback text");
+  await expect(unknown).not.toHaveAttribute("data-highlighted", "true");
+  await page.screenshot({ path: "test-results/b2-highlight-dark.png" });
+  await page.getByRole("button", { name: "Toggle theme" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(rust.locator(".hljs-keyword").first()).toBeVisible();
+  await page.screenshot({ path: "test-results/b2-highlight-light.png" });
+  // Terminal block in tool detail is highlighted as bash.
+  await page.getByPlaceholder(/Send a message/).fill("hi tool");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Tool finished/).last()).toBeVisible({ timeout: 15_000 });
+  const step = page.locator("details.rx-tool-step").first();
+  await step.locator("> summary").click();
+  await expect(step.locator('.rx-terminal .rx-code-block[data-language="bash"]'))
+    .toBeAttached();
+});

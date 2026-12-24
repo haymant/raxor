@@ -51,6 +51,7 @@ import {
   PopupDialog, clampGeometry, loadDialogGeometry, saveDialogGeometry,
   type DialogGeometry, type RaxorDialogId,
 } from "./dialogs.js";
+import { MarkdownCodeHighlighter } from "./highlight.js";
 export type { RaxorDialogId } from "./dialogs.js";
 
 /**
@@ -146,7 +147,7 @@ function MessageView() {
             )}
           </MessagePrimitive.Attachments>
           <MessagePrimitive.Parts components={{
-            Text: () => <MarkdownTextPrimitive />,
+            Text: () => <MarkdownTextPrimitive components={{ SyntaxHighlighter: MarkdownCodeHighlighter }} />,
             Image: (part: any) => part.image ? (
               <img className="rx-image-part" src={part.image}
                 alt={part.filename ?? "attachment"} />
@@ -198,7 +199,7 @@ function MessageView() {
                   return (
                     <div data-rx-anchor={messageId
                       ? `part:${messageId}:text:${part.index ?? ""}` : undefined}>
-                      <MarkdownTextPrimitive className="rx-md" />
+                      <MarkdownTextPrimitive className="rx-md" components={{ SyntaxHighlighter: MarkdownCodeHighlighter }} />
                     </div>
                   );
                 case "reasoning":
