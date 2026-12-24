@@ -12,13 +12,28 @@ export interface RaxorHttpAgentConfig {
   restBaseUrl?: string;
 }
 
+export interface RaxorActiveRun {
+  runId: string;
+  cursor?: string;
+  conversationId?: string;
+}
+
 /**
  * AG-UI HttpAgent with RAXOR auth/correlation. Bearer token is fetched per
  * request (never bundled); SSE `id:` lines are captured as the replay cursor.
+ *
+ * A1 resumable-stream reattach: the in-flight runId + event cursor are
+ * persisted per conversation (localStorage) as events stream in, so a
+ * reload/disconnect mid-run can reattach via connect()/connectAgent()
+ * (assistant-ui history `unstable_resume`) — the server replays events
+ * after the cursor and live-tails until the run settles. A settled
+ * run (success/cancelled/error) clears the record; an interrupt
+ * (approval/elicitation park) keeps it so reload restores the gate.
  */
 export class RaxorHttpAgent extends HttpAgent {
   lastEventCursor: string | undefined;
   private cfg: RaxorHttpAgentConfig;
+  private pendingReattach: RaxorActiveRun | undefined;
 
   constructor(cfg: RaxorHttpAgentConfig) {
     super({
@@ -33,7 +48,7 @@ export class RaxorHttpAgent extends HttpAgent {
         const res = await fetch(url, { ...init, headers });
         if (res.body) {
           const [a, b] = res.body.tee();
-          void this.captureCursor(b);
+          void this.captureStream(b);
           return new Response(a, res);
         }
         return res;
@@ -42,10 +57,51 @@ export class RaxorHttpAgent extends HttpAgent {
     this.cfg = cfg;
   }
 
-  private async captureCursor(body: ReadableStream<Uint8Array>): Promise<void> {
+  private storageKey(): string | undefined {
+    const conv = this.cfg.conversationId ?? this.cfg.threadId;
+    return conv ? `raxor-active-run:${conv}` : undefined;
+  }
+
+  /** Persisted in-flight run for this conversation, if any. */
+  activeRun(): RaxorActiveRun | undefined {
+    const key = this.storageKey();
+    if (!key) return undefined;
+    try {
+      const raw = globalThis.localStorage?.getItem(key);
+      if (!raw) return undefined;
+      const parsed = JSON.parse(raw);
+      return parsed?.runId ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private storeActiveRun(run: RaxorActiveRun | undefined): void {
+    const key = this.storageKey();
+    if (!key) return;
+    try {
+      if (run) globalThis.localStorage?.setItem(key, JSON.stringify(run));
+      else globalThis.localStorage?.removeItem(key);
+    } catch { /* private mode: reattach is best-effort */ }
+  }
+
+  clearActiveRun(): void {
+    this.storeActiveRun(undefined);
+    this.pendingReattach = undefined;
+  }
+
+  /** Arm the next connect() to reattach this run (history load
+   *  verifies server-side status first, then calls this). */
+  prepareReattach(run: RaxorActiveRun): void {
+    this.pendingReattach = run;
+    this.storeActiveRun(run);
+  }
+
+  private async captureStream(body: ReadableStream<Uint8Array>): Promise<void> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
+    let runId: string | undefined;
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -53,7 +109,47 @@ export class RaxorHttpAgent extends HttpAgent {
       const lines = buf.split("\n");
       buf = lines.pop() ?? "";
       for (const line of lines) {
-        if (line.startsWith("id:")) this.lastEventCursor = line.slice(3).trim();
+        if (line.startsWith("id:")) {
+          this.lastEventCursor = line.slice(3).trim();
+          if (runId) {
+            this.storeActiveRun({
+              runId,
+              cursor: this.lastEventCursor,
+              conversationId: this.cfg.conversationId,
+            });
+          }
+        } else if (line.startsWith("data:")) {
+          try {
+            const ev = JSON.parse(line.slice(5).trim());
+            if (ev.type === "RUN_STARTED" && ev.runId) {
+              runId = ev.runId;
+              this.storeActiveRun({
+                runId: ev.runId,
+                cursor: this.lastEventCursor,
+                conversationId: this.cfg.conversationId,
+              });
+            } else if (ev.type === "RUN_FINISHED") {
+              if (ev.outcome?.type === "interrupt") {
+                // Parked on a gate: keep the record so reload can
+                // replay to the interrupt and restore the card.
+                if (ev.runId) runId = ev.runId;
+                if (runId) {
+                  this.storeActiveRun({
+                    runId,
+                    cursor: this.lastEventCursor,
+                    conversationId: this.cfg.conversationId,
+                  });
+                }
+              } else {
+                this.storeActiveRun(undefined);
+                runId = undefined;
+              }
+            } else if (ev.type === "RUN_ERROR") {
+              this.storeActiveRun(undefined);
+              runId = undefined;
+            }
+          } catch { /* keepalive / partial line */ }
+        }
       }
     }
   }
@@ -148,6 +244,51 @@ export class RaxorHttpAgent extends HttpAgent {
 
   get workspaceId(): string | undefined {
     return this.cfg.workspaceId;
+  }
+
+  /**
+   * A1 reattach: assistant-ui calls connectAgent() when history load
+   * returns `unstable_resume`. Rewrite the fresh runId the runtime
+   * generated to the persisted in-flight run + cursor so the server
+   * replays/live-tails that run instead of starting a duplicate.
+   */
+  override connectAgent(
+    parameters: Parameters<HttpAgent["connectAgent"]>[0] = {},
+    subscriber?: Parameters<HttpAgent["connectAgent"]>[1],
+  ): ReturnType<HttpAgent["connectAgent"]> {
+    const reattach = this.pendingReattach ?? this.activeRun();
+    if (!reattach) {
+      return Promise.reject(
+        new Error("raxor: no active run to reattach"));
+    }
+    this.pendingReattach = undefined;
+    return this.runAgent(
+      {
+        ...(parameters as Record<string, unknown>),
+        runId: reattach.runId,
+        forwardedProps: {
+          ...((parameters as any)?.forwardedProps ?? {}),
+          eventCursor: reattach.cursor ?? "seq:0",
+        },
+      } as Parameters<HttpAgent["runAgent"]>[0],
+      subscriber as Parameters<HttpAgent["runAgent"]>[1],
+    ) as ReturnType<HttpAgent["connectAgent"]>;
+  }
+
+  /** AG-UI connect() seam (other runtimes): same rewrite as
+   *  connectAgent, at the Observable level. */
+  protected override connect(input: any): any {
+    const reattach = this.pendingReattach ?? this.activeRun();
+    if (!reattach) return super.connect(input);
+    this.pendingReattach = undefined;
+    return super.run({
+      ...input,
+      runId: reattach.runId,
+      forwardedProps: this.forwardedProps({
+        ...(input.forwardedProps ?? {}),
+        eventCursor: reattach.cursor ?? "seq:0",
+      }),
+    });
   }
 
   /**

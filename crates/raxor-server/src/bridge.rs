@@ -2194,6 +2194,11 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
         .to_string();
 
     if let Some(cursor) = forwarded["eventCursor"].as_str() {
+        // A1 resumable-stream reattach: same runId + eventCursor
+        // replays persisted events after the cursor, then live-tails
+        // the run (polling workflow_events, which the emitter writes
+        // before sending) until it settles — reload/disconnect
+        // mid-run continues exactly once instead of truncating.
         let after = parse_cursor(cursor).unwrap_or(0);
         let existing = fetch_one(
             &st.pool,
@@ -2202,24 +2207,63 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
         )
         .await?;
         if existing.is_some() {
-            let rows = fetch_all(
-                &st.pool,
-                "SELECT * FROM workflow_events WHERE run_id=? AND sequence>? ORDER BY sequence",
-                &[json!(run_id), json!(after)],
-            )
-            .await?;
             let (tx, rx) = mpsc::channel::<Event>(256);
+            let pool = st.pool.clone();
             tokio::spawn(async move {
-                for row in rows {
-                    let seq = row["sequence"].as_i64().unwrap_or(0);
-                    let _ = tx
-                        .send(
-                            Event::default()
-                                .id(make_cursor(seq))
-                                .event(row["kind"].as_str().unwrap_or("CUSTOM"))
-                                .data(row["payload_json"].to_string()),
-                        )
-                        .await;
+                let mut last = after;
+                // Bounded tail: prompt timeout is 180s; approval
+                // parks flip status to waiting_approval (settled for
+                // this stream — resume is a new run).
+                let deadline = tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(600);
+                loop {
+                    let rows = fetch_all(
+                        &pool,
+                        "SELECT * FROM workflow_events WHERE run_id=? AND sequence>? ORDER BY sequence",
+                        &[json!(run_id.clone()), json!(last)],
+                    )
+                    .await
+                    .unwrap_or_default();
+                    let had_rows = !rows.is_empty();
+                    for row in rows {
+                        let seq = row["sequence"].as_i64().unwrap_or(0);
+                        last = seq;
+                        if tx
+                            .send(
+                                Event::default()
+                                    .id(make_cursor(seq))
+                                    .event(row["kind"].as_str().unwrap_or("CUSTOM"))
+                                    .data(row["payload_json"].to_string()),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return; // client went away again
+                        }
+                    }
+                    let status = fetch_one(
+                        &pool,
+                        "SELECT status FROM runs WHERE id=?",
+                        &[json!(run_id.clone())],
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r["status"].as_str().map(|s| s.to_string()));
+                    let settled = matches!(
+                        status.as_deref(),
+                        Some("completed" | "failed" | "cancelled" | "waiting_approval")
+                            | None
+                    );
+                    if settled && !had_rows {
+                        break;
+                    }
+                    if tokio::time::Instant::now() > deadline {
+                        break;
+                    }
+                    if !had_rows {
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                    }
                 }
             });
             return Ok(sse_response(rx));

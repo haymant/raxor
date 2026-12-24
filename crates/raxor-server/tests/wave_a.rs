@@ -480,3 +480,73 @@ async fn queue_lists_all_conversations_and_resumes_only_decided() {
     assert_eq!(pending["items"][0]["conversation_id"], "conv-q-3");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---------- A1: resumable-stream reattach (server leg) ----------
+
+#[tokio::test]
+async fn reattach_replays_then_live_tails() {
+    let (app, token, dir) = setup().await;
+    // Start a slow-streaming run; do not await it (simulates the
+    // original client still attached / disconnecting mid-run).
+    let app2 = app.clone();
+    let token2 = token.clone();
+    let original = tokio::spawn(async move {
+        post(
+            &app2,
+            "/ag-ui",
+            &token2,
+            json!({"threadId": "conv-stream-1", "runId": "run-stream-1",
+                   "messages": [{"id": "m1", "role": "user",
+                                 "content": "stream please"}],
+                   "forwardedProps": {}}),
+        )
+        .await
+    });
+    // Let part one land, then reattach with a cursor.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let (s, body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({"threadId": "conv-stream-1", "runId": "run-stream-1",
+               "messages": [],
+               "forwardedProps": {"conversationId": "conv-stream-1",
+                                  "eventCursor": "seq:2"}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let ev = events(&body);
+    let text = text_of(&ev);
+    // Live tail: events emitted after the reattach still arrive, and
+    // the stream ends with the run's RUN_FINISHED, not a truncation.
+    assert!(text.contains("Stream part two."), "{text}");
+    assert_eq!(ev.last().unwrap()["type"], "RUN_FINISHED", "{ev:?}");
+    assert!(
+        ev.iter().any(|e| e["type"] == "TOOL_CALL_START"),
+        "{ev:?}"
+    );
+    let (s, _orig) = original.await.unwrap();
+    assert_eq!(s, StatusCode::OK);
+
+    // Full replay from seq:0 after completion: exactly one RUN_STARTED.
+    let (s, body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({"threadId": "conv-stream-1", "runId": "run-stream-1",
+               "messages": [],
+               "forwardedProps": {"conversationId": "conv-stream-1",
+                                  "eventCursor": "seq:0"}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let ev = events(&body);
+    assert_eq!(
+        ev.iter().filter(|e| e["type"] == "RUN_STARTED").count(),
+        1,
+        "{ev:?}"
+    );
+    assert_eq!(text_of(&ev).matches("Stream part one.").count(), 1);
+    assert_eq!(text_of(&ev).matches("Stream part two.").count(), 1);
+    std::fs::remove_dir_all(&dir).ok();
+}

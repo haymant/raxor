@@ -496,9 +496,48 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           const res = await agent.rest(
             `/messages?conversation_id=${encodeURIComponent(ctx.conversationId)}`);
           if (!res.ok) return ExportedMessageRepository.fromArray([]);
-          const rows = items(await res.json())
+          const allRows = items(await res.json())
             .sort((a: any, b: any) => (a.sequence ?? 0) - (b.sequence ?? 0)
               || String(a.created_at).localeCompare(String(b.created_at)));
+          // A1 reattach: if this conversation has a run still in
+          // flight (or parked on a gate), resume it after hydration.
+          // Replay from seq:0 — the partial assistant message is not
+          // persisted mid-run, so cursor-only replay would lose the
+          // pre-cursor text; full replay + excluding that run's
+          // persisted assistant row (parked case) is exactly-once.
+          let resumeRunId = "";
+          try {
+            const stored = agent.activeRun();
+            let run: any = null;
+            if (stored?.runId) {
+              const r = await agent.rest(`/runs/${stored.runId}`);
+              if (r.ok) run = await r.json();
+            }
+            if (!run || !["running", "waiting_approval"].includes(run.status)) {
+              run = null;
+              for (const status of ["running", "waiting_approval"]) {
+                const r = await agent.rest(
+                  `/runs?conversation_id=${encodeURIComponent(ctx.conversationId)}&status=${status}`);
+                if (r.ok) {
+                  const found = items(await r.json());
+                  if (found.length) { run = found[0]; break; }
+                }
+              }
+            }
+            if (run && ["running", "waiting_approval"].includes(run.status)) {
+              resumeRunId = run.id;
+              agent.prepareReattach({
+                runId: run.id, cursor: "seq:0",
+                conversationId: ctx.conversationId,
+              });
+            } else if (stored) {
+              agent.clearActiveRun();
+            }
+          } catch { /* hydration without resume */ }
+          const rows = resumeRunId
+            ? allRows.filter((r: any) =>
+                !(r.role === "assistant" && r.run_id === resumeRunId))
+            : allRows;
           const messages = rows
             // Legacy rows from the CUSTOM acp.session_update era never render.
             .filter((r: any) => {
@@ -529,7 +568,10 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             .filter((m: any) => m.content.length
               && !(m.content.length === 1 && m.content[0].type === "text"
                 && !m.content[0].text));
-          return ExportedMessageRepository.fromArray(messages as any);
+          const repo = ExportedMessageRepository.fromArray(messages as any);
+          return resumeRunId
+            ? { ...repo, unstable_resume: true } as any
+            : repo;
         },
         append: async () => {},
       } as any,

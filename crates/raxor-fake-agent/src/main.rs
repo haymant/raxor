@@ -235,7 +235,24 @@ fn main() {
                         &format!("Received content blocks: {}.", media_blocks.join(",")),
                     );
                 }
-                if text.contains("recommend") {
+                let streaming = text.contains("stream");
+                if streaming {
+                    // A1: slow stream so a client can reload/disconnect
+                    // mid-run and reattach via runId+eventCursor.
+                    chunk(&mut out, &session, "Stream part one. ");
+                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"tool_call",
+                        "toolCallId":"tc-stream","title":"Stream step","kind":"read",
+                        "status":"completed","rawInput":{"path":"README.md"},
+                        "content":[{"type":"content","content":{"type":"text",
+                            "text":"streamed\n"}}]}),
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    chunk(&mut out, &session, "Stream part two.");
+                } else if text.contains("recommend") {
                     update(
                         &mut out,
                         &session,
@@ -366,7 +383,8 @@ fn main() {
                         "status":"pending","rawInput":{"command":"echo hello"}}),
                     );
                 }
-                if text.contains("question")
+                if streaming
+                    || text.contains("question")
                     || text.contains("recommend")
                     || text.contains("artifact")
                 {
