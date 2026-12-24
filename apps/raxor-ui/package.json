@@ -12,12 +12,7 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
-    "@assistant-ui/react": "^0.15.45",
-    "@assistant-ui/react-ag-ui": "^0.1.18",
-    "@assistant-ui/react-markdown": "^0.14.29",
-    "@raxor.ai/react": "workspace:*",
-    "@xyflow/react": "^13.1.0",
-    "lucide-react": "^1.95.0",
+    "@raxor.ai/ui": "workspace:*",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

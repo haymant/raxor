@@ -8,8 +8,8 @@ import "@xyflow/react/dist/style.css";
 import {
   ContextDisplayView, DataPartView, ReasoningText, SessionActivityView,
   ToolTimelineStep, type RestFn,
-} from "./elements";
-import { ApprovalCard, ArtifactCard } from "./agents";
+} from "./elements.js";
+import { ApprovalCard, ArtifactCard } from "./agents.js";
 
 /**
  * DAG / Petri-net workflow diagram on xyflow (@xyflow/react, app-only).

@@ -1,3 +1,22 @@
+/* @raxor.ai/ui styles. Theme variables scoped to .rx-root so embedding
+   hosts are not polluted; data-theme on the root (or <html>) selects. */
+.rx-root, :root {
+  --rx-bg: #ffffff; --rx-surface: #f6f7f9; --rx-text: #16181d;
+  --rx-muted: #6b7280; --rx-border: #e2e4ea; --rx-accent: #4f46e5;
+  --rx-on-accent: #ffffff; --rx-danger: #b91c1c; --rx-radius: 10px;
+}
+.rx-root[data-theme="dark"], :root[data-theme="dark"] {
+  --rx-bg: #14161a; --rx-surface: #1d2026; --rx-text: #eceef2;
+  --rx-muted: #9aa1ad; --rx-border: #2c3038; --rx-accent: #818cf8;
+  --rx-on-accent: #10131a; --rx-danger: #f87171;
+}
+@media (prefers-color-scheme: dark) {
+  .rx-root:not([data-theme]) {
+    --rx-bg: #14161a; --rx-surface: #1d2026; --rx-text: #eceef2;
+    --rx-muted: #9aa1ad; --rx-border: #2c3038; --rx-accent: #818cf8;
+    --rx-on-accent: #10131a; --rx-danger: #f87171;
+  }
+}
 /* Minimal RAXOR app shell. Hand CSS, --rx-* variables, data-theme switch. */
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; }
@@ -687,3 +706,54 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-wf-elements { display:flex; flex-direction:column; gap:8px; margin-top:6px; }
 .rx-wf-elements .rx-tool-timeline { margin:0; }
 .rx-workflow-flow .react-flow__edge.selected .react-flow__edge-path { stroke:var(--rx-accent); stroke-width:2.5; }
+
+/* ---- Library shell: tiny header, resizable panel dialog, tooltips ---- */
+.app.rx-root { height: 100%; min-height: 0; background: var(--rx-bg); color: var(--rx-text);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+.topbar { height: 36px; min-height: 36px; padding: 0 8px; gap: 8px; }
+.brand { font-size: 12px; }
+.rx-header-btn { width: 28px; height: 28px; padding: 0; display: inline-flex;
+  align-items: center; justify-content: center; border-radius: 7px; }
+.rx-conv-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; font-size: 13px; color: var(--rx-muted); cursor: text; }
+.rx-rename-input { font: inherit; font-size: 13px; padding: 2px 6px; min-width: 0;
+  border: 1px solid var(--rx-accent); border-radius: 6px;
+  background: var(--rx-bg); color: var(--rx-text); }
+.layout { grid-template-columns: var(--rx-panel-width, 300px) 1fr; }
+.layout.panel-closed { grid-template-columns: 0 1fr; }
+.layout.panel-closed .sidebar { display: none; }
+.sidebar { position: relative; }
+.rx-panel-resize { position: absolute; top: 0; right: -3px; bottom: 0; width: 7px;
+  cursor: col-resize; z-index: 5; touch-action: none; }
+.rx-panel-resize:hover { background: var(--rx-accent); opacity: .35; }
+[data-tooltip] { position: relative; }
+[data-tooltip]:hover::after { content: attr(data-tooltip); position: absolute;
+  top: calc(100% + 6px); left: 50%; transform: translateX(-50%); z-index: 200;
+  background: var(--rx-text); color: var(--rx-bg); font-size: 11px; line-height: 1;
+  padding: 5px 8px; border-radius: 6px; white-space: nowrap; pointer-events: none; }
+@media (max-width: 900px) {
+  .layout, .layout.panel-closed { grid-template-columns: 1fr; }
+  .sidebar { width: min(var(--rx-panel-width, 300px), 86vw); }
+  .layout.panel-closed .sidebar { display: flex; }
+}
+
+/* Responsive header: title truncates, buttons <=50%, overflow menu. */
+.topbar { overflow: visible; }
+.brand { flex: 0 0 auto; }
+.rx-conv-name { flex: 1 1 auto; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.rx-conv-name-input { flex: 1 1 auto; min-width: 0; }
+.topbar-right { flex: 0 1 auto; min-width: 0; max-width: 50%; }
+.status-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rx-header-actions { display: inline-flex; gap: 4px; align-items: center;
+  max-width: 50vw; }
+.rx-overflow { position: relative; display: inline-flex; }
+.rx-overflow-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 210;
+  display: flex; flex-direction: column; min-width: 190px;
+  background: var(--rx-bg); border: 1px solid var(--rx-border);
+  border-radius: 12px; padding: 6px; box-shadow: 0 8px 28px rgb(0 0 0 / .3); }
+.rx-overflow-item { display: flex; align-items: center; gap: 8px; border: 0;
+  background: none; color: var(--rx-text); font: inherit; font-size: 13px;
+  text-align: left; padding: 7px 10px; border-radius: 7px; cursor: pointer; }
+.rx-overflow-item:hover { background: var(--rx-surface); }
+@media (max-width: 560px) { .status-text { display: none; } }

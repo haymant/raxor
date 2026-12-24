@@ -7,7 +7,7 @@ import { ThreadPrimitive } from "@assistant-ui/react";
 import {
   useAgUiInterrupts, useAgUiSubmitInterruptResponses,
 } from "@assistant-ui/react-ag-ui";
-import { useAcpState } from "./elements";
+import { useAcpState } from "./elements.js";
 
 /**
  * Agents section of assistant-ui /elements (57–65), RAXOR-bound:

@@ -19,6 +19,9 @@
       ],
       "@raxor.ai/react/headless": [
         "../../packages/raxor-react/src/headless.ts"
+      ],
+      "@raxor.ai/ui": [
+        "../../packages/raxor-ui/src/index.ts"
       ]
     }
   },

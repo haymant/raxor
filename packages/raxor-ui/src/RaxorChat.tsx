@@ -31,28 +31,38 @@ import {
   Sun, ThumbsUp, Volume2, X,
 } from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
-import "@raxor.ai/react/styles.css";
 import {
   AcpSeedContext, AgentStatusPill, ApprovalNote, ArtifactsPanel, CommandPalette,
   ContextRing, DataPartView, DraftRestore, FeedbackDialogButton,
   GrantsPanel, ModeConfigSelects, NoticeToasts, PlanList, QuoteToolbar,
   ReasoningText, SessionActivity, ToolTimelineStep, mergeAcpState, mergeSessionState,
   RunsPanel, SessionStatusStrip, SubagentList,
-} from "./elements";
+} from "./elements.js";
 import {
   ApprovalCard, ArtifactCard, ElicitationCards, RecommendationCards,
-} from "./agents";
-import { WorkflowPanel } from "./workflow";
+} from "./agents.js";
+import { WorkflowPanel } from "./workflow.js";
 
 /**
- * Minimal RAXOR app: an embedded chat (assistant-ui primitives over the
- * AG-UI runtime) plus an explicit ACP-service connection panel.
- * The published @raxor.ai/react package stays headless; assistant-ui
- * dependencies live only in this app (see docs/ASSISTANT-UI-AUDIT.md).
+ * @raxor.ai/ui — the full RAXOR chat surface as a reusable component,
+ * CopilotKit-style: <RaxorChat agentId="support" className="acme-chat" />.
+ * assistant-ui/xyflow/lucide deps live in this package; @raxor.ai/react
+ * stays headless. Import "@raxor.ai/ui/styles.css" once in the host app.
  */
-
-const DEFAULT_SERVER =
-  (import.meta as any).env?.VITE_RAXOR_SERVER ?? "http://127.0.0.1:8787";
+export interface RaxorChatProps {
+  /** Profile/agent id to select initially (CopilotKit agentId analogue). */
+  agentId?: string;
+  profileId?: string;
+  serverUrl?: string;
+  apiKey?: string;
+  className?: string;
+  theme?: Theme;
+  defaultTheme?: Theme;
+  onThemeChange?: (theme: Theme) => void;
+  /** Show the left control panel initially (default true). */
+  defaultPanelOpen?: boolean;
+}
+const DEFAULT_SERVER = "http://127.0.0.1:8787";
 
 type Theme = "dark" | "light";
 type ConnStatus = "disconnected" | "connecting" | "connected" | "error";
@@ -64,7 +74,8 @@ interface WorkspaceInfo { id: string; name?: string; root_path?: string; vcs_kin
 
 const items = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
 
-function initialTheme(): Theme {
+function initialTheme(fallback?: Theme): Theme {
+  if (fallback) return fallback;
   const q = new URLSearchParams(location.search).get("theme");
   if (q === "dark" || q === "light") return q;
   return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -666,16 +677,18 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
 
 // ---------- app shell ----------
 
-export default function App() {
-  const [theme, setTheme] = useState<Theme>(initialTheme);
+export function RaxorChat(props: RaxorChatProps = {}) {
+  const [theme, setThemeState] = useState<Theme>(() => initialTheme(props.theme ?? props.defaultTheme));
+  const setTheme = useCallback((t: Theme) => { setThemeState(t); props.onThemeChange?.(t); }, [props.onThemeChange]);
+  useEffect(() => { if (props.theme) setThemeState(props.theme); }, [props.theme]);
   const [serverUrl, setServerUrl] = useState(
-    () => localStorage.getItem("raxor-server") ?? DEFAULT_SERVER);
-  const [token, setToken] = useState(() => sessionStorage.getItem("raxor-token") ?? "");
+    () => props.serverUrl ?? localStorage.getItem("raxor-server") ?? DEFAULT_SERVER);
+  const [token, setToken] = useState(() => props.apiKey ?? sessionStorage.getItem("raxor-token") ?? "");
   const [status, setStatus] = useState<ConnStatus>("disconnected");
   const [error, setError] = useState("");
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
-  const [profileId, setProfileId] = useState("default");
+  const [profileId, setProfileId] = useState(props.profileId ?? props.agentId ?? "default");
   const [threads, setThreads] = useState<ThreadInfo[]>([]);
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
   const [workspaceId, setWorkspaceId] = useState("");
@@ -694,10 +707,28 @@ export default function App() {
   const [session, setSession] = useState(0); // bump to remount chat on reconnect
   const [threadQuery, setThreadQuery] = useState("");
   const [acpSeed, setAcpSeed] = useState<any>(undefined);
-  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerOpen, setDrawerOpen] = useState(() => props.defaultPanelOpen ?? window.innerWidth > 900);
+  const [panelWidth, setPanelWidth] = useState(() => {
+    const w = Number(localStorage.getItem("raxor-panel-width"));
+    return w >= 240 && w <= 560 ? w : 300;
+  });
+  const [renaming, setRenaming] = useState<{ id: string; value: string; source: "header" | "list" } | null>(null);
+  // User renames win over agent session_info titles (which would
+  // otherwise revert the name on the next state update).
+  const titleOverrides = useRef<Record<string, string>>({});
+  const headerRef = useRef<HTMLElement | null>(null);
+  const [headerWidth, setHeaderWidth] = useState(1280);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  useEffect(() => {
+    const el = headerRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(([e]) => setHeaderWidth(e.contentRect.width));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   useEffect(() => {
     if (!drawerOpen) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setDrawerOpen(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && window.innerWidth <= 900) setDrawerOpen(false); };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
   }, [drawerOpen]);
@@ -737,7 +768,9 @@ export default function App() {
   const refreshThreads = useCallback(async () => {
     try {
       const res = await rest("/conversations?limit=50");
-      if (res.ok) setThreads(items(await res.json()).filter((t) => !t.archived_at));
+      if (res.ok) setThreads(items(await res.json()).filter((t) => !t.archived_at)
+        .map((t) => titleOverrides.current[t.id]
+          ? { ...t, title: titleOverrides.current[t.id] } : t));
     } catch { /* panel stays as-is */ }
   }, [rest]);
 
@@ -897,19 +930,32 @@ export default function App() {
   };
 
   const newConversation = () => {
-    setDrawerOpen(false);
+    if (window.innerWidth <= 900) setDrawerOpen(false);
     const id = crypto.randomUUID();
     localStorage.setItem("raxor-conversation", id);
     setConversationId(id);
   };
 
   const selectConversation = (id: string) => {
-    setDrawerOpen(false);
+    if (window.innerWidth <= 900) setDrawerOpen(false);
     localStorage.setItem("raxor-conversation", id);
     setConversationId(id);
     const bound = threads.find((t) => t.id === id)?.primary_workspace_id ?? "";
     setWorkspaceId(bound);
     agent?.setWorkspaceId(bound || undefined);
+  };
+
+  const commitRename = async () => {
+    if (!renaming) return;
+    const title = renaming.value.trim();
+    const id = renaming.id;
+    setRenaming(null);
+    if (!title) return;
+    titleOverrides.current[id] = title;
+    setThreads((ts) => ts.map((t) => t.id === id ? { ...t, title } : t));
+    await rest(`/conversations/${id}`, {
+      method: "PATCH", body: JSON.stringify({ title }),
+    }).catch(() => undefined);
   };
 
   const profileOptions = [
@@ -923,7 +969,7 @@ export default function App() {
   ];
 
   return (
-    <div className="app">
+    <div className={`app rx-root${props.className ? ` ${props.className}` : ""}`} data-theme={theme} style={{ ["--rx-panel-width" as any]: `${panelWidth}px` }}>
       <CommandPalette actions={[
         { id: "new", label: "New conversation", run: newConversation },
         { id: "dark", label: "Dark theme", run: () => setTheme("dark") },
@@ -935,33 +981,89 @@ export default function App() {
           run: () => selectConversation(t.id),
         })),
       ]} />
-      <header className="topbar">
-        <button className="rx-menu-btn" aria-label="Open panel" aria-expanded={drawerOpen}
-          onClick={() => setDrawerOpen(true)}>
-          <Menu size={18} />
-        </button>
-        <div className="brand">RAXOR</div>
-        <div className="topbar-right">
-          <span className={`dot dot-${status}`} aria-hidden />
-          <span className="status-text" role="status">
-            {status === "connected" ? `Connected · ${profileId}` : status}
-          </span>
-          <button
-            className="ghost-btn"
-            aria-label="Toggle theme"
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-          >
-            {theme === "dark" ? <><Sun size={14} /> Light</> : <><Moon size={14} /> Dark</>}
-          </button>
-        </div>
+      <header className="topbar" ref={headerRef as any}>
+        {(() => {
+          const convTitle = threads.find((t) => t.id === conversationId)?.title ?? "";
+          const actions = [
+            { id: "panel", label: "Toggle panel", icon: <Menu size={15} />,
+              run: () => setDrawerOpen(!drawerOpen), expanded: drawerOpen },
+            { id: "new", label: "New conversation", icon: <Plus size={15} />,
+              run: newConversation },
+            { id: "refresh", label: "Refresh conversations", icon: <RefreshCw size={15} />,
+              run: () => void refreshThreads() },
+            { id: "theme", label: "Toggle theme",
+              icon: theme === "dark" ? <Sun size={15} /> : <Moon size={15} />,
+              run: () => setTheme(theme === "dark" ? "light" : "dark") },
+          ];
+          // Icon buttons take at most half the header width (36px each
+          // incl. gap); the rest collapse into the overflow menu.
+          const budget = Math.min(headerWidth * 0.5, Math.max(36, headerWidth - 230));
+          const maxButtons = Math.max(1, Math.floor(budget / 36));
+          const visible = actions.slice(0, maxButtons);
+          const overflow = actions.slice(maxButtons);
+          return (<>
+            <div className="brand">RAXOR</div>
+            {renaming?.id === conversationId && renaming.source === "header" ? (
+              <input className="rx-rename-input rx-conv-name-input" aria-label="Conversation name" autoFocus
+                value={renaming.value}
+                onChange={(e) => setRenaming({ id: conversationId, value: e.target.value, source: "header" })}
+                onBlur={() => void commitRename()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void commitRename();
+                  if (e.key === "Escape") setRenaming(null);
+                }} />
+            ) : (
+              <span className="rx-conv-name" title={convTitle || "Double-click to rename"}
+                data-tooltip={convTitle || "Double-click to rename"}
+                onDoubleClick={() => setRenaming({ id: conversationId, value: convTitle, source: "header" })}>
+                {convTitle}
+              </span>
+            )}
+            <div className="topbar-right">
+              <span className={`dot dot-${status}`} aria-hidden />
+              <span className="status-text" role="status">
+                {status === "connected" ? `Connected · ${profileId}` : status}
+              </span>
+              <span className="rx-header-actions">
+                {visible.map((a) => (
+                  <button key={a.id} className="rx-icon-btn rx-header-btn"
+                    aria-label={a.label} title={a.label} data-tooltip={a.label}
+                    aria-expanded={(a as any).expanded}
+                    onClick={a.run}>{a.icon}</button>
+                ))}
+                {overflow.length ? (
+                  <span className="rx-overflow">
+                    <button className="rx-icon-btn rx-header-btn"
+                      aria-label="More header actions" title="More actions"
+                      data-tooltip="More actions" aria-expanded={overflowOpen}
+                      onClick={() => setOverflowOpen(!overflowOpen)}>
+                      <Ellipsis size={15} />
+                    </button>
+                    {overflowOpen ? (
+                      <span className="rx-overflow-menu" role="menu">
+                        {overflow.map((a) => (
+                          <button key={a.id} className="rx-overflow-item" role="menuitem"
+                            aria-label={a.label} title={a.label}
+                            onClick={() => { setOverflowOpen(false); a.run(); }}>
+                            {a.icon} {a.label}
+                          </button>
+                        ))}
+                      </span>
+                    ) : null}
+                  </span>
+                ) : null}
+              </span>
+            </div>
+          </>);
+        })()}
       </header>
 
-      <div className="layout">
+      <div className={`layout${drawerOpen ? " panel-open" : " panel-closed"}`}>
         {drawerOpen ? (
           <div className="rx-scrim" aria-hidden onClick={() => setDrawerOpen(false)} />
         ) : null}
         <aside className={`sidebar${drawerOpen ? " drawer-open" : ""}`}
-          aria-label="Control panel">
+          aria-label="Control panel" role="dialog" aria-hidden={!drawerOpen}>
           <section className="card" aria-label="ACP service connection">
             <h2>ACP service</h2>
             <label className="field">
@@ -1021,7 +1123,7 @@ export default function App() {
             <section className="card" aria-label="Conversations">
               <div className="card-head">
                 <h2>Conversations</h2>
-                <button className="ghost-btn" onClick={newConversation}>+ New</button>
+                <button className="ghost-btn" title="New conversation" data-tooltip="New conversation" onClick={newConversation}>+ New</button>
               </div>
               <input className="rx-thread-search" aria-label="Search conversations"
                 placeholder="Search conversations…" value={threadQuery}
@@ -1046,14 +1148,31 @@ export default function App() {
                       <React.Fragment key={t.id}>
                         {head ? <div className="rx-thread-group">{head}</div> : null}
                         <div className="rx-thread-row">
+                          {renaming?.id === t.id ? (
+                              <input className="rx-rename-input" aria-label="Conversation name"
+                                ref={(el) => { if (el && document.activeElement !== el) setTimeout(() => el.focus(), 50); }}
+                                value={renaming.value}
+                                onChange={(e) => setRenaming({ id: t.id, value: e.target.value, source: "list" })}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") void commitRename();
+                                  if (e.key === "Escape") setRenaming(null);
+                                }} />
+                          ) : (
                           <button
                             className={`thread ${t.id === conversationId ? "active" : ""}`}
                             onClick={() => selectConversation(t.id)}
+                            onDoubleClick={() => setRenaming({ id: t.id, value: t.title ?? "", source: "list" })}
                             title={t.title ?? t.id}
                           >
-                            <span className="rx-thread-title">
-                              {t.title ?? t.id.slice(0, 8)}
-                            </span>
+                              <span className="rx-thread-title"
+                                title="Double-click to rename"
+                                onClick={(e) => { if (e.detail > 1) e.stopPropagation(); }}
+                                onDoubleClick={(e) => {
+                                  e.stopPropagation();
+                                  setRenaming({ id: t.id, value: t.title ?? "", source: "list" });
+                                }}>
+                                {t.title ?? t.id.slice(0, 8)}
+                              </span>
                             {(t.updated_at ?? t.created_at) ? (
                               <span className="rx-thread-time">
                                 {new Date(t.updated_at ?? t.created_at!)
@@ -1064,6 +1183,7 @@ export default function App() {
                               </span>
                             ) : null}
                           </button>
+                          )}
                           <button className="rx-thread-archive" aria-label="Archive conversation"
                             title="Archive"
                             onClick={() => void rest(`/conversations/${t.id}/archive`,
@@ -1077,7 +1197,7 @@ export default function App() {
                 })()}
                 {!threads.length ? <p className="hint">No conversations yet — send a message.</p> : null}
               </nav>
-              <button className="ghost-btn" onClick={() => void refreshThreads()}>Refresh list</button>
+              <button className="ghost-btn" title="Refresh conversations" data-tooltip="Refresh conversations" onClick={() => void refreshThreads()}>Refresh list</button>
             </section>
           ) : null}
 
@@ -1140,7 +1260,24 @@ export default function App() {
               <ArtifactsPanel rest={rest} conversationId={conversationId} />
             </>
           ) : null}
-        </aside>
+                  <div className="rx-panel-resize" role="separator" aria-orientation="vertical"
+            aria-label="Resize panel" title="Drag to resize panel"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              const startX = e.clientX, startW = panelWidth;
+              const move = (ev: PointerEvent) => {
+                const w = Math.min(560, Math.max(240, startW + ev.clientX - startX));
+                setPanelWidth(w);
+                localStorage.setItem("raxor-panel-width", String(w));
+              };
+              const up = () => {
+                removeEventListener("pointermove", move);
+                removeEventListener("pointerup", up);
+              };
+              addEventListener("pointermove", move);
+              addEventListener("pointerup", up);
+            }} />
+</aside>
 
         <main className="centre">
           {agent ? (
@@ -1149,7 +1286,9 @@ export default function App() {
               conversationTitle: threads.find((t) => t.id === conversationId)?.title,
               profileId, profiles, agents, workspaceFiles,
               acpSeed, onAcpSeed: (state: any) => setAcpSeed((prev: any) => mergeSessionState(prev, state)),
-              onSessionInfo: (title) => setThreads((ts) => {
+              onSessionInfo: (title) => {
+                if (titleOverrides.current[conversationId]) return;
+                setThreads((ts) => {
                 const found = ts.some((t) => t.id === conversationId);
                 const next = found
                   ? ts.map((t) => t.id === conversationId
@@ -1157,7 +1296,8 @@ export default function App() {
                   : [{ id: conversationId, title,
                        updated_at: new Date().toISOString() }, ...ts];
                 return next;
-              }),
+                });
+              },
               onNewConversation: newConversation, onTheme: setTheme,
             }} />
           ) : (
@@ -1175,3 +1315,5 @@ export default function App() {
     </div>
   );
 }
+
+export default RaxorChat;

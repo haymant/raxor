@@ -277,7 +277,7 @@ test("narrow viewport: panel is a header-menu drawer, chat full width", async ({
   // Panel hidden by default; menu button in header opens the drawer.
   const sidebar = page.locator(".sidebar");
   await expect(sidebar).not.toHaveClass(/drawer-open/);
-  const menu = page.getByRole("button", { name: "Open panel" });
+  const menu = page.getByRole("button", { name: "Toggle panel" });
   await expect(menu).toBeVisible();
   await menu.click();
   await expect(sidebar).toHaveClass(/drawer-open/);
@@ -308,8 +308,8 @@ test("desktop conversation: message pair, actions, timeline screenshot", async (
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
-  // Desktop: no menu button, sidebar in flow.
-  await expect(page.getByRole("button", { name: "Open panel" })).toBeHidden();
+  // Desktop: tiny header with panel toggle, sidebar in flow.
+  await expect(page.getByRole("button", { name: "Toggle panel" })).toBeVisible();
   await page.getByPlaceholder(/Send a message/).fill("hi tool");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText(/Tool finished/)).toBeVisible({ timeout: 15_000 });
@@ -700,4 +700,92 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await expect(page.getByRole("dialog", { name: "Workflow diagram expanded" }))
     .toBeVisible();
   await page.screenshot({ path: "test-results/agents-workflow.png", fullPage: true });
+});
+
+test("shell: tiny header, resizable panel persists, dblclick rename", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await login(page);
+  const headerH = await page.locator(".topbar").evaluate(
+    (el) => el.getBoundingClientRect().height);
+  expect(headerH).toBeLessThanOrEqual(40);
+  // Icon buttons carry tooltips.
+  await expect(page.getByRole("button", { name: "Toggle panel" }))
+    .toHaveAttribute("data-tooltip", "Toggle panel");
+  // Drag panel edge wider; width persists across reload.
+  const sidebar = page.locator(".sidebar");
+  const before = (await sidebar.boundingBox())!.width;
+  const handle = page.locator(".rx-panel-resize");
+  const hb = (await handle.boundingBox())!;
+  await page.mouse.move(hb.x + 3, hb.y + 200);
+  await page.mouse.down();
+  await page.mouse.move(hb.x + 103, hb.y + 200, { steps: 10 });
+  await page.mouse.up();
+  await expect.poll(async () => (await sidebar.boundingBox())!.width)
+    .toBeGreaterThan(before + 60);
+  const widened = (await sidebar.boundingBox())!.width;
+  await page.reload();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  await expect.poll(async () => (await sidebar.boundingBox())!.width)
+    .toBeGreaterThan(widened - 5);
+  // Send so the conversation exists, then double-click rename in list.
+  await page.getByPlaceholder(/Send a message/).fill("rename probe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/).last())
+    .toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Refresh list" }).click();
+  const title = page.locator(".rx-thread-title").first();
+  await title.dblclick();
+  const editor = page.getByLabel("Conversation name").last();
+  await editor.fill("Renamed conversation");
+  await expect(editor).toHaveValue("Renamed conversation");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".rx-thread-title").first())
+    .toHaveText("Renamed conversation");
+  await expect(page.locator(".rx-conv-name")).toHaveText("Renamed conversation");
+  await page.screenshot({ path: "../../your_files/raxor-lib-shell-2026-12-24.png" });
+  // Header toggle hides/shows the panel dialog.
+  await page.getByRole("button", { name: "Toggle panel" }).click();
+  await expect(sidebar).toBeHidden();
+  await page.getByRole("button", { name: "Toggle panel" }).click();
+  await expect(sidebar).toBeVisible();
+});
+
+test("responsive header: title truncates, buttons <=50%, overflow menu works", async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 740 });
+  await page.goto("/?theme=dark");
+  await page.getByLabel("API key").fill(token);
+  // Panel is a drawer at narrow width; open it to connect.
+  await page.getByRole("button", { name: "Toggle panel" }).click();
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  await page.keyboard.press("Escape");
+  const header = page.locator(".topbar");
+  const headerBox = (await header.boundingBox())!;
+  const actionsBox = (await page.locator(".rx-header-actions").boundingBox())!;
+  expect(actionsBox.width).toBeLessThanOrEqual(headerBox.width * 0.5 + 1);
+  // Overflow exists at this width and its actions work (theme flips).
+  const more = page.getByRole("button", { name: "More header actions" });
+  await expect(more).toBeVisible();
+  await more.click();
+  const themeItem = page.getByRole("menuitem", { name: "Toggle theme" });
+  await expect(themeItem).toBeVisible();
+  await themeItem.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  // Long title truncates with ellipsis instead of overlapping buttons.
+  await page.evaluate(() => {
+    const el = document.querySelector(".rx-conv-name")!;
+    el.textContent = "A very long conversation title that cannot fit in a narrow header at all";
+    (el as HTMLElement).title = el.textContent;
+  });
+  const title = page.locator(".rx-conv-name");
+  const truncated = await title.evaluate((el) =>
+    el.scrollWidth > el.clientWidth
+    && getComputedStyle(el).textOverflow === "ellipsis");
+  expect(truncated).toBe(true);
+  const titleBox = (await title.boundingBox())!;
+  const actionsBox2 = (await page.locator(".rx-header-actions").boundingBox())!;
+  expect(titleBox.x + titleBox.width).toBeLessThanOrEqual(actionsBox2.x + 1);
+  await page.screenshot({ path: "../../your_files/raxor-lib-header-narrow-2026-12-24.png" });
 });

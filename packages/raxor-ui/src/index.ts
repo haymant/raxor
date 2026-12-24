@@ -1,0 +1,19 @@
+export { RaxorChat, type RaxorChatProps } from "./RaxorChat.js";
+export { default } from "./RaxorChat.js";
+/** CopilotKit-style provider alias: RaxorChat is self-contained (it owns
+ *  connection state), so the provider is the component itself; exported
+ *  for hosts that prefer provider-shaped composition. */
+export { RaxorChat as RaxorProvider } from "./RaxorChat.js";
+// Composable panels/elements for custom shells.
+export {
+  ApprovalCard, ArtifactCard, ElicitationCards, OptionList, QuestionFlow,
+  RecommendationCards,
+} from "./agents.js";
+export {
+  AgentStatusPill, ArtifactsPanel, CommandPalette, ContextDisplayView,
+  ContextRing, DataPartView, FeedbackDialogButton, GrantsPanel, ModeConfigSelects,
+  NoticeToasts, PlanList, PlanListView, ReasoningText, RunsPanel,
+  SessionActivity, SessionStatusStrip, SubagentList, SubagentListView,
+  ToolTimelineStep,
+} from "./elements.js";
+export { WorkflowPanel, WorkflowDiagram } from "./workflow.js";

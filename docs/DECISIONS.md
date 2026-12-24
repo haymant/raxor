@@ -57,3 +57,17 @@
   semantics, elicitation/option-list durable gates, generative-UI allowlist,
   mention/slash semantics + command registry, i18n/RTL scope, message queue
   vs steer, reasoning retention. See ASSISTANT-UI-ADR-MAP.md §3.
+- 2026-12-24 library split (LI): main app moved from apps/raxor-ui into
+  publishable @raxor.ai/ui (packages/raxor-ui) — <RaxorChat agentId
+  className serverUrl apiKey theme/> CopilotKit-style, styles.css export,
+  panels/elements composable exports, assistant-ui/xyflow/lucide deps in
+  the library. @raxor.ai/react stays headless (Option C). Web app is a
+  thin shell (~20 lines: env/theme param + mount); Tauri desktop already
+  wraps the web dist, so it inherits the same component. Supersedes
+  "assistant-ui in app only" above (now: in @raxor.ai/ui only). Publish
+  still needs LI npm auth; verify with npm pack --dry-run.
+- 2026-12-24 shell UX (LI): tiny 36px header, icon buttons with tooltips,
+  left panel is a resizable draggable dialog invoked from the header
+  (push layout desktop, overlay drawer <=900px, width persisted),
+  conversation name double-click editable (PATCH /conversations/{id}
+  title; existing endpoint, no server change).
