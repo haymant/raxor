@@ -56,6 +56,7 @@ import {
   type DialogBounds, type DialogGeometry, type RaxorDialogId,
 } from "./dialogs.js";
 import { MarkdownCodeHighlighter } from "./highlight.js";
+import { AssistantMarkdown } from "./math.js";
 import { EffectsLeasesPanel, RunInspector } from "./ops.js";
 export type { RaxorDialogId } from "./dialogs.js";
 
@@ -235,7 +236,7 @@ function MessageView() {
                   return (
                     <div data-rx-anchor={messageId
                       ? `part:${messageId}:text:${part.index ?? ""}` : undefined}>
-                      <MarkdownTextPrimitive className="rx-md" components={{ SyntaxHighlighter: MarkdownCodeHighlighter }} />
+                      <AssistantMarkdown />
                     </div>
                   );
                 case "reasoning":

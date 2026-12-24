@@ -976,3 +976,9 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-queued-remove { border: 0; background: none; color: var(--rx-muted);
   cursor: pointer; display: inline-flex; padding: 2px; }
 .rx-queued-remove:hover { color: var(--rx-danger); }
+
+/* B3 KaTeX math (assistant text): block math scrolls, never widens
+   the bubble; inherits theme text color. */
+.rx-md .katex-display { overflow-x: auto; overflow-y: hidden;
+  padding: 4px 0; margin: 8px 0; }
+.rx-md .katex { font-size: 1.05em; }

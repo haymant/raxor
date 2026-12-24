@@ -1867,3 +1867,21 @@ test("B1: queue while streaming, cancel queued, auto-send in order", async ({ pa
   expect(oneAt).toBeGreaterThanOrEqual(0);
   expect(threeAt).toBeGreaterThan(oneAt);
 });
+
+test("B3: LaTeX math lazy assistant-only, currency + raw HTML sanitized", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("math sample $y^2$");
+  await page.getByRole("button", { name: "Send" }).click();
+  const assistant = page.locator(".rx-bubble-assistant").last();
+  // Inline + block KaTeX render (lazy chunk loads on first math).
+  await expect(assistant.locator(".katex")).toHaveCount(2, { timeout: 15_000 });
+  await expect(assistant.locator(".katex-display")).toHaveCount(1);
+  await expect(assistant).toContainText("Costs $5 and $10 total.");
+  // Raw HTML stays inert: no script/img elements from agent text.
+  await expect(assistant.locator("script")).toHaveCount(0);
+  await expect(assistant.locator("img")).toHaveCount(0);
+  // Assistant-only: the user's own $y^2$ is not reinterpreted.
+  const user = page.locator(".rx-bubble-user").last();
+  await expect(user).toContainText("$y^2$");
+  await expect(user.locator(".katex")).toHaveCount(0);
+});

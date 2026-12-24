@@ -609,6 +609,11 @@ fn main() {
                             "text":"# RAXOR\n"}}]}),
                     );
                     chunk(&mut out, &session, "Tool finished.");
+                } else if text.contains("math sample") {
+                    // B3: inline + block math, currency that must not
+                    // become math, raw HTML that must stay sanitized.
+                    chunk(&mut out, &session,
+                        "Inline $E = mc^2$ done.\n\n$$\\int_0^1 x^2 \\, dx = \\frac{1}{3}$$\n\nCosts $5 and $10 total. <script>alert(1)</script><img src=x onerror=alert(2)>");
                 } else if text.contains("code sample") {
                     // B2: fenced code (known + unknown language).
                     chunk(&mut out, &session,
