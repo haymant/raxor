@@ -962,3 +962,17 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   display: flex; flex-direction: column; gap: 4px; }
 .rx-event-log li { display: flex; gap: 8px; flex-wrap: wrap;
   align-items: baseline; }
+
+/* B1 queued-while-streaming chips (composer). */
+.rx-queued { display: flex; flex-direction: column; gap: 4px; }
+.rx-queued:empty { display: none; }
+.rx-queued-chip { display: flex; align-items: center; gap: 8px;
+  border: 1px dashed var(--rx-border); border-radius: 10px;
+  padding: 4px 8px; font-size: 13px; color: var(--rx-muted);
+  background: var(--rx-surface); }
+.rx-queued-label { font-size: 11px; font-weight: 600;
+  text-transform: uppercase; letter-spacing: .04em; color: var(--rx-accent); }
+.rx-queued-text { flex: 1; overflow-wrap: anywhere; color: var(--rx-text); }
+.rx-queued-remove { border: 0; background: none; color: var(--rx-muted);
+  cursor: pointer; display: inline-flex; padding: 2px; }
+.rx-queued-remove:hover { color: var(--rx-danger); }

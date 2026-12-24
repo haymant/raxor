@@ -1832,3 +1832,38 @@ test("petri export/import: self-contained JSON renders after switch", async ({ p
   await expect(dlg.locator("[data-slot=\"workflow-import-banner\"]"))
     .toHaveCount(0);
 });
+
+test("B1: queue while streaming, cancel queued, auto-send in order", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("stream please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Stream part one.")).toBeVisible({ timeout: 15_000 });
+  // While streaming: Queue (not Send) + Stop both offered; no steer.
+  await expect(page.getByRole("button", { name: "Queue message" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Stop" })).toBeVisible();
+  const input = page.getByPlaceholder("Send a message…");
+  await input.fill("queued one");
+  await input.press("Enter");
+  await input.fill("queued two");
+  await page.getByRole("button", { name: "Queue message" }).click();
+  await input.fill("queued three");
+  await page.getByRole("button", { name: "Queue message" }).click();
+  const chips = page.locator('[data-slot="queued-message"]');
+  await expect(chips).toHaveCount(3);
+  await expect(chips.nth(0)).toContainText("queued one");
+  await expect(chips.nth(1)).toContainText("queued two");
+  await expect(chips.nth(2)).toContainText("queued three");
+  // Cancel the middle one; the rest keep their order.
+  await chips.nth(1).getByRole("button", { name: "Cancel queued message" }).click();
+  await expect(chips).toHaveCount(2);
+  await expect(page.getByText("Stream part two.")).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("You said: queued one")).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("You said: queued three")).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("queued two")).toHaveCount(0);
+  await expect(chips).toHaveCount(0);
+  const userTexts = await page.locator(".rx-bubble-user").allTextContents();
+  const oneAt = userTexts.findIndex((t) => t.includes("queued one"));
+  const threeAt = userTexts.findIndex((t) => t.includes("queued three"));
+  expect(oneAt).toBeGreaterThanOrEqual(0);
+  expect(threeAt).toBeGreaterThan(oneAt);
+});

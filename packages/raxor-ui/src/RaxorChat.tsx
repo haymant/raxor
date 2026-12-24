@@ -9,6 +9,7 @@ import {
   ErrorPrimitive,
   ExportedMessageRepository,
   MessagePrimitive,
+  QueueItemPrimitive,
   ThreadPrimitive,
   WebSpeechDictationAdapter,
   WebSpeechSynthesisAdapter,
@@ -614,6 +615,17 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const runtime = useAgUiRuntime({
     agent: agent as any,
     showThinking: true,
+    // B1 queue-while-streaming: a message sent while a run is in
+    // flight (or parked on an approval/elicitation interrupt) is
+    // buffered by the runtime and auto-sent, in order, when the run
+    // settles; chips below render it with a cancel. Steer/inject is
+    // NOT offered: ACP as negotiated here advertises no steer
+    // capability (initialize agentCapabilities carries no steer flag
+    // and there is no mid-prompt inject method), so faking one would
+    // silently interrupt the agent. If an agent ever advertises a
+    // steer channel, gate a steer control on that advertisement —
+    // see docs/WAVES.md B1 / DECISIONS.md.
+    unstable_enableMessageQueue: true,
     adapters: {
       attachments: new ArtifactAttachmentAdapter(agent, ctx.conversationId) as any,
       dictation: new WebSpeechDictationAdapter(),
@@ -823,6 +835,24 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                 ))}
               </ComposerPrimitive.TriggerPopoverItems>
             </ComposerPrimitive.TriggerPopover>
+          {/* B1: queued-while-streaming chips, oldest first; each
+              cancellable until the runtime auto-sends it. */}
+          <div className="rx-queued" aria-label="Queued messages">
+            <ComposerPrimitive.Queue>
+              {({ queueItem }: any) => (
+                <span key={queueItem.id} className="rx-queued-chip"
+                  data-slot="queued-message">
+                  <span className="rx-queued-label">Queued</span>
+                  <QueueItemPrimitive.Text className="rx-queued-text" />
+                  <QueueItemPrimitive.Remove className="rx-queued-remove"
+                    aria-label="Cancel queued message"
+                    title="Cancel queued message">
+                    <X size={12} />
+                  </QueueItemPrimitive.Remove>
+                </span>
+              )}
+            </ComposerPrimitive.Queue>
+          </div>
           <div className="rx-attachments">
           <ComposerPrimitive.Attachments>
             {() => (
@@ -865,7 +895,11 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             <ThreadPrimitive.If running={false}>
               <ComposerPrimitive.Send className="rx-send" aria-label="Send" title="Send"><ArrowUp size={16} /></ComposerPrimitive.Send>
             </ThreadPrimitive.If>
+            {/* B1: while streaming, Send queues instead of vanishing;
+                Stop stays available beside it. */}
             <ThreadPrimitive.If running>
+              <ComposerPrimitive.Send className="rx-send" aria-label="Queue message"
+                title="Queue (sends when the current run finishes)"><ArrowUp size={16} /></ComposerPrimitive.Send>
               <ComposerPrimitive.Cancel className="rx-stop" aria-label="Stop" title="Stop"><Square size={14} /></ComposerPrimitive.Cancel>
             </ThreadPrimitive.If>
           </div>

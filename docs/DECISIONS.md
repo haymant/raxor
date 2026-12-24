@@ -112,3 +112,12 @@
   enrich/observe return to the same context place/version
   (test-arc pair), incorporated sources append to provenance;
   reasoning/response/final likewise provenance/answer, no bump.
+- 2026-12-24 WAVES defaults accepted (LI): group 1 built as proposed —
+  B1 queue-while-streaming (chips + cancel + in-order auto-send; steer
+  only if an agent advertises it — ACP as negotiated advertises no
+  steer capability / mid-prompt inject, so no steer control), B3
+  LaTeX on (remark-math + rehype-katex, lazy, assistant text only,
+  raw HTML stays sanitized), E8 dir="auto" on message/composer (no
+  i18n framework for v1), C5 effort only via agent config options +
+  guardrail-severity notice rendering, C6 approval gate unchanged +
+  read-only per-file diff expansion in the card.
