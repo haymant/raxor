@@ -10,3 +10,11 @@ description="RAXOR raxor-protocol"
 serde.workspace=true
 serde_json.workspace=true
 agent-client-protocol.workspace=true
+
+[features]
+# E9 v2 preview: compile-check the SDK's unstable v2 schema types.
+# Default off and NOT wired into the bridge — the bridge speaks the
+# v1 wire only and rejects a v2 negotiation answer even when
+# RAXOR_ACP_V2=1 (see docs/DECISIONS.md). Enabling this feature must
+# never change v1 behavior.
+acp-v2-preview = ["agent-client-protocol/unstable_protocol_v2"]

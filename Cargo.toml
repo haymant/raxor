@@ -11,7 +11,10 @@ repository = "https://github.com/haymant/raxor"
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# preserve_order: JSON object key order must not depend on cargo
+# feature unification (fake agent built alone vs workspace) — e.g.
+# elicitation schema property order = question-flow step order (E9 gate).
+serde_json = { version = "1.0", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.11"

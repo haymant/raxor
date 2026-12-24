@@ -70,6 +70,11 @@ pub struct AcpHandle {
     /// rebind changes the desired cwd; a handle whose cwd differs must
     /// never serve another run (LI 2026-12-24).
     pub cwd: Mutex<Option<String>>,
+    /// E9: initialize negotiation record (requested/negotiated version,
+    /// v2-preview flag, load/resume advertisement, session setup path
+    /// actually taken). Mirrored into folded state `acp.negotiation`
+    /// so it persists in acp_sessions.state_json across restarts.
+    pub negotiation: Mutex<Value>,
 }
 
 impl AcpHandle {
@@ -85,6 +90,7 @@ impl AcpHandle {
             session_state: Mutex::new(json!({"plan": [], "acp": {}})),
             persist: Mutex::new(None),
             cwd: Mutex::new(None),
+            negotiation: Mutex::new(json!({})),
         })
     }
     pub async fn bind_persistence(
@@ -583,6 +589,78 @@ pub fn path_within(root: &str, path: &str) -> bool {
     path == root || path.starts_with(&root)
 }
 
+/// E9: ACP protocol version RAXOR offers at `initialize`. The v1 wire
+/// is the only wire the bridge speaks; `RAXOR_ACP_V2=1` is a preview
+/// opt-in that is recorded in the negotiation record but does NOT
+/// offer or accept v2 — speaking v1 methods after negotiating v2
+/// would be a fake v2 wire. The SDK's v2 schema is compile-checked
+/// behind raxor-protocol's `acp-v2-preview` cargo feature (default
+/// off, not wired); see docs/DECISIONS.md.
+pub const ACP_REQUESTED_VERSION: i64 = 1;
+
+pub fn acp_v2_preview_enabled() -> bool {
+    std::env::var("RAXOR_ACP_V2")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// Validate the agent's `initialize` protocolVersion against what we
+/// offered. ACP negotiation: the agent answers with a version it
+/// supports, never above the client's offer. Anything but the offered
+/// v1 is rejected — including v2 while the preview flag is on, since
+/// no v2 wire is implemented yet.
+pub fn negotiate_protocol(requested: i64, returned: i64, v2_preview: bool) -> Result<i64, String> {
+    if returned == requested && returned == ACP_REQUESTED_VERSION {
+        return Ok(returned);
+    }
+    Err(format!(
+        "unsupported ACP protocolVersion {returned} (offered v{requested}; \
+         v2 preview flag {} does not enable a v2 wire yet — agent must \
+         negotiate v1)",
+        if v2_preview { "RAXOR_ACP_V2=1" } else { "off" }
+    ))
+}
+
+/// E9 session setup plan for a (re)spawned agent connection.
+/// `session/resume` (sessionCapabilities.resume) is preferred: it
+/// reattaches without replaying history. `session/load`
+/// (loadSession) replays the whole history as session/update
+/// notifications, which the bridge folds into state only (no run is
+/// listening during ensure_session, so nothing is re-persisted as
+/// messages). No prior id or no advertisement => session/new.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionSetup {
+    New,
+    Resume(String),
+    Load(String),
+}
+
+pub fn agent_supports_resume(caps: &Value) -> bool {
+    // Schema: sessionCapabilities.resume = {} (object) when supported.
+    let r = &caps["sessionCapabilities"]["resume"];
+    r.is_object() || r.as_bool() == Some(true)
+}
+pub fn agent_supports_load(caps: &Value) -> bool {
+    caps["loadSession"].as_bool() == Some(true)
+}
+
+/// Ordered setup attempts: resume, then load, then new. Callers fall
+/// through on error (e.g. agent forgot the session after its own
+/// restart) and record why in the negotiation record.
+pub fn plan_session_setup(caps: &Value, prior_session_id: Option<&str>) -> Vec<SessionSetup> {
+    let mut plan = Vec::new();
+    if let Some(prior) = prior_session_id.filter(|p| !p.is_empty()) {
+        if agent_supports_resume(caps) {
+            plan.push(SessionSetup::Resume(prior.to_string()));
+        }
+        if agent_supports_load(caps) {
+            plan.push(SessionSetup::Load(prior.to_string()));
+        }
+    }
+    plan.push(SessionSetup::New);
+    plan
+}
+
 pub async fn ensure_session(
     st: &AppState,
     session_record_id: &str,
@@ -661,11 +739,12 @@ pub async fn ensure_session(
             sess["state_json"].clone(),
         )
         .await;
+    let v2_preview = acp_v2_preview_enabled();
     let init = handle
         .request(
             "initialize",
             json!({
-                "protocolVersion": 1,
+                "protocolVersion": ACP_REQUESTED_VERSION,
                 "clientCapabilities": {
                     "fs": {"readTextFile": false, "writeTextFile": false},
                     "terminal": false,
@@ -678,33 +757,101 @@ pub async fn ensure_session(
             }),
         )
         .await?;
-    let version = init["protocolVersion"].as_i64().unwrap_or(0);
-    let v2_enabled = std::env::var("RAXOR_ACP_V2")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-    if version != 1 && !(version == 2 && v2_enabled) {
-        anyhow::bail!(
-            "unsupported ACP protocolVersion {version} (v1 required; v2 gated by RAXOR_ACP_V2=1)"
-        );
+    let returned = init["protocolVersion"].as_i64().unwrap_or(0);
+    let version = negotiate_protocol(ACP_REQUESTED_VERSION, returned, v2_preview)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let caps = init["agentCapabilities"].clone();
+    *handle.capabilities.lock().await = caps.clone();
+    // E9 restart-continue: a durable acp_session_id from a previous
+    // server/agent process is reattached capability-gated
+    // (resume > load > new), never blindly. Only when the recorded
+    // cwd still matches: a workspace rebind supersedes the record in
+    // resolve_session_record, and resuming into the wrong cwd would
+    // resurrect the old workspace session.
+    let prior_session_id = sess["acp_session_id"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .filter(|_| sess["cwd"].as_str().map(|c| c == cwd).unwrap_or(true))
+        .map(|p| p.to_string());
+    let plan = plan_session_setup(&caps, prior_session_id.as_deref());
+    let mut negotiation = json!({
+        "requestedProtocolVersion": ACP_REQUESTED_VERSION,
+        "negotiatedProtocolVersion": version,
+        "v2PreviewEnabled": v2_preview,
+        "agentInfo": init["agentInfo"].clone(),
+        "loadSession": agent_supports_load(&caps),
+        "resume": agent_supports_resume(&caps),
+        "priorSessionId": prior_session_id,
+        "sessionSetup": "new",
+        "fallbacks": [],
+    });
+    let mut setup_result: Option<(String, Value)> = None;
+    for step in &plan {
+        match step {
+            SessionSetup::Resume(prior) | SessionSetup::Load(prior) => {
+                let method = if matches!(step, SessionSetup::Resume(_)) {
+                    "session/resume"
+                } else {
+                    "session/load"
+                };
+                match handle
+                    .request(
+                        method,
+                        json!({"sessionId": prior, "cwd": cwd, "mcpServers": []}),
+                    )
+                    .await
+                {
+                    Ok(resp) => {
+                        negotiation["sessionSetup"] =
+                            json!(method.strip_prefix("session/").unwrap());
+                        setup_result = Some((prior.clone(), resp));
+                        break;
+                    }
+                    Err(e) => {
+                        // Agent advertised but cannot reattach (forgot
+                        // the session, cwd mismatch, ...): fall through
+                        // to the next plan step, recording why. The
+                        // conversation/history in RAXOR survive; only
+                        // the agent-side context restarts on session/new.
+                        negotiation["fallbacks"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"method": method, "error": e.to_string()}));
+                    }
+                }
+            }
+            SessionSetup::New => {}
+        }
     }
-    *handle.capabilities.lock().await = init["agentCapabilities"].clone();
-    let new_sess = handle
-        .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
-        .await?;
-    let acp_id = new_sess["sessionId"].as_str().unwrap_or("").to_string();
+    let (acp_id, setup_resp) = match setup_result {
+        Some(pair) => pair,
+        None => {
+            let new_sess = handle
+                .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
+                .await?;
+            let id = new_sess["sessionId"].as_str().unwrap_or("").to_string();
+            (id, new_sess)
+        }
+    };
     *handle.acp_session_id.lock().await = Some(acp_id.clone());
     *handle.cwd.lock().await = Some(cwd.clone());
+    *handle.negotiation.lock().await = negotiation.clone();
     {
-        // session/new carries modes + configOptions (NewSessionResponse);
-        // seed folded state so the composer selectors work pre-prompt.
+        // session/new|load|resume carry modes + configOptions; seed
+        // folded state so the composer selectors work pre-prompt, and
+        // mirror the negotiation record for durable inspection.
         let mut state = handle.session_state.lock().await;
-        if new_sess["modes"].is_object() {
-            state["acp"]["modes"] = new_sess["modes"]["availableModes"].clone();
-            state["acp"]["currentModeId"] = new_sess["modes"]["currentModeId"].clone();
+        if !state["acp"].is_object() {
+            state["acp"] = json!({});
         }
-        if new_sess["configOptions"].is_array() {
-            state["acp"]["configOptions"] = new_sess["configOptions"].clone();
+        if setup_resp["modes"].is_object() {
+            state["acp"]["modes"] = setup_resp["modes"]["availableModes"].clone();
+            state["acp"]["currentModeId"] = setup_resp["modes"]["currentModeId"].clone();
         }
+        if setup_resp["configOptions"].is_array() {
+            state["acp"]["configOptions"] = setup_resp["configOptions"].clone();
+        }
+        state["acp"]["negotiation"] = negotiation;
     }
     handle.persist_state().await;
     execute(&st.pool,
@@ -3355,5 +3502,47 @@ mod tests {
             state["acp"]["subagents"]["child-1"]["transcript"][0]["text"],
             "child result"
         );
+    }
+
+    #[test]
+    fn e9_negotiation_v1_only_v2_preview_never_fake_wire() {
+        assert_eq!(super::negotiate_protocol(1, 1, false), Ok(1));
+        assert_eq!(super::negotiate_protocol(1, 1, true), Ok(1));
+        // Agent answering v2 to a v1 offer is rejected with or without
+        // the preview flag: no v2 wire is implemented to speak.
+        assert!(super::negotiate_protocol(1, 2, false).is_err());
+        assert!(super::negotiate_protocol(1, 2, true).is_err());
+        assert!(super::negotiate_protocol(1, 0, false).is_err());
+    }
+    #[test]
+    fn e9_session_setup_plan_capability_gated() {
+        use super::SessionSetup::*;
+        let both = serde_json::json!({"loadSession": true,
+            "sessionCapabilities": {"resume": {}}});
+        assert_eq!(
+            super::plan_session_setup(&both, Some("s1")),
+            vec![Resume("s1".into()), Load("s1".into()), New]
+        );
+        let load_only = serde_json::json!({"loadSession": true});
+        assert_eq!(
+            super::plan_session_setup(&load_only, Some("s1")),
+            vec![Load("s1".into()), New]
+        );
+        let resume_only = serde_json::json!({"sessionCapabilities": {"resume": {}}});
+        assert_eq!(
+            super::plan_session_setup(&resume_only, Some("s1")),
+            vec![Resume("s1".into()), New]
+        );
+        // No advertisement, or no prior session: session/new only.
+        assert_eq!(
+            super::plan_session_setup(&serde_json::json!({}), Some("s1")),
+            vec![New]
+        );
+        assert_eq!(super::plan_session_setup(&both, None), vec![New]);
+        assert_eq!(super::plan_session_setup(&both, Some("")), vec![New]);
+        // resume:null / loadSession:false mean not advertised.
+        let nulls = serde_json::json!({"loadSession": false,
+            "sessionCapabilities": {"resume": null}});
+        assert_eq!(super::plan_session_setup(&nulls, Some("s1")), vec![New]);
     }
 }

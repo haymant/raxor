@@ -1,6 +1,10 @@
 //! Deterministic fake ACP agent (stdio, NDJSON JSON-RPC 2.0) for CI.
 //! Behavior keyed on prompt text: "permission" triggers
 //! session/request_permission; "tool" emits a tool call; otherwise echoes.
+//! E9: advertises session/load + session/resume by default; argv
+//! variants for capability/fallback tests: `--caps=both|load|resume|none`,
+//! `--reject-resume`, `--reject-load`, `--protocol=2` (answers initialize
+//! with v2, which a v1-only client must reject).
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
@@ -59,6 +63,18 @@ fn config_options(model: &str, mode: &str, permissions: &str) -> Value {
 }
 
 fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let caps = argv
+        .iter()
+        .find_map(|a| a.strip_prefix("--caps="))
+        .unwrap_or("both")
+        .to_string();
+    let reject_resume = argv.iter().any(|a| a == "--reject-resume");
+    let reject_load = argv.iter().any(|a| a == "--reject-load");
+    let force_protocol: Option<i64> = argv
+        .iter()
+        .find_map(|a| a.strip_prefix("--protocol="))
+        .and_then(|v| v.parse().ok());
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     let mut out = std::io::stdout().lock();
@@ -67,6 +83,10 @@ fn main() {
     let mut model = "fake-1".to_string();
     let mut permissions = "manual".to_string();
     let mut session_cwd = String::new();
+    // E9: sessions reattached via load/resume in this process, so the
+    // prompt echo can prove which setup path the client took.
+    let mut resumed_sessions: Vec<String> = Vec::new();
+    let mut loaded_sessions: Vec<String> = Vec::new();
     while let Some(Ok(line)) = lines.next() {
         if line.trim().is_empty() {
             continue;
@@ -87,14 +107,19 @@ fn main() {
         match method {
             "initialize" => {
                 let requested = msg["params"]["protocolVersion"].as_i64().unwrap_or(1);
+                let mut agent_caps = json!({
+                    "loadSession": caps == "both" || caps == "load",
+                    "promptCapabilities": {"image": true, "audio": true, "embeddedContext": true}});
+                if caps == "both" || caps == "resume" {
+                    agent_caps["sessionCapabilities"] = json!({"resume": {}});
+                }
                 send(
                     &mut out,
                     &result(
                         &id,
                         json!({
-                            "protocolVersion": requested.min(1),
-                            "agentCapabilities": {"loadSession": false,
-                                "promptCapabilities": {"image": true, "audio": true, "embeddedContext": true}},
+                            "protocolVersion": force_protocol.unwrap_or_else(|| requested.min(1)),
+                            "agentCapabilities": agent_caps,
                             "agentInfo": {"name": "raxor-fake-agent", "version": "0.1.0"},
                             "authMethods": []
                         }),
@@ -119,10 +144,67 @@ fn main() {
                 );
             }
             "session/load" | "session/resume" => {
-                send(
-                    &mut out,
-                    &error(&id, -32601, "loadSession not supported by fake agent"),
-                );
+                let is_load = method == "session/load";
+                let advertised = if is_load {
+                    caps == "both" || caps == "load"
+                } else {
+                    caps == "both" || caps == "resume"
+                };
+                let sid = msg["params"]["sessionId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                if !advertised {
+                    send(
+                        &mut out,
+                        &error(
+                            &id,
+                            -32601,
+                            "session load/resume not supported by fake agent",
+                        ),
+                    );
+                } else if (is_load && reject_load) || (!is_load && reject_resume) {
+                    // Advertised but the agent forgot the session (its
+                    // own restart): client must fall back, not fail.
+                    send(
+                        &mut out,
+                        &error(&id, -32000, "session not found (fake agent)"),
+                    );
+                } else {
+                    session_cwd = msg["params"]["cwd"].as_str().unwrap_or("").to_string();
+                    if is_load {
+                        // Spec: load replays history as session/update
+                        // notifications before answering. The bridge
+                        // must fold, not re-persist, this replay.
+                        update(
+                            &mut out,
+                            &sid,
+                            json!({"sessionUpdate":"user_message_chunk",
+                                "content":{"type":"text","text":"Loaded history replay (user)."}}),
+                        );
+                        update(
+                            &mut out,
+                            &sid,
+                            json!({"sessionUpdate":"agent_message_chunk",
+                                "content":{"type":"text","text":"Loaded history replay (agent)."}}),
+                        );
+                        loaded_sessions.push(sid);
+                    } else {
+                        resumed_sessions.push(sid);
+                    }
+                    send(
+                        &mut out,
+                        &result(
+                            &id,
+                            json!({"modes": {"currentModeId": current_mode,
+                                    "availableModes": [
+                                        {"id":"agent","name":"Agent","description":"Full tool access"},
+                                        {"id":"ask","name":"Ask","description":"Read-only answers"},
+                                        {"id":"plan","name":"Plan","description":"Plan before acting"}]},
+                                "configOptions": config_options(&model, &current_mode, &permissions)}),
+                        ),
+                    );
+                }
             }
             "session/prompt" => {
                 let session = msg["params"]["sessionId"]
@@ -228,6 +310,16 @@ fn main() {
                         }
                     ),
                 );
+                if resumed_sessions.contains(&session) {
+                    chunk(
+                        &mut out,
+                        &session,
+                        &format!("Session resumed ({session}). "),
+                    );
+                }
+                if loaded_sessions.contains(&session) {
+                    chunk(&mut out, &session, &format!("Session loaded ({session}). "));
+                }
                 if !media_blocks.is_empty() {
                     chunk(
                         &mut out,

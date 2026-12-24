@@ -83,3 +83,17 @@
   dialog (localStorage), cascade defaults, viewport-clamped.
   `defaultOpenDialogs` prop (default ["connection"], auto-closes on
   connect); `defaultPanelOpen` deprecated.
+- 2026-12-24 E9 ACP load/resume + v2 gating: restart-continue reattaches
+  the durable acp_session_id capability-gated — session/resume
+  (sessionCapabilities.resume) preferred (no history replay), then
+  session/load (loadSession; replay folded into session state only,
+  never re-persisted as messages), then session/new; agent errors fall
+  through with reasons in the negotiation record (acp_sessions
+  protocol_revision + state_json acp.negotiation: requested/negotiated
+  version, v2-preview flag, load/resume advertisement, setup path,
+  fallbacks). Cwd mismatch never resumes. RAXOR_ACP_V2=1 is a preview
+  opt-in recorded in that record only: the bridge offers and accepts
+  the v1 wire only and rejects a v2 initialize answer — no fake v2
+  wire. SDK v2 schema (unstable_protocol_v2) is compile-checked behind
+  raxor-protocol's acp-v2-preview cargo feature (default off, unwired);
+  a real v2 bridge needs its own wave behind negotiation.

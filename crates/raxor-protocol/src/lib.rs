@@ -6,6 +6,13 @@ pub const ACP_PROTOCOL_VERSION: u16 = 1;
 /// Exact ACP Rust SDK pin (see docs/DECISIONS.md).
 pub const ACP_SDK_VERSION: &str = "5.10.0";
 
+/// E9 v2 preview schema types (SDK `unstable_protocol_v2`), exposed
+/// only under the `acp-v2-preview` cargo feature for compile-checking
+/// against the official schema. Not wired into the bridge: no v2
+/// wire is spoken until a v2 bridge lands behind negotiation.
+#[cfg(feature = "acp-v2-preview")]
+pub use acp::v2::schema as acp_v2_schema;
+
 #[cfg(test)]
 mod tests {
     #[test]

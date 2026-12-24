@@ -14,7 +14,7 @@ Classification: **H** = implementable here (this VM/repo, fake agent + CI
 prove it) · **X** = external-blocked (LI auth / Mac / accounts) ·
 **D** = needs LI decision first (proposed default given; silence ≠ approval).
 Counts: **40 items — 16 H, 19 D, 5 X** (S1 LI refinement added 2026-12-24).
-Wave B H (B2/B4/B5/B9/B10), Wave D H (D1/D2/D3) and S1 done 2026-12-24
+Wave B H (B2/B4/B5/B9/B10), Wave D H (D1/D2/D3), S1 and E9 done 2026-12-24
 (local commits, not pushed); remaining H: none. D/X items await LI.
 Status field per item: `not-started` unless noted. Waves ordered by
 value/dependency; within a wave, order is suggested sequence.
@@ -87,7 +87,7 @@ value/dependency; within a wave, order is suggested sequence.
 | E6 | Hosted stateless world | D | ADR §11 hosted handlers + external durable queue: only deterministic handler exists. **Proposed default:** defer until a hosted deployment is actually wanted; local in-process world is the product. | Decision recorded; if built: queue redelivery idempotency + fencing tests vs Postgres. | not-started |
 | E7 | Workflow authoring / Petri engine | D | Authored nets, firing transitions, full execution semantics. **Proposed default:** projection-only permanently (LI constraint: no engine bloat); revisit only on explicit LI reversal. | Decision recorded in DECISIONS/ADR; no code. | not-started |
 | E8 | i18n / RTL | D | No i18n framework or RTL handling at HEAD (map §3.10). **Proposed default:** out for v1; add `dir="auto"` on message/composer text only so mixed-direction content renders sanely. | Playwright RTL text fixture renders readable; decision recorded. | not-started |
-| E9 | ACP v2 + `session/load`/`session/resume` | H | v2 gated (`RAXOR_ACP_V2=1`, SDK `unstable_protocol_v2` not enabled); load/resume capability-gated paths unimplemented — needed for C1 fork fidelity and restart-continue. Implement against fake agent first. | Cargo fake-agent load/resume + v2 negotiation tests; v1 path unchanged. | not-started |
+| E9 | ACP v2 + `session/load`/`session/resume` | H | v2 gated (`RAXOR_ACP_V2=1`, SDK `unstable_protocol_v2` not enabled); load/resume capability-gated paths unimplemented — needed for C1 fork fidelity and restart-continue. Implement against fake agent first. | Cargo fake-agent load/resume + v2 negotiation tests; v1 path unchanged. | done — restart-continue in `ensure_session`: durable `acp_session_id` reattached capability-gated resume (`sessionCapabilities.resume`) > load (`loadSession`, history replay folded into state only, never re-persisted) > `session/new`, falling through on agent error with reasons recorded; cwd mismatch never resumes. Negotiation recorded (`acp_sessions.protocol_revision` + folded `acp.negotiation`: requested/negotiated, v2-preview flag, load/resume advertisement, setup path, fallbacks). v2: `RAXOR_ACP_V2=1` is a recorded preview opt-in only — bridge offers/accepts v1 wire only and rejects a v2 answer (no fake v2 wire); SDK v2 schema compile-checked behind raxor-protocol `acp-v2-preview` cargo feature (default off, unwired). Fake advertises both by default (`--caps=`, `--reject-*`, `--protocol=2` variants). Cargo wave_e9 5 restart tests + 2 unit. |
 
 ## Explicitly out (unless LI reverses)
 
