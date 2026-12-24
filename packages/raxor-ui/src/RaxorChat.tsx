@@ -129,10 +129,12 @@ const MessageCtx = React.createContext<{ agent: RaxorHttpAgent; conversationId: 
 function MessageView() {
   const { agent, conversationId } = React.useContext(MessageCtx)!;
   const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
+  const messageId = useAuiState((st: any) => String(st.message?.id ?? ""));
+  const msgAnchor = messageId ? `message:${messageId}` : undefined;
   return (
     <MessagePrimitive.Root className="rx-msg">
       <MessagePrimitive.If user>
-        <div className="rx-bubble rx-bubble-user">
+        <div className="rx-bubble rx-bubble-user" data-rx-anchor={msgAnchor}>
           {/* Live-sent attachments ride on message.attachments;
               after reload they return as image/file content parts. */}
           <MessagePrimitive.Attachments>
@@ -161,7 +163,7 @@ function MessageView() {
         </div>
       </MessagePrimitive.If>
       <MessagePrimitive.If assistant>
-        <div className="rx-bubble rx-bubble-assistant">
+        <div className="rx-bubble rx-bubble-assistant" data-rx-anchor={msgAnchor}>
           <MessagePrimitive.GroupedParts
             groupBy={groupPartByType({
               reasoning: ["group-reasoning"],
@@ -193,14 +195,28 @@ function MessageView() {
                     </div>
                   );
                 case "text":
-                  return <MarkdownTextPrimitive className="rx-md" />;
+                  return (
+                    <div data-rx-anchor={messageId
+                      ? `part:${messageId}:text:${part.index ?? ""}` : undefined}>
+                      <MarkdownTextPrimitive className="rx-md" />
+                    </div>
+                  );
                 case "reasoning":
-                  return <ReasoningText {...part} />;
+                  return (
+                    <div data-rx-anchor={messageId
+                      ? `part:${messageId}:reasoning:${part.index ?? ""}` : undefined}>
+                      <ReasoningText {...part} />
+                    </div>
+                  );
                 case "tool-call":
                   // Legacy history: pre-fix CUSTOM acp.session_update
                   // parts must never render (spec-sheet spam).
                   if (String(part.toolName ?? "").startsWith("acp.")) return null;
-                  return part.toolUI ?? <ToolTimelineStep {...part} />;
+                  return part.toolUI ?? (
+                    <ToolTimelineStep {...part}
+                      anchor={messageId && part.toolCallId
+                        ? `tool:${messageId}:${part.toolCallId}` : undefined} />
+                  );
                 case "image":
                   return part.image ? (
                     <img className="rx-image-part" src={part.image} alt={part.filename ?? "image"} />

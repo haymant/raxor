@@ -55,6 +55,7 @@ export function ApprovalNote({ name, data }: { name?: string; data: any }) {
       : <>Approval requested{capability ? <> · {capability}</> : null}</>;
   return (
     <div className="rx-approval-note" role="note"
+      data-rx-anchor={data?.approvalId ? `approval:${data.approvalId}` : undefined}
       aria-label={`Approval note: ${name ?? ""}`}>
       <ShieldCheck size={13} aria-hidden />
       <span>{label}
@@ -152,7 +153,10 @@ export function ToolTimelineStep(props: any) {
   const request = args?.input !== undefined
     ? JSON.stringify(args.input, null, 2) : props.argsText;
   return (
-    <details className="rx-tool-step" data-status={status} data-slot="tool-timeline-step">
+    <details className="rx-tool-step" data-status={status} data-slot="tool-timeline-step"
+      data-rx-anchor={props.anchor ?? (props.toolCallId
+        ? `tool:${props.__messageId ? `${props.__messageId}:` : ""}${props.toolCallId}`
+        : undefined)}>
       <summary className="rx-tool-summary">
         <span className={`rx-tool-dot rx-tool-dot-${status}`} aria-hidden />
         <Icon className="rx-tool-kind" size={14} aria-hidden />

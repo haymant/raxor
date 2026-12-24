@@ -678,10 +678,14 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await expect(tip).toContainText("agent");
   await expect(tip).toContainText("retry");
   await page.screenshot({ path: "test-results/xyflow-tooltip.png", fullPage: true });
-  // Click pins detail view
+  // Click scrolls history to the mapped element + highlights it;
+  // no bottom detail panel duplicating history (LI refinement).
   await diagram.locator('[data-node="t:prompt"]').click();
-  await expect(diagram.locator(".rx-workflow-detail")).toContainText("Transition prompt");
-  await expect(diagram.locator(".rx-workflow-detail")).toContainText("timeout");
+  await expect(diagram.locator(".rx-workflow-detail")).toHaveCount(0);
+  await expect(diagram.locator('[data-slot="workflow-nav-status"]'))
+    .toContainText("highlighted");
+  await expect(page.locator(".rx-viewport .rx-anchor-highlight").first())
+    .toBeAttached();
   // Place tooltip: token value/timestamps
   await diagram.locator('[data-node="p:done"]').hover();
   await expect(tip).toContainText("Place done");
@@ -711,33 +715,40 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await guardNode.hover();
   await expect(tip).toContainText("guard.predicate", { timeout: 10_000 });
   await expect(tip).toContainText("guard.decision");
-  // Guard detail = approval card element (receipt), not text rows
+  // Guard click highlights the approval element in linear history
   await guardNode.click();
-  const detail = diagram.locator(".rx-workflow-detail");
-  await expect(detail.locator('[data-slot="approval-card"]').first()).toBeVisible();
-  await expect(detail).toContainText("Decided:");
-  // Aggregated tool transition detail = tool timeline steps
+  await expect(diagram.locator('[data-slot="workflow-nav-status"]'))
+    .toContainText("highlighted");
+  await expect(page.locator(
+    '.rx-viewport [data-rx-anchor^="approval:"].rx-anchor-highlight').first())
+    .toBeAttached();
+  // Aggregated tool transition highlights its timeline steps
   await diagram.locator('[data-node^="t:"]').filter({ hasText: "side-effect" })
     .first().click();
-  await expect(detail.locator('[data-slot="tool-timeline-step"]').first())
-    .toBeVisible();
-  // Context place detail = context display + provenance activity
+  await expect(page.locator(
+    '.rx-viewport [data-slot="tool-timeline-step"].rx-anchor-highlight').first())
+    .toBeAttached();
+  // Context place highlights grouped history; hover card shows versions
+  await diagram.locator('[data-node^="p:context v0…v"]').hover();
+  await expect(tip).toContainText("versions");
   await diagram.locator('[data-node^="p:context v0…v"]').click();
-  await expect(detail.locator('[data-slot="context-display"]')).toBeVisible();
-  await expect(detail).toContainText("versions");
-  // Source place detail = tool timeline elements from that source
+  await expect(diagram.locator('[data-slot="workflow-nav-status"]'))
+    .toContainText("highlighted");
+  // Source place click highlights calls from that source
   await diagram.locator('[data-source="worktree"]').click();
-  await expect(detail).toContainText("source place");
-  await expect(detail.locator('[data-slot="tool-timeline-step"]').first())
-    .toBeVisible();
+  await expect(page.locator(
+    '.rx-viewport [data-slot="tool-timeline-step"].rx-anchor-highlight').first())
+    .toBeAttached();
+  await expect(diagram.locator(".rx-workflow-detail")).toHaveCount(0);
   await page.getByRole("button", { name: "Maximise Workflow" }).click();
   await expect(wfDlg).toHaveAttribute("data-maximised", "true");
   const maxBox = (await wfDlg.boundingBox())!;
   expect(maxBox.width).toBeGreaterThan(1200);
   await page.screenshot({ path: "test-results/petri-concise.png" });
   await wfDlg.locator('[data-node^="t:approve:"]').first().click();
-  await expect(wfDlg.locator('[data-slot="approval-card"]').first()).toBeVisible();
-  await wfDlg.locator(".rx-workflow-detail").scrollIntoViewIfNeeded();
+  await expect(page.locator(
+    '.rx-viewport [data-rx-anchor^="approval:"].rx-anchor-highlight').first())
+    .toBeAttached();
   await page.screenshot({ path: "test-results/petri-concise-detail.png" });
   await page.getByRole("button", { name: "Restore Workflow" }).click();
   await expect(wfDlg).not.toHaveAttribute("data-maximised", "true");
@@ -1309,5 +1320,73 @@ test("A7: subagent approval answered in task card, not duplicated", async ({ pag
   await expect(page.getByRole("alertdialog", { name: "Approval required" }))
     .toHaveCount(1);
   await inCard.getByRole("button", { name: "Allow Once" }).click();
+  await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
+});
+
+test("diagram click scrolls history to element + highlights (tool + guard)", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 760 });
+  await login(page);
+  const send = async (text: string) => {
+    await page.getByPlaceholder(/Send a message/).fill(text);
+    await page.getByRole("button", { name: "Send" }).click();
+  };
+  // Build a history taller than the viewport so scrolling is real.
+  for (let i = 0; i < 3; i++) {
+    await send("hi tool scroll probe");
+    await expect(page.getByText(/Tool finished/).last())
+      .toBeVisible({ timeout: 15_000 });
+  }
+  await send("permission please");
+  const approvalCard = page.getByRole("alertdialog", { name: "Approval required" });
+  await expect(approvalCard).toBeVisible({ timeout: 15_000 });
+  await expect(approvalCard).toHaveAttribute("data-rx-anchor", /^approval:/);
+
+  const wf = await openDialog(page, "Workflow");
+  await page.getByRole("button", { name: "Tool level" }).click();
+  const diagram = page.locator('[data-slot="workflow-diagram"]');
+  await expect(diagram.locator('[data-node^="t:approve:"]').first())
+    .toBeVisible({ timeout: 15_000 });
+  // Scroll history to the top: the tool steps are out of view.
+  await page.locator(".rx-viewport").evaluate((el) => { el.scrollTop = 0; });
+  await page.waitForTimeout(200);
+
+  const inViewport = async (loc: import("@playwright/test").Locator) =>
+    loc.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return r.bottom > 0 && r.top < window.innerHeight
+        && r.right > 0 && r.left < window.innerWidth;
+    });
+
+  // Aggregated side-effect node: scrolls to first, highlights all.
+  await diagram.locator('[data-node^="t:"]').filter({ hasText: "side-effect" })
+    .first().click();
+  const highlightedSteps = page.locator(
+    '.rx-viewport [data-slot="tool-timeline-step"].rx-anchor-highlight');
+  await expect(highlightedSteps.first()).toBeAttached({ timeout: 10_000 });
+  expect(await highlightedSteps.count()).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => inViewport(highlightedSteps.first()),
+    { timeout: 10_000 }).toBe(true);
+  await expect(diagram.locator(".rx-workflow-detail")).toHaveCount(0);
+  await expect(wf).toBeVisible(); // dialog stays open
+
+  // Guard node: approval card highlighted in history.
+  await diagram.locator('[data-node^="t:approve:"]').first().click();
+  await expect(approvalCard).toHaveClass(/rx-anchor-highlight/,
+    { timeout: 10_000 });
+  await expect.poll(() => inViewport(approvalCard),
+    { timeout: 10_000 }).toBe(true);
+  await expect(wf).toBeVisible();
+
+  // Minimise collapses to title bar (history visible), expand restores.
+  await page.getByRole("button", { name: "Minimise Workflow" }).click();
+  await expect(wf).toHaveAttribute("data-minimised", "true");
+  expect((await wf.boundingBox())!.height).toBeLessThan(80);
+  await expect(approvalCard).toBeVisible();
+  await page.getByRole("button", { name: "Expand Workflow" }).click();
+  await expect(wf).not.toHaveAttribute("data-minimised", "true");
+  await expect(diagram).toBeVisible();
+  // Approval still decidable after navigation.
+  await page.getByRole("button", { name: "Minimise Workflow" }).click();
+  await approvalCard.getByRole("button", { name: "Allow Once" }).click();
   await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
 });

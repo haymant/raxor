@@ -6,11 +6,7 @@ import {
   type Edge, type Node, type NodeChangeset, type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import {
-  ContextDisplayView, DataPartView, ReasoningText, SessionActivityView,
-  ToolTimelineStep, type RestFn,
-} from "./elements.js";
-import { ApprovalCard, ArtifactCard } from "./agents.js";
+import { type RestFn } from "./elements.js";
 
 /**
  * DAG / Petri-net workflow diagram on xyflow (@xyflow/react, app-only).
@@ -19,20 +15,107 @@ import { ApprovalCard, ArtifactCard } from "./agents.js";
  * highlighted); arcs = edges with arrowheads + expression labels
  * (error arcs red dashed). Hover = tooltip card (token values/
  * timestamps, transition guard/action/retry/timeout/HITL/agent);
- * click = detail panel. Data: GET /workflows/{id}/snapshot
+ * click = scroll chat history to the mapped element(s) + highlight
+ * (LI refinement; no bottom detail panel). Data: GET /workflows/{id}/snapshot
  * (graph_json = raxor-workflow WorkflowNet, tokens = marking,
  * enabled_transitions + marking computed server-side).
  * See docs/WORKFLOW-PETRI-MAP.md for the goflow feature mapping.
  */
 
 /** Chat-history items backing a net item: the diagram is a concise
- *  index, detail panes render these with the same assistant-ui
- *  element components as the chat (duality, docs/WORKFLOW-PETRI-MAP.md). */
+ *  index over the linear history (duality, docs/WORKFLOW-PETRI-MAP.md).
+ *  Clicking a node/token/arc scrolls the chat body to the mapped
+ *  assistant-ui element(s) via stable `data-rx-anchor` ids and
+ *  highlights them; there is no bottom detail panel duplicating
+ *  history. `anchors` are the source ids for that navigation. */
 interface NetDetail {
   parts?: any[]; approvals?: any[]; artifacts?: any[];
   provenance?: string[]; versions?: number; count?: number;
   source?: SourceKind; targets?: string[];
   workspace?: { root?: string; name?: string; branch?: string };
+  anchors?: string[];
+}
+
+/** Stable history anchor ids (rendered as data-rx-anchor in chat).
+ *  Tool ids repeat across runs (fake agent tc-1), so qualify with
+ *  the owning message id when known. */
+export function toolAnchor(part: any): string | null {
+  const tc = part?.toolCallId ?? part?.tool_call_id;
+  if (!tc) return null;
+  return part?.__messageId ? `tool:${part.__messageId}:${tc}` : `tool:${tc}`;
+}
+export function approvalAnchor(a: any): string | null {
+  const id = a?.id ?? a?.approvalId;
+  return id ? `approval:${id}` : null;
+}
+export function artifactAnchor(a: any): string | null {
+  const id = a?.artifactId ?? a?.id;
+  return id ? `artifact:${id}` : null;
+}
+export function anchorsForDetail(d?: NetDetail | null): string[] {
+  if (!d) return [];
+  const out = [
+    ...(d.anchors ?? []),
+    ...(d.parts ?? []).map(toolAnchor),
+    ...(d.approvals ?? []).map(approvalAnchor),
+    ...(d.artifacts ?? []).map(artifactAnchor),
+  ].filter((x): x is string => !!x);
+  return [...new Set(out)];
+}
+
+/** Scroll the chat viewport to the first mapped history element and
+ *  flash-highlight all of them (aggregated concise nodes highlight
+ *  every grouped item). Returns how many elements were found.
+ *  Search is scoped to the chat viewport inside the same .rx-root
+ *  so dialog/queue copies never win. */
+export function scrollToHistoryAnchors(
+  anchors: string[], from?: Element | null,
+): number {
+  if (typeof document === "undefined" || !anchors.length) return 0;
+  const root = from?.closest(".rx-root") ?? document;
+  const viewport = root.querySelector(".rx-viewport") ?? root;
+  const found: HTMLElement[] = [];
+  const missingTools: string[] = [];
+  for (const anchor of anchors) {
+    // All exact matches: an approval has both a timeline note and
+    // the live card with the same anchor — highlight both.
+    const els = viewport.querySelectorAll<HTMLElement>(
+      `[data-rx-anchor="${CSS.escape(anchor)}"]`);
+    if (els.length) {
+      els.forEach((el) => { if (!found.includes(el)) found.push(el); });
+    }
+    else if (anchor.startsWith("tool:")) missingTools.push(anchor);
+  }
+  // Live assistant message ids can differ from persisted row ids
+  // (tool-first streams, resumed runs), so qualified anchors may
+  // miss. Fall back by tool id + occurrence order: the missing
+  // anchors for a tool id map to the last matching steps in DOM
+  // order, distinct per anchor (aggregated groups highlight all).
+  const byTool = new Map<string, number>();
+  for (const a of missingTools) {
+    const tc = a.split(":").pop()!;
+    byTool.set(tc, (byTool.get(tc) ?? 0) + 1);
+  }
+  for (const [tc, count] of byTool) {
+    const all = [...viewport.querySelectorAll<HTMLElement>(
+      `[data-rx-anchor^="tool:"][data-rx-anchor$=":${CSS.escape(tc)}"]`)]
+      .filter((el) => !found.includes(el));
+    for (const el of all.slice(-count)) found.push(el);
+  }
+  // Keep history (DOM) order so we scroll to the first grouped item.
+  found.sort((a, b) => a.compareDocumentPosition(b)
+    & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+  if (!found.length) return 0;
+  for (const el of found) {
+    el.classList.remove("rx-anchor-highlight");
+    // Restart the flash animation on repeat clicks.
+    void el.offsetWidth;
+    el.classList.add("rx-anchor-highlight");
+    window.setTimeout(
+      () => el.classList.remove("rx-anchor-highlight"), 4000);
+  }
+  found[0].scrollIntoView({ behavior: "smooth", block: "center" });
+  return found.length;
 }
 interface NetPlace {
   id: string; name: string;
@@ -285,6 +368,7 @@ function sourcePlace(
       color_set: source, source, sublabel,
       detail: {
         source, parts: acc.parts, targets, artifacts: acc.artifacts,
+        anchors: anchorsForDetail({ parts: acc.parts, artifacts: acc.artifacts }),
         count: acc.parts.length,
         workspace: source === "worktree"
           ? { root: opts.workspaceRoot, name: opts.workspaceName,
@@ -391,8 +475,10 @@ export function buildToolNet(parts: any[], approvals: any[],
           + "decision is recorded in the token color.",
         detail: { approvals: [approval], count: 1 },
       });
-      arcs.push({ from: cur, to: gid, label: "guard?", arc_kind: "guard" });
-      arcs.push({ from: gid, to: approved, label: "decision", arc_kind: "produce" });
+      arcs.push({ from: cur, to: gid, label: "guard?", arc_kind: "guard",
+        detail: { anchors: anchorsForDetail({ approvals: [approval] }) } });
+      arcs.push({ from: gid, to: approved, label: "decision", arc_kind: "produce",
+        detail: { anchors: anchorsForDetail({ approvals: [approval] }) } });
       input = approved;
     }
     const bump = cls !== "observe";
@@ -420,8 +506,10 @@ export function buildToolNet(parts: any[], approvals: any[],
     arcs.push({
       from: input, to: tid, arc_kind: CLASS_ARC[cls].kind,
       label: `${CLASS_ARC[cls].label} v${bump ? version - 1 : version}→v${version}`,
+      detail: { anchors: anchorsForDetail({ parts: [p] }) },
     });
-    arcs.push({ from: tid, to: next, label: "OUT context", arc_kind: "produce" });
+    arcs.push({ from: tid, to: next, label: "OUT context", arc_kind: "produce",
+      detail: { anchors: anchorsForDetail({ parts: [p] }) } });
     if (READONLY_CLASSES.includes(cls)) {
       // Dashed readonly arc: source token inspected, never consumed.
       // Observe = result not incorporated (no context version bump);
@@ -429,7 +517,8 @@ export function buildToolNet(parts: any[], approvals: any[],
       arcs.push({
         from: `source:${source}`, to: tid, arc_kind: "readonly",
         label: cls === "observe" ? "readonly · observe" : "readonly",
-        detail: { bound: [["source", SOURCE_LABEL[source]],
+        detail: { anchors: anchorsForDetail({ parts: [p] }),
+          bound: [["source", SOURCE_LABEL[source]],
           ...(target ? [["target", target] as [string, string]] : []),
           ["incorporated", cls === "observe" ? "no" : "yes"]] },
       });
@@ -437,12 +526,14 @@ export function buildToolNet(parts: any[], approvals: any[],
       arcs.push({
         from: tid, to: `source:${source}`, arc_kind: "produce",
         label: source === "worktree" ? "write · wt version+1" : "write",
-        detail: { bound: [["source", SOURCE_LABEL[source]],
+        detail: { anchors: anchorsForDetail({ parts: [p] }),
+          bound: [["source", SOURCE_LABEL[source]],
           ...(target ? [["target", target] as [string, string]] : [])] },
       });
     }
     if (status === "failed") {
-      arcs.push({ from: tid, to: "tool_failed", label: "error", is_error: true });
+      arcs.push({ from: tid, to: "tool_failed", label: "error", is_error: true,
+        detail: { anchors: anchorsForDetail({ parts: [p] }) } });
     }
     cur = next;
   });
@@ -564,6 +655,7 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
     is_start: true, is_end: true,
     detail: {
       versions: version, count: tools.length,
+      anchors: anchorsForDetail({ parts: tools, approvals }),
       provenance: groups.map((g) =>
         `${g.verb} ×${g.parts.length} (${g.cls ?? "mixed"}) `
         + `v${g.versionFrom}→v${g.versionTo}`),
@@ -621,11 +713,13 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       });
       arcs.push({ from: "context", to: `guard${i}`, label: "guard?",
         arc_kind: "guard",
-        detail: { bound: [["capability", caps.join(", ")],
+        detail: { anchors: anchorsForDetail({ approvals: g.approvals }),
+          bound: [["capability", caps.join(", ")],
           ["approvals", String(g.approvals.length)]] } });
       arcs.push({ from: `guard${i}`, to: "context",
         arc_kind: "produce",
-        detail: { bound: [["decision", decisions.join(", ")]] } });
+        detail: { anchors: anchorsForDetail({ approvals: g.approvals }),
+          bound: [["decision", decisions.join(", ")]] } });
     }
     const firstTitle = String(g.parts[0]?.args?.title ?? g.verb);
     transitions.push({
@@ -647,17 +741,20 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       from: "context", to: `tool${i}`,
       arc_kind: g.cls ? CLASS_ARC[g.cls].kind : "consume",
       label: g.cls ? CLASS_ARC[g.cls].label : "tool",
-      detail: { bound: [["context", `v${g.versionFrom}→v${g.versionTo}`],
+      detail: { anchors: anchorsForDetail({ parts: g.parts }),
+        bound: [["context", `v${g.versionFrom}→v${g.versionTo}`],
         ["calls", String(n)]] },
     });
     arcs.push({ from: `tool${i}`, to: "context",
       arc_kind: "produce",
-      detail: { bound: [["context", `v${g.versionTo}`]] } });
+      detail: { anchors: anchorsForDetail({ parts: g.parts }),
+        bound: [["context", `v${g.versionTo}`]] } });
     if (g.source && g.cls && READONLY_CLASSES.includes(g.cls)) {
       arcs.push({
         from: `source:${g.source}`, to: `tool${i}`, arc_kind: "readonly",
         label: g.cls === "observe" ? "readonly · observe" : "readonly",
-        detail: { bound: [["source", SOURCE_LABEL[g.source]],
+        detail: { anchors: anchorsForDetail({ parts: g.parts }),
+          bound: [["source", SOURCE_LABEL[g.source]],
           ["calls", String(n)],
           ["incorporated", g.cls === "observe" ? "no" : "yes"],
           ...(g.targets.length
@@ -669,14 +766,18 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       arcs.push({
         from: `tool${i}`, to: `source:${g.source}`, arc_kind: "produce",
         label: g.source === "worktree" ? "write · wt version+1" : "write",
-        detail: { bound: [["source", SOURCE_LABEL[g.source]],
+        detail: { anchors: anchorsForDetail({ parts: g.parts }),
+          bound: [["source", SOURCE_LABEL[g.source]],
           ["calls", String(n)]] },
       });
     }
     if (g.failed) {
       arcs.push({ from: `tool${i}`, to: "tool_failed", label: "error",
         is_error: true,
-        detail: { bound: [["failed", String(g.failed)]] } });
+        detail: { anchors: anchorsForDetail({
+            parts: g.parts.filter((part) => part.isError
+              || part.args?.status === "failed") }),
+          bound: [["failed", String(g.failed)]] } });
     }
   });
   return {
@@ -928,7 +1029,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
   enabled?: string[];
   tall?: boolean;
   /** Chat-history items for run-level detail (same elements as chat). */
-  detailContext?: { parts: any[]; approvals: any[] };
+  detailContext?: { parts: any[]; approvals: any[]; messages?: any[] };
   /** Persistence scope for dragged positions (conversation + net +
    *  granularity + mode, supplied by WorkflowPanel). */
   layoutKey?: string;
@@ -1206,7 +1307,8 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       const arcSig = (x: Edge) => {
         const a = (x.data as any)?.arc as NetArc | undefined;
         return a ? `${a.arc_kind ?? ""}|${a.is_error ?? ""}|`
-          + JSON.stringify(a.detail?.bound ?? []) : "";
+          + JSON.stringify(a.detail?.bound ?? [])
+          + JSON.stringify(a.detail?.anchors ?? []) : "";
       };
       if (prev && prev.source === e.source && prev.target === e.target
         && prev.label === e.label && prev.className === e.className
@@ -1221,159 +1323,63 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
     return es;
   }, [layoutEdges]);
 
-  // Detail = the SAME assistant-ui elements as chat, populated with
-  // the history items this net item indexes (duality principle).
-  const approvalCards = (approvals: any[]) => approvals.slice(0, 6).map((a, i) => (
-    <ApprovalCard key={a.id ?? i} autoFocus={false}
-      title={`Approval · ${a.capability ?? "tool"}`}
-      capability={a.capability} targetPath={approvalTarget(a) || undefined}
-      destructive={/shell|exec|write|delete/.test(String(a.capability ?? ""))}
-      decided={a.status && a.status !== "pending"
-        ? `${a.status}${a.scope ? ` (${a.scope})` : ""}` : undefined}
-      onDecide={() => undefined} />
-  ));
-  const elementDetail = (id: string) => {
+  // Click = navigate the linear history (LI refinement): resolve
+  // the net item to its source history anchors, scroll the chat
+  // body to the first, flash-highlight all. No bottom detail panel
+  // duplicating history; hover keeps the compact formal card
+  // (guard/token/arc annotations that have no history element).
+  const diagramRef = useRef<HTMLDivElement>(null);
+  const [navStatus, setNavStatus] = useState("");
+  const resolveNodeAnchors = (id: string): string[] => {
+    const ctxParts = detailContext?.parts ?? [];
+    const ctxApprovals = detailContext?.approvals ?? [];
+    const messages = detailContext?.messages ?? [];
+    const toolParts = ctxParts.filter((part) => part?.type === "tool-call"
+      && !String(part.toolName ?? "").startsWith("acp."));
+    const msgAnchors = (role: string) => messages
+      .filter((m: any) => m.role === role && m.id)
+      .map((m: any) => `message:${m.id}`);
     if (id.startsWith("p:")) {
       const key = id.slice(2);
       const place = net.places.find((pl) => pl.id === key);
-      const here = tokens.filter((t) => t.placeKey === key);
-      const parts = detailContext?.parts ?? [];
-      const chars = parts.reduce((n, part) =>
-        n + String(part?.text ?? "").length, 0);
-      const srcParts = place?.detail?.parts ?? [];
-      return (
-        <div className="rx-wf-elements" data-slot="workflow-detail-elements">
-          {place?.source ? (
-            <>
-              <div className="muted">
-                source place · {SOURCE_LABEL[place.source]} · readonly
-                fusion place (token never consumed by reads)
-                {place.detail?.workspace?.root
-                  ? <> · {place.detail.workspace.name ?? "workspace"}{" "}
-                      <code>{place.detail.workspace.root}</code>
-                      {place.detail.workspace.branch
-                        ? <> · branch {place.detail.workspace.branch}</> : null}</>
-                  : null}
-              </div>
-              {place.detail?.provenance?.length ? (
-                <SessionActivityView log={place.detail.provenance
-                  .map((text) => ({ text }))} />
-              ) : null}
-              {srcParts.length ? (
-                <div className="rx-tool-timeline" aria-label="Tool timeline">
-                  <div className="rx-tool-timeline-head">
-                    {srcParts.length} calls from this source
-                  </div>
-                  {srcParts.slice(0, 12).map((part, i) => (
-                    <ToolTimelineStep key={part.toolCallId ?? i} {...part} />
-                  ))}
-                </div>
-              ) : null}
-              {(place.detail?.artifacts ?? []).slice(0, 4).map((data, i) => (
-                <ArtifactCard key={data?.artifactId ?? i} data={data} />
-              ))}
-            </>
-          ) : null}
-          {place?.color_set === "context" ? (
-            <>
-              <ContextDisplayView tokens={Math.round(chars / 4)}
-                limit={128_000} />
-              <div className="muted">
-                context token · {place.detail?.versions ?? 0} versions ·{" "}
-                {place.detail?.count ?? 0} tool calls — provenance:
-              </div>
-              <SessionActivityView log={(place.detail?.provenance ?? [])
-                .map((text) => ({ text }))} />
-            </>
-          ) : null}
-          {here.map((t, i) => (
-            <div key={i} className="rx-wf-card-token">
-              token {t.id ?? ""} · {t.state}
-              {t.created_at ? <div>created {t.created_at}</div> : null}
-              {t.updated_at ? <div>updated {t.updated_at}</div> : null}
-              {t.payload && t.payload !== "{}"
-                ? <code>{typeof t.payload === "string" ? t.payload : JSON.stringify(t.payload)}</code>
-                : null}
-            </div>
-          ))}
-          {!here.length ? <div className="muted">no token in this place</div> : null}
-        </div>
-      );
+      const own = anchorsForDetail(place?.detail);
+      if (own.length) return own;
+      // Run-level places map to the run's history slice.
+      if (key === "input") return msgAnchors("user").slice(-1);
+      if (key === "waiting_approval")
+        return anchorsForDetail({ approvals: ctxApprovals });
+      if (key === "failed" || key === "tool_failed")
+        return anchorsForDetail({ parts: toolParts.filter(
+          (part) => part.isError || part.args?.status === "failed") });
+      if (key === "done" || key === "cancelled")
+        return msgAnchors("assistant").slice(-1);
+      return anchorsForDetail({ parts: toolParts });
     }
     const t = net.transitions.find((x) => `t:${x.id}` === id);
-    if (!t) return null;
-    const ctxParts = detailContext?.parts ?? [];
-    const toolParts = t.detail?.parts
-      ?? (t.action === "agent" || t.id === "prompt" || t.id === "complete"
-        ? ctxParts.filter((part) => part?.type === "tool-call"
-            && !String(part.toolName ?? "").startsWith("acp."))
-        : t.id === "fail"
-          ? ctxParts.filter((part) => part?.type === "tool-call"
-              && (part.isError || part.args?.status === "failed"))
-          : []);
-    const approvals = t.detail?.approvals
-      ?? (t.action === "hitl" || t.id === "approval"
-        ? detailContext?.approvals ?? [] : []);
-    const artifacts = t.detail?.artifacts
-      ?? (t.detail ? [] : ctxParts.filter((part) => part?.type === "data"
-          && part.name === "raxor.artifact").map((part) => part.data));
-    const reasoning = (t.id === "prompt" || t.id === "complete")
-      ? ctxParts.filter((part) => part?.type === "reasoning" && part.text)
-      : [];
-    const CAP = 12;
-    return (
-      <div className="rx-wf-elements" data-slot="workflow-detail-elements">
-        {approvalCards(approvals)}
-        {toolParts.length ? (
-          <div className="rx-tool-timeline" aria-label="Tool timeline">
-            {toolParts.length > 1 ? (
-              <div className="rx-tool-timeline-head">{toolParts.length} steps</div>
-            ) : null}
-            {toolParts.slice(0, CAP).map((part, i) => (
-              <ToolTimelineStep key={part.toolCallId ?? i} {...part} />
-            ))}
-            {toolParts.length > CAP ? (
-              <div className="muted">+{toolParts.length - CAP} more in chat history</div>
-            ) : null}
-          </div>
-        ) : null}
-        {artifacts.slice(0, 4).map((data, i) => (
-          <ArtifactCard key={data?.artifactId ?? i} data={data} />
-        ))}
-        {reasoning.slice(0, 3).map((part, i) => (
-          <details key={i} className="rx-reasoning-group">
-            <summary>Reasoning</summary>
-            <ReasoningText text={part.text} />
-          </details>
-        ))}
-      </div>
-    );
+    if (!t) return [];
+    const own = anchorsForDetail(t.detail);
+    if (own.length) return own;
+    if (t.action === "hitl" || t.id === "approval")
+      return anchorsForDetail({ approvals: ctxApprovals });
+    if (t.id === "fail")
+      return anchorsForDetail({ parts: toolParts.filter(
+        (part) => part.isError || part.args?.status === "failed") });
+    if (t.id === "prompt")
+      return [...msgAnchors("user").slice(-1),
+        ...anchorsForDetail({ parts: toolParts })];
+    if (t.id === "complete")
+      return [...anchorsForDetail({ parts: toolParts }),
+        ...msgAnchors("assistant").slice(-1)];
+    return anchorsForDetail({ parts: toolParts, approvals: ctxApprovals });
   };
-  const edgeDetail = (edgeId: string) => {
-    const edge = edges.find((e) => e.id === edgeId);
-    if (!edge) return null;
-    const arc = (edge.data as any)?.arc as NetArc | undefined;
-    const nameOf = (nodeId: string) => nodeId.startsWith("p:")
-      ? net.places.find((pl) => `p:${pl.id}` === nodeId)?.name ?? nodeId
-      : net.transitions.find((x) => `t:${x.id}` === nodeId)?.name ?? nodeId;
-    return (
-      <div className="rx-wf-card" data-slot="workflow-tooltip" role="status">
-        <strong>Arc {nameOf(edge.source)} → {nameOf(edge.target)}</strong>
-        <dl>
-          {arc?.label ? <div><dt>inscription</dt><dd>{arc.label}</dd></div> : null}
-          {arc?.expression ? <div><dt>expression</dt><dd>{arc.expression}</dd></div> : null}
-          {arc?.arc_kind ? <div><dt>kind</dt><dd>{arc.arc_kind}</dd></div> : null}
-          {arc?.is_error ? <div><dt>error arc</dt><dd>yes</dd></div> : null}
-        </dl>
-        {arc?.detail?.bound?.length ? (
-          <DataPartView name="bound values"
-            data={Object.fromEntries(arc.detail.bound)} />
-        ) : null}
-      </div>
-    );
+  const navigate = (anchors: string[], label: string) => {
+    const found = scrollToHistoryAnchors(anchors, diagramRef.current);
+    setNavStatus(found
+      ? `${label}: highlighted ${found} history item${found === 1 ? "" : "s"}`
+      : `${label}: no matching item in current chat history`);
   };
 
-  const card = (id: string, pinned: boolean) => {
+  const card = (id: string) => {
     if (!id) return null;
     if (id.startsWith("p:")) {
       const key = id.slice(2);
@@ -1387,6 +1393,12 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
             : null}
           {place?.sublabel ? <div>{place.sublabel}</div> : null}
           {place?.color_set ? <div>color set: {place.color_set}</div> : null}
+          {place?.detail?.versions != null
+            ? <div>context token · {place.detail.versions} versions · {place.detail.count ?? 0} tool calls</div>
+            : null}
+          {place?.detail?.provenance?.length
+            ? <div className="muted">{place.detail.provenance.slice(-4).join(" · ")}</div>
+            : null}
           {place?.is_start ? <div>start place</div> : null}
           {place?.is_end ? <div>end place</div> : null}
           {here.length ? here.map((t, i) => (
@@ -1399,8 +1411,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
                 : null}
             </div>
           )) : <div>no token</div>}
-          {pinned ? elementDetail(id)
-            : <div className="muted">click for detail</div>}
+          <div className="muted">click to scroll history to it</div>
         </div>
       );
     }
@@ -1415,14 +1426,13 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
             <div key={k}><dt>{k}</dt><dd>{v}</dd></div>
           ))}
         </dl>
-        {pinned ? elementDetail(id)
-          : <div className="muted">click for detail</div>}
+        <div className="muted">click to scroll history to it</div>
       </div>
     );
   };
 
   return (
-    <div className="rx-workflow" data-slot="workflow-diagram">
+    <div className="rx-workflow" data-slot="workflow-diagram" ref={diagramRef}>
       <div className={`rx-workflow-flow${tall ? " rx-workflow-tall" : ""}${dark ? " dark" : ""}`}
         aria-label={`${mode} workflow diagram with ${nodes.length} nodes`}>
         <ReactFlow
@@ -1466,8 +1476,19 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
           onNodeClick={(_, n) => {
             if (Date.now() < suppressClickUntil.current) return;
             setSelected(n.id); setSelectedEdge("");
+            const label = n.id.startsWith("p:")
+              ? net.places.find((pl) => `p:${pl.id}` === n.id)?.name ?? n.id
+              : net.transitions.find((x) => `t:${x.id}` === n.id)?.name ?? n.id;
+            navigate(resolveNodeAnchors(n.id), label);
           }}
-          onEdgeClick={(_, e) => { setSelectedEdge(e.id); setSelected(""); }}
+          onEdgeClick={(_, e) => {
+            setSelectedEdge(e.id); setSelected("");
+            const arc = (e.data as any)?.arc as NetArc | undefined;
+            const anchors = anchorsForDetail(arc?.detail).length
+              ? anchorsForDetail(arc?.detail)
+              : resolveNodeAnchors(e.target);
+            navigate(anchors, arc?.label ?? "Arc");
+          }}
           onPaneClick={() => { setSelected(""); setSelectedEdge(""); }}
           proOptions={{ hideAttribution: true }}
         >
@@ -1483,19 +1504,18 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
           {tall ? <MiniMap pannable zoomable /> : null}
         </ReactFlow>
         {hover && hover !== selected && !dragging ? (
-          <div className="rx-wf-tooltip">{card(hover, false)}</div>
+          <div className="rx-wf-tooltip">{card(hover)}</div>
         ) : null}
       </div>
       <div className="rx-workflow-legend muted">
         <span><i className="rx-wf-dot rx-wf-dot-active" /> token / active</span>
         <span><i className="rx-wf-dot rx-wf-dot-done" /> done</span>
         <span><i className="rx-wf-dot rx-wf-dot-pending" /> pending</span>
-        <span>○ place · ╌○ source (readonly) · ▭ transition · drag nodes · hover/click for detail</span>
+        <span>○ place · ╌○ source (readonly) · ▭ transition · drag nodes · hover for formal card · click scrolls history</span>
       </div>
-      {selected ? (
-        <div className="rx-workflow-detail">{card(selected, true)}</div>
-      ) : selectedEdge ? (
-        <div className="rx-workflow-detail">{edgeDetail(selectedEdge)}</div>
+      {navStatus ? (
+        <div className="rx-wf-nav-status muted" role="status"
+          data-slot="workflow-nav-status">{navStatus}</div>
       ) : null}
     </div>
   );
@@ -1581,8 +1601,9 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
     else setInternalView((v) => ({ ...v, ...patch }));
   }, [onViewChange]);
   const [snap, setSnap] = useState<any>(null);
-  const [toolData, setToolData] = useState<{ parts: any[]; approvals: any[] }>(
-    { parts: [], approvals: [] });
+  const [toolData, setToolData] = useState<{
+    parts: any[]; approvals: any[]; messages: any[];
+  }>({ parts: [], approvals: [], messages: [] });
   const [projOpts, setProjOpts] = useState<ProjectionOptions>({});
   // Poll discipline (drag stability): (1) paused while a node drag
   // is active — results landing mid-drag are dropped, the next
@@ -1614,10 +1635,16 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
           const arr = typeof raw === "string"
             ? (() => { try { return JSON.parse(raw); } catch { return []; } })()
             : raw;
-          return Array.isArray(arr) ? arr : [];
+          // Qualify parts with their owning message id so diagram
+          // anchors match the history elements exactly (tool ids
+          // repeat across runs).
+          return Array.isArray(arr)
+            ? arr.map((part: any) => ({ ...part, __messageId: r.id }))
+            : [];
         });
         const nextTool = {
           parts,
+          messages: rows.map((r: any) => ({ id: r.id, role: r.role })),
           approvals: ar.ok ? items(await ar.json()) : [],
         };
         const sig = JSON.stringify(nextTool);

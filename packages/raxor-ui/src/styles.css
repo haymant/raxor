@@ -829,3 +829,26 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-queue-title { font-weight: 600; }
 .rx-queue-meta { margin: 4px 0 8px; font-size: 12px; }
 .rx-subagent-approval { margin: 8px 0 4px; }
+
+/* Diagram scroll-to-element (LI refinement): flash ring on the
+   mapped history element(s); dialog stays open, minimise reveals. */
+[data-rx-anchor] { scroll-margin-block: 80px; border-radius: 10px; }
+.rx-anchor-highlight {
+  outline: 3px solid var(--rx-accent); outline-offset: 3px;
+  animation: rx-anchor-flash 1s ease-in-out 3;
+}
+@keyframes rx-anchor-flash {
+  0%, 100% { box-shadow: 0 0 0 0 transparent; }
+  50% { box-shadow: 0 0 0 8px color-mix(in srgb, var(--rx-accent) 35%, transparent); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .rx-anchor-highlight { animation: none; }
+}
+.rx-wf-nav-status { font-size: 11px; margin-top: 4px; }
+.rx-popup-minimise {
+  width: 32px; height: 32px; flex: none; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--rx-border); border-radius: 8px;
+  background: var(--rx-bg); color: var(--rx-text); cursor: pointer;
+}
+.rx-popup-minimise:hover { background: var(--rx-surface); }

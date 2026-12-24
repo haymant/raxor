@@ -19,11 +19,14 @@ import { useAcpState } from "./elements.js";
 
 // ---------- 61 Approval card ----------
 export function ApprovalCard({ title, subtitle, capability, targetPath,
-  rawInput, destructive, decided, busy, onDecide, autoFocus = true }: {
+  rawInput, destructive, decided, busy, onDecide, autoFocus = true,
+  anchorId }: {
   title: string; subtitle?: string; capability?: string;
   targetPath?: string; rawInput?: any; destructive?: boolean;
   decided?: string; busy?: boolean;
   onDecide: (decision: string) => void; autoFocus?: boolean;
+  /** History anchor (approval:<id>) for diagram scroll-to-element. */
+  anchorId?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => { if (autoFocus) ref.current?.focus(); }, [autoFocus]);
@@ -32,6 +35,7 @@ export function ApprovalCard({ title, subtitle, capability, targetPath,
       className={`rx-approval${destructive ? " rx-approval-destructive" : ""}`}
       role="alertdialog" aria-label="Approval required"
       data-slot="approval-card"
+      data-rx-anchor={anchorId ? `approval:${anchorId}` : undefined}
       data-variant={destructive ? "destructive" : "default"}
       onKeyDown={(e) => {
         if (busy || decided) return;
@@ -289,6 +293,7 @@ export function ElicitationCards({ agent }: { agent: any }) {
         const done = answers[i.id];
         return (
           <div key={i.id} className="rx-elicitation" role="alertdialog"
+            data-rx-anchor={`elicitation:${i.id}`}
             aria-label="Agent question">
             <div className="rx-approval-title">{i.message ?? "The agent has a question"}</div>
             {done ? (
@@ -441,6 +446,7 @@ export function ArtifactCard({ data, onDownload, onPreview }: {
   ].filter(Boolean).join(" · ");
   return (
     <div className="rx-artifact-card" data-slot="artifact-card"
+      data-rx-anchor={data?.artifactId ? `artifact:${data.artifactId}` : undefined}
       aria-label={`Artifact ${name}`}>
       <FileText size={18} aria-hidden className="rx-artifact-icon" />
       <span className="rx-artifact-main">
@@ -552,7 +558,7 @@ export function ApprovalInterruptCards({ filter }: {
         const meta = i.metadata ?? {};
         const capability = meta.capability as string | undefined;
         return (
-          <ApprovalCard key={i.id}
+          <ApprovalCard key={i.id} anchorId={i.id}
             title="Approval required"
             subtitle={meta.toolCall?.title ?? i.message
               ?? "The agent is requesting permission to continue."}

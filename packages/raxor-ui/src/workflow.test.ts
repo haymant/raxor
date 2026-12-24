@@ -204,3 +204,31 @@ describe("dragged node position persistence", () => {
     }))).toEqual({ "p:input": { x: 1, y: 2 } });
   });
 });
+
+import { anchorsForDetail, toolAnchor } from "./workflow";
+describe("diagram scroll-to-element anchors", () => {
+  it("qualifies tool anchors with message id (tool ids repeat)", () => {
+    expect(toolAnchor({ toolCallId: "tc-1", __messageId: "m1" }))
+      .toBe("tool:m1:tc-1");
+    expect(toolAnchor({ toolCallId: "tc-1" })).toBe("tool:tc-1");
+  });
+  it("concise aggregated node carries every grouped anchor", () => {
+    const parts = Array.from({ length: 3 }, (_, i) => ({
+      type: "tool-call", toolCallId: `tc-${i}`, __messageId: "m1",
+      args: { title: `Read f${i}`, kind: "read", status: "completed" },
+    }));
+    const built = buildConciseToolNet(parts, [{
+      id: "ap1", tool_call_id: "tc-0", capability: "fs.read",
+      status: "approved", target_json: "{}",
+    }])!;
+    const read = built.net.transitions.find((t) => t.name === "Read ×3")!;
+    expect(anchorsForDetail(read.detail)).toEqual(
+      ["tool:m1:tc-0", "tool:m1:tc-1", "tool:m1:tc-2", "approval:ap1"]);
+    const guard = built.net.transitions.find((t) => t.action === "hitl")!;
+    expect(anchorsForDetail(guard.detail)).toEqual(["approval:ap1"]);
+    const ctx = built.net.places.find((pl) => pl.id === "context")!;
+    expect(anchorsForDetail(ctx.detail)).toContain("approval:ap1");
+    const ro = built.net.arcs!.find((a) => a.arc_kind === "readonly")!;
+    expect(anchorsForDetail(ro.detail)).toHaveLength(3);
+  });
+});

@@ -117,7 +117,7 @@ validation, authoring editor) — deliberately not built per scope constraint.
    outline, action label) nodes; arcs as edges w/ arrowheads +
    expression labels, error arcs red dashed; hover tooltip cards
    (token id/state/timestamps/payload; transition
-   guard/action/retry/timeout/HITL/agent/IO), click detail panel;
+   guard/action/retry/timeout/HITL/agent/IO), click scrolls history to the mapped element + highlights;
    pan/zoom/fit/controls, minimap when expanded, dark/light; DAG mode
    retained. Layout = layered longest-path positions fed to xyflow
    (no dagre).
@@ -254,13 +254,36 @@ LI's understanding is correct and is now the design principle: **the
 Petri diagram and the chat are two views of the same conversation
 history items.** Every history item is mapped both to an assistant-ui
 element in chat and to a net item in the diagram. Therefore the
-diagram stays concise (an index), and place/token/arc/transition
-detail is populated by rendering the *same element components* used
-in chat — not bespoke text rows.
+diagram stays concise (an index) into the linear history.
+
+**Refinement (LI, 2026-12-24, shipped): click navigates history,
+no bottom detail panel.** Clicking a node/token/arc scrolls the chat
+body to the mapped assistant-ui element(s) in linear history and
+flash-highlights them (`scrollIntoView` + highlight ring), instead
+of re-rendering copies in a detail pane below the diagram. History
+elements carry stable anchors (`data-rx-anchor`:
+`message:<id>`, `part:<messageId>:<type>:<index>`,
+`tool:<messageId>:<toolCallId>` — qualified because tool ids repeat
+across runs — `approval:<id>`, `elicitation:<id>`,
+`artifact:<id>`); diagram items carry the source ids
+(`NetDetail.anchors`, derived from parts/approvals/artifacts).
+Aggregated concise nodes scroll to the first grouped item and
+highlight all of them. Run-level places/transitions map to the
+run's history slice (input→user message, approval→approval cards,
+done→assistant message, prompt/complete→tool steps + message).
+Hover keeps the compact formal card (guard predicate, token
+payload/timestamps, arc inscription — annotations with no history
+element of their own); a one-line status under the diagram reports
+how many history items were highlighted (or that none match the
+current thread). The dialog stays open and movable; clicks do
+**not** auto-shrink it (the user is navigating *from* the diagram
+and may click several nodes) — a minimise button in the title bar
+collapses it to the title bar to reveal the highlighted element,
+expand restores the prior geometry.
 
 ### 1:1 mapping: chat history item ↔ net item ↔ element
 
-| Chat history item | Net item | Element (chat + diagram detail) |
+| Chat history item | Net item | Element (in chat; diagram click scrolls to it) |
 |---|---|---|
 | User / assistant message (text) | token color update on `context` place; run-level `prompt`/`complete` transition | MarkdownText |
 | Reasoning chunk | guard/annotation on the agent transition; provenance of context version | Reasoning (collapsible) |
@@ -290,21 +313,19 @@ in chat — not bespoke text rows.
   call (last 24), as before.
 - Run level was already a fixed concise projection.
 
-### Element-populated detail (shipped)
+### Click = scroll-to-element (shipped; supersedes element detail pane)
 
-Clicking a node/arc opens detail composed of the shared element
-components (`ToolTimelineStep`, `ReasoningText`, `ContextDisplayView`,
-`SessionActivityView`, `PlanListView`, `SubagentListView` in
-`elements.tsx`; `ApprovalCard`, `ArtifactCard` in `agents.tsx` — the
-same components chat renders, extracted so both views share them):
+The first duality pass rendered the shared element components again
+in a detail pane under the diagram; LI's refinement replaces that
+with navigation to the originals in linear history (above):
 
-- tool transition → tool timeline steps (args/result) + artifact cards
-- guard transition → approval card receipt(s) with capability/target/decision
-- context place/token → ContextDisplay + provenance session-activity list
-- arc → inscription/kind + bound values
-- run transitions → timeline steps / approvals / reasoning from history
+- tool transition → its tool timeline step(s) in chat
+- guard transition / guard arc → the approval card/note in chat
+- context/source place/token → the grouped tool steps from that
+  context/source; arc → the tool/approval it carries
+- run transitions/places → the run's message/tool/approval slice
 
-Hover remains a compact summary card; click is the element detail.
+Hover remains a compact formal summary card; click is navigation.
 
 ## Source places: readonly edges + worktree token (LI proposal, 2026-12-24)
 
@@ -354,6 +375,7 @@ versions. Branch/HEAD are parsed from tool titles/results when present
 (e.g. `[main abc1234]`); the bound root/branch come from the
 conversation's workspace/worktree rows. `dirtyWrites` counts writes
 since the last observed commit — derived, **not** `git status`.
+Clicking a source place scrolls to its tool steps in history.
 
 Other source tokens: lake = artifact ids/versions, web = URLs fetched,
 external/session/user = targets. Detail for a source place renders the
@@ -369,7 +391,7 @@ worktree (agent cwd is the bound root); file/git/build titles →
 worktree; otherwise session. Limits, honestly: no git API in the
 projection (branch/HEAD/dirty are derived from history, may be absent
 or stale); classification is heuristic over ACP kind/title/targets and
-can mislabel (detail shows the target so it is checkable); a tool
+can mislabel (hover card shows the target so it is checkable); a tool
 reading several sources is attributed to its first target only.
 
 ## Discussion items for LI

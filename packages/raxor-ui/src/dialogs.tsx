@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Maximize2, Minimize2, X } from "lucide-react";
+import { Maximize2, Minimize2, Minus, Plus, X } from "lucide-react";
 
 /** Popup card dialogs (LI 2026-12-24): no left sidebar — each former
  *  panel card is an independent draggable/resizable dialog invoked
@@ -63,6 +63,13 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
   const [maximised, setMaximised] = useState(false);
   const maximisedRef = useRef(maximised);
   maximisedRef.current = maximised;
+  // Minimised (LI scroll-to-element refinement): collapse to the
+  // title bar so the highlighted history element is visible without
+  // closing/moving the dialog. View state only, like maximised —
+  // persisted geometry is untouched. Diagram clicks deliberately do
+  // NOT auto-shrink: the user is navigating from the diagram and
+  // may click several nodes; minimise/move is one click/drag.
+  const [minimised, setMinimised] = useState(false);
 
   const startDrag = useCallback((e: React.PointerEvent) => {
     if (maximisedRef.current) return;
@@ -132,11 +139,13 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
       aria-label={title}
       data-dialog={id}
       data-maximised={maximised || undefined}
-      style={maximised
+      data-minimised={minimised || undefined}
+      style={maximised && !minimised
         ? { left: 6, top: 42, right: 6, bottom: 6, zIndex }
         : {
           left: geometry.x, top: geometry.y,
-          width: geometry.w, height: geometry.h, zIndex,
+          width: geometry.w,
+          height: minimised ? undefined : geometry.h, zIndex,
         }}
       onPointerDown={() => onFocus(id)}
     >
@@ -160,6 +169,16 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
             {titleBarControls}
           </div>
         ) : null}
+        <button type="button" className="rx-icon-btn rx-popup-minimise"
+          aria-label={minimised ? `Expand ${title}` : `Minimise ${title}`}
+          title={minimised ? `Expand ${title}` : `Minimise ${title} (see chat history)`}
+          data-tooltip={minimised ? "Expand" : "Minimise"}
+          aria-pressed={minimised}
+          onClick={() => { onFocus(id); setMinimised((m) => !m); }}>
+          {minimised
+            ? <Plus size={16} strokeWidth={2.25} />
+            : <Minus size={16} strokeWidth={2.25} />}
+        </button>
         <button type="button" className="rx-icon-btn rx-popup-maximise"
           aria-label={maximised ? `Restore ${title}` : `Maximise ${title}`}
           title={maximised ? `Restore ${title}` : `Maximise ${title}`}
@@ -177,8 +196,10 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
           <X size={18} strokeWidth={2.5} />
         </button>
       </div>
-      <div className="rx-popup-body">{children}</div>
-      {maximised ? null : (
+      {minimised ? null : (
+        <div className="rx-popup-body">{children}</div>
+      )}
+      {maximised || minimised ? null : (
         <div className="rx-popup-resize" role="separator"
           aria-label={`Resize ${title}`} title="Drag to resize"
           onPointerDown={startResize} />
