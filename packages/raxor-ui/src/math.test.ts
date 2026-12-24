@@ -26,3 +26,27 @@ describe("B3 display fence rewrite", () => {
     expect(fenceDisplayMath(code)).toBe(code);
   });
 });
+
+import { normalizeMathDelimiters } from "./math";
+describe("TeX delimiters \\( \\) \\[ \\] (Copilot shape)", () => {
+  const formula = String.raw`\[ \text{speed}=\frac{\Delta d}{\Delta t} =\frac{d_2-d_1}{t_2-t_1} \]` + "\n\n"
+    + String.raw`where \(\Delta d\) is distance and \(\Delta t\) is time.`;
+  it("hasMath detects TeX delimiters", () => {
+    expect(hasMath(formula)).toBe(true);
+  });
+  it("converts display + inline to $$ / $", () => {
+    const out = normalizeMathDelimiters(formula);
+    expect(out).toContain("$$\n\\text{speed}=\\frac{\\Delta d}{\\Delta t}");
+    expect(out).toContain("$\\Delta d$");
+    expect(out).toContain("$\\Delta t$");
+    expect(out).not.toContain("\\[");
+    expect(out).not.toContain("\\(");
+  });
+  it("code fences and inline code untouched", () => {
+    const code = "```\n\\(x\\) \\[y\\]\n```\n`\\(z\\)` and \\(w\\)";
+    const out = normalizeMathDelimiters(code);
+    expect(out).toContain("```\n\\(x\\) \\[y\\]\n```");
+    expect(out).toContain("`\\(z\\)`");
+    expect(out).toContain("$w$");
+  });
+});

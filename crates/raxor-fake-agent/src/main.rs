@@ -806,6 +806,17 @@ fn main() {
                         "description":"The agent withheld filtered content."}),
                     );
                     chunk(&mut out, &session, "Guardrail notice shown.");
+                } else if text.contains("speed formula") {
+                    // LI 2026-12-25 exact Copilot shape: \[…\] display
+                    // + \(…\) inline, in reasoning AND final text.
+                    let formula = "Average speed:\n\n\\[ \\text{speed}=\\frac{\\Delta d}{\\Delta t} =\\frac{d_2-d_1}{t_2-t_1} \\]\n\nwhere \\(\\Delta d\\) is the change in distance and \\(\\Delta t\\) is the change in time.";
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"agent_thought_chunk",
+                        "content":{"type":"text","text":formula}}),
+                    );
+                    chunk(&mut out, &session, formula);
                 } else if text.contains("math sample") {
                     // B3: inline + block math, currency that must not
                     // become math, raw HTML that must stay sanitized.

@@ -1094,16 +1094,7 @@ pub async fn ensure_session(
         // folded state so the composer selectors work pre-prompt, and
         // mirror the negotiation record for durable inspection.
         let mut state = handle.session_state.lock().await;
-        if !state["acp"].is_object() {
-            state["acp"] = json!({});
-        }
-        if setup_resp["modes"].is_object() {
-            state["acp"]["modes"] = setup_resp["modes"]["availableModes"].clone();
-            state["acp"]["currentModeId"] = setup_resp["modes"]["currentModeId"].clone();
-        }
-        if setup_resp["configOptions"].is_array() {
-            state["acp"]["configOptions"] = setup_resp["configOptions"].clone();
-        }
+        seed_setup_state(&mut state, &setup_resp);
         state["acp"]["negotiation"] = negotiation.clone();
     }
     handle.persist_state().await;
@@ -1517,6 +1508,69 @@ pub fn normalize_suggestions(upd: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// Normalize configOptions from agent shape variants (array, or
+/// id-keyed object map) to the array the UI folds. Empty -> None so
+/// a partial update never blanks known options.
+pub fn normalize_config_options(v: &Value) -> Option<Value> {
+    if let Some(a) = v.as_array().filter(|a| !a.is_empty()) {
+        return Some(Value::Array(a.clone()));
+    }
+    if let Some(obj) = v.as_object().filter(|o| !o.is_empty()) {
+        let arr: Vec<Value> = obj
+            .iter()
+            .map(|(id, val)| {
+                let mut o = if val.is_object() {
+                    val.clone()
+                } else {
+                    json!({"currentValue": val})
+                };
+                if o["id"].is_null() {
+                    o["id"] = json!(id);
+                }
+                o
+            })
+            .collect();
+        return Some(Value::Array(arr));
+    }
+    None
+}
+
+/// Seed folded state from a session/new|load|resume response,
+/// tolerating shape variants (modes object or bare array,
+/// configOptions array or map, nested under `session`).
+pub fn seed_setup_state(state: &mut Value, setup_resp: &Value) {
+    if !state["acp"].is_object() {
+        state["acp"] = json!({});
+    }
+    let root = if setup_resp["modes"].is_null()
+        && setup_resp["configOptions"].is_null()
+        && setup_resp["session"].is_object()
+    {
+        &setup_resp["session"]
+    } else {
+        setup_resp
+    };
+    if root["modes"].is_object() {
+        if root["modes"]["availableModes"].is_array() {
+            state["acp"]["modes"] = root["modes"]["availableModes"].clone();
+        }
+        if !root["modes"]["currentModeId"].is_null() {
+            state["acp"]["currentModeId"] = root["modes"]["currentModeId"].clone();
+        }
+    } else if root["modes"].is_array() {
+        state["acp"]["modes"] = root["modes"].clone();
+    }
+    if root["availableModes"].is_array() {
+        state["acp"]["modes"] = root["availableModes"].clone();
+    }
+    if !root["currentModeId"].is_null() {
+        state["acp"]["currentModeId"] = root["currentModeId"].clone();
+    }
+    if let Some(opts) = normalize_config_options(&root["configOptions"]) {
+        state["acp"]["configOptions"] = opts;
+    }
+}
+
 pub fn fold_session_update(state: &mut Value, upd: &Value) {
     if !state.is_object() {
         *state = json!({"plan": [], "acp": {}});
@@ -1565,13 +1619,9 @@ pub fn fold_session_update(state: &mut Value, upd: &Value) {
             }
         }
         "config_option_update" => {
-            if upd["configOptions"]
-                .as_array()
-                .map(|a| !a.is_empty())
-                .unwrap_or(false)
-            {
-                state["acp"]["configOptions"] = upd["configOptions"].clone();
-                let summary: Vec<String> = upd["configOptions"]
+            if let Some(opts) = normalize_config_options(&upd["configOptions"]) {
+                state["acp"]["configOptions"] = opts.clone();
+                let summary: Vec<String> = opts
                     .as_array()
                     .unwrap()
                     .iter()
@@ -4015,6 +4065,37 @@ pub async fn acp_set_config(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn seed_setup_state_shape_variants() {
+        // Bare modes array + configOptions map (agent variants).
+        let mut state = serde_json::json!({"plan": [], "acp": {}});
+        super::seed_setup_state(
+            &mut state,
+            &serde_json::json!({
+                "modes": [{"id": "agent", "name": "Agent"}],
+                "currentModeId": "agent",
+                "configOptions": {
+                    "model": {"name": "Model", "currentValue": "a",
+                              "options": [{"value": "a"}]},
+                    "permissions": {"name": "Permissions",
+                                    "currentValue": "manual",
+                                    "options": [{"value": "manual"}]}
+                }
+            }),
+        );
+        assert_eq!(state["acp"]["modes"][0]["id"], "agent");
+        assert_eq!(state["acp"]["currentModeId"], "agent");
+        let opts = state["acp"]["configOptions"].as_array().unwrap();
+        assert_eq!(opts.len(), 2);
+        assert!(opts.iter().all(|o| o["id"].is_string()));
+        // Nested under session; empty config never blanks known.
+        super::seed_setup_state(
+            &mut state,
+            &serde_json::json!({"session": {"configOptions": []}}),
+        );
+        assert_eq!(state["acp"]["configOptions"].as_array().unwrap().len(), 2);
+    }
+
     #[test]
     fn c1_branch_path_and_seed_ancestors_only() {
         let rows = vec![

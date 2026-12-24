@@ -3,6 +3,7 @@ import { useAuiState } from "@assistant-ui/react";
 import {
   MarkdownTextPrimitive, escapeCurrencyDollars,
 } from "@assistant-ui/react-markdown";
+import ReactMarkdown from "react-markdown";
 import { MarkdownCodeHighlighter } from "./highlight.js";
 import { linkifyCitations, parseSources, type RaxorSource } from "./dataparts.js";
 
@@ -62,12 +63,64 @@ export function fenceDisplayMath(text: string): string {
   }).join("\n");
 }
 
-const preprocessMath = (text: string) =>
-  escapeCurrencyDollars(fenceDisplayMath(text));
+/** Agents (Copilot, LI 2026-12-25) emit TeX delimiters \(…\) and
+ *  \[…\]; remark-math only knows $/$$ and markdown eats the
+ *  backslash, leaving raw "[ \frac… ]". Rewrite to $/$$ outside
+ *  code fences and inline code spans. */
+export function normalizeMathDelimiters(text: string): string {
+  const convert = (seg: string) => seg
+    .replace(/\\\[([\s\S]+?)\\\]/g, (_m, body: string) =>
+      body.includes("$$") ? _m : `\n\n$$\n${body.trim()}\n$$\n\n`)
+    .replace(/\\\(([^$\n]+?)\\\)/g, (_m, body: string) =>
+      body.trim() ? `$${body.trim()}$` : _m);
+  // Protect fenced blocks, then inline code spans within the rest.
+  return text.split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$))/g)
+    .map((part, i) => i % 2 === 1 ? part
+      : part.split(/(`[^`\n]*`)/g)
+        .map((seg, j) => j % 2 === 1 ? seg : convert(seg)).join(""))
+    .join("");
+}
 
-/** $…$ inline or $$…$$ block present (cheap stream-time check). */
+const preprocessMath = (text: string) =>
+  normalizeMathDelimiters(escapeCurrencyDollars(fenceDisplayMath(text)));
+
+/** $…$ / $$…$$ / \(…\) / \[…\] present (cheap stream-time check). */
 export function hasMath(text: string): boolean {
-  return /\$\$[\s\S]+?\$\$|\$[^$\n]+?\$/.test(text);
+  return /\$\$[\s\S]+?\$\$|\$[^$\n]+?\$|\\\([\s\S]+?\\\)|\\\[[\s\S]+?\\\]/
+    .test(text);
+}
+
+function useMathPlugins(text: string): MathPlugins | null {
+  const [plugins, setPlugins] = useState<MathPlugins | null>(pluginsLoaded);
+  const wantsMath = hasMath(text);
+  useEffect(() => {
+    if (!wantsMath || plugins) return;
+    let live = true;
+    loadMathPlugins()
+      .then((p) => { if (live) setPlugins(p); })
+      .catch(() => undefined);
+    return () => { live = false; };
+  }, [wantsMath, plugins]);
+  return plugins;
+}
+
+/** Reasoning text: same markdown+math pipeline as assistant text
+ *  (LI 2026-12-25: formula in Reasoning rendered raw). Prop-driven
+ *  so run-inspector replay works outside a message-part context. */
+export function ReasoningMarkdown({ text }: { text: string }) {
+  const plugins = useMathPlugins(text ?? "");
+  return (
+    <div className="rx-md">
+      <ReactMarkdown
+        remarkPlugins={plugins?.remark}
+        rehypePlugins={plugins?.rehype}
+        urlTransform={(url: string) =>
+          /^(https?|mailto|tel):/i.test(url) || /^[#/]/.test(url) ? url : ""}
+      >
+        {preprocessMath(text ?? "")}
+      </ReactMarkdown>
+    </div>
+  );
 }
 
 export function AssistantMarkdown() {
@@ -87,16 +140,7 @@ export function AssistantMarkdown() {
     try { return parseSources(JSON.parse(sourcesKey)) ?? []; }
     catch { return []; }
   }, [sourcesKey]);
-  const [plugins, setPlugins] = useState<MathPlugins | null>(pluginsLoaded);
-  const wantsMath = hasMath(text);
-  useEffect(() => {
-    if (!wantsMath || plugins) return;
-    let live = true;
-    loadMathPlugins()
-      .then((p) => { if (live) setPlugins(p); })
-      .catch(() => undefined); // raw TeX text fallback
-    return () => { live = false; };
-  }, [wantsMath, plugins]);
+  const plugins = useMathPlugins(text);
   const preprocess = React.useCallback(
     (t: string) => linkifyCitations(preprocessMath(t), sources.length),
     [sources.length],

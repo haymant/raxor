@@ -1841,9 +1841,14 @@ test("B1: queue while streaming, cancel queued, auto-send in order", async ({ pa
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText("Stream part one.")).toBeVisible({ timeout: 15_000 });
   // While streaming: Queue (not Send) + Stop both offered; no steer.
-  await expect(page.getByRole("button", { name: "Queue message" })).toBeVisible();
+  // Discoverability (LI 2026-12-25): visible "Queue" label on the
+  // pill + placeholder hint, not tooltip-only.
+  const queueBtn = page.getByRole("button", { name: "Queue message" });
+  await expect(queueBtn).toBeVisible();
+  await expect(queueBtn).toContainText("Queue");
   await expect(page.getByRole("button", { name: "Stop" })).toBeVisible();
-  const input = page.getByPlaceholder("Send a message…");
+  const input = page.getByPlaceholder("Queue a follow-up… (sends when run finishes)");
+  await expect(input).toBeVisible();
   await input.fill("queued one");
   await input.press("Enter");
   await input.fill("queued two");
@@ -1855,6 +1860,12 @@ test("B1: queue while streaming, cancel queued, auto-send in order", async ({ pa
   await expect(chips.nth(0)).toContainText("queued one");
   await expect(chips.nth(1)).toContainText("queued two");
   await expect(chips.nth(2)).toContainText("queued three");
+  // Draft in the box so the Queue pill renders enabled in the shot.
+  await input.fill("queued four — draft");
+  await expect(queueBtn).toBeEnabled();
+  await page.screenshot({
+    path: "../../your_files/raxor-queue-composer-2026-12-25.png",
+  });
   // Cancel the middle one; the rest keep their order.
   await chips.nth(1).getByRole("button", { name: "Cancel queued message" }).click();
   await expect(chips).toHaveCount(2);
@@ -1886,6 +1897,38 @@ test("B3: LaTeX math lazy assistant-only, currency + raw HTML sanitized", async 
   const user = page.locator(".rx-bubble-user").last();
   await expect(user).toContainText("$y^2$");
   await expect(user.locator(".katex")).toHaveCount(0);
+});
+
+test("TeX delimiters in reasoning+text, pills + context label", async ({ page }) => {
+  await login(page);
+  // Composer pills present (mode/model/effort from fake config) and
+  // context ring labelled, not a bare "~277".
+  await expect(page.getByLabel("Agent mode")).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-slot="model-selector"]')).toBeVisible();
+  await expect(page.locator('[data-slot="config-fallback"]')).toHaveCount(0);
+  await expect(page.locator(".rx-context-label")).toContainText("Context");
+  await page.getByPlaceholder("Send a message…").fill("speed formula please");
+  await page.getByRole("button", { name: "Send" }).click();
+  const assistant = page.locator(".rx-bubble-assistant").last();
+  // Reasoning (open while streaming, may collapse after) + final
+  // text: \[…\] display + \(…\) inline both render via KaTeX.
+  const reasoning = assistant.locator('[data-slot="reasoning-text"]');
+  await expect(reasoning.locator(".katex-display")).toHaveCount(1,
+    { timeout: 15_000 });
+  await expect(reasoning.locator(".katex")).toHaveCount(3);
+  await expect(assistant.locator(".katex-display")).toHaveCount(2);
+  // Visible text only: KaTeX MathML annotations carry TeX source.
+  const visible = await assistant.evaluate((el: any) => el.innerText);
+  expect(visible).not.toContain("\\frac");
+  expect(visible).not.toContain("\\Delta");
+  // Expand reasoning for the screenshot if it collapsed.
+  const details = assistant.locator(".rx-reasoning-group");
+  if (!(await details.evaluate((el: any) => el.open))) {
+    await details.locator("summary").click();
+  }
+  await page.screenshot({
+    path: "../../your_files/raxor-latex-pills-2026-12-25.png",
+  });
 });
 
 test("E8: dir=auto message/composer, RTL text renders rtl", async ({ page }) => {

@@ -27,7 +27,7 @@ import { useAui, useAuiState } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
   Activity, Archive, ArrowDown, ArrowUp, Bot, Check, ChevronLeft,
-  ChevronRight, Copy, Download, Ellipsis, FolderGit2, History,
+  ChevronRight, Copy, Download, Ellipsis, FolderGit2, History, ListPlus,
   BookMarked, Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
   PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2,
   Workflow as WorkflowIcon, Wrench, X,
@@ -637,6 +637,25 @@ class ArtifactAttachmentAdapter {
   }
 }
 
+/** B1 discoverability: the placeholder itself advertises queueing
+ *  while a run streams (LI 2026-12-25 couldn't find how to queue —
+ *  the old control was an icon-only button with a tooltip). Must
+ *  render inside AssistantRuntimeProvider to read thread state. */
+function QueueAwareComposerInput() {
+  const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
+  return (
+    <ComposerPrimitive.Input
+      className="rx-composer-input"
+      dir="auto"
+      placeholder={isRunning
+        ? "Queue a follow-up… (sends when run finishes)"
+        : "Send a message…  (/ commands, @ mentions)"}
+      aria-label="Message"
+      rows={1}
+    />
+  );
+}
+
 function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const liveAcp = ctx.liveAcp;
   const { requestConfirm, confirmCard } = useFrontendToolConfirms();
@@ -1065,13 +1084,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           {/* E8: dir="auto" on message bubbles + composer (+ queued
               chips) so mixed-direction content renders sanely; no
               i18n framework / full RTL layout for v1 (WAVES E8). */}
-          <ComposerPrimitive.Input
-            className="rx-composer-input"
-            dir="auto"
-            placeholder="Send a message…  (/ commands, @ mentions)"
-            aria-label="Message"
-            rows={1}
-          />
+          <QueueAwareComposerInput />
           <div className="rx-composer-toolbar">
             <ComposerPrimitive.AddAttachment
               className="rx-icon-btn" aria-label="Attach file" title="Attach file (uploads to artifact lake)">
@@ -1096,10 +1109,13 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               <ComposerPrimitive.Send className="rx-send" aria-label="Send" title="Send"><ArrowUp size={16} /></ComposerPrimitive.Send>
             </ThreadPrimitive.If>
             {/* B1: while streaming, Send queues instead of vanishing;
-                Stop stays available beside it. */}
+                Stop stays available beside it. Visible "Queue" label
+                (icon+text pill), not tooltip-only — LI 2026-12-25. */}
             <ThreadPrimitive.If running>
-              <ComposerPrimitive.Send className="rx-send" aria-label="Queue message"
-                title="Queue (sends when the current run finishes)"><ArrowUp size={16} /></ComposerPrimitive.Send>
+              <ComposerPrimitive.Send className="rx-send rx-send-queue" aria-label="Queue message"
+                title="Queue (sends when the current run finishes)">
+                <ListPlus size={15} /><span>Queue</span>
+              </ComposerPrimitive.Send>
               <ComposerPrimitive.Cancel className="rx-stop" aria-label="Stop" title="Stop"><Square size={14} /></ComposerPrimitive.Cancel>
             </ThreadPrimitive.If>
           </div>
@@ -1374,17 +1390,33 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       seedConvRef.current = conversationId;
       setAcpSeed(undefined); // never leak another conversation's state
     }
-    void rest(`/conversations/${conversationId}/acp-session`, {
-      method: "POST",
-      body: JSON.stringify({ profileId, workspaceId: workspaceId || undefined }),
-    }).then(async (r) => {
-      if (live && r.ok) {
-        const state = (await r.json()).state;
-        // Monotonic: a partial/empty seed never blanks known state.
-        setAcpSeed((prev: any) => mergeSessionState(prev, state));
-      }
-    }).catch(() => undefined);
-    return () => { live = false; };
+    // Retry while mode/config state is still empty: a seed that
+    // raced session setup (or a superseded session) must not leave
+    // the composer without MODE/MODEL/PERMISSIONS pills for the
+    // whole page load (LI 2026-12-25).
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const attempt = (n: number) => {
+      void rest(`/conversations/${conversationId}/acp-session`, {
+        method: "POST",
+        body: JSON.stringify({ profileId, workspaceId: workspaceId || undefined }),
+      }).then(async (r) => {
+        if (!live) return;
+        const state = r.ok ? (await r.json()).state : undefined;
+        if (state) {
+          // Monotonic: a partial/empty seed never blanks known state.
+          setAcpSeed((prev: any) => mergeSessionState(prev, state));
+        }
+        const acp = state?.acp ?? {};
+        const hasPills = (Array.isArray(acp.modes) && acp.modes.length)
+          || (Array.isArray(acp.configOptions) && acp.configOptions.length)
+          || acp.currentModeId;
+        if (!hasPills && n < 3) timer = setTimeout(() => attempt(n + 1), 2500);
+      }).catch(() => {
+        if (live && n < 3) timer = setTimeout(() => attempt(n + 1), 2500);
+      });
+    };
+    attempt(0);
+    return () => { live = false; if (timer) clearTimeout(timer); };
   }, [status, conversationId, profileId, workspaceId, rest]);
 
   useEffect(() => {

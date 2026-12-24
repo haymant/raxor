@@ -8,6 +8,7 @@
     "highlight.js": "^11.13.0",
     "katex": "^0.16.47",
     "lucide-react": "^1.95.0",
+    "react-markdown": "^10.1.0",
     "rehype-katex": "^7.0.1",
     "remark-math": "^6.0.0"
   },

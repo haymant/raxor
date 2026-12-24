@@ -58,3 +58,28 @@ describe("B6 usage totals formatting", () => {
     expect(formatCost({ currency: "USD" })).toBe("");
   });
 });
+
+import { configOptionParts, normalizeConfigOptions, normalizeModes } from "./elements";
+describe("config option shape normalization", () => {
+  it("flat, nested kind, grouped, string choices", () => {
+    expect(configOptionParts({ id: "model", type: "select", currentValue: "a",
+      options: [{ value: "a", name: "A" }] }).options)
+      .toEqual([{ value: "a", name: "A", description: undefined }]);
+    expect(configOptionParts({ id: "permissions",
+      kind: { type: "select", currentValue: "manual",
+        options: [{ group: "g", options: ["manual", "auto"] }] } }))
+      .toMatchObject({ current: "manual",
+        options: [{ value: "manual" }, { value: "auto" }] });
+    expect(configOptionParts({ id: "x", kind: "boolean", currentValue: true })
+      .isBoolean).toBe(true);
+  });
+  it("modes object/array and config map", () => {
+    expect(normalizeModes({ modes: { availableModes: [{ id: "agent" }] } }))
+      .toEqual([{ id: "agent", name: "agent" }]);
+    expect(normalizeModes({ availableModes: [{ id: "ask", label: "Ask" }] }))
+      .toEqual([{ id: "ask", label: "Ask", name: "Ask" }]);
+    expect(normalizeConfigOptions({ configOptions: {
+      model: { currentValue: "a", options: ["a"] } } }))
+      .toEqual([{ id: "model", currentValue: "a", options: ["a"] }]);
+  });
+});

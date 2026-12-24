@@ -203,6 +203,22 @@ body {
   cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
 }
 .rx-send:disabled { opacity: 0.35; cursor: default; }
+/* B1 queue pill: while streaming the send control widens to a
+   labelled pill so queueing is discoverable without hover. */
+.rx-send-queue {
+  width: auto; padding: 0 12px; gap: 5px;
+  font-size: 13px; font-weight: 600; white-space: nowrap;
+}
+.rx-send, .rx-stop { flex: none; }
+/* The labelled Queue pill + Stop must never overflow the composer
+   (screenshot 2026-12-25: Stop clipped). In a crowded toolbar the
+   context ring keeps its ring+% tooltip but drops the wide
+   "21% · 42k/200k" label, and selects shrink. */
+.rx-composer { container-type: inline-size; }
+@container (max-width: 860px) {
+  .rx-context-counts { display: none; }
+  .rx-mode-select { max-width: 92px; }
+}
 .rx-bubble-user {
   background: var(--rx-surface); color: inherit; border-radius: 24px;
   padding: 10px 20px; max-width: 80%;

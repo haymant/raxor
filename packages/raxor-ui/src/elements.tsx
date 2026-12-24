@@ -8,6 +8,7 @@ import {
 } from "@assistant-ui/react";
 import { CodeBlock, guessCodeLanguage } from "./highlight.js";
 import { GenerativeView, SourcesView } from "./dataparts.js";
+import { ReasoningMarkdown } from "./math.js";
 
 /**
  * RAXOR exploitation of assistant-ui /elements patterns (see
@@ -235,7 +236,11 @@ export function ToolTimelineStep(props: any) {
 }
 
 export function ReasoningText(props: any) {
-  return <div className="rx-reasoning-text" data-slot="reasoning-text">{props.text}</div>;
+  return (
+    <div className="rx-reasoning-text" data-slot="reasoning-text">
+      <ReasoningMarkdown text={String(props.text ?? "")} />
+    </div>
+  );
 }
 
 
@@ -293,15 +298,17 @@ export function ContextDisplayView({ tokens, limit, real, cost }: {
       <button type="button" className="rx-context-ring" aria-label={label}
         aria-expanded={open} onClick={() => setOpen(!open)}
         title={real
-          ? `${tokens.toLocaleString()} / ${limit.toLocaleString()} context tokens (agent-reported)${cost ? ` · ${cost}` : ""} — click for breakdown`
-          : `~${tokens.toLocaleString()} tokens in thread (estimate; agent owns the real context window)`}>
+          ? `Context: ${tokens.toLocaleString()} / ${limit.toLocaleString()} tokens (${pct}%, agent-reported)${cost ? ` · ${cost}` : ""} — click for breakdown`
+          : `Context: ~${tokens.toLocaleString()} tokens in thread (estimate; agent has not reported usage, it owns the real context window) — click for breakdown`}>
         <svg width="22" height="22" viewBox="0 0 22 22" aria-hidden>
           <circle cx="11" cy="11" r={r} className="rx-ring-track" />
           <circle cx="11" cy="11" r={r} className={frac > 0.8 ? "rx-ring-fill rx-ring-warn" : "rx-ring-fill"}
             strokeDasharray={c} strokeDashoffset={c * (1 - frac)} />
         </svg>
         <span className="rx-context-label">
-          {real ? `${pct}% · ${fmtTokens(tokens)}/${fmtTokens(limit)}` : `~${fmtTokens(tokens)}`}
+          Context {real
+            ? <>{pct}%<span className="rx-context-counts"> · {fmtTokens(tokens)}/{fmtTokens(limit)}</span></>
+            : `~${fmtTokens(tokens)}`}
         </span>
       </button>
       {open ? (
@@ -1017,6 +1024,49 @@ export function modelSelectorState(configs: any[], fallbackModel?: string):
   return { kind: "none" };
 }
 
+/** ACP agents vary config-option shape: flat {type,currentValue,
+ *  options}, nested {kind:{type,currentValue,options}}, grouped
+ *  options, string choices. Normalize so pills never silently
+ *  vanish on a shape the filter didn't expect (LI 2026-12-25:
+ *  MODE/MODEL/PERMISSIONS missing on Copilot). */
+export function configOptionParts(opt: any): {
+  options: { value: string; name?: string; description?: string }[];
+  current: any; isBoolean: boolean;
+} {
+  const kind = (opt?.kind && typeof opt.kind === "object") ? opt.kind : {};
+  const raw = kind.options ?? opt?.options ?? opt?.choices
+    ?? kind.choices ?? opt?.select?.options ?? [];
+  const flat = (Array.isArray(raw) ? raw : [])
+    .flatMap((o: any) => Array.isArray(o?.options) ? o.options : [o])
+    .map((o: any) => typeof o === "string"
+      ? { value: o }
+      : { value: String(o?.value ?? o?.id ?? o?.name ?? ""),
+          name: o?.name ?? o?.label, description: o?.description })
+    .filter((o: any) => o.value !== "");
+  const current = kind.currentValue ?? opt?.currentValue
+    ?? opt?.value ?? kind.value;
+  const type = kind.type ?? opt?.type
+    ?? (typeof opt?.kind === "string" ? opt.kind : undefined);
+  return { options: flat, current,
+    isBoolean: type === "boolean" || typeof current === "boolean" };
+}
+export function normalizeModes(acp: any): any[] {
+  const raw = Array.isArray(acp?.modes) ? acp.modes
+    : Array.isArray(acp?.modes?.availableModes) ? acp.modes.availableModes
+    : Array.isArray(acp?.availableModes) ? acp.availableModes : [];
+  return raw.filter((m: any) => m?.id)
+    .map((m: any) => ({ ...m, name: m.name ?? m.label ?? m.id }));
+}
+export function normalizeConfigOptions(acp: any): any[] {
+  const raw = Array.isArray(acp?.configOptions) ? acp.configOptions
+    : Array.isArray(acp?.config_options) ? acp.config_options
+    : acp?.configOptions && typeof acp.configOptions === "object"
+      ? Object.entries(acp.configOptions).map(([id, v]: any) =>
+          ({ id, ...(v && typeof v === "object" ? v : { currentValue: v }) }))
+      : [];
+  return raw.filter((o: any) => o?.id);
+}
+
 export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
   fallbackModel, modelPersistKey }: {
   seed?: any;
@@ -1046,20 +1096,18 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
     };
   }, [moreOpen]);
   const acp = { ...(seed ?? {}), ...(live ?? {}) };
-  const modes: any[] = Array.isArray(acp.modes) ? acp.modes : [];
+  const modes: any[] = normalizeModes(acp);
+  const currentModeId = acp.currentModeId ?? acp.modes?.currentModeId;
   const seen = new Set<string>();
-  const configs: any[] = (Array.isArray(acp.configOptions) ? acp.configOptions : [])
+  const configs: any[] = normalizeConfigOptions(acp)
     .filter((opt: any) => {
       if (!opt?.id || seen.has(opt.id)) return false;
       seen.add(opt.id);
       // Mode mirror: same semantics as session modes, don't render twice.
       if (modes.length && (opt.category === "mode" || opt.id === "mode"))
         return false;
-      const kind = opt.kind ?? {};
-      const options = kind.options ?? opt.options ?? [];
-      const current = kind.currentValue ?? opt.currentValue;
-      return kind.type === "boolean" || typeof current === "boolean"
-        || options.length > 0;
+      const { options, isBoolean } = configOptionParts(opt);
+      return isBoolean || options.length > 0;
     })
     // Model first (ModelSelector), effort next (C5), then agent order.
     .sort((a: any, b: any) => {
@@ -1075,10 +1123,8 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
     if (!modelPersistKey || modelState.kind !== "select") return;
     const saved = localStorage.getItem(`raxor-model:${modelPersistKey}`);
     const opt = modelState.option;
-    const current = opt.kind?.currentValue ?? opt.currentValue;
-    const values = (opt.kind?.options ?? opt.options ?? [])
-      .flatMap((o: any) => Array.isArray(o.options) ? o.options : [o])
-      .map((o: any) => o.value);
+    const { options, current } = configOptionParts(opt);
+    const values = options.map((o: any) => o.value);
     const stamp = `${modelPersistKey}:${saved}`;
     if (saved && saved !== current && values.includes(saved)
         && appliedModelRef.current !== stamp) {
@@ -1087,21 +1133,32 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modelPersistKey, JSON.stringify(modelState)]);
-  if (!modes.length && !configs.length && !acp.currentModeId
-      && modelState.kind === "none") return null;
+  if (!modes.length && !configs.length && !currentModeId
+      && modelState.kind === "none") {
+    // Labelled fallback, never a silent gap: the agent/session has
+    // not exposed mode/model/permissions (yet). Seeding retries in
+    // RaxorChat; this pill explains the absence instead of hiding it.
+    return (
+      <span className="rx-mode-selects">
+        <span className="rx-select-wrap" data-slot="config-fallback"
+          title="This agent session has not exposed mode/model/permissions options to RAXOR. If it should, reconnect or start a new conversation so session setup re-runs.">
+          <span className="rx-select-label">Mode / Model</span>
+          <span className="rx-select-value">not exposed by agent</span>
+        </span>
+      </span>
+    );
+  }
   // Inline: Mode + Model + Effort (three labelled selects max);
   // the rest (permissions, …) overflow into "More settings".
-  const inlineBudget = Math.max(0, 3 - (modes.length || acp.currentModeId ? 1 : 0)
+  const inlineBudget = Math.max(0, 3 - (modes.length || currentModeId ? 1 : 0)
     - (modelState.kind === "readonly" ? 1 : 0));
   const inline = configs.slice(0, inlineBudget);
   const overflow = configs.slice(inlineBudget);
 
   const configControl = (opt: any) => {
-    const kind = opt.kind ?? {};
-    const options = kind.options ?? opt.options ?? [];
-    const current = kind.currentValue ?? opt.currentValue;
+    const { options, current, isBoolean } = configOptionParts(opt);
     const label = opt.name ?? opt.id;
-    if (kind.type === "boolean" || typeof current === "boolean") {
+    if (isBoolean) {
       return (
         <label key={opt.id} className="rx-select-wrap" title={opt.description}>
           <span className="rx-select-label">{label}</span>
@@ -1110,8 +1167,7 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
         </label>
       );
     }
-    const flat = options.flatMap((o: any) =>
-      Array.isArray(o.options) ? o.options : [o]);
+    const flat = options;
     const isModel = opt.category === "model" || opt.id === "model";
     const isEffort = isEffortOption(opt);
     const shownLabel = isModel ? "Model" : isEffort ? "Effort" : label;
@@ -1145,17 +1201,17 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
         <label className="rx-select-wrap" title="Agent mode">
           <span className="rx-select-label">Mode</span>
           <select className="rx-mode-select" aria-label="Agent mode"
-            value={acp.currentModeId ?? modes[0]?.id}
+            value={currentModeId ?? modes[0]?.id}
             onChange={(e) => onSetMode(e.target.value)}>
             {modes.map((m) => (
               <option key={m.id} value={m.id} title={m.description}>{m.name ?? m.id}</option>
             ))}
           </select>
         </label>
-      ) : acp.currentModeId ? (
+      ) : currentModeId ? (
         <span className="rx-select-wrap" title="Agent mode">
           <span className="rx-select-label">Mode</span>
-          <span className="rx-select-value">{acp.currentModeId}</span>
+          <span className="rx-select-value">{currentModeId}</span>
         </span>
       ) : null}
       {modelState.kind === "readonly" ? (
