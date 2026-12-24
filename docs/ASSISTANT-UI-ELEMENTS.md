@@ -437,7 +437,9 @@ design, not text-only:
   `crates/raxor-server/src/dataparts.rs` — `raxor.sources` (B8
   citations: Sources list + inline `[n]` chips; producers are
   agents via `raxor_data_part` session/update or tools via `_meta`,
-  RAXOR never fabricates citations). All persist as data parts.
+  RAXOR never fabricates citations) and `raxor.generative`
+  (C3 static allowlist: table/spec-sheet/bar-chart v1,
+  server-validated, size-capped; no arbitrary component/HTML). All persist as data parts.
   Unknown/malformed `raxor.*` data parts degrade to state-only and
   never render. (`raxor.suggestions` is handled in the headless
   store but never emitted.)

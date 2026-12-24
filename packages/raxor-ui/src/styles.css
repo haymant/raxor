@@ -1030,3 +1030,12 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   font-weight: 600; }
 .rx-frontend-confirm-desc { color: var(--rx-muted); font-size: 13px; margin: 6px 0; }
 .rx-frontend-confirm-actions { display: flex; gap: 8px; margin-top: 10px; }
+/* C3 generative bar-chart */
+.rx-bar-chart { display: grid; gap: 6px; }
+.rx-bar-row { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.rx-bar-label { min-width: 72px; color: var(--rx-muted); }
+.rx-bar-track { flex: 1; height: 14px; border-radius: 4px;
+  background: var(--rx-bg); border: 1px solid var(--rx-border); overflow: hidden; }
+.rx-bar-fill { display: block; height: 100%; background: var(--rx-accent);
+  opacity: .75; }
+.rx-bar-value { font-family: ui-monospace, monospace; font-size: 12px; }

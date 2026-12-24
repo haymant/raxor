@@ -45,6 +45,9 @@ writes — the result is the only channel back.
 Citations: agents/tools may attach a `raxor.sources` data part
 (producer-sent, server-validated); the UI renders a Sources list
 with inline `[n]` citation chips. RAXOR never fabricates citations.
+Generative UI: agents/tools may attach a `raxor.generative` part —
+static allowlist only (`table`, `spec-sheet`, `bar-chart` v1,
+server-validated, size-capped); no arbitrary component/HTML.
 
 For a headless integration (own UI, RAXOR transport/store only), use
 `@raxor.ai/react` instead. Panels/elements are also exported individually

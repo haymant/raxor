@@ -2179,3 +2179,30 @@ test("C2: host frontend tools execute client-side, mutating requires confirm, re
   await expect(page.getByTestId("host-value"))
     .toContainText("host-set-by-agent");
 });
+
+test("C3: generative bar-chart/table render, invalid kind state-only", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("chart sample please");
+  await page.getByRole("button", { name: "Send" }).click();
+  const chart = page.locator('[data-slot="generative"][data-kind="bar-chart"]');
+  await expect(chart).toBeVisible({ timeout: 15_000 });
+  await expect(chart).toContainText("Runs per day");
+  await expect(chart).toContainText("Tue");
+  await expect(chart).toContainText("7 runs");
+  await page.getByPlaceholder("Send a message…").fill("table sample please");
+  await page.getByRole("button", { name: "Send" }).click();
+  const table = page.locator('[data-slot="generative"][data-kind="table"]');
+  await expect(table).toBeVisible({ timeout: 15_000 });
+  await expect(table).toContainText("alpha");
+  // Unknown kind (pie-chart): state-only, no new card.
+  await page.getByPlaceholder("Send a message…").fill("invalid chart please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Invalid chart sent.")).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-slot="generative"]')).toHaveCount(2);
+  // Persisted generative parts survive reload.
+  await page.reload();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.locator('[data-slot="generative"]'))
+    .toHaveCount(2, { timeout: 15_000 });
+});

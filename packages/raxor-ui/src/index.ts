@@ -30,6 +30,7 @@ export {
 export { CodeBlock } from "./highlight.js";
 export {
   SourcesView, parseSources, linkifyCitations, type RaxorSource,
+  GenerativeView, parseGenerative, type RaxorGenerative,
 } from "./dataparts.js";
 export type { RaxorFrontendTool } from "./frontendTools.js";
 export { EffectsLeasesPanel, RunInspector, TraceWaterfall, buildTraceSpans, replayEvents } from "./ops.js";

@@ -43,3 +43,27 @@ describe("B8 inline citation linkify", () => {
     expect(out).toContain("Cite [[1]](raxor-source:1).");
   });
 });
+
+import { parseGenerative } from "./dataparts";
+describe("C3 raxor.generative allowlist parsing", () => {
+  it("table/spec-sheet/bar-chart parse", () => {
+    expect(parseGenerative({ version: 1, kind: "bar-chart", title: "Runs",
+      series: [{ label: "Mon", value: 3 }] })?.kind).toBe("bar-chart");
+    expect(parseGenerative({ kind: "table", columns: ["A"],
+      rows: [[1], [null]] })?.kind).toBe("table");
+    expect(parseGenerative({ kind: "spec-sheet",
+      entries: [{ label: "Model", value: "fake-1" }] })?.kind)
+      .toBe("spec-sheet");
+  });
+  it("unknown kind / arbitrary component / oversize are state-only", () => {
+    expect(parseGenerative({ kind: "pie-chart",
+      series: [{ label: "a", value: 1 }] })).toBeNull();
+    expect(parseGenerative({ kind: "custom-html", html: "<b>x</b>" }))
+      .toBeNull();
+    expect(parseGenerative({ kind: "bar-chart", series: [] })).toBeNull();
+    expect(parseGenerative({ kind: "table", columns: ["a", "b"],
+      rows: [["one"]] })).toBeNull();
+    expect(parseGenerative({ kind: "table", columns: ["a"],
+      rows: Array.from({ length: 101 }, () => [1]) })).toBeNull();
+  });
+});

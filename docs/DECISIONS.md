@@ -160,3 +160,13 @@
   client-originated shared-state writes: the result is the only
   channel back. An agent-claimed result for a frontend-owned call
   is ignored.
+- 2026-12-24 WAVES defaults accepted (LI): group 3 C3 built as
+  proposed — generative UI is a static allowlist only.
+  `raxor.generative` v1 data part with exactly three kinds
+  (`table` ≤12 cols/≤100 rows, `spec-sheet` ≤64 entries,
+  `bar-chart` ≤64 points), producer-sent like B8 (agent
+  `raxor_data_part` update or tool `_meta`), server-validated and
+  size-capped (≤32KiB part, scalar cells only, unknown fields
+  stripped). No arbitrary component names and no HTML from the
+  agent — strings render as text. Unknown kind/oversize/invalid
+  degrades to state-only and never renders.

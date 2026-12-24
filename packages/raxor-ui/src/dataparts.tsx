@@ -117,3 +117,108 @@ export function SourcesView({ data }: { data: any }) {
     </section>
   );
 }
+
+// ---------- C3: raxor.generative (static allowlist) ----------
+export type RaxorGenerative =
+  | { kind: "table"; title?: string; columns: string[]; rows: unknown[][] }
+  | { kind: "spec-sheet"; title?: string;
+      entries: { label: string; value: unknown }[] }
+  | { kind: "bar-chart"; title?: string; unit?: string;
+      series: { label: string; value: number }[] };
+
+const isScalar = (v: unknown) =>
+  v === null || typeof v === "boolean" || typeof v === "string"
+  || (typeof v === "number" && Number.isFinite(v));
+
+/** Parse a raxor.generative v1 payload; null = invalid (state-only).
+ *  Only table/spec-sheet/bar-chart exist — no arbitrary component or
+ *  HTML from the agent, strings always render as text. */
+export function parseGenerative(data: any): RaxorGenerative | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  if (data.version !== undefined && data.version !== 1) return null;
+  const title = typeof data.title === "string" && data.title
+    ? data.title : undefined;
+  switch (data.kind) {
+    case "table": {
+      const { columns, rows } = data;
+      if (!Array.isArray(columns) || !columns.length || columns.length > 12
+        || !columns.every((c: any) => typeof c === "string")) return null;
+      if (!Array.isArray(rows) || rows.length > 100
+        || !rows.every((r: any) => Array.isArray(r)
+          && r.length === columns.length && r.every(isScalar))) return null;
+      return { kind: "table", title, columns, rows };
+    }
+    case "spec-sheet": {
+      const { entries } = data;
+      if (!Array.isArray(entries) || !entries.length || entries.length > 64
+        || !entries.every((e: any) => e && typeof e.label === "string"
+          && e.label && isScalar(e.value))) return null;
+      return { kind: "spec-sheet", title, entries };
+    }
+    case "bar-chart": {
+      const { series } = data;
+      if (!Array.isArray(series) || !series.length || series.length > 64
+        || !series.every((p: any) => p && typeof p.label === "string"
+          && p.label && typeof p.value === "number"
+          && Number.isFinite(p.value))) return null;
+      return { kind: "bar-chart", title, series,
+        ...(typeof data.unit === "string" && data.unit
+          ? { unit: data.unit } : {}) };
+    }
+    default:
+      return null;
+  }
+}
+
+const cellText = (v: unknown) =>
+  v === null || v === undefined ? "—" : String(v);
+
+/** Allowlisted generative card (data-slot="generative"). */
+export function GenerativeView({ data }: { data: any }) {
+  const spec = parseGenerative(data);
+  if (!spec) return null; // invalid: state-only, never a card
+  return (
+    <div className="rx-data-card rx-generative" data-slot="generative"
+      data-kind={spec.kind}>
+      {spec.title ? <div className="rx-data-title">{spec.title}</div> : null}
+      {spec.kind === "table" ? (
+        <table className="rx-table">
+          <thead><tr>{spec.columns.map((c) => <th key={c}>{c}</th>)}</tr></thead>
+          <tbody>{spec.rows.map((row, i) => (
+            <tr key={i}>{row.map((cell, j) => (
+              <td key={j}>{cellText(cell)}</td>))}</tr>
+          ))}</tbody>
+        </table>
+      ) : spec.kind === "spec-sheet" ? (
+        <dl className="rx-spec">
+          {spec.entries.map((e) => (
+            <React.Fragment key={e.label}>
+              <dt>{e.label}</dt><dd>{cellText(e.value)}</dd>
+            </React.Fragment>
+          ))}
+        </dl>
+      ) : (
+        <div className="rx-bar-chart" role="img"
+          aria-label={`${spec.title ?? "bar chart"}: ${spec.series
+            .map((p) => `${p.label} ${p.value}`).join(", ")}`}>
+          {spec.series.map((p) => {
+            const max = Math.max(
+              ...spec.series.map((q) => Math.abs(q.value)), 1);
+            return (
+              <div key={p.label} className="rx-bar-row">
+                <span className="rx-bar-label">{p.label}</span>
+                <span className="rx-bar-track">
+                  <span className="rx-bar-fill"
+                    style={{ width: `${Math.max(2, (Math.abs(p.value) / max) * 100)}%` }} />
+                </span>
+                <span className="rx-bar-value">
+                  {p.value}{spec.unit ? ` ${spec.unit}` : ""}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

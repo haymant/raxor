@@ -737,6 +737,44 @@ fn main() {
                              "publisher":"Example"}]}}),
                     );
                     chunk(&mut out, &session, "Sources attached.");
+                } else if text.contains("invalid chart") {
+                    // C3: unknown generative kind must degrade to
+                    // state-only (allowlist: table/spec-sheet/bar-chart).
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"raxor_data_part",
+                        "name":"raxor.generative",
+                        "data":{"version":1,"kind":"pie-chart",
+                        "series":[{"label":"a","value":1}]}}),
+                    );
+                    chunk(&mut out, &session, "Invalid chart sent.");
+                } else if text.contains("chart sample") {
+                    // C3: allowlisted bar-chart producer part.
+                    chunk(&mut out, &session, "Runs per day: ");
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"raxor_data_part",
+                        "name":"raxor.generative",
+                        "data":{"version":1,"kind":"bar-chart",
+                        "title":"Runs per day","unit":"runs",
+                        "series":[{"label":"Mon","value":3},
+                                  {"label":"Tue","value":7},
+                                  {"label":"Wed","value":5}]}}),
+                    );
+                    chunk(&mut out, &session, "Chart attached.");
+                } else if text.contains("table sample") {
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"raxor_data_part",
+                        "name":"raxor.generative",
+                        "data":{"version":1,"kind":"table",
+                        "title":"Scores","columns":["Name","Score"],
+                        "rows":[["alpha",1],["beta",2]]}}),
+                    );
+                    chunk(&mut out, &session, "Table attached.");
                 } else if text.contains("guardrail") {
                     // C5: content-filter status arrives only as an
                     // agent notice with guardrail severity.

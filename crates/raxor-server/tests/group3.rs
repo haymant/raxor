@@ -200,3 +200,51 @@ async fn c2_frontend_tool_loop_pending_result_recorded() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
 }
+
+#[tokio::test]
+async fn c3_fake_chart_persisted_invalid_kind_state_only() {
+    let (_state, app, token, _dir) = setup().await;
+    let conv = "conv-c3";
+    let body = run_ag_ui(
+        &app,
+        &token,
+        json!({"threadId": conv, "runId": "run-c3-1",
+            "messages": [{"id": "m1", "role": "user",
+                          "content": "chart sample please"}],
+            "tools": [], "context": [], "forwardedProps": {}}),
+    )
+    .await;
+    assert!(
+        body.contains("\"type\":\"CUSTOM\",\"name\":\"raxor.generative\""),
+        "{body}"
+    );
+    let rows = messages(&app, &token, conv).await;
+    let part = rows
+        .iter()
+        .flat_map(|r| r["parts_json"].as_array().cloned().unwrap_or_default())
+        .find(|p| p["name"] == "raxor.generative")
+        .expect("persisted generative part");
+    assert_eq!(part["data"]["kind"], "bar-chart");
+    assert_eq!(part["data"]["series"][1]["value"], 7.0);
+    // Unknown kind: state-only, no CUSTOM, nothing persisted.
+    let body = run_ag_ui(
+        &app,
+        &token,
+        json!({"threadId": conv, "runId": "run-c3-2",
+            "messages": [{"id": "m2", "role": "user",
+                          "content": "invalid chart please"}],
+            "tools": [], "context": [], "forwardedProps": {}}),
+    )
+    .await;
+    assert!(
+        !body.contains("\"type\":\"CUSTOM\",\"name\":\"raxor.generative\""),
+        "{body}"
+    );
+    let rows = messages(&app, &token, conv).await;
+    let count = rows
+        .iter()
+        .flat_map(|r| r["parts_json"].as_array().cloned().unwrap_or_default())
+        .filter(|p| p["name"] == "raxor.generative")
+        .count();
+    assert_eq!(count, 1);
+}

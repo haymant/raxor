@@ -62,7 +62,7 @@ import {
   SavedPromptsPanel, insertPromptText, type SavedPrompt,
 } from "./prompts.js";
 import { ProfilePolicyPanel } from "./profile.js";
-import { SourcesView } from "./dataparts.js";
+import { GenerativeView, SourcesView } from "./dataparts.js";
 import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
 } from "./frontendTools.js";
@@ -292,6 +292,11 @@ function MessageView() {
                   // malformed payloads render nothing (state-only).
                   if (part.name === "raxor.sources")
                     return <SourcesView data={part.data} />;
+                  // C3 generative UI: static allowlist only
+                  // (table/spec-sheet/bar-chart), server-validated;
+                  // invalid payloads render nothing (state-only).
+                  if (part.name === "raxor.generative")
+                    return <GenerativeView data={part.data} />;
                   if (part.name === "raxor.artifact")
                     return <ArtifactCard data={part.data}
                       onDownload={(id, name) => void downloadArtifact(agent, id, name)}
