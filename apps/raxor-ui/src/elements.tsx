@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Bot, Check, ChevronDown, Circle, Info, ListTodo, Paperclip, ShieldCheck, SlidersHorizontal, ThumbsDown, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, Check, ChevronDown, Circle, FileSearch, FolderInput, Globe, Info, ListTodo, Paperclip, PenLine, Search, ShieldCheck, SlidersHorizontal, Terminal, ThumbsDown, Trash2, Wrench, X } from "lucide-react";
 import { useAgUiState } from "@assistant-ui/react-ag-ui";
 import {
   SelectionToolbarPrimitive,
@@ -116,6 +116,98 @@ export function DataPartView({ name, data }: { name?: string; data: any }) {
   return <pre className="rx-code">{String(data)}</pre>;
 }
 
+// ---------- tool timeline step + reasoning (elements 19/21, Reasoning) ----------
+// Shared by chat AND Petri diagram detail: the diagram is a concise
+// index over chat history; its detail panes render these same elements.
+const KIND_ICONS: Record<string, any> = {
+  execute: Terminal, read: FileSearch, edit: PenLine, search: Search,
+  fetch: Globe, delete: Trash2, move: FolderInput, think: Brain,
+};
+
+function toolMeta(props: any) {
+  let args = props.args;
+  if (!args && props.argsText) {
+    try { args = JSON.parse(props.argsText); } catch { args = undefined; }
+  }
+  const title = args?.title ?? props.toolName ?? "Tool call";
+  const kind = args?.kind ?? "other";
+  const input = args?.input ?? args;
+  const chip = [input?.command, input?.path, input?.query, input?.url,
+    input?.file, args?.locations?.[0]?.path]
+    .find((v) => typeof v === "string" && v) as string | undefined;
+  const failed = props.isError === true || args?.status === "failed"
+    || (props.status?.type === "incomplete" && props.status?.reason === "error");
+  const running = !failed && props.result === undefined
+    && props.status?.type !== "complete";
+  return { args, title, kind, chip, failed, running };
+}
+
+/** One timeline step: status dot on the rail, kind icon, verb/title,
+ *  primary-argument chip, check/cross when settled; one-line disclosure
+ *  expanding to request + result (elements 19/21). */
+export function ToolTimelineStep(props: any) {
+  const { args, title, kind, chip, failed, running } = toolMeta(props);
+  const Icon = KIND_ICONS[kind] ?? Wrench;
+  const status = failed ? "failed" : running ? "running" : "complete";
+  const request = args?.input !== undefined
+    ? JSON.stringify(args.input, null, 2) : props.argsText;
+  return (
+    <details className="rx-tool-step" data-status={status} data-slot="tool-timeline-step">
+      <summary className="rx-tool-summary">
+        <span className={`rx-tool-dot rx-tool-dot-${status}`} aria-hidden />
+        <Icon className="rx-tool-kind" size={14} aria-hidden />
+        <span className={`rx-tool-title${running ? " rx-shimmer" : ""}`}>{title}</span>
+        {chip ? <code className="rx-tool-chip">{chip}</code> : null}
+        <span className="rx-tool-state" aria-label={status}>
+          {failed ? <X size={14} /> : running ? null : <Check size={14} />}
+        </span>
+        <ChevronDown className="rx-tool-chevron" size={14} aria-hidden />
+      </summary>
+      <div className="rx-tool-detail">
+        {request ? (looksLikeDiff(request)
+          ? <DiffView text={request} />
+          : <pre className="rx-code">{request}</pre>) : null}
+        {props.result !== undefined ? (() => {
+          const text = typeof props.result === "string" ? props.result
+            : JSON.stringify(props.result, null, 2);
+          if (!text) return null;
+          if (failed) {
+            // Human-readable error first; raw payload collapsed.
+            let message = text;
+            try {
+              const parsed = JSON.parse(text);
+              if (parsed?.message) message = String(parsed.message);
+            } catch { /* plain text error */ }
+            const hint = /host policy|trusted director|permission denied/i.test(message)
+              ? "The agent was denied access outside its trusted workspace. " +
+                "Register/select that directory as the Workspace (left panel), " +
+                "then retry — or approve the request when the approval card appears."
+              : null;
+            return (
+              <div className="rx-tool-error" role="alert">
+                <div>{message}</div>
+                {hint ? <div className="muted">{hint}</div> : null}
+                {message !== text ? (
+                  <details><summary>Details</summary>
+                    <pre className="rx-code">{text}</pre></details>
+                ) : null}
+              </div>
+            );
+          }
+          if (looksLikeDiff(text)) return <DiffView text={text} />;
+          if (kind === "execute") return <TerminalView text={text} status={status} />;
+          return <pre className="rx-code">{text}</pre>;
+        })() : null}
+      </div>
+    </details>
+  );
+}
+
+export function ReasoningText(props: any) {
+  return <div className="rx-reasoning-text" data-slot="reasoning-text">{props.text}</div>;
+}
+
+
 // ---------- agents: agent status pill + thinking indicator ----------
 export function AgentStatusPill() {
   const isRunning = useAuiState((s: any) => !!s.thread?.isRunning);
@@ -153,31 +245,20 @@ export function AgentStatusPill() {
 // ---------- composer: ContextDisplay (usage_update -> ring + label) ----------
 const fmtTokens = (n: number) =>
   n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
-export function ContextRing() {
-  const acp = useAcpState();
-  const usage = acp?.usage;
+/** Pure ContextDisplay element (ring + label + breakdown), shared by
+ *  the composer (live usage) and Petri context-token detail. */
+export function ContextDisplayView({ tokens, limit, real, cost }: {
+  tokens: number; limit: number; real?: boolean; cost?: string;
+}) {
   const [open, setOpen] = useState(false);
-  const chars = useAuiState((s: any) => {
-    let n = String(s.thread?.composer?.text ?? "").length;
-    for (const m of s.thread?.messages ?? []) {
-      for (const p of m?.content ?? []) if (p?.type === "text") n += String(p.text ?? "").length;
-    }
-    return n;
-  });
-  // usage_update (ACP) replaces the chars/4 estimate when present.
-  const real = usage && typeof usage.used === "number" && usage.size > 0;
-  const tokens = real ? usage.used : Math.round(chars / 4);
-  const limit = real ? usage.size : 128_000;
-  const frac = Math.min(1, tokens / limit);
+  const frac = Math.min(1, limit > 0 ? tokens / limit : 0);
   const pct = Math.round(frac * 100);
-  const cost = usage?.cost
-    ? `${usage.cost.currency ?? ""} ${Number(usage.cost.amount ?? 0).toFixed(4)}` : "";
   const r = 9, c = 2 * Math.PI * r;
   const label = real
     ? `Context ${tokens} of ${limit} tokens (${pct}%)`
     : `Context approximately ${tokens} tokens`;
   return (
-    <span className="rx-context-wrap">
+    <span className="rx-context-wrap" data-slot="context-display">
       <button type="button" className="rx-context-ring" aria-label={label}
         aria-expanded={open} onClick={() => setOpen(!open)}
         title={real
@@ -204,6 +285,24 @@ export function ContextRing() {
       ) : null}
     </span>
   );
+}
+export function ContextRing() {
+  const acp = useAcpState();
+  const usage = acp?.usage;
+  const chars = useAuiState((s: any) => {
+    let n = String(s.thread?.composer?.text ?? "").length;
+    for (const m of s.thread?.messages ?? []) {
+      for (const p of m?.content ?? []) if (p?.type === "text") n += String(p.text ?? "").length;
+    }
+    return n;
+  });
+  // usage_update (ACP) replaces the chars/4 estimate when present.
+  const real = usage && typeof usage.used === "number" && usage.size > 0;
+  const cost = usage?.cost
+    ? `${usage.cost.currency ?? ""} ${Number(usage.cost.amount ?? 0).toFixed(4)}` : "";
+  return <ContextDisplayView real={!!real} cost={cost}
+    tokens={real ? usage.used : Math.round(chars / 4)}
+    limit={real ? usage.size : 128_000} />;
 }
 
 // ---------- composer: draft restore (per conversation) ----------
@@ -497,10 +596,12 @@ export function useAcpState(): any {
  *  a spec-sheet card, never vanished into state only (LI 2026-12-24). */
 export function SessionActivity() {
   const acp = useAcpState();
-  const log: any[] = Array.isArray(acp?.activity) ? acp.activity : [];
+  return <SessionActivityView log={Array.isArray(acp?.activity) ? acp.activity : []} />;
+}
+export function SessionActivityView({ log }: { log: any[] }) {
   if (!log.length) return null;
   return (
-    <details className="rx-session-activity" aria-label="Session activity">
+    <details className="rx-session-activity" aria-label="Session activity" data-slot="session-activity">
       <summary>Session activity · {log.length}</summary>
       <ol className="rx-session-activity-list">
         {[...log].reverse().map((e, i) => (
@@ -564,7 +665,9 @@ export function SessionStatusStrip({ fallbackTitle }: { fallbackTitle?: string }
 /** 57 Agent plan: checklist with progress bar; collapses to the
  *  header once every step is done. Only the active step expands. */
 export function PlanList() {
-  const plan = usePlanState();
+  return <PlanListView plan={usePlanState()} />;
+}
+export function PlanListView({ plan }: { plan: any[] }) {
   const [open, setOpen] = useState<boolean | null>(null);
   if (!plan.length) return null;
   const done = plan.filter((e) => e.status === "completed").length;
@@ -634,7 +737,9 @@ export function SubagentList() {
         transcript: [...tr, { role: msg.message?.role ?? "assistant", text }] };
     }
   }
-  const subs = Object.values(map);
+  return <SubagentListView subs={Object.values(map)} />;
+}
+export function SubagentListView({ subs }: { subs: any[] }) {
   const [openId, setOpenId] = useState<string>("");
   if (!subs.length) return null;
   const doneCount = subs.filter((x: any) =>

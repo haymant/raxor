@@ -5,7 +5,11 @@ import {
   type Edge, type Node, type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import type { RestFn } from "./elements";
+import {
+  ContextDisplayView, DataPartView, ReasoningText, SessionActivityView,
+  ToolTimelineStep, type RestFn,
+} from "./elements";
+import { ApprovalCard, ArtifactCard } from "./agents";
 
 /**
  * DAG / Petri-net workflow diagram on xyflow (@xyflow/react, app-only).
@@ -20,9 +24,17 @@ import type { RestFn } from "./elements";
  * See docs/WORKFLOW-PETRI-MAP.md for the goflow feature mapping.
  */
 
+/** Chat-history items backing a net item: the diagram is a concise
+ *  index, detail panes render these with the same assistant-ui
+ *  element components as the chat (duality, docs/WORKFLOW-PETRI-MAP.md). */
+interface NetDetail {
+  parts?: any[]; approvals?: any[]; artifacts?: any[];
+  provenance?: string[]; versions?: number; count?: number;
+}
 interface NetPlace {
   id: string; name: string;
   color_set?: string; is_start?: boolean; is_end?: boolean;
+  detail?: NetDetail;
 }
 interface NetTransition {
   id: string; name: string; class: string;
@@ -37,6 +49,7 @@ interface NetTransition {
   /** Tool-level projection (docs/WORKFLOW-PETRI-MAP.md §CPN refinement). */
   tool_class?: ToolClass;
   guard_detail?: [string, string][];
+  detail?: NetDetail;
 }
 interface NetArc {
   from: string; to: string;
@@ -44,11 +57,14 @@ interface NetArc {
   /** read = test arc (context inspected, version advances by enrichment);
    *  guard = HITL predicate arc. */
   arc_kind?: "read" | "guard" | "consume" | "produce";
+  detail?: NetDetail & { bound?: [string, string][] };
 }
 interface Net {
   id: string; revision: number;
   places: NetPlace[]; transitions: NetTransition[];
   arcs?: NetArc[]; color_sets?: string[];
+  /** Concise hub layout: one context place, aggregated transitions. */
+  hub?: boolean; concise?: boolean;
 }
 export interface WfToken {
   placeKey: string; state: string; id?: string;
@@ -108,6 +124,26 @@ const CLASS_ARC: Record<ToolClass, { label: string; kind: NetArc["arc_kind"] }> 
  * predicate a human evaluated (capability + target + policy + decision).
  * Projection only — nothing here executes.
  */
+/** Artifact data parts belong to the preceding tool call (65 card). */
+function artifactsByTool(parts: any[]): Map<string, any[]> {
+  const map = new Map<string, any[]>();
+  let lastTool = "";
+  for (const part of parts) {
+    if (part?.type === "tool-call") lastTool = String(part.toolCallId ?? "");
+    if (part?.type === "data" && part.name === "raxor.artifact" && lastTool) {
+      map.set(lastTool, [...(map.get(lastTool) ?? []), part.data]);
+    }
+  }
+  return map;
+}
+const approvalTarget = (a: any): string => {
+  try {
+    const tj = typeof a?.target_json === "string"
+      ? JSON.parse(a.target_json) : a?.target_json;
+    return tj?.path ?? tj?.toolCall?.title ?? "";
+  } catch { return ""; }
+};
+
 export function buildToolNet(parts: any[], approvals: any[]):
   { net: Net; tokens: WfToken[] } | null {
   const tools = parts.filter((p) => p?.type === "tool-call"
@@ -134,13 +170,7 @@ export function buildToolNet(parts: any[], approvals: any[]):
     if (approval) {
       const gid = `guard${i}`;
       const approved = `approved${i}`;
-      const target = (() => {
-        try {
-          const tj = typeof approval.target_json === "string"
-            ? JSON.parse(approval.target_json) : approval.target_json;
-          return tj?.path ?? tj?.toolCall?.title ?? "";
-        } catch { return ""; }
-      })();
+      const target = approvalTarget(approval);
       places.push({ id: approved, name: "guard ✓", color_set: "context" });
       transitions.push({
         id: gid, name: `approve: ${approval.capability ?? "tool"}`,
@@ -159,6 +189,7 @@ export function buildToolNet(parts: any[], approvals: any[]):
         description: "HITL approval as guard script: the transition is "
           + "enabled only when a human makes the predicate true; the "
           + "decision is recorded in the token color.",
+        detail: { approvals: [approval], count: 1 },
       });
       arcs.push({ from: cur, to: gid, label: "guard?", arc_kind: "guard" });
       arcs.push({ from: gid, to: approved, label: "decision", arc_kind: "produce" });
@@ -179,6 +210,11 @@ export function buildToolNet(parts: any[], approvals: any[]):
       guard: cls === "side-effect"
         ? "side effect: capability policy / HITL guard applies" : undefined,
       error_place: status === "failed" ? "tool_failed" : undefined,
+      detail: {
+        parts: [p], count: 1,
+        artifacts: artifactsByTool(parts).get(String(p.toolCallId ?? "")) ?? [],
+        approvals: approval ? [approval] : [],
+      },
     });
     arcs.push({
       from: input, to: tid, arc_kind: CLASS_ARC[cls].kind,
@@ -201,6 +237,179 @@ export function buildToolNet(parts: any[], approvals: any[]):
     },
     tokens: [{
       placeKey: cur, state: lastFailed ? "failed" : "done",
+      id: "context", payload: { version, tools: tools.length },
+    }],
+  };
+}
+
+/**
+ * Concise tool net (default): the diagram is an index over chat
+ * history, not a second copy of it. Repeated tool transitions are
+ * aggregated by class+kind+verb ("Read ×12 ENRICH-CONTEXT"), guard
+ * transitions grouped, and the whole context version chain collapses
+ * to ONE place ("context v0…v{n}"). Node count is bounded
+ * (<= 2 places + 2*MAX_CONCISE_GROUPS transitions) regardless of
+ * history length; detail panes render the grouped history items with
+ * the same assistant-ui elements as chat. Detailed mode = buildToolNet.
+ */
+export const MAX_CONCISE_GROUPS = 8;
+
+interface ToolGroup {
+  key: string; cls?: ToolClass; kind: string; verb: string;
+  parts: any[]; approvals: any[]; artifacts: any[];
+  versionFrom: number; versionTo: number; failed: number;
+}
+
+export function buildConciseToolNet(parts: any[], approvals: any[]):
+  { net: Net; tokens: WfToken[] } | null {
+  const tools = parts.filter((p) => p?.type === "tool-call"
+    && !String(p.toolName ?? "").startsWith("acp."));
+  if (!tools.length) return null;
+  const byTool = new Map<string, any>();
+  for (const a of approvals) {
+    if (a?.tool_call_id) byTool.set(String(a.tool_call_id), a);
+  }
+  const artifacts = artifactsByTool(parts);
+  let version = 0;
+  let groups: ToolGroup[] = [];
+  for (const p of tools) {
+    const args = p.args ?? {};
+    const title = String(args.title ?? p.toolName ?? "Tool call");
+    const kind = String(args.kind ?? "other");
+    const cls = classifyToolCall(kind, title);
+    const verb = (title.match(/[A-Za-z]+/)?.[0] ?? "Tool")
+      .replace(/^./, (c) => c.toUpperCase());
+    const key = `${cls}|${kind}|${verb}`;
+    const from = version;
+    if (cls !== "observe") version += 1;
+    const approval = byTool.get(String(p.toolCallId ?? ""));
+    const last = groups[groups.length - 1];
+    const group: ToolGroup = last?.key === key ? last : {
+      key, cls, kind, verb, parts: [], approvals: [], artifacts: [],
+      versionFrom: from, versionTo: version, failed: 0,
+    };
+    if (group !== last) groups.push(group);
+    group.parts.push(p);
+    group.versionTo = version;
+    if (approval) group.approvals.push(approval);
+    group.artifacts.push(...(artifacts.get(String(p.toolCallId ?? "")) ?? []));
+    if (p.isError || args.status === "failed") group.failed += 1;
+  }
+  {
+    // Concise index: merge globally by key, first-seen order (the
+    // interleaving order lives in chat history / Detailed mode).
+    const merged = new Map<string, ToolGroup>();
+    for (const g of groups) {
+      const m = merged.get(g.key);
+      if (!m) { merged.set(g.key, { ...g }); continue; }
+      m.parts.push(...g.parts);
+      m.approvals.push(...g.approvals);
+      m.artifacts.push(...g.artifacts);
+      m.failed += g.failed;
+      m.versionTo = Math.max(m.versionTo, g.versionTo);
+    }
+    groups = [...merged.values()];
+  }
+  if (groups.length > MAX_CONCISE_GROUPS) {
+    const sorted = [...groups].sort((a, b) => b.parts.length - a.parts.length);
+    const keep = sorted.slice(0, MAX_CONCISE_GROUPS - 1);
+    const rest = sorted.slice(MAX_CONCISE_GROUPS - 1);
+    const other: ToolGroup = {
+      key: "other", kind: "other", verb: "Other",
+      parts: rest.flatMap((g) => g.parts),
+      approvals: rest.flatMap((g) => g.approvals),
+      artifacts: rest.flatMap((g) => g.artifacts),
+      versionFrom: Math.min(...rest.map((g) => g.versionFrom)),
+      versionTo: Math.max(...rest.map((g) => g.versionTo)),
+      failed: rest.reduce((n, g) => n + g.failed, 0),
+    };
+    groups = [...keep, other];
+  }
+  const anyFailed = groups.some((g) => g.failed > 0);
+  const places: NetPlace[] = [{
+    id: "context", name: `context v0…v${version}`, color_set: "context",
+    is_start: true, is_end: true,
+    detail: {
+      versions: version, count: tools.length,
+      provenance: groups.map((g) =>
+        `${g.verb} ×${g.parts.length} (${g.cls ?? "mixed"}) `
+        + `v${g.versionFrom}→v${g.versionTo}`),
+    },
+  }];
+  if (anyFailed) {
+    places.push({ id: "tool_failed", name: "tool_failed",
+      color_set: "context", is_end: true });
+  }
+  const transitions: NetTransition[] = [];
+  const arcs: NetArc[] = [];
+  groups.forEach((g, i) => {
+    const n = g.parts.length;
+    if (g.approvals.length) {
+      const caps = [...new Set(g.approvals.map((a) => a.capability ?? "tool"))];
+      const decisions = [...new Set(g.approvals.map((a) =>
+        `${a.status ?? "pending"}${a.scope ? ` (${a.scope})` : ""}`))];
+      transitions.push({
+        id: `guard${i}`,
+        name: caps.length === 1
+          ? `approve: ${caps[0]}${g.approvals.length > 1 ? ` ×${g.approvals.length}` : ""}`
+          : `approve ×${g.approvals.length}`,
+        class: "semantic", action: "hitl",
+        inputs: ["context"], outputs: ["context"],
+        guard: `human evaluates: ${caps.join(", ")}`,
+        guard_detail: [
+          ["predicate", caps.join(", ")],
+          ["decision", decisions.join(", ")],
+          ["count", String(g.approvals.length)],
+        ],
+        description: "Grouped HITL guards: each approval is a guard "
+          + "predicate a human evaluated; detail shows the approval cards.",
+        detail: { approvals: g.approvals, count: g.approvals.length },
+      });
+      arcs.push({ from: "context", to: `guard${i}`, label: "guard?",
+        arc_kind: "guard",
+        detail: { bound: [["capability", caps.join(", ")],
+          ["approvals", String(g.approvals.length)]] } });
+      arcs.push({ from: `guard${i}`, to: "context",
+        arc_kind: "produce",
+        detail: { bound: [["decision", decisions.join(", ")]] } });
+    }
+    const firstTitle = String(g.parts[0]?.args?.title ?? g.verb);
+    transitions.push({
+      id: `tool${i}`,
+      name: n > 1 ? `${g.verb} ×${n}` : firstTitle.slice(0, 42),
+      class: "semantic", action: "tool", tool_class: g.cls,
+      inputs: ["context"], outputs: ["context"],
+      description: `${g.cls ?? "mixed"} · ACP kind=${g.kind} · ${n} call${n === 1 ? "" : "s"}`
+        + (g.failed ? ` · ${g.failed} failed` : ""),
+      guard: g.cls === "side-effect"
+        ? "side effect: capability policy / HITL guard applies" : undefined,
+      error_place: g.failed ? "tool_failed" : undefined,
+      detail: { parts: g.parts, approvals: g.approvals,
+        artifacts: g.artifacts, count: n },
+    });
+    arcs.push({
+      from: "context", to: `tool${i}`,
+      arc_kind: g.cls ? CLASS_ARC[g.cls].kind : "consume",
+      label: g.cls ? CLASS_ARC[g.cls].label : "tool",
+      detail: { bound: [["context", `v${g.versionFrom}→v${g.versionTo}`],
+        ["calls", String(n)]] },
+    });
+    arcs.push({ from: `tool${i}`, to: "context",
+      arc_kind: "produce",
+      detail: { bound: [["context", `v${g.versionTo}`]] } });
+    if (g.failed) {
+      arcs.push({ from: `tool${i}`, to: "tool_failed", label: "error",
+        is_error: true,
+        detail: { bound: [["failed", String(g.failed)]] } });
+    }
+  });
+  return {
+    net: {
+      id: "tool-projection-concise", revision: 1, places, transitions,
+      arcs, color_sets: ["context"], hub: true, concise: true,
+    },
+    tokens: [{
+      placeKey: "context", state: anyFailed ? "failed" : "done",
       id: "context", payload: { version, tools: tools.length },
     }],
   };
@@ -319,15 +528,19 @@ function transitionRows(t: NetTransition): [string, string][] {
   return rows;
 }
 
-export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false }: {
+export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
+  detailContext }: {
   net: Net;
   tokens: WfToken[];
   mode: "petri" | "dag";
   enabled?: string[];
   tall?: boolean;
+  /** Chat-history items for run-level detail (same elements as chat). */
+  detailContext?: { parts: any[]; approvals: any[] };
 }) {
   const [hover, setHover] = useState<string>("");
   const [selected, setSelected] = useState<string>("");
+  const [selectedEdge, setSelectedEdge] = useState<string>("");
   const dark = typeof document !== "undefined"
     && document.documentElement.dataset.theme === "dark";
 
@@ -379,7 +592,15 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false 
         } satisfies TransitionData,
       }));
       rawEdges = [];
-      for (const a of net.transitions) {
+      if (net.concise) {
+        // Aggregated transitions in history order (shared context
+        // place would make a complete graph — not concise).
+        for (let i = 0; i + 1 < net.transitions.length; i++) {
+          rawEdges.push({ from: `t:${net.transitions[i].id}`,
+            to: `t:${net.transitions[i + 1].id}` });
+        }
+      }
+      for (const a of net.concise ? [] : net.transitions) {
         for (const b of net.transitions) {
           if (a.id !== b.id && a.outputs.some((o) => b.inputs.includes(o))) {
             rawEdges.push({ from: `t:${a.id}`, to: `t:${b.id}` });
@@ -388,6 +609,20 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false 
       }
     }
     const pos = layoutLayers(rawNodes, rawEdges);
+    if (net.hub && mode === "petri") {
+      // One collapsed context place (left, centered), aggregated
+      // transitions stacked right; arcs read left->right and produce
+      // back into the same place (versioned token color).
+      const ts = rawNodes.filter((n) => n.type === "transition");
+      ts.forEach((n, i) => pos.set(n.id, { x: 330, y: i * 104 }));
+      const midY = Math.max(0, (ts.length - 1) * 52);
+      for (const n of rawNodes) {
+        if (n.type === "place") {
+          pos.set(n.id, n.id === "p:tool_failed"
+            ? { x: 620, y: midY } : { x: 0, y: midY });
+        }
+      }
+    }
     const ns = rawNodes.map((n) => ({ ...n, position: pos.get(n.id) ?? { x: 0, y: 0 } }));
     const es: Edge[] = rawEdges.map((e, i) => ({
       id: `e${i}-${e.from}-${e.to}`,
@@ -398,9 +633,130 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false 
         : e.arc?.arc_kind === "read" ? "rx-wf-edge-read"
         : e.arc?.arc_kind === "guard" ? "rx-wf-edge-guard" : "rx-wf-edge",
       markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
+      data: { arc: e.arc },
     }));
     return { nodes: ns, edges: es };
   }, [net, tokens, mode, enabled]);
+
+  // Detail = the SAME assistant-ui elements as chat, populated with
+  // the history items this net item indexes (duality principle).
+  const approvalCards = (approvals: any[]) => approvals.slice(0, 6).map((a, i) => (
+    <ApprovalCard key={a.id ?? i} autoFocus={false}
+      title={`Approval · ${a.capability ?? "tool"}`}
+      capability={a.capability} targetPath={approvalTarget(a) || undefined}
+      destructive={/shell|exec|write|delete/.test(String(a.capability ?? ""))}
+      decided={a.status && a.status !== "pending"
+        ? `${a.status}${a.scope ? ` (${a.scope})` : ""}` : undefined}
+      onDecide={() => undefined} />
+  ));
+  const elementDetail = (id: string) => {
+    if (id.startsWith("p:")) {
+      const key = id.slice(2);
+      const place = net.places.find((pl) => pl.id === key);
+      const here = tokens.filter((t) => t.placeKey === key);
+      const parts = detailContext?.parts ?? [];
+      const chars = parts.reduce((n, part) =>
+        n + String(part?.text ?? "").length, 0);
+      return (
+        <div className="rx-wf-elements" data-slot="workflow-detail-elements">
+          {place?.color_set === "context" ? (
+            <>
+              <ContextDisplayView tokens={Math.round(chars / 4)}
+                limit={128_000} />
+              <div className="muted">
+                context token · {place.detail?.versions ?? 0} versions ·{" "}
+                {place.detail?.count ?? 0} tool calls — provenance:
+              </div>
+              <SessionActivityView log={(place.detail?.provenance ?? [])
+                .map((text) => ({ text }))} />
+            </>
+          ) : null}
+          {here.map((t, i) => (
+            <div key={i} className="rx-wf-card-token">
+              token {t.id ?? ""} · {t.state}
+              {t.created_at ? <div>created {t.created_at}</div> : null}
+              {t.updated_at ? <div>updated {t.updated_at}</div> : null}
+              {t.payload && t.payload !== "{}"
+                ? <code>{typeof t.payload === "string" ? t.payload : JSON.stringify(t.payload)}</code>
+                : null}
+            </div>
+          ))}
+          {!here.length ? <div className="muted">no token in this place</div> : null}
+        </div>
+      );
+    }
+    const t = net.transitions.find((x) => `t:${x.id}` === id);
+    if (!t) return null;
+    const ctxParts = detailContext?.parts ?? [];
+    const toolParts = t.detail?.parts
+      ?? (t.action === "agent" || t.id === "prompt" || t.id === "complete"
+        ? ctxParts.filter((part) => part?.type === "tool-call"
+            && !String(part.toolName ?? "").startsWith("acp."))
+        : t.id === "fail"
+          ? ctxParts.filter((part) => part?.type === "tool-call"
+              && (part.isError || part.args?.status === "failed"))
+          : []);
+    const approvals = t.detail?.approvals
+      ?? (t.action === "hitl" || t.id === "approval"
+        ? detailContext?.approvals ?? [] : []);
+    const artifacts = t.detail?.artifacts
+      ?? (t.detail ? [] : ctxParts.filter((part) => part?.type === "data"
+          && part.name === "raxor.artifact").map((part) => part.data));
+    const reasoning = (t.id === "prompt" || t.id === "complete")
+      ? ctxParts.filter((part) => part?.type === "reasoning" && part.text)
+      : [];
+    const CAP = 12;
+    return (
+      <div className="rx-wf-elements" data-slot="workflow-detail-elements">
+        {approvalCards(approvals)}
+        {toolParts.length ? (
+          <div className="rx-tool-timeline" aria-label="Tool timeline">
+            {toolParts.length > 1 ? (
+              <div className="rx-tool-timeline-head">{toolParts.length} steps</div>
+            ) : null}
+            {toolParts.slice(0, CAP).map((part, i) => (
+              <ToolTimelineStep key={part.toolCallId ?? i} {...part} />
+            ))}
+            {toolParts.length > CAP ? (
+              <div className="muted">+{toolParts.length - CAP} more in chat history</div>
+            ) : null}
+          </div>
+        ) : null}
+        {artifacts.slice(0, 4).map((data, i) => (
+          <ArtifactCard key={data?.artifactId ?? i} data={data} />
+        ))}
+        {reasoning.slice(0, 3).map((part, i) => (
+          <details key={i} className="rx-reasoning-group">
+            <summary>Reasoning</summary>
+            <ReasoningText text={part.text} />
+          </details>
+        ))}
+      </div>
+    );
+  };
+  const edgeDetail = (edgeId: string) => {
+    const edge = edges.find((e) => e.id === edgeId);
+    if (!edge) return null;
+    const arc = (edge.data as any)?.arc as NetArc | undefined;
+    const nameOf = (nodeId: string) => nodeId.startsWith("p:")
+      ? net.places.find((pl) => `p:${pl.id}` === nodeId)?.name ?? nodeId
+      : net.transitions.find((x) => `t:${x.id}` === nodeId)?.name ?? nodeId;
+    return (
+      <div className="rx-wf-card" data-slot="workflow-tooltip" role="status">
+        <strong>Arc {nameOf(edge.source)} → {nameOf(edge.target)}</strong>
+        <dl>
+          {arc?.label ? <div><dt>inscription</dt><dd>{arc.label}</dd></div> : null}
+          {arc?.expression ? <div><dt>expression</dt><dd>{arc.expression}</dd></div> : null}
+          {arc?.arc_kind ? <div><dt>kind</dt><dd>{arc.arc_kind}</dd></div> : null}
+          {arc?.is_error ? <div><dt>error arc</dt><dd>yes</dd></div> : null}
+        </dl>
+        {arc?.detail?.bound?.length ? (
+          <DataPartView name="bound values"
+            data={Object.fromEntries(arc.detail.bound)} />
+        ) : null}
+      </div>
+    );
+  };
 
   const card = (id: string, pinned: boolean) => {
     if (!id) return null;
@@ -424,7 +780,8 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false 
                 : null}
             </div>
           )) : <div>no token</div>}
-          {pinned ? null : <div className="muted">click for detail</div>}
+          {pinned ? elementDetail(id)
+            : <div className="muted">click for detail</div>}
         </div>
       );
     }
@@ -439,7 +796,8 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false 
             <div key={k}><dt>{k}</dt><dd>{v}</dd></div>
           ))}
         </dl>
-        {pinned ? null : <div className="muted">click for detail</div>}
+        {pinned ? elementDetail(id)
+          : <div className="muted">click for detail</div>}
       </div>
     );
   };
@@ -463,8 +821,9 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false 
           elementsSelectable
           onNodeMouseEnter={(_, n) => setHover(n.id)}
           onNodeMouseLeave={() => setHover("")}
-          onNodeClick={(_, n) => setSelected(n.id)}
-          onPaneClick={() => setSelected("")}
+          onNodeClick={(_, n) => { setSelected(n.id); setSelectedEdge(""); }}
+          onEdgeClick={(_, e) => { setSelectedEdge(e.id); setSelected(""); }}
+          onPaneClick={() => { setSelected(""); setSelectedEdge(""); }}
           proOptions={{ hideAttribution: true }}
         >
           <Background gap={18} size={1} />
@@ -479,10 +838,12 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false 
         <span><i className="rx-wf-dot rx-wf-dot-active" /> token / active</span>
         <span><i className="rx-wf-dot rx-wf-dot-done" /> done</span>
         <span><i className="rx-wf-dot rx-wf-dot-pending" /> pending</span>
-        <span>○ place · ▭ transition · hover for card · click for detail</span>
+        <span>○ place · ▭ transition · hover for card · click node/arc for element detail</span>
       </div>
       {selected ? (
         <div className="rx-workflow-detail">{card(selected, true)}</div>
+      ) : selectedEdge ? (
+        <div className="rx-workflow-detail">{edgeDetail(selectedEdge)}</div>
       ) : null}
     </div>
   );
@@ -495,6 +856,9 @@ export function WorkflowPanel({ rest, conversationId }: {
   const [open, setOpen] = useState(false);
   const [mode, setMode] = useState<"petri" | "dag">("petri");
   const [granularity, setGranularity] = useState<"run" | "tool">("run");
+  // Diagram concise by default: aggregated index; Detailed expands
+  // the full version chain (bounded to the last 24 tool calls).
+  const [density, setDensity] = useState<"concise" | "detailed">("concise");
   const [snap, setSnap] = useState<any>(null);
   const [toolData, setToolData] = useState<{ parts: any[]; approvals: any[] }>(
     { parts: [], approvals: [] });
@@ -556,7 +920,10 @@ export function WorkflowPanel({ rest, conversationId }: {
   }, [snap]);
   const enabled: string[] = snap?.enabled_transitions ?? [];
   const toolNet = useMemo(
-    () => buildToolNet(toolData.parts, toolData.approvals), [toolData]);
+    () => density === "concise"
+      ? buildConciseToolNet(toolData.parts, toolData.approvals)
+      : buildToolNet(toolData.parts, toolData.approvals),
+    [toolData, density]);
   const shownNet = granularity === "tool" ? toolNet?.net ?? null : net;
   const shownTokens = granularity === "tool" ? toolNet?.tokens ?? [] : tokens;
   const shownEnabled = granularity === "tool" ? [] : enabled;
@@ -580,6 +947,15 @@ export function WorkflowPanel({ rest, conversationId }: {
                 {m === "petri" ? "Petri net" : "DAG"}
               </button>
             ))}
+            {granularity === "tool"
+              ? (["concise", "detailed"] as const).map((d) => (
+                <button key={d} type="button"
+                  className={`rx-chip${density === d ? " rx-chip-active" : ""}`}
+                  aria-pressed={density === d}
+                  onClick={() => setDensity(d)}>
+                  {d === "concise" ? "Concise" : "Detailed"}
+                </button>
+              )) : null}
             {(["run", "tool"] as const).map((g) => (
               <button key={g} type="button"
                 className={`rx-chip${granularity === g ? " rx-chip-active" : ""}`}
@@ -591,7 +967,7 @@ export function WorkflowPanel({ rest, conversationId }: {
           </div>
           {shownNet ? (
             <>
-              <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode} enabled={shownEnabled} />
+              <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode} enabled={shownEnabled} detailContext={toolData} />
               <button type="button" className="ghost-btn"
                 onClick={() => setExpanded(true)}>Expand diagram</button>
               {expanded ? (
@@ -605,7 +981,7 @@ export function WorkflowPanel({ rest, conversationId }: {
                         onClick={() => setExpanded(false)}>Close</button>
                     </div>
                     <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode}
-                      enabled={shownEnabled} tall />
+                      enabled={shownEnabled} tall detailContext={toolData} />
                   </div>
                 </div>
               ) : null}

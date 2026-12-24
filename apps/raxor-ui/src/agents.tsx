@@ -19,14 +19,14 @@ import { useAcpState } from "./elements";
 
 // ---------- 61 Approval card ----------
 export function ApprovalCard({ title, subtitle, capability, targetPath,
-  rawInput, destructive, decided, busy, onDecide }: {
+  rawInput, destructive, decided, busy, onDecide, autoFocus = true }: {
   title: string; subtitle?: string; capability?: string;
   targetPath?: string; rawInput?: any; destructive?: boolean;
   decided?: string; busy?: boolean;
-  onDecide: (decision: string) => void;
+  onDecide: (decision: string) => void; autoFocus?: boolean;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  useEffect(() => { ref.current?.focus(); }, []);
+  useEffect(() => { if (autoFocus) ref.current?.focus(); }, [autoFocus]);
   return (
     <div ref={ref} tabIndex={-1}
       className={`rx-approval${destructive ? " rx-approval-destructive" : ""}`}

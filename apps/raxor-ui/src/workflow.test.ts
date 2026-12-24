@@ -56,3 +56,61 @@ describe("tool-level projection net", () => {
     expect(buildToolNet([], [])).toBeNull();
   });
 });
+
+import { buildConciseToolNet, MAX_CONCISE_GROUPS } from "./workflow";
+
+describe("concise tool net (diagram as index over history)", () => {
+  const mk = (i: number, kind: string, title: string) => ({
+    type: "tool-call", toolCallId: `tc-${i}`,
+    args: { title, kind, status: "completed" },
+  });
+
+  it("aggregates repeats, collapses context chain to one place", () => {
+    const parts = [
+      ...Array.from({ length: 12 }, (_, i) => mk(i, "read", `Read file-${i}.md`)),
+      ...Array.from({ length: 5 }, (_, i) => mk(20 + i, "edit", `Write out-${i}.md`)),
+      mk(30, "execute", "Run shell command"),
+    ];
+    const approvals = [{
+      tool_call_id: "tc-30", capability: "shell.exec", status: "approved",
+      scope: "allow_once", target_json: JSON.stringify({ path: "/tmp/ws" }),
+    }];
+    const built = buildConciseToolNet(parts, approvals)!;
+    const names = built.net.transitions.map((t) => t.name);
+    expect(names).toContain("Read ×12");
+    expect(names).toContain("Write ×5");
+    expect(built.net.places).toHaveLength(1);
+    expect(built.net.places[0].name).toBe("context v0…v18");
+    expect(built.net.places[0].detail?.versions).toBe(18);
+    const guard = built.net.transitions.find((t) => t.action === "hitl")!;
+    expect(guard.detail?.approvals).toHaveLength(1);
+    const read = built.net.transitions.find((t) => t.name === "Read ×12")!;
+    expect(read.detail?.parts).toHaveLength(12);
+    expect(read.tool_class).toBe("enrich-context");
+  });
+
+  it("node count bounded regardless of history length", () => {
+    const kinds: [string, string][] = [
+      ["read", "Read a"], ["edit", "Write b"], ["execute", "Run c"],
+      ["search", "Finding d"], ["fetch", "Fetch e"], ["other", "Check f"],
+      ["delete", "Delete g"], ["move", "Move h"], ["other", "List i"],
+      ["read", "Open j"], ["edit", "Patch k"], ["execute", "Deploy l"],
+    ];
+    const parts = Array.from({ length: 600 }, (_, i) => {
+      const [kind, title] = kinds[i % kinds.length];
+      return mk(i, kind, `${title} ${i}`);
+    });
+    const built = buildConciseToolNet(parts, [])!;
+    const nodes = built.net.places.length + built.net.transitions.length;
+    expect(nodes).toBeLessThanOrEqual(2 + 2 * MAX_CONCISE_GROUPS);
+    const total = built.net.transitions
+      .reduce((n, t) => n + (t.detail?.count ?? 0), 0);
+    expect(total).toBe(600);
+  });
+
+  it("observe does not bump the collapsed version count", () => {
+    const built = buildConciseToolNet(
+      [mk(1, "other", "Check status"), mk(2, "other", "List sessions")], [])!;
+    expect(built.net.places[0].name).toBe("context v0…v0");
+  });
+});

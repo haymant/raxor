@@ -638,18 +638,49 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await expect(diagram).toContainText("DAG");
   await expect(diagram.locator('[data-node="t:complete"]')).toBeVisible();
   await page.getByRole("button", { name: "Petri net" }).click();
-  // Tool-level granularity: versioned context token, tool classes,
-  // HITL approval as guard transition with predicate tooltip
+  // Tool-level granularity, concise by default: diagram is an index
+  // over chat history — aggregated transitions, ONE collapsed context
+  // place, bounded node count; detail renders the same elements.
   await page.getByRole("button", { name: "Tool level" }).click();
   await expect(diagram).toContainText("color sets: context", { timeout: 15_000 });
-  await expect(diagram.locator('[data-node="p:context v0"]')).toBeVisible();
+  await expect(diagram.locator('[data-node^="p:context v0…v"]')).toBeVisible();
   await expect(diagram).toContainText("enrich-context");
   await expect(diagram).toContainText("side-effect");
+  const nodeCount = await diagram.locator("[data-node]").count();
+  expect(nodeCount).toBeLessThanOrEqual(18);
   const guardNode = diagram.locator('[data-node^="t:approve:"]').first();
   await expect(guardNode).toBeVisible();
   await guardNode.hover();
   await expect(tip).toContainText("guard.predicate", { timeout: 10_000 });
   await expect(tip).toContainText("guard.decision");
+  // Guard detail = approval card element (receipt), not text rows
+  await guardNode.click();
+  const detail = diagram.locator(".rx-workflow-detail");
+  await expect(detail.locator('[data-slot="approval-card"]').first()).toBeVisible();
+  await expect(detail).toContainText("Decided:");
+  // Aggregated tool transition detail = tool timeline steps
+  await diagram.locator('[data-node^="t:"]').filter({ hasText: "side-effect" })
+    .first().click();
+  await expect(detail.locator('[data-slot="tool-timeline-step"]').first())
+    .toBeVisible();
+  // Context place detail = context display + provenance activity
+  await diagram.locator('[data-node^="p:context v0…v"]').click();
+  await expect(detail.locator('[data-slot="context-display"]')).toBeVisible();
+  await expect(detail).toContainText("versions");
+  await page.getByRole("button", { name: "Expand diagram" }).click();
+  const dialog2 = page.getByRole("dialog", { name: "Workflow diagram expanded" });
+  await expect(dialog2).toBeVisible();
+  await page.screenshot({ path: "test-results/petri-concise.png" });
+  await dialog2.locator('[data-node^="t:approve:"]').first().click();
+  await expect(dialog2.locator('[data-slot="approval-card"]').first()).toBeVisible();
+  await dialog2.locator(".rx-workflow-detail").scrollIntoViewIfNeeded();
+  await page.screenshot({ path: "test-results/petri-concise-detail.png" });
+  await page.getByRole("button", { name: "Close" }).click();
+  // Detailed expands the full version chain on demand
+  await page.getByRole("button", { name: "Detailed" }).click();
+  await expect(diagram.locator('[data-node="p:context v0"]')).toBeVisible();
+  await page.getByRole("button", { name: "Concise" }).click();
+  await expect(diagram.locator('[data-node^="p:context v0…v"]')).toBeVisible();
   await page.getByRole("button", { name: "Expand diagram" }).click();
   await expect(page.getByRole("dialog", { name: "Workflow diagram expanded" }))
     .toBeVisible();

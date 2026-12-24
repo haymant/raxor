@@ -248,6 +248,64 @@ ACP kind first, title heuristics as fallback (agents vary).
   (`apps/raxor-ui/src/workflow.test.ts`); Playwright covers the toggle,
   context places, class labels and guard tooltip.
 
+## Duality: diagram = concise index, elements = detail (LI, 2026-12-24)
+
+LI's understanding is correct and is now the design principle: **the
+Petri diagram and the chat are two views of the same conversation
+history items.** Every history item is mapped both to an assistant-ui
+element in chat and to a net item in the diagram. Therefore the
+diagram stays concise (an index), and place/token/arc/transition
+detail is populated by rendering the *same element components* used
+in chat — not bespoke text rows.
+
+### 1:1 mapping: chat history item ↔ net item ↔ element
+
+| Chat history item | Net item | Element (chat + diagram detail) |
+|---|---|---|
+| User / assistant message (text) | token color update on `context` place; run-level `prompt`/`complete` transition | MarkdownText |
+| Reasoning chunk | guard/annotation on the agent transition; provenance of context version | Reasoning (collapsible) |
+| Tool call | transition (class: enrich/transform/side-effect/observe) | Tool timeline step (19/21) with args/result, Terminal/Diff |
+| Approval request/decision | HITL guard transition + guard arc | Approval card (61) receipt |
+| Elicitation question/answer | HITL guard transition binding free variables | Option list (62) / Question flow (63) |
+| Plan update | annotation on run token; enabled-step projection | Agent plan (57) |
+| Subagent update / child message | substitution transition (future: fusion-place context) | Subagent list (58) / Task card (59) |
+| Artifact produced | output token color / artifact place annotation | Artifact card (65) |
+| Notice / compaction | session-activity entry; context version note | Toast/callout + Session activity |
+| Usage update | context token color (used/size/cost) | ContextDisplay ring + breakdown |
+| Session info / mode / config / commands | session state annotation on context token | ThreadList title, status strip, mode selects, slash palette |
+| Run lifecycle | places input/running/waiting/done/failed/cancelled + run token | Agent status (60), Runs panel |
+| Recommendation | enabled-transition suggestion annotation | Recommendation card (64) |
+
+### Concise by default (shipped)
+
+- **Concise** (default at Tool level): repeated tool transitions
+  aggregated by class+kind+verb (`Read ×12 ENRICH-CONTEXT`), guard
+  transitions grouped (`approve: shell.exec ×2`), the whole context
+  version chain collapsed to one place (`context v0…v{n}` with version
+  count). Node count bounded (≤ 2 places + 2×8 transitions) regardless
+  of history length — unit-tested at 600 tool calls. Aggregation is
+  global by key (first-seen order); interleaving order lives in chat
+  history and Detailed mode.
+- **Detailed** (toggle): full version chain, one transition per tool
+  call (last 24), as before.
+- Run level was already a fixed concise projection.
+
+### Element-populated detail (shipped)
+
+Clicking a node/arc opens detail composed of the shared element
+components (`ToolTimelineStep`, `ReasoningText`, `ContextDisplayView`,
+`SessionActivityView`, `PlanListView`, `SubagentListView` in
+`elements.tsx`; `ApprovalCard`, `ArtifactCard` in `agents.tsx` — the
+same components chat renders, extracted so both views share them):
+
+- tool transition → tool timeline steps (args/result) + artifact cards
+- guard transition → approval card receipt(s) with capability/target/decision
+- context place/token → ContextDisplay + provenance session-activity list
+- arc → inscription/kind + bound values
+- run transitions → timeline steps / approvals / reasoning from history
+
+Hover remains a compact summary card; click is the element detail.
+
 ## Discussion items for LI
 
 1. Projection granularity: run-level + tool-level both shipped; project

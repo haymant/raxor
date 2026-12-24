@@ -25,19 +25,19 @@ import {
 import { useAui, useAuiState } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
-  Archive, ArrowDown, ArrowUp, Brain, Check, ChevronDown, ChevronLeft,
-  ChevronRight, Copy, Download, Ellipsis, FileSearch, FolderInput, Globe,
-  Menu, Mic, Moon, Paperclip, PenLine, Plus, RefreshCw, Search, Square,
-  Sun, Terminal, ThumbsUp, Trash2, Volume2, Wrench, X,
+  Archive, ArrowDown, ArrowUp, Check, ChevronLeft,
+  ChevronRight, Copy, Download, Ellipsis,
+  Menu, Mic, Moon, Paperclip, Plus, RefreshCw, Search, Square,
+  Sun, ThumbsUp, Volume2, X,
 } from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
 import "@raxor.ai/react/styles.css";
 import {
   AcpSeedContext, AgentStatusPill, ApprovalNote, ArtifactsPanel, CommandPalette,
-  ContextRing, DataPartView, DiffView, DraftRestore, FeedbackDialogButton,
+  ContextRing, DataPartView, DraftRestore, FeedbackDialogButton,
   GrantsPanel, ModeConfigSelects, NoticeToasts, PlanList, QuoteToolbar,
-  SessionActivity, mergeAcpState, mergeSessionState,
-  RunsPanel, SessionStatusStrip, SubagentList, TerminalView, looksLikeDiff,
+  ReasoningText, SessionActivity, ToolTimelineStep, mergeAcpState, mergeSessionState,
+  RunsPanel, SessionStatusStrip, SubagentList,
 } from "./elements";
 import {
   ApprovalCard, ArtifactCard, ElicitationCards, RecommendationCards,
@@ -71,94 +71,6 @@ function initialTheme(): Theme {
 }
 
 // ---------- chat pieces (assistant-ui primitives, hand-styled) ----------
-
-const KIND_ICONS: Record<string, any> = {
-  execute: Terminal, read: FileSearch, edit: PenLine, search: Search,
-  fetch: Globe, delete: Trash2, move: FolderInput, think: Brain,
-};
-
-function toolMeta(props: any) {
-  let args = props.args;
-  if (!args && props.argsText) {
-    try { args = JSON.parse(props.argsText); } catch { args = undefined; }
-  }
-  const title = args?.title ?? props.toolName ?? "Tool call";
-  const kind = args?.kind ?? "other";
-  const input = args?.input ?? args;
-  const chip = [input?.command, input?.path, input?.query, input?.url,
-    input?.file, args?.locations?.[0]?.path]
-    .find((v) => typeof v === "string" && v) as string | undefined;
-  const failed = props.isError === true || args?.status === "failed"
-    || (props.status?.type === "incomplete" && props.status?.reason === "error");
-  const running = !failed && props.result === undefined
-    && props.status?.type !== "complete";
-  return { args, title, kind, chip, failed, running };
-}
-
-/** One timeline step: status dot on the rail, kind icon, verb/title,
- *  primary-argument chip, check/cross when settled; one-line disclosure
- *  expanding to request + result (elements 19/21). */
-function ToolCallView(props: any) {
-  const { args, title, kind, chip, failed, running } = toolMeta(props);
-  const Icon = KIND_ICONS[kind] ?? Wrench;
-  const status = failed ? "failed" : running ? "running" : "complete";
-  const request = args?.input !== undefined
-    ? JSON.stringify(args.input, null, 2) : props.argsText;
-  return (
-    <details className="rx-tool-step" data-status={status}>
-      <summary className="rx-tool-summary">
-        <span className={`rx-tool-dot rx-tool-dot-${status}`} aria-hidden />
-        <Icon className="rx-tool-kind" size={14} aria-hidden />
-        <span className={`rx-tool-title${running ? " rx-shimmer" : ""}`}>{title}</span>
-        {chip ? <code className="rx-tool-chip">{chip}</code> : null}
-        <span className="rx-tool-state" aria-label={status}>
-          {failed ? <X size={14} /> : running ? null : <Check size={14} />}
-        </span>
-        <ChevronDown className="rx-tool-chevron" size={14} aria-hidden />
-      </summary>
-      <div className="rx-tool-detail">
-        {request ? (looksLikeDiff(request)
-          ? <DiffView text={request} />
-          : <pre className="rx-code">{request}</pre>) : null}
-        {props.result !== undefined ? (() => {
-          const text = typeof props.result === "string" ? props.result
-            : JSON.stringify(props.result, null, 2);
-          if (!text) return null;
-          if (failed) {
-            // Human-readable error first; raw payload collapsed.
-            let message = text;
-            try {
-              const parsed = JSON.parse(text);
-              if (parsed?.message) message = String(parsed.message);
-            } catch { /* plain text error */ }
-            const hint = /host policy|trusted director|permission denied/i.test(message)
-              ? "The agent was denied access outside its trusted workspace. " +
-                "Register/select that directory as the Workspace (left panel), " +
-                "then retry — or approve the request when the approval card appears."
-              : null;
-            return (
-              <div className="rx-tool-error" role="alert">
-                <div>{message}</div>
-                {hint ? <div className="muted">{hint}</div> : null}
-                {message !== text ? (
-                  <details><summary>Details</summary>
-                    <pre className="rx-code">{text}</pre></details>
-                ) : null}
-              </div>
-            );
-          }
-          if (looksLikeDiff(text)) return <DiffView text={text} />;
-          if (kind === "execute") return <TerminalView text={text} status={status} />;
-          return <pre className="rx-code">{text}</pre>;
-        })() : null}
-      </div>
-    </details>
-  );
-}
-
-function ReasoningView(props: any) {
-  return <div className="rx-reasoning-text">{props.text}</div>;
-}
 
 /** Element 09 catch-all: Ellipsis trigger, rounded-xl menu. */
 function MoreActions() {
@@ -233,12 +145,12 @@ function MessageView() {
                 case "text":
                   return <MarkdownTextPrimitive className="rx-md" />;
                 case "reasoning":
-                  return <ReasoningView {...part} />;
+                  return <ReasoningText {...part} />;
                 case "tool-call":
                   // Legacy history: pre-fix CUSTOM acp.session_update
                   // parts must never render (spec-sheet spam).
                   if (String(part.toolName ?? "").startsWith("acp.")) return null;
-                  return part.toolUI ?? <ToolCallView {...part} />;
+                  return part.toolUI ?? <ToolTimelineStep {...part} />;
                 case "image":
                   return part.image ? (
                     <img className="rx-image-part" src={part.image} alt={part.filename ?? "image"} />
