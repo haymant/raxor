@@ -1537,3 +1537,37 @@ test("B5/B9/B10: model selector persists, timestamps/separators, slash hint", as
   await expect(page.locator(".rx-msg-elapsed").last())
     .toBeVisible({ timeout: 15_000 });
 });
+
+test("D1/D2: trace waterfall + run inspector replay (read-only)", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder(/Send a message/).fill("hi tool trace probe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Tool finished/).last()).toBeVisible({ timeout: 15_000 });
+  const runs = await openDialog(page, "Runs");
+  await runs.getByRole("button", { name: /^Inspect run/ }).first().click();
+  const inspector = runs.locator('[data-slot="run-inspector"]');
+  await expect(inspector).toBeVisible({ timeout: 15_000 });
+  const trace = inspector.locator('[data-slot="trace-waterfall"]');
+  await expect(trace).toBeVisible();
+  await expect(trace.locator('[data-span-kind="run"]')).toHaveCount(1);
+  await expect(trace.locator('[data-span-kind="tool"]').first()).toBeVisible();
+  await expect(trace.locator('[data-span-kind="text"]').first()).toBeVisible();
+  // Replay reconstructs the same parts, read-only (no send/decide).
+  const replay = inspector.locator('[data-slot="run-replay"]');
+  await expect(replay).toContainText("Tool finished");
+  await expect(replay.locator('[data-slot="tool-timeline-step"]').first())
+    .toBeVisible();
+  await expect(replay.getByRole("button", { name: "Allow Once" })).toHaveCount(0);
+  // Cursor to 0 empties replay; back to max restores.
+  const cursor = inspector.getByLabel("Replay event cursor");
+  const max = Number(await cursor.getAttribute("max"));
+  expect(max).toBeGreaterThan(3);
+  await cursor.fill("0");
+  await expect(replay).toContainText("No replayable parts");
+  await cursor.fill(String(max));
+  await expect(replay).toContainText("Tool finished");
+  // Event log inspectable.
+  await inspector.locator(".rx-event-log > summary").click();
+  await expect(inspector.locator(".rx-event-log")).toContainText("RUN_STARTED");
+  await page.screenshot({ path: "test-results/d1-trace.png" });
+});

@@ -23,3 +23,4 @@ export {
   type WorkflowDensity,
 } from "./workflow.js";
 export { CodeBlock } from "./highlight.js";
+export { RunInspector, TraceWaterfall, buildTraceSpans, replayEvents } from "./ops.js";

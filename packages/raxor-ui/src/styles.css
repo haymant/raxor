@@ -897,3 +897,36 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   font-variant-numeric: tabular-nums; }
 .rx-msg-time-user { align-self: flex-end; margin-top: 2px; }
 .rx-msg-elapsed { color: var(--rx-muted); }
+
+/* D1/D2 trace waterfall + run inspector/replay */
+.rx-run-inspector { border: 1px solid var(--rx-border); border-radius: 12px;
+  padding: 10px 12px; margin: 6px 0 10px; display: flex;
+  flex-direction: column; gap: 8px; background: var(--rx-surface); }
+.rx-inspector-head { display: flex; gap: 8px; align-items: baseline;
+  font-size: 12px; }
+.rx-trace { display: flex; flex-direction: column; gap: 3px; }
+.rx-trace-row { display: grid; grid-template-columns: 130px 1fr 52px;
+  gap: 8px; align-items: center; font-size: 11px; }
+.rx-trace-label { white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; font-family: ui-monospace, monospace; }
+.rx-trace-track { position: relative; height: 12px;
+  background: var(--rx-bg); border: 1px solid var(--rx-border);
+  border-radius: 6px; overflow: hidden; }
+.rx-trace-bar { position: absolute; top: 0; bottom: 0; border-radius: 4px;
+  background: var(--rx-accent); min-width: 3px; }
+.rx-trace-run { background: var(--rx-muted); }
+.rx-trace-reasoning { background: #a78bfa; }
+.rx-trace-text { background: #38bdf8; }
+.rx-trace-tool { background: #34d399; }
+.rx-trace-approval-wait, .rx-trace-elicitation-wait { background: #f59e0b; }
+.rx-trace-subagent { background: #f472b6; }
+.rx-trace-error { background: var(--rx-danger); }
+.rx-trace-duration { text-align: right; color: var(--rx-muted);
+  font-variant-numeric: tabular-nums; }
+.rx-replay { border: 1px dashed var(--rx-border); border-radius: 10px;
+  padding: 8px 10px; display: flex; flex-direction: column; gap: 6px;
+  font-size: 13px; }
+.rx-event-log ol { margin: 6px 0; padding-left: 18px; font-size: 11px;
+  display: flex; flex-direction: column; gap: 4px; }
+.rx-event-log li { display: flex; gap: 8px; flex-wrap: wrap;
+  align-items: baseline; }

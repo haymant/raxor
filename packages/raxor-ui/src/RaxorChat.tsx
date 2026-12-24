@@ -54,6 +54,7 @@ import {
   type DialogBounds, type DialogGeometry, type RaxorDialogId,
 } from "./dialogs.js";
 import { MarkdownCodeHighlighter } from "./highlight.js";
+import { RunInspector } from "./ops.js";
 export type { RaxorDialogId } from "./dialogs.js";
 
 /**
@@ -1486,7 +1487,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     grants: status === "connected"
       ? <GrantsPanel rest={rest} bare /> : notConnected,
     runs: status === "connected"
-      ? <RunsPanel rest={rest} conversationId={conversationId} bare />
+      ? <RunsPanel rest={rest} conversationId={conversationId} bare
+          renderInspector={(run) => (
+            <RunInspector rest={rest} run={run}
+              conversationId={conversationId} />
+          )} />
       : notConnected,
     workflow: status === "connected"
       ? <WorkflowPanel rest={rest} conversationId={conversationId} bare

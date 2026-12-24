@@ -492,10 +492,16 @@ export function GrantsPanel({ rest, bare = false }: { rest: RestFn; bare?: boole
   );
 }
 
-export function RunsPanel({ rest, conversationId, bare = false }: { rest: RestFn; conversationId: string; bare?: boolean }) {
+export function RunsPanel({ rest, conversationId, bare = false,
+  renderInspector }: {
+  rest: RestFn; conversationId: string; bare?: boolean;
+  /** D1/D2 run inspector (trace + replay), supplied by host. */
+  renderInspector?: (run: any) => React.ReactNode;
+}) {
+  const [inspectId, setInspectId] = useState("");
   const runs = usePoll(async () => {
     const r = await rest(`/runs?conversation_id=${encodeURIComponent(conversationId)}`);
-    return r.ok ? items(await r.json()).slice(0, 6) : [];
+    return r.ok ? items(await r.json()).slice(0, 10) : [];
   }, [rest, conversationId]);
   if (!runs?.length) return bare
     ? <p className="hint">No runs yet for this conversation.</p> : null;
@@ -503,15 +509,26 @@ export function RunsPanel({ rest, conversationId, bare = false }: { rest: RestFn
     <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Runs"}>
       {bare ? null : <h2>Runs</h2>}
       {runs.map((r) => (
-        <div key={r.id} className="rx-panel-row">
-          <span className="muted">{String(r.created_at ?? "").slice(5, 16).replace("T", " ")}</span>
-          <span className={`rx-status-chip rx-status-${r.status}`}>{r.status}</span>
-          {r.status === "running" ? (
-            <button type="button" className="ghost-btn" aria-label="Cancel run"
-              onClick={() => void rest(`/runs/${r.id}/cancel`, { method: "POST", body: "{}" })}>
-              Cancel
-            </button>
-          ) : null}
+        <div key={r.id}>
+          <div className="rx-panel-row">
+            <span className="muted">{String(r.created_at ?? "").slice(5, 16).replace("T", " ")}</span>
+            <span className={`rx-status-chip rx-status-${r.status}`}>{r.status}</span>
+            {renderInspector ? (
+              <button type="button" className="ghost-btn"
+                aria-label={`Inspect run ${String(r.id).slice(0, 8)}`}
+                aria-expanded={inspectId === r.id}
+                onClick={() => setInspectId(inspectId === r.id ? "" : r.id)}>
+                {inspectId === r.id ? "Hide" : "Inspect"}
+              </button>
+            ) : null}
+            {r.status === "running" ? (
+              <button type="button" className="ghost-btn" aria-label="Cancel run"
+                onClick={() => void rest(`/runs/${r.id}/cancel`, { method: "POST", body: "{}" })}>
+                Cancel
+              </button>
+            ) : null}
+          </div>
+          {renderInspector && inspectId === r.id ? renderInspector(r) : null}
         </div>
       ))}
     </section>
