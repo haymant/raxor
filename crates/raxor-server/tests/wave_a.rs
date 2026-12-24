@@ -257,3 +257,83 @@ async fn user_title_wins_over_agent_session_info() {
     assert_eq!(conv["title_source"], "user", "{conv}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---------- A5: attachment ACP leg ----------
+
+#[tokio::test]
+async fn attachments_reach_agent_as_acp_blocks() {
+    let (app, token, dir) = setup().await;
+    let (s, body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({"threadId": "conv-att-1", "runId": "run-att-1",
+               "messages": [{"id": "m1", "role": "user", "content": [
+                   {"type": "text", "text": "look at these"},
+                   {"type": "image",
+                    "source": {"type": "data", "value": "iVBORw0KGgo=", "mimeType": "image/png"},
+                    "metadata": {"filename": "pic.png"}},
+                   {"type": "document",
+                    "source": {"type": "data", "value": "aGVsbG8=", "mimeType": "text/plain"},
+                    "metadata": {"filename": "notes.txt"}}
+               ]}],
+               "forwardedProps": {}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let text = text_of(&events(&body));
+    assert!(
+        text.contains("Received content blocks: image,resource"),
+        "{text}"
+    );
+    // User message parts persist image/file for render-back on reload.
+    let msgs = get_json(
+        &app,
+        "/api/v1/messages?conversation_id=conv-att-1",
+        &token,
+    )
+    .await;
+    let user = msgs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "user")
+        .unwrap()
+        .clone();
+    let parts = user["parts_json"].as_array().unwrap().clone();
+    let kinds: Vec<&str> = parts.iter().filter_map(|p| p["type"].as_str()).collect();
+    assert_eq!(kinds, ["text", "image", "file"], "{parts:?}");
+    assert_eq!(parts[1]["filename"], "pic.png");
+    assert_eq!(parts[2]["filename"], "notes.txt");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn attachment_blocks_capability_gated() {
+    // Agent without image/embeddedContext caps: media degrades to a
+    // text reference, never an unsupported ACP block.
+    let input = json!({"messages": [{"id": "m1", "role": "user", "content": [
+        {"type": "image",
+         "source": {"type": "data", "value": "AAAA", "mimeType": "image/png"},
+         "metadata": {"filename": "pic.png"}}
+    ]}]});
+    let p = raxor_server::bridge::extract_prompt(
+        &input,
+        &json!({"promptCapabilities": {"image": false, "embeddedContext": false}}),
+    )
+    .unwrap();
+    assert_eq!(p.blocks.len(), 1);
+    assert_eq!(p.blocks[0]["type"], "text");
+    assert!(p.blocks[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("does not declare image"));
+    // With embeddedContext only, image rides as a resource blob.
+    let p = raxor_server::bridge::extract_prompt(
+        &input,
+        &json!({"promptCapabilities": {"image": false, "embeddedContext": true}}),
+    )
+    .unwrap();
+    assert_eq!(p.blocks[0]["type"], "resource");
+    assert_eq!(p.blocks[0]["resource"]["mimeType"], "image/png");
+}

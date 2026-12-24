@@ -94,7 +94,7 @@ fn main() {
                         json!({
                             "protocolVersion": requested.min(1),
                             "agentCapabilities": {"loadSession": false,
-                                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true}},
+                                "promptCapabilities": {"image": true, "audio": true, "embeddedContext": true}},
                             "agentInfo": {"name": "raxor-fake-agent", "version": "0.1.0"},
                             "authMethods": []
                         }),
@@ -129,15 +129,23 @@ fn main() {
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                let text: String = msg["params"]["prompt"]
+                let prompt_blocks: Vec<Value> = msg["params"]["prompt"]
                     .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|b| b["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
+                    .cloned()
                     .unwrap_or_default();
+                let text: String = prompt_blocks
+                    .iter()
+                    .filter_map(|b| b["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                // A5: echo non-text content block types received, so
+                // tests can prove attachments reached the agent as
+                // ACP image/resource/audio blocks, not flattened text.
+                let media_blocks: Vec<&str> = prompt_blocks
+                    .iter()
+                    .filter_map(|b| b["type"].as_str())
+                    .filter(|t| *t != "text")
+                    .collect();
                 // Like real agents (Copilot): session metadata updates
                 // around every prompt. These must NOT render as tool cards.
                 let title: String = text.chars().take(40).collect();
@@ -220,6 +228,13 @@ fn main() {
                         }
                     ),
                 );
+                if !media_blocks.is_empty() {
+                    chunk(
+                        &mut out,
+                        &session,
+                        &format!("Received content blocks: {}.", media_blocks.join(",")),
+                    );
+                }
                 if text.contains("recommend") {
                     update(
                         &mut out,

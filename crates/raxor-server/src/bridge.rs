@@ -1857,7 +1857,7 @@ async fn drive_prompt(
     session_record_id: String,
     conversation_id: String,
     thread_id: String,
-    prompt_text: String,
+    prompt_blocks: Vec<Value>,
 ) {
     let run_id = emitter.run_id.clone();
     let acp_session = handle
@@ -1876,7 +1876,7 @@ async fn drive_prompt(
                     "session/prompt",
                     json!({
                         "sessionId": acp_session,
-                        "prompt": [{"type": "text", "text": prompt_text}]
+                        "prompt": prompt_blocks
                     }),
                 )
                 .await;
@@ -2001,21 +2001,166 @@ async fn drive_prompt(
     }
 }
 
-fn extract_prompt(input: &Value) -> Option<(Option<String>, String)> {
+/// Wave A5 attachment ACP leg: the last user message as (id, display
+/// text, ACP prompt content blocks, assistant-ui parts to persist).
+/// AG-UI media parts ({type:image|audio|video|document,
+/// source:{type:data|url,value,mimeType}, metadata:{filename}}) map
+/// to ACP blocks (image/audio/resource/resource_link), gated on the
+/// agent's declared promptCapabilities — unsupported media degrades
+/// to a text reference instead of an invalid prompt the agent would
+/// reject. Legacy {type:image,image:dataUrl} / {type:file,data}
+/// shapes are tolerated for direct API callers.
+pub struct PromptInput {
+    pub id: Option<String>,
+    pub text: String,
+    pub blocks: Vec<Value>,
+    pub parts: Vec<Value>,
+}
+
+fn strip_data_url(v: &str) -> (Option<String>, &str) {
+    if let Some(rest) = v.strip_prefix("data:") {
+        if let Some((meta, data)) = rest.split_once(',') {
+            let mime = meta.split(';').next().filter(|m| !m.is_empty());
+            return (mime.map(|m| m.to_string()), data);
+        }
+    }
+    (None, v)
+}
+
+pub fn extract_prompt(input: &Value, capabilities: &Value) -> Option<PromptInput> {
+    let caps = &capabilities["promptCapabilities"];
+    let cap = |k: &str| caps[k] == true;
     let messages = input["messages"].as_array()?;
     for m in messages.iter().rev() {
-        if m["role"] == "user" {
-            let id = m["id"].as_str().map(|s| s.to_string());
-            if let Some(s) = m["content"].as_str() {
-                return Some((id, s.to_string()));
+        if m["role"] != "user" {
+            continue;
+        }
+        let id = m["id"].as_str().map(|s| s.to_string());
+        if let Some(s) = m["content"].as_str() {
+            if s.is_empty() {
+                continue;
             }
-            if let Some(parts) = m["content"].as_array() {
-                let text: Vec<&str> = parts.iter().filter_map(|p| p["text"].as_str()).collect();
-                if !text.is_empty() {
-                    return Some((id, text.join("\n")));
+            return Some(PromptInput {
+                id,
+                text: s.to_string(),
+                blocks: vec![json!({"type": "text", "text": s})],
+                parts: vec![json!({"type": "text", "text": s})],
+            });
+        }
+        let Some(parts) = m["content"].as_array() else {
+            continue;
+        };
+        let mut text_parts: Vec<String> = Vec::new();
+        let mut blocks: Vec<Value> = Vec::new();
+        let mut ui_parts: Vec<Value> = Vec::new();
+        for part in parts {
+            match part["type"].as_str().unwrap_or("") {
+                "text" => {
+                    if let Some(t) = part["text"].as_str().filter(|t| !t.is_empty()) {
+                        text_parts.push(t.to_string());
+                        blocks.push(json!({"type": "text", "text": t}));
+                        ui_parts.push(json!({"type": "text", "text": t}));
+                    }
                 }
+                kind @ ("image" | "audio" | "video" | "document" | "file" | "binary") => {
+                    // Normalize the several wire shapes to
+                    // (data-or-url, is_url, mime, filename).
+                    let filename = part["metadata"]["filename"]
+                        .as_str()
+                        .or(part["filename"].as_str())
+                        .unwrap_or("attachment")
+                        .to_string();
+                    let (raw, is_url, mime) = if part["source"].is_object() {
+                        let src = &part["source"];
+                        (
+                            src["value"].as_str().unwrap_or("").to_string(),
+                            src["type"] == "url",
+                            src["mimeType"].as_str().map(|m| m.to_string()),
+                        )
+                    } else if let Some(img) = part["image"].as_str() {
+                        (img.to_string(), false, None)
+                    } else if let Some(data) = part["data"].as_str() {
+                        (
+                            data.to_string(),
+                            false,
+                            part["mimeType"].as_str().map(|m| m.to_string()),
+                        )
+                    } else if let Some(url) = part["url"].as_str() {
+                        (
+                            url.to_string(),
+                            true,
+                            part["mimeType"].as_str().map(|m| m.to_string()),
+                        )
+                    } else {
+                        continue;
+                    };
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let (url_mime, data) = if is_url {
+                        (None, raw.as_str())
+                    } else {
+                        strip_data_url(&raw)
+                    };
+                    let mime = mime
+                        .or(url_mime)
+                        .unwrap_or_else(|| match kind {
+                            "image" => "image/png".into(),
+                            "audio" => "audio/mpeg".into(),
+                            _ => "application/octet-stream".into(),
+                        });
+                    let is_image = kind == "image" || mime.starts_with("image/");
+                    let is_audio = kind == "audio" || mime.starts_with("audio/");
+                    // Persisted UI part: render back as image/file.
+                    if is_image {
+                        let image = if is_url {
+                            raw.clone()
+                        } else {
+                            format!("data:{mime};base64,{data}")
+                        };
+                        ui_parts.push(json!({"type": "image", "image": image,
+                                             "filename": filename}));
+                    } else {
+                        let file_data = if is_url {
+                            raw.clone()
+                        } else {
+                            format!("data:{mime};base64,{data}")
+                        };
+                        ui_parts.push(json!({"type": "file", "data": file_data,
+                                             "filename": filename, "mimeType": mime}));
+                    }
+                    // ACP block, capability-gated.
+                    if is_url {
+                        blocks.push(json!({"type": "resource_link", "uri": raw,
+                                           "name": filename, "mimeType": mime}));
+                    } else if is_image && cap("image") {
+                        blocks.push(json!({"type": "image", "data": data,
+                                           "mimeType": mime}));
+                    } else if is_audio && cap("audio") {
+                        blocks.push(json!({"type": "audio", "data": data,
+                                           "mimeType": mime}));
+                    } else if cap("embeddedContext") {
+                        blocks.push(json!({"type": "resource", "resource": {
+                            "uri": format!("attachment://{filename}"),
+                            "mimeType": mime, "blob": data}}));
+                    } else {
+                        blocks.push(json!({"type": "text", "text": format!(
+                            "[attachment: {filename} ({mime}) — agent does not declare {} prompt capability; see artifact lake]",
+                            if is_image { "image" } else if is_audio { "audio" } else { "embedded-context" })}));
+                    }
+                }
+                _ => {}
             }
         }
+        if blocks.is_empty() {
+            continue;
+        }
+        return Some(PromptInput {
+            id,
+            text: text_parts.join("\n"),
+            blocks,
+            parts: ui_parts,
+        });
     }
     None
 }
@@ -2131,7 +2276,17 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     let handle = ensure_session(&st, &session_record_id)
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
-    let (prompt_msg_id, prompt_text) = extract_prompt(&input).unwrap_or((None, String::new()));
+    let capabilities = handle.capabilities.lock().await.clone();
+    let prompt = extract_prompt(&input, &capabilities).unwrap_or(PromptInput {
+        id: None,
+        text: String::new(),
+        blocks: vec![json!({"type": "text", "text": ""})],
+        parts: vec![],
+    });
+    let prompt_msg_id = prompt.id.clone();
+    let prompt_text = prompt.text.clone();
+    let prompt_blocks = prompt.blocks.clone();
+    let prompt_parts = prompt.parts.clone();
     let now = now_rfc3339();
     execute(&st.pool,
         "INSERT INTO runs (id,conversation_id,acp_session_id,profile_id,profile_revision,workspace_id,worktree_id,status,created_at,started_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -2147,13 +2302,17 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     )
     .await?;
     move_token(&st, &run_id, "running", "active").await;
-    if !prompt_text.is_empty() {
+    if !prompt_text.is_empty() || !prompt_parts.is_empty() {
+        // A5: user parts (text/image/file) persist so attachments
+        // render back after reload, not just the prose.
         execute(&st.pool,
-            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,sequence,created_at) \
-             VALUES (?,?,?,'user',?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?) \
+            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,created_at) \
+             VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?) \
              ON CONFLICT(id) DO NOTHING",
             &[json!(prompt_msg_id.unwrap_or_else(new_id)), json!(conversation_id), json!(run_id),
-              json!(json!({"text": prompt_text}).to_string()), json!(conversation_id), json!(now)]).await?;
+              json!(json!({"text": prompt_text}).to_string()),
+              json!(Value::Array(prompt_parts).to_string()),
+              json!(conversation_id), json!(now)]).await?;
     }
     st.acp
         .lock()
@@ -2189,7 +2348,7 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
             session_record_id,
             conversation_id,
             thread_id,
-            prompt_text,
+            prompt_blocks,
         )
         .await;
     });

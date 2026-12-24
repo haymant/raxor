@@ -131,7 +131,21 @@ function MessageView() {
     <MessagePrimitive.Root className="rx-msg">
       <MessagePrimitive.If user>
         <div className="rx-bubble rx-bubble-user">
-          <MessagePrimitive.Parts components={{ Text: () => <MarkdownTextPrimitive /> }} />
+          <MessagePrimitive.Parts components={{
+            Text: () => <MarkdownTextPrimitive />,
+            Image: (part: any) => part.image ? (
+              <img className="rx-image-part" src={part.image}
+                alt={part.filename ?? "attachment"} />
+            ) : null,
+            File: (part: any) => (
+              <div className="rx-file-part">
+                <Paperclip size={14} aria-hidden /> {part.filename ?? "file"}
+                {part.data ? (
+                  <a href={part.data} download={part.filename ?? "file"}> download</a>
+                ) : null}
+              </div>
+            ),
+          }} />
         </div>
       </MessagePrimitive.If>
       <MessagePrimitive.If assistant>
@@ -436,13 +450,22 @@ class ArtifactAttachmentAdapter {
     if (file.type.startsWith("text/") && file.size < 65536) {
       content.push({ type: "text", text: await file.text() });
     }
-    if (file.type.startsWith("image/")) {
+    // A5: attachments travel as real content parts (image/file), not
+    // just the text reference — the bridge maps them to ACP prompt
+    // blocks. Inline cap keeps prompt payloads sane; larger files
+    // stay lake-only via the text reference above.
+    if (file.size < 1024 * 1024) {
       const dataUrl = await new Promise<string>((resolve) => {
         const r = new FileReader();
         r.onload = () => resolve(String(r.result));
         r.readAsDataURL(file);
       });
-      content.push({ type: "image", image: dataUrl });
+      if (file.type.startsWith("image/")) {
+        content.push({ type: "image", image: dataUrl, filename: file.name });
+      } else {
+        content.push({ type: "file", data: dataUrl, filename: file.name,
+          mimeType: file.type || "application/octet-stream" });
+      }
     }
     return { ...attachment, status: { type: "complete" } as const, content };
   }
