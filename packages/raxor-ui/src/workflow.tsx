@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LayoutGrid, Workflow as WorkflowIcon } from "lucide-react";
 import {
   Background, ControlButton, Controls, Handle, MarkerType, MiniMap,
@@ -776,7 +776,71 @@ function TransitionNode({ data, selected }: NodeProps<Node<TransitionData>>) {
   );
 }
 
-const nodeTypes = { place: PlaceNode, transition: TransitionNode };
+// Memoized: a drag re-renders the diagram per pointer move, but only
+// the dragged node's wrapper should repaint.
+const nodeTypes = { place: memo(PlaceNode), transition: memo(TransitionNode) };
+
+/** Stable identity: an inline fitViewOptions object would be pushed
+ *  into the xyflow store on every render. fitView itself is initial
+ *  (or reset-remount) only — it never refires during a drag. */
+const FIT_VIEW_OPTIONS = { padding: 0.15 };
+const NO_ENABLED: string[] = [];
+const NO_TOKENS: WfToken[] = [];
+
+/**
+ * Drag bounds. xyflow defaults are autoPanOnNodeDrag with
+ * autoPanSpeed 15 (px/frame, ~900px/s, node flow displacement
+ * divided by zoom) and infinite node/translate extents: holding a
+ * node a bit past the border panned the viewport + node thousands
+ * of px away, and the runaway position was persisted. Nodes may be
+ * arranged a generous margin beyond the auto-layout bounds, no
+ * further; the viewport may pan a bit beyond that, never lose the
+ * diagram. Extents derive from auto-layout only, so they are stable
+ * while dragging (and a previously persisted runaway position is
+ * clamped back into reach on load).
+ */
+export type WfExtent = [[number, number], [number, number]];
+export function workflowExtent(
+  nodes: { position: { x: number; y: number } }[],
+): WfExtent {
+  if (!nodes.length) return [[-800, -600], [800, 600]];
+  const xs = nodes.map((n) => n.position.x);
+  const ys = nodes.map((n) => n.position.y);
+  // +160/+110 on the max side: nodeExtent clamps the node box, and
+  // the widest node (transition, <=140px + padding/border) must fit.
+  return [
+    [Math.min(...xs) - 480, Math.min(...ys) - 400],
+    [Math.max(...xs) + 480 + 160, Math.max(...ys) + 400 + 110],
+  ];
+}
+export function clampToExtent(
+  pos: { x: number; y: number }, extent: WfExtent,
+): { x: number; y: number } {
+  return {
+    x: Math.min(Math.max(pos.x, extent[0][0]), extent[1][0] - 80),
+    y: Math.min(Math.max(pos.y, extent[0][1]), extent[1][1] - 60),
+  };
+}
+
+/** Semantic equality of node data for identity reuse. xyflow only
+ *  preserves measured size/handle bounds for the identical node
+ *  object; a fresh object without `measured` resets both, hiding
+ *  the node (visibility:hidden) and unrouting its edges until a
+ *  ResizeObserver re-measure — the blank/flicker during drags and
+ *  4s polls. Detail panes read the net directly, so reusing a
+ *  semantically-equal data object is safe. */
+function sameNodeData(a: any, b: any): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const tokenSig = (d: any) => (d.tokens ?? [])
+    .map((t: WfToken) => t.state).join(",");
+  return a.label === b.label && a.state === b.state
+    && a.cls === b.cls && a.action === b.action
+    && a.enabled === b.enabled && a.source === b.source
+    && a.sublabel === b.sublabel && a.isStart === b.isStart
+    && a.isEnd === b.isEnd && a.colorSet === b.colorSet
+    && tokenSig(a) === tokenSig(b);
+}
 
 const fmtMs = (ms?: number) =>
   ms == null ? null : ms >= 1000 ? `${(ms / 1000).toFixed(ms % 1000 ? 1 : 0)}s` : `${ms}ms`;
@@ -857,7 +921,7 @@ function storeNodePositions(layoutKey: string, pos: NodePositions | null) {
 }
 
 export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
-  detailContext, layoutKey }: {
+  detailContext, layoutKey, onDraggingChange }: {
   net: Net;
   tokens: WfToken[];
   mode: "petri" | "dag";
@@ -868,6 +932,9 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
   /** Persistence scope for dragged positions (conversation + net +
    *  granularity + mode, supplied by WorkflowPanel). */
   layoutKey?: string;
+  /** Drag start/stop, so the host can pause its live poll: a poll
+   *  landing mid-drag must not rebuild the net under the pointer. */
+  onDraggingChange?: (dragging: boolean) => void;
 }) {
   const [hover, setHover] = useState<string>("");
   const [selected, setSelected] = useState<string>("");
@@ -880,15 +947,38 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
   const overridesRef = useRef(overrides);
   overridesRef.current = overrides;
   const [dragging, setDragging] = useState<string>("");
+  const draggingRef = useRef(false);
+  const onDraggingChangeRef = useRef(onDraggingChange);
+  onDraggingChangeRef.current = onDraggingChange;
+  const setDragActive = useCallback((active: boolean, id = "") => {
+    draggingRef.current = active;
+    setDragging(active ? id : "");
+    onDraggingChangeRef.current?.(active);
+  }, []);
+  // Never leave the host poll paused if we unmount mid-drag.
+  useEffect(() => () => {
+    if (draggingRef.current) onDraggingChangeRef.current?.(false);
+  }, []);
   const dragStart = useRef<{ id: string; x: number; y: number } | null>(null);
   const suppressClickUntil = useRef(0);
   const [flowEpoch, setFlowEpoch] = useState(0);
+  // Measured node sizes, fed back into the controlled nodes.
+  // Discarding xyflow's dimension changes (the old handler) meant
+  // user nodes never carried `measured`, so every fresh node object
+  // reset size/handle bounds and blanked until re-measure.
+  const [measured, setMeasured] = useState<
+    Record<string, { width: number; height: number }>>({});
+  const nodeCache = useRef(new Map<string, Node>());
+  const edgeCache = useRef(new Map<string, Edge>());
+  const extentRef = useRef<WfExtent>(workflowExtent([]));
 
   // Reload overrides when the scope changes (mode/granularity/
   // conversation switch) or another instance of this net saves.
   useEffect(() => {
     setOverrides(loadNodePositions(scope));
     const sync = (e: Event) => {
+      // Another instance saving must not move nodes under our drag.
+      if (draggingRef.current) return;
       if ((e as CustomEvent).detail?.layoutKey !== scope) return;
       const next = loadNodePositions(scope);
       if (JSON.stringify(next) !== JSON.stringify(overridesRef.current)) {
@@ -913,12 +1003,30 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
   }, [scope]);
 
   const onNodesChange = useCallback((changes: NodeChangeset) => {
+    // Dimension changes: keep measured sizes on the controlled
+    // nodes (see `measured` above). Guarded so a same-size
+    // re-measure cannot loop renders.
+    const dims = changes.getByType("dimensions")
+      .filter((c) => c.dimensions);
+    if (dims.length) {
+      setMeasured((prev) => {
+        let next: typeof prev | null = null;
+        for (const c of dims) {
+          const d = c.dimensions!;
+          if (prev[c.id]?.width !== d.width
+            || prev[c.id]?.height !== d.height) {
+            next = { ...(next ?? prev), [c.id]: { ...d } };
+          }
+        }
+        return next ?? prev;
+      });
+    }
     let next: NodePositions | null = null;
     let finished = false;
     for (const change of changes.getByType("position")) {
       if (change.position) {
         next = { ...(next ?? overridesRef.current),
-          [change.id]: change.position };
+          [change.id]: clampToExtent(change.position, extentRef.current) };
         if (!change.dragging) finished = true;
       }
     }
@@ -937,7 +1045,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
     setFlowEpoch((n) => n + 1);
   }, [scope]);
 
-  const { nodes: layoutNodes, edges } = useMemo(() => {
+  const layout = useMemo(() => {
     const tokenPlaces = new Set(tokens.map((t) => t.placeKey));
     const tState = (t: NetTransition) =>
       t.outputs.some((o) => tokenPlaces.has(o)) ? "done"
@@ -959,6 +1067,10 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
           const here = tokens.filter((t) => t.placeKey === p.id);
           return {
             id: `p:${p.id}`, type: "place", position: { x: 0, y: 0 },
+            // Approx CSS size so first paint/fitView need not wait
+            // for measurement (place 76px, source place 88px, +border).
+            initialWidth: p.source ? 92 : 80,
+            initialHeight: p.source ? 92 : 80,
             data: {
               label: p.name, tokens: here, colorSet: p.color_set,
               isStart: p.is_start, isEnd: p.is_end,
@@ -969,6 +1081,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         }),
         ...net.transitions.map((t): Node => ({
           id: `t:${t.id}`, type: "transition", position: { x: 0, y: 0 },
+          initialWidth: 128, initialHeight: 54,
           data: {
             label: t.name, cls: t.class,
             action: t.tool_class ?? t.action ?? "auto",
@@ -980,6 +1093,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
     } else {
       rawNodes = net.transitions.map((t): Node => ({
         id: `t:${t.id}`, type: "transition", position: { x: 0, y: 0 },
+        initialWidth: 128, initialHeight: 54,
         data: {
           label: t.name, cls: t.class, action: t.action ?? "auto",
           state: tState(t), enabled: enabled.includes(t.id), transition: t,
@@ -1037,13 +1151,75 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
     return { nodes: ns, edges: es };
   }, [net, tokens, mode, enabled]);
 
-  // Dragged positions win over auto-layout; edges follow their nodes.
-  const nodes = useMemo(() => layoutNodes.map((n) => ({
-    ...n,
-    position: overrides[n.id] ?? n.position,
-    selected: n.id === selected,
-    draggable: true,
-  })), [layoutNodes, overrides, selected]);
+  // Freeze the layout for the whole drag: even if a poll (or a mode
+  // toggle) lands mid-drag, node set/edges/extents under the pointer
+  // do not change; the fresh layout applies on drag stop. The host
+  // poll is paused too (onDraggingChange) — this is belt and braces.
+  const frozenLayout = useRef<typeof layout | null>(null);
+  if (!dragging) frozenLayout.current = layout;
+  const { nodes: layoutNodes, edges: layoutEdges } =
+    dragging && frozenLayout.current ? frozenLayout.current : layout;
+
+  const extent = useMemo(() => workflowExtent(layoutNodes), [layoutNodes]);
+  extentRef.current = extent;
+  const translateExtent = useMemo<WfExtent>(() => [
+    [extent[0][0] - 1000, extent[0][1] - 800],
+    [extent[1][0] + 1000, extent[1][1] + 800],
+  ], [extent]);
+
+  // Dragged positions win over auto-layout (clamped to the extent,
+  // which also self-heals a runaway position persisted before the
+  // bounds existed); edges follow their nodes. Node/edge objects
+  // are identity-cached: unchanged nodes keep the identical object
+  // (xyflow preserves measured/handle bounds only then), and the
+  // dragged node carries its measured size, so no frame blanks.
+  const nodes = useMemo(() => {
+    const cache = new Map<string, Node>();
+    const ns = layoutNodes.map((n) => {
+      const position = clampToExtent(overrides[n.id] ?? n.position, extent);
+      const isSelected = n.id === selected;
+      const m = measured[n.id];
+      const prev = nodeCache.current.get(n.id);
+      if (prev && prev.type === n.type && prev.selected === isSelected
+        && prev.position.x === position.x && prev.position.y === position.y
+        && prev.measured?.width === m?.width
+        && prev.measured?.height === m?.height
+        && sameNodeData(prev.data, n.data)) {
+        cache.set(n.id, prev);
+        return prev;
+      }
+      const node: Node = {
+        ...n, position, selected: isSelected, draggable: true,
+        ...(m ? { measured: m } : {}),
+      };
+      cache.set(n.id, node);
+      return node;
+    });
+    nodeCache.current = cache;
+    return ns;
+  }, [layoutNodes, overrides, selected, measured, extent]);
+
+  const edges = useMemo(() => {
+    const cache = new Map<string, Edge>();
+    const es = layoutEdges.map((e) => {
+      const prev = edgeCache.current.get(e.id);
+      const arcSig = (x: Edge) => {
+        const a = (x.data as any)?.arc as NetArc | undefined;
+        return a ? `${a.arc_kind ?? ""}|${a.is_error ?? ""}|`
+          + JSON.stringify(a.detail?.bound ?? []) : "";
+      };
+      if (prev && prev.source === e.source && prev.target === e.target
+        && prev.label === e.label && prev.className === e.className
+        && prev.animated === e.animated && arcSig(prev) === arcSig(e)) {
+        cache.set(e.id, prev);
+        return prev;
+      }
+      cache.set(e.id, e);
+      return e;
+    });
+    edgeCache.current = cache;
+    return es;
+  }, [layoutEdges]);
 
   // Detail = the SAME assistant-ui elements as chat, populated with
   // the history items this net item indexes (duality principle).
@@ -1252,18 +1428,26 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         <ReactFlow
           key={flowEpoch}
           nodes={nodes} edges={edges} nodeTypes={nodeTypes}
-          fitView fitViewOptions={{ padding: 0.15 }}
+          fitView fitViewOptions={FIT_VIEW_OPTIONS}
           minZoom={0.2} maxZoom={2.5}
           nodesDraggable panOnDrag nodesConnectable={false}
           elementsSelectable
+          // Bounded, gentle edge auto-pan (xyflow default speed 15
+          // px/frame with infinite extents ran away thousands of
+          // px): 3 px/frame max, and node/translate extents stop
+          // both node and viewport near the auto-layout bounds.
+          // Viewport transform is otherwise preserved — no refit
+          // on poll, resize, or drag.
+          autoPanOnNodeDrag autoPanSpeed={3} autoPanOnConnect={false}
+          nodeExtent={extent} translateExtent={translateExtent}
           onNodesChange={onNodesChange}
           onNodeDragStart={(_, n) => {
             dragStart.current = { id: n.id, x: n.position.x, y: n.position.y };
-            setDragging(n.id);
+            setDragActive(true, n.id);
             setHover("");
           }}
           onNodeDragStop={(_, n) => {
-            setDragging("");
+            setDragActive(false);
             const start = dragStart.current;
             dragStart.current = null;
             // A real drag must not also pin the detail card.
@@ -1271,7 +1455,8 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
               && Math.hypot(n.position.x - start.x, n.position.y - start.y) > 4) {
               suppressClickUntil.current = Date.now() + 300;
             }
-            const next = { ...overridesRef.current, [n.id]: n.position };
+            const next = { ...overridesRef.current,
+              [n.id]: clampToExtent(n.position, extentRef.current) };
             overridesRef.current = next;
             setOverrides(next);
             persist(next);
@@ -1399,9 +1584,23 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
   const [toolData, setToolData] = useState<{ parts: any[]; approvals: any[] }>(
     { parts: [], approvals: [] });
   const [projOpts, setProjOpts] = useState<ProjectionOptions>({});
+  // Poll discipline (drag stability): (1) paused while a node drag
+  // is active — results landing mid-drag are dropped, the next
+  // tick after drag-stop refreshes; (2) unchanged payloads are not
+  // re-installed, so an idle 4s poll no longer rebuilds the net
+  // and every node/edge object (which blanked the diagram until
+  // xyflow re-measured). Signatures are the JSON payloads.
+  const draggingRef = useRef(false);
+  const onDraggingChange = useCallback((d: boolean) => {
+    draggingRef.current = d;
+  }, []);
+  const sigRef = useRef({ tool: "", proj: "", snap: "" });
   useEffect(() => {
+    sigRef.current = { tool: "", proj: "", snap: "" };
     let live = true;
+    const apply = () => live && !draggingRef.current;
     const load = async () => {
+      if (draggingRef.current) return;
       const cid = encodeURIComponent(conversationId);
       const [mr, ar] = await Promise.all([
         rest(`/messages?conversation_id=${cid}`),
@@ -1417,10 +1616,15 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
             : raw;
           return Array.isArray(arr) ? arr : [];
         });
-        setToolData({
+        const nextTool = {
           parts,
           approvals: ar.ok ? items(await ar.json()) : [],
-        });
+        };
+        const sig = JSON.stringify(nextTool);
+        if (apply() && sig !== sigRef.current.tool) {
+          sigRef.current.tool = sig;
+          setToolData(nextTool);
+        }
       }
       // Bound workspace/worktree root for source classification +
       // worktree token (branch from the worktree row when present).
@@ -1445,16 +1649,33 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
               opts = { workspaceRoot: ws.root_path, workspaceName: ws.name };
             }
           }
-          if (live) setProjOpts(opts);
+          const sig = JSON.stringify(opts);
+          if (apply() && sig !== sigRef.current.proj) {
+            sigRef.current.proj = sig;
+            setProjOpts(opts);
+          }
         }
       } catch { /* projection degrades to relative-path heuristics */ }
       const r = await rest(`/runs?conversation_id=${cid}`);
       if (!r.ok) return;
       const runs = items(await r.json());
       const wfId = runs.find((x: any) => x.workflow_id)?.workflow_id;
-      if (!wfId) { if (live) setSnap(null); return; }
+      if (!wfId) {
+        if (apply() && sigRef.current.snap !== "null") {
+          sigRef.current.snap = "null";
+          setSnap(null);
+        }
+        return;
+      }
       const s = await rest(`/workflows/${wfId}/snapshot`);
-      if (s.ok && live) setSnap(await s.json());
+      if (s.ok) {
+        const nextSnap = await s.json();
+        const sig = JSON.stringify(nextSnap);
+        if (apply() && sig !== sigRef.current.snap) {
+          sigRef.current.snap = sig;
+          setSnap(nextSnap);
+        }
+      }
     };
     void load();
     const t = setInterval(load, 4000);
@@ -1479,15 +1700,19 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
       updated_at: t.updated_at,
     }));
   }, [snap]);
-  const enabled: string[] = snap?.enabled_transitions ?? [];
+  // Memoized: a fresh []/array identity here would rebuild the
+  // layout (and every node object) on each poll render.
+  const enabled: string[] = useMemo(
+    () => snap?.enabled_transitions ?? [], [snap]);
   const toolNet = useMemo(
     () => density === "concise"
       ? buildConciseToolNet(toolData.parts, toolData.approvals, projOpts)
       : buildToolNet(toolData.parts, toolData.approvals, projOpts),
     [toolData, density, projOpts]);
   const shownNet = granularity === "tool" ? toolNet?.net ?? null : net;
-  const shownTokens = granularity === "tool" ? toolNet?.tokens ?? [] : tokens;
-  const shownEnabled = granularity === "tool" ? [] : enabled;
+  const shownTokens = granularity === "tool"
+    ? toolNet?.tokens ?? NO_TOKENS : tokens;
+  const shownEnabled = granularity === "tool" ? NO_ENABLED : enabled;
   // Dragged positions persist per conversation + net + granularity
   // (+ density at tool level) + Petri/DAG mode.
   const layoutKey = shownNet
@@ -1523,7 +1748,7 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
       {shownNet ? (
         <WorkflowDiagram net={shownNet} tokens={shownTokens} mode={mode}
           enabled={shownEnabled} detailContext={toolData}
-          layoutKey={layoutKey} />
+          layoutKey={layoutKey} onDraggingChange={onDraggingChange} />
       ) : (
         <p className="hint">{granularity === "tool"
           ? "No tool calls yet — the tool-level net projects persisted "

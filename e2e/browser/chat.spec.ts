@@ -972,6 +972,134 @@ test("workflow nodes draggable, positions persist, reset restores", async ({ pag
   await page.screenshot({ path: "test-results/workflow-draggable.png" });
 });
 
+test("workflow drag past edge: bounded, never blanks, fit recovers", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await login(page);
+  await page.getByPlaceholder(/Send a message/).fill("hi tool");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/)).toBeVisible({ timeout: 15_000 });
+  await openDialog(page, "Workflow");
+  const diagram = page.locator('[data-slot="workflow-diagram"]');
+  const done = diagram.locator('[data-node="p:done"]');
+  const prompt = diagram.locator('[data-node="t:prompt"]');
+  await expect(done).toBeVisible({ timeout: 15_000 });
+  await expect(prompt).toBeVisible();
+  await page.waitForTimeout(400); // settle initial fitView/measure
+
+  const flow = (await diagram.locator(".rx-workflow-flow").boundingBox())!;
+  const viewportTx = () => page.evaluate(() => {
+    const el = document.querySelector(
+      '[data-slot="workflow-diagram"] .react-flow__viewport') as HTMLElement;
+    const m = /translate\(([-\d.]+)px,\s*([-\d.]+)px\)\s*scale\(([-\d.]+)\)/
+      .exec(el.style.transform);
+    return m ? { x: Number(m[1]), y: Number(m[2]), zoom: Number(m[3]) } : null;
+  });
+  const tx0 = (await viewportTx())!;
+
+  // rAF sampler: a blank diagram = a frame with no node both
+  // visibility:visible and intersecting the flow pane (poll re-render
+  // / measured-reset flicker), or most nodes hidden at once.
+  await page.evaluate(() => {
+    const w = window as any;
+    w.__wfDrag = { frames: 0, blankFrames: 0, mostlyHiddenFrames: 0,
+      minVisible: Number.POSITIVE_INFINITY, stop: false };
+    const tick = () => {
+      const s = w.__wfDrag;
+      if (s.stop) return;
+      const pane = document.querySelector(
+        '[data-slot="workflow-diagram"] .rx-workflow-flow');
+      const nodes = document.querySelectorAll(
+        '[data-slot="workflow-diagram"] .react-flow__node');
+      if (pane && nodes.length) {
+        const pr = pane.getBoundingClientRect();
+        let visible = 0, hidden = 0;
+        nodes.forEach((n) => {
+          const r = n.getBoundingClientRect();
+          if (getComputedStyle(n).visibility === "hidden") hidden++;
+          else if (r.right > pr.left && r.left < pr.right
+            && r.bottom > pr.top && r.top < pr.bottom) visible++;
+        });
+        s.frames++;
+        if (visible === 0) s.blankFrames++;
+        if (hidden > nodes.length / 2) s.mostlyHiddenFrames++;
+        s.minVisible = Math.min(s.minVisible, visible);
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+
+  // Drag p:done to/past the right border and HOLD there across a
+  // full 4s poll cycle: auto-pan must stay gentle and bounded, the
+  // poll must not blank/remount the diagram mid-drag.
+  const box = (await done.boundingBox())!;
+  const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  await page.mouse.move(flow.x + flow.width - 6, cy, { steps: 12 });
+  await page.waitForTimeout(4_300);
+  // Still dragging: diagram must not be blank right now either.
+  await expect(prompt).toBeAttached();
+  const midVisible = await page.evaluate(() => {
+    const pane = document.querySelector(
+      '[data-slot="workflow-diagram"] .rx-workflow-flow')!;
+    const pr = pane.getBoundingClientRect();
+    return [...document.querySelectorAll(
+      '[data-slot="workflow-diagram"] .react-flow__node')]
+      .filter((n) => {
+        const r = n.getBoundingClientRect();
+        return getComputedStyle(n).visibility !== "hidden"
+          && r.right > pr.left && r.left < pr.right
+          && r.bottom > pr.top && r.top < pr.bottom;
+      }).length;
+  });
+  expect(midVisible).toBeGreaterThan(0);
+  await page.mouse.move(flow.x + flow.width + 30, cy + 40, { steps: 4 });
+  await page.waitForTimeout(300);
+  await page.mouse.up();
+  await page.waitForTimeout(400);
+
+  const sample = await page.evaluate(() => {
+    const w = window as any;
+    w.__wfDrag.stop = true;
+    return w.__wfDrag;
+  });
+  expect(sample.frames).toBeGreaterThan(60);
+  expect(sample.blankFrames).toBe(0);
+  expect(sample.mostlyHiddenFrames).toBe(0);
+  expect(sample.minVisible).toBeGreaterThan(0);
+
+  // Displacement bounded: viewport pan and dragged node stay within
+  // hundreds of px, not thousands; persisted position likewise.
+  const tx1 = (await viewportTx())!;
+  expect(Math.abs(tx1.x - tx0.x)).toBeLessThan(1_000);
+  expect(Math.abs(tx1.y - tx0.y)).toBeLessThan(1_000);
+  const doneBox = (await done.boundingBox())!;
+  expect(doneBox.x).toBeGreaterThan(flow.x - 700);
+  expect(doneBox.x).toBeLessThan(flow.x + flow.width + 700);
+  const stored = await page.evaluate(() =>
+    Object.entries(localStorage)
+      .filter(([k]) => k.startsWith("rx-wf-layout:"))
+      .flatMap(([, v]) => Object.values(JSON.parse(v)) as any[]));
+  expect(stored.length).toBeGreaterThan(0);
+  for (const pos of stored) {
+    expect(Math.abs(pos.x)).toBeLessThan(2_600);
+    expect(Math.abs(pos.y)).toBeLessThan(2_600);
+  }
+
+  // Other nodes recoverable in one fit-view click.
+  await diagram.locator(".react-flow__controls-fitview").click();
+  await page.waitForTimeout(500);
+  for (const loc of [done, prompt]) {
+    const b = (await loc.boundingBox())!;
+    expect(b.x + b.width).toBeGreaterThan(flow.x);
+    expect(b.x).toBeLessThan(flow.x + flow.width);
+    expect(b.y + b.height).toBeGreaterThan(flow.y);
+    expect(b.y).toBeLessThan(flow.y + flow.height);
+  }
+  await page.screenshot({ path: "test-results/workflow-drag-stable.png" });
+});
+
 test("dialog chrome: maximise/restore, visible close, workflow controls in title bar", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await login(page);

@@ -631,6 +631,12 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-workflow-flow { position:relative; flex:1 0 300px; min-height:240px; border:1px solid var(--rx-border); border-radius:12px; overflow:hidden; background:var(--rx-bg); }
 .rx-workflow-flow .react-flow__node { cursor:grab; }
 .rx-workflow-flow .react-flow__node.dragging { cursor:grabbing; }
+/* Drag stability: viewport/node transforms are pointer-driven every
+   frame — never let a theme transition lag or animate them, and
+   never start a text selection mid-drag. */
+.rx-workflow-flow { user-select:none; -webkit-user-select:none; }
+.rx-workflow-flow .react-flow__viewport,
+.rx-workflow-flow .react-flow__node { transition:none; }
 .rx-workflow-flow .react-flow__pane { cursor:grab; }
 .rx-workflow-flow .react-flow__pane.dragging { cursor:grabbing; }
 .rx-workflow-tall { flex-basis:520px; }
