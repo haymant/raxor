@@ -43,8 +43,10 @@
   updates stream until 1.5s idle / 30s deadline (original prompt task
   completion is not directly observable on the resume path). Subscribe
   happens before answering so no updates are lost.
-- CORS currently permissive (Any) for local dev; tighten to
-  RAXOR_SERVER_PUBLIC_ORIGIN before hosted exposure.
+- CORS tightened (Wave A4, 2026-12-24): RAXOR_SERVER_PUBLIC_ORIGIN is a
+  comma-separated exact-origin allowlist; when unset only loopback
+  origins (localhost/127.0.0.1/::1, any port) are allowed for local
+  dev. Never Any.
 - Remote ACP (ws/http) implements the RFD/preview shape behind the stdio
   interface; live compatibility unverified until tunnel test runs.
 - Tauri desktop excluded from pnpm workspace (built via tauri CLI/CI only).
