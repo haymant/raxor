@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, existsSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1995,4 +1996,30 @@ test("B7: save prompt, insert via command palette, send", async ({ page }) => {
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText("You said: zebra prompt body please"))
     .toBeVisible({ timeout: 15_000 });
+});
+
+test("D4: workspace dialog shows host git-status clean then dirty", async ({ page }) => {
+  const repo = mkdtempSync(join(tmpdir(), "raxor-git-"));
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], {
+    env: { ...process.env,
+      GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@raxor.local",
+      GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@raxor.local" },
+  });
+  git("init", "-b", "main");
+  writeFileSync(join(repo, "a.txt"), "hello\n");
+  git("add", "a.txt");
+  git("commit", "-m", "init");
+  await login(page);
+  const dlg = await openDialog(page, "Workspace");
+  await dlg.getByLabel("Workspace root path").fill(repo);
+  await dlg.getByRole("button", { name: "Register workspace" }).click();
+  const status = dlg.locator('[data-slot="git-status"]');
+  await expect(status).toContainText("main", { timeout: 15_000 });
+  await expect(status).toContainText("clean");
+  writeFileSync(join(repo, "a.txt"), "changed\n");
+  writeFileSync(join(repo, "new.txt"), "new\n");
+  await status.getByRole("button", { name: "Refresh git status" }).click();
+  await expect(status).toContainText("dirty (staged 0, unstaged 1, untracked 1)",
+    { timeout: 10_000 });
+  await closeDialog(page, "Workspace");
 });

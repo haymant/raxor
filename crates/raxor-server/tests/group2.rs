@@ -366,3 +366,179 @@ async fn b7_saved_prompts_crud_per_owner_no_sharing() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---- D4: git-status endpoint ----
+
+fn git(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "raxor-test")
+        .env("GIT_AUTHOR_EMAIL", "test@raxor.local")
+        .env("GIT_COMMITTER_NAME", "raxor-test")
+        .env("GIT_COMMITTER_EMAIL", "test@raxor.local")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn d4_git_status_clean_dirty_branch_cache_and_bound_root() {
+    let (_state, app, token, dir) = setup().await;
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let (s, b) = req(
+        &app,
+        "POST",
+        "/api/v1/workspaces",
+        Some(&token),
+        &[],
+        Some(json!({"name": "repo", "root_path": repo.to_string_lossy()})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let ws: Value = serde_json::from_str(&b).unwrap();
+    let ws_id = ws["id"].as_str().unwrap().to_string();
+    assert_eq!(ws["vcs_kind"], "git");
+
+    // Clean repo: branch/head from host git, not derived history.
+    let clean = get_json(
+        &app,
+        &format!("/api/v1/workspaces/{ws_id}/git-status"),
+        &token,
+    )
+    .await;
+    assert_eq!(clean["is_git"], true, "{clean}");
+    assert_eq!(clean["branch"], "main");
+    assert_eq!(clean["dirty"], false);
+    assert_eq!(clean["entries"], 0);
+    assert!(clean["head"].as_str().unwrap().len() >= 40, "{clean}");
+    assert_eq!(clean["cached"], false);
+
+    // Dirty it: modified tracked + untracked. Immediate re-read is
+    // the cached clean answer; fresh=1 sees the dirty tree.
+    std::fs::write(repo.join("a.txt"), "changed\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+    let cached = get_json(
+        &app,
+        &format!("/api/v1/workspaces/{ws_id}/git-status"),
+        &token,
+    )
+    .await;
+    assert_eq!(cached["cached"], true, "{cached}");
+    assert_eq!(cached["dirty"], false, "cache serves the prior read");
+    let dirty = get_json(
+        &app,
+        &format!("/api/v1/workspaces/{ws_id}/git-status?fresh=1"),
+        &token,
+    )
+    .await;
+    assert_eq!(dirty["dirty"], true, "{dirty}");
+    assert_eq!(dirty["unstaged"], 1);
+    assert_eq!(dirty["untracked"], 1);
+    assert_eq!(dirty["branch"], "main");
+
+    // Bound-root checked: paths outside the workspace are rejected,
+    // relative traversal and absolute alike.
+    for path in ["../", "/etc", "a.txt/../../.."] {
+        let (s, b) = req(
+            &app,
+            "GET",
+            &format!(
+                "/api/v1/workspaces/{ws_id}/git-status?path={}",
+                urlencoding(path)
+            ),
+            Some(&token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "path {path}: {b}");
+    }
+    // Subdir inside the bound root is fine and pathspec-limited.
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    let sub = get_json(
+        &app,
+        &format!("/api/v1/workspaces/{ws_id}/git-status?path=sub&fresh=1"),
+        &token,
+    )
+    .await;
+    assert_eq!(sub["is_git"], true, "{sub}");
+    assert_eq!(sub["entries"], 0, "entries limited to bound subdir: {sub}");
+
+    // Worktree: bound root becomes the worktree, branch follows it.
+    let (s, b) = req(
+        &app,
+        "POST",
+        &format!("/api/v1/workspaces/{ws_id}/worktrees"),
+        Some(&token),
+        &[],
+        Some(json!({"branch": "feature-x"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let wt: Value = serde_json::from_str(&b).unwrap();
+    let wt_id = wt["id"].as_str().unwrap().to_string();
+    let wt_status = get_json(
+        &app,
+        &format!("/api/v1/workspaces/{ws_id}/git-status?worktree_id={wt_id}&fresh=1"),
+        &token,
+    )
+    .await;
+    assert_eq!(wt_status["branch"], "feature-x", "{wt_status}");
+    assert_eq!(wt_status["worktree_id"], wt_id);
+    // A worktree id that does not belong to this workspace 404s.
+    let (s, _) = req(
+        &app,
+        "GET",
+        &format!("/api/v1/workspaces/{ws_id}/git-status?worktree_id=nope"),
+        Some(&token),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Non-git workspace: 200 is_git=false (projection falls back).
+    let plain = dir.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let (s, b) = req(
+        &app,
+        "POST",
+        "/api/v1/workspaces",
+        Some(&token),
+        &[],
+        Some(json!({"name": "plain", "root_path": plain.to_string_lossy()})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    let plain_id = serde_json::from_str::<Value>(&b).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Note: plain/ sits inside dir/, which is not a git repo.
+    let status = get_json(
+        &app,
+        &format!("/api/v1/workspaces/{plain_id}/git-status?fresh=1"),
+        &token,
+    )
+    .await;
+    assert_eq!(status["is_git"], false, "{status}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+fn urlencoding(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('/', "%2F")
+        .replace('.', "%2E")
+}

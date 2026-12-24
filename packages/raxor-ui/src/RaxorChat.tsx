@@ -1261,6 +1261,18 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   };
 
   const [workspaceNotice, setWorkspaceNotice] = useState("");
+  // D4 host git-status for the selected workspace (read-only).
+  const [gitStatus, setGitStatus] = useState<any>(null);
+  const refreshGitStatus = useCallback(async (fresh = false) => {
+    if (!workspaceId) { setGitStatus(null); return; }
+    const r = await rest(
+      `/workspaces/${workspaceId}/git-status${fresh ? "?fresh=1" : ""}`)
+      .catch(() => null);
+    setGitStatus(r?.ok ? await r.json() : null);
+  }, [rest, workspaceId]);
+  useEffect(() => {
+    if (status === "connected") void refreshGitStatus();
+  }, [status, refreshGitStatus]);
   const selectWorkspace = async (id: string) => {
     setWorkspaceId(id);
     setWorkspaceFiles([]);
@@ -1558,6 +1570,19 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       <button className="btn btn-ghost" onClick={() => void createWorktree()}>
       Create worktree for this conversation
       </button>
+      ) : null}
+      {workspaceId && gitStatus ? (
+      <p className="hint" data-slot="git-status" role="status">
+      {gitStatus.is_git ? (<>
+      Git: <strong>{gitStatus.branch ?? "detached"}</strong>
+      {gitStatus.head ? <> @ {String(gitStatus.head).slice(0, 7)}</> : null}
+      {" · "}{gitStatus.dirty
+        ? `dirty (staged ${gitStatus.staged ?? 0}, unstaged ${gitStatus.unstaged ?? 0}, untracked ${gitStatus.untracked ?? 0})`
+        : "clean"}
+      </>) : "Not a git repository (projection uses derived state)."}
+      {" "}<button type="button" className="ghost-btn"
+        onClick={() => void refreshGitStatus(true)}>Refresh git status</button>
+      </p>
       ) : null}
       {workspaceNotice ? <p className="hint" role="status">{workspaceNotice}</p> : null}
       {workspaceFiles.length ? (

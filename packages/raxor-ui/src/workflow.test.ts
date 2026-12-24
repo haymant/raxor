@@ -493,3 +493,40 @@ describe("causal order, concurrency, human thinking", () => {
     expect(built.net.arcs!.some((a) => a.arc_kind === "join")).toBe(true);
   });
 });
+
+describe("D4 git-status preference", () => {
+  const opts = { workspaceRoot: "/Users/x/repo", workspaceName: "repo" };
+  const parts = [{
+    type: "tool-call", toolCallId: "tc-git",
+    args: { title: "Run git commit", kind: "execute",
+      status: "completed", input: { command: "git commit -m x" } },
+    result: "[old-branch abc1234] x",
+  }];
+  it("host git-status wins for branch/HEAD/dirty", () => {
+    const wt = deriveWorktreeToken(parts, {
+      ...opts,
+      gitStatus: {
+        is_git: true, branch: "feature-x",
+        head: "1234567890abcdef1234567890abcdef12345678",
+        dirty: true, staged: 1, unstaged: 2, untracked: 3,
+        checked_at: "2026-12-24T00:00:00Z",
+      },
+    });
+    expect(wt.gitSource).toBe("git-status");
+    expect(wt.branch).toBe("feature-x");
+    expect(wt.head).toBe("1234567890abcdef1234567890abcdef12345678");
+    expect(wt.dirty).toBe(true);
+    expect(wt.untracked).toBe(3);
+    // Derived provenance is retained, not replaced.
+    expect(wt.commits).toHaveLength(1);
+  });
+  it("absent/non-git git-status falls back to derived", () => {
+    for (const gitStatus of [undefined, { is_git: false }]) {
+      const wt = deriveWorktreeToken(parts, { ...opts, gitStatus });
+      expect(wt.gitSource).toBe("derived");
+      expect(wt.branch).toBe("old-branch");
+      expect(wt.head).toBe("abc1234");
+      expect(wt.dirty).toBeUndefined();
+    }
+  });
+});

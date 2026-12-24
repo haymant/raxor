@@ -277,8 +277,19 @@ export const SOURCE_LABEL: Record<SourceKind, string> = {
   external: "external fs", session: "session/memory", user: "user input",
 };
 
+/** D4 host git state (GET /workspaces/{id}/git-status). When
+ *  present and is_git, the projection prefers it for branch/HEAD/
+ *  dirty; absent or non-git falls back to history-derived state. */
+export interface GitStatusInfo {
+  is_git?: boolean; branch?: string | null; head?: string | null;
+  dirty?: boolean | null; staged?: number; unstaged?: number;
+  untracked?: number; conflicted?: number; entries?: number;
+  checked_at?: string; cached?: boolean;
+}
+
 export interface ProjectionOptions {
   workspaceRoot?: string; workspaceName?: string; branch?: string;
+  gitStatus?: GitStatusInfo;
   /** Prompt unit being projected (prompt/reasoning/final mapping).
    *  Absent = legacy parts-only projection (unit tests, standalone). */
   promptUnit?: PromptUnit;
@@ -556,17 +567,25 @@ export interface WorktreeToken {
   dirtyWrites: number;
   writes: string[];
   commits: { hash: string; branch?: string; at: number }[];
+  /** D4: host git-status when available (preferred over derived
+   *  branch/HEAD/dirty); gitSource says which one the token shows. */
+  gitSource: "git-status" | "derived";
+  dirty?: boolean;
+  staged?: number; unstaged?: number; untracked?: number;
+  conflicted?: number; gitCheckedAt?: string;
 }
 
 /** Worktree state as one colored token; commits are token versions in
- *  its provenance, not separate places. Branch/HEAD are parsed from
- *  tool titles/results when present — the projection has no git API. */
+ *  its provenance, not separate places. Branch/HEAD/dirty prefer the
+ *  D4 host git-status endpoint; history-derived parsing (tool
+ *  titles/results) is the fallback when it is absent/non-git. */
 export function deriveWorktreeToken(
   tools: any[], opts: ProjectionOptions = {},
 ): WorktreeToken {
   const wt: WorktreeToken = {
     root: opts.workspaceRoot, name: opts.workspaceName,
     branch: opts.branch, version: 0, dirtyWrites: 0, writes: [], commits: [],
+    gitSource: "derived",
   };
   tools.forEach((p, i) => {
     const args = p.args ?? {};
@@ -595,6 +614,18 @@ export function deriveWorktreeToken(
       wt.writes.push(title.slice(0, 60));
     }
   });
+  const gs = opts.gitStatus;
+  if (gs?.is_git) {
+    // Host truth wins for branch/HEAD/dirty; derived version/writes/
+    // commits stay as projection provenance.
+    wt.gitSource = "git-status";
+    if (gs.branch) wt.branch = gs.branch;
+    if (gs.head) wt.head = gs.head;
+    wt.dirty = !!gs.dirty;
+    wt.staged = gs.staged; wt.unstaged = gs.unstaged;
+    wt.untracked = gs.untracked; wt.conflicted = gs.conflicted;
+    wt.gitCheckedAt = gs.checked_at;
+  }
   return wt;
 }
 
@@ -616,7 +647,12 @@ function sourcePlace(
         : { targets: targets.slice(0, 8) };
   const sublabel = source === "worktree"
     ? [worktree.branch, worktree.head?.slice(0, 7),
-       `wt v${worktree.version}`].filter(Boolean).join(" · ")
+       `wt v${worktree.version}`,
+       worktree.gitSource === "git-status"
+         ? (worktree.dirty
+             ? `dirty ${(worktree.staged ?? 0) + (worktree.unstaged ?? 0) + (worktree.untracked ?? 0) + (worktree.conflicted ?? 0)}` : "clean")
+         : null,
+      ].filter(Boolean).join(" · ")
     : `${acc.parts.length} read${acc.parts.length === 1 ? "" : "s"}`;
   return {
     place: {
@@ -631,6 +667,12 @@ function sourcePlace(
               branch: worktree.branch } : undefined,
         provenance: source === "worktree"
           ? [
+              ...(worktree.gitSource === "git-status"
+                ? [`git status: ${worktree.branch ?? "detached"} @ ${worktree.head?.slice(0, 7) ?? "?"}`
+                   + ` · staged ${worktree.staged ?? 0} unstaged ${worktree.unstaged ?? 0}`
+                   + ` untracked ${worktree.untracked ?? 0}`
+                   + (worktree.gitCheckedAt ? ` · checked ${worktree.gitCheckedAt}` : "")]
+                : ["branch/HEAD derived from history (no git-status)"]),
               ...worktree.commits.map((c) =>
                 `commit ${c.hash.slice(0, 7)}${c.branch ? ` on ${c.branch}` : ""}`),
               ...worktree.writes.slice(-8).map((w) => `write: ${w}`),
@@ -3057,7 +3099,7 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
           let opts: ProjectionOptions = {};
           if (conv?.primary_worktree_id) {
             const wr = await rest(
-              `/workspace_worktrees/${conv.primary_worktree_id}`);
+              `/worktrees/${conv.primary_worktree_id}`);
             if (wr.ok) {
               const wt = await wr.json();
               opts = { workspaceRoot: wt.root_path, branch: wt.branch,
@@ -3070,6 +3112,17 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
               const ws = await wr.json();
               opts = { workspaceRoot: ws.root_path, workspaceName: ws.name };
             }
+          }
+          // D4: prefer host git-status for branch/HEAD/dirty;
+          // any failure leaves the derived projection as fallback.
+          if (conv?.primary_workspace_id) {
+            const q = conv.primary_worktree_id
+              ? `?worktree_id=${encodeURIComponent(conv.primary_worktree_id)}`
+              : "";
+            const gr = await rest(
+              `/workspaces/${conv.primary_workspace_id}/git-status${q}`)
+              .catch(() => null);
+            if (gr?.ok) opts = { ...opts, gitStatus: await gr.json() };
           }
           const sig = JSON.stringify(opts);
           if (apply() && sig !== sigRef.current.proj) {

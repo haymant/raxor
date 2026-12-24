@@ -83,6 +83,14 @@ pub struct AppState {
     pub cfg: Arc<Config>,
     /// Live ACP sessions (Wave 2): session record id -> handle.
     pub acp: crate::bridge::AcpRegistry,
+    /// D4 git-status cache: key -> (fetched_at, response JSON).
+    /// Short TTL; the endpoint is read-only host state, and the
+    /// projection polls it, so caching bounds git subprocess churn.
+    pub git_status_cache: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>,
+        >,
+    >,
 }
 
 pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
@@ -94,6 +102,7 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         pool,
         cfg: Arc::new(cfg),
         acp: crate::bridge::AcpRegistry::default(),
+        git_status_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     })
 }
 
@@ -193,6 +202,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/workspaces/{id}/files",
             get(routes::workspace_files),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/git-status",
+            get(routes::workspace_git_status),
         )
         .route(
             "/api/v1/messages/{id}/feedback",

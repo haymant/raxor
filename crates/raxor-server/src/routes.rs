@@ -2016,3 +2016,228 @@ pub async fn delete_saved_prompt(
     }
     Ok(Json(json!({ "deleted": true })).into_response())
 }
+
+// ---------- Wave D4: git-status (read-only, bound-root checked) ----------
+
+/// Parse `git status --porcelain=v2 --branch` output. Pure, so the
+/// branch/head/dirty semantics are unit-testable without a repo.
+pub fn parse_git_status_porcelain_v2(out: &str) -> Value {
+    let mut branch: Option<String> = None;
+    let mut head: Option<String> = None;
+    let mut upstream: Option<String> = None;
+    let (mut ahead, mut behind) = (0i64, 0i64);
+    let (mut staged, mut unstaged, mut untracked, mut conflicted, mut entries) =
+        (0i64, 0i64, 0i64, 0i64, 0i64);
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.oid ") {
+            if rest != "(initial)" {
+                head = Some(rest.trim().to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.head ") {
+            let rest = rest.trim();
+            if !rest.starts_with("(detached") {
+                branch = Some(rest.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.upstream ") {
+            upstream = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            for part in rest.split_whitespace() {
+                if let Some(n) = part.strip_prefix('+') {
+                    ahead = n.parse().unwrap_or(0);
+                } else if let Some(n) = part.strip_prefix('-') {
+                    behind = n.parse().unwrap_or(0);
+                }
+            }
+        } else if line.starts_with("? ") {
+            untracked += 1;
+            entries += 1;
+        } else if line.starts_with("u ") {
+            conflicted += 1;
+            entries += 1;
+        } else if line.starts_with("1 ") || line.starts_with("2 ") {
+            entries += 1;
+            let xy = line.split_whitespace().nth(1).unwrap_or("..");
+            let mut chars = xy.chars();
+            if let Some(x) = chars.next() {
+                if x != '.' {
+                    staged += 1;
+                }
+            }
+            if let Some(y) = chars.next() {
+                if y != '.' {
+                    unstaged += 1;
+                }
+            }
+        }
+        // "! " ignored entries are not requested and never counted.
+    }
+    json!({
+        "branch": branch,
+        "detached": branch.is_none(),
+        "head": head,
+        "upstream": upstream,
+        "ahead": ahead,
+        "behind": behind,
+        "dirty": entries > 0,
+        "staged": staged,
+        "unstaged": unstaged,
+        "untracked": untracked,
+        "conflicted": conflicted,
+        "entries": entries,
+    })
+}
+
+const GIT_STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+const GIT_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// GET /api/v1/workspaces/{id}/git-status[?worktree_id=&path=&fresh=1]
+/// Read-only host git state for the bound workspace/worktree root.
+/// Bound-root checked: `path` (and the worktree) must resolve inside
+/// the bound root; status entries are pathspec-limited to the target
+/// dir, so a workspace inside a larger repo never reports outside
+/// files. Cached ~1.5s (`fresh=1` bypasses); git runs with a 2s
+/// timeout and GIT_OPTIONAL_LOCKS=0 (no index writes). A non-git
+/// root returns 200 `is_git:false` so projections fall back to
+/// derived state instead of erroring.
+pub async fn workspace_git_status(
+    State(st): State<AppState>,
+    Path(ws_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let ws = fetch_one(
+        &st.pool,
+        "SELECT * FROM workspaces WHERE id=?",
+        &[json!(ws_id.clone())],
+    )
+    .await?
+    .ok_or_else(|| not_found("workspace"))?;
+    let mut bound = canonicalize_existing(ws["root_path"].as_str().unwrap_or(""))
+        .map_err(|e| bad(e.to_string()))?;
+    let mut worktree_id: Option<String> = None;
+    if let Some(wt_id) = q.get("worktree_id").filter(|v| !v.is_empty()) {
+        let wt = fetch_one(
+            &st.pool,
+            "SELECT * FROM workspace_worktrees WHERE id=? AND workspace_id=?",
+            &[json!(wt_id), json!(ws_id.clone())],
+        )
+        .await?
+        .ok_or_else(|| not_found("worktree for workspace"))?;
+        bound = canonicalize_existing(wt["root_path"].as_str().unwrap_or(""))
+            .map_err(|e| bad(e.to_string()))?;
+        worktree_id = Some(wt_id.clone());
+    }
+    let target = match q.get("path").filter(|v| !v.is_empty()) {
+        Some(rel) => {
+            let resolved =
+                raxor_core::resolve_within(&bound, rel).map_err(|e| bad(e.to_string()))?;
+            if resolved.is_file() {
+                resolved
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or(bound.clone())
+            } else {
+                resolved
+            }
+        }
+        None => bound.clone(),
+    };
+    if !target.is_dir() {
+        return Err(bad("git-status target is not a directory"));
+    }
+    let cache_key = format!(
+        "{}|{}|{}",
+        ws_id,
+        worktree_id.as_deref().unwrap_or(""),
+        target.display()
+    );
+    let fresh = q
+        .get("fresh")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
+    if !fresh {
+        if let Ok(cache) = st.git_status_cache.lock() {
+            if let Some((at, value)) = cache.get(&cache_key) {
+                if at.elapsed() < GIT_STATUS_CACHE_TTL {
+                    let mut hit = value.clone();
+                    hit["cached"] = json!(true);
+                    return Ok(Json(hit).into_response());
+                }
+            }
+        }
+    }
+    let output = tokio::time::timeout(
+        GIT_STATUS_TIMEOUT,
+        tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(&target)
+            .args([
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=normal",
+                "--",
+                ".",
+            ])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .output(),
+    )
+    .await;
+    let base = json!({
+        "workspace_id": ws_id,
+        "worktree_id": worktree_id,
+        "root": bound.to_string_lossy(),
+        "path": target.strip_prefix(&bound)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        "source": "git-status",
+        "checked_at": now_rfc3339(),
+        "cached": false,
+    });
+    let value = match output {
+        Err(_) => {
+            return Err(err(
+                StatusCode::GATEWAY_TIMEOUT,
+                "git status timed out (2s)",
+            ))
+        }
+        Ok(Err(e)) => {
+            return Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("git spawn failed: {e}"),
+            ))
+        }
+        Ok(Ok(out)) if out.status.success() => {
+            let mut v = base;
+            v["is_git"] = json!(true);
+            if let (Some(dst), Some(src)) = (
+                v.as_object_mut(),
+                parse_git_status_porcelain_v2(&String::from_utf8_lossy(&out.stdout)).as_object(),
+            ) {
+                for (k, val) in src {
+                    dst.insert(k.clone(), val.clone());
+                }
+            }
+            v
+        }
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            if stderr.contains("not a git repository") {
+                let mut v = base;
+                v["is_git"] = json!(false);
+                v["branch"] = Value::Null;
+                v["head"] = Value::Null;
+                v["dirty"] = Value::Null;
+                v
+            } else {
+                return Err(err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("git status failed: {}", stderr.trim()),
+                ));
+            }
+        }
+    };
+    if let Ok(mut cache) = st.git_status_cache.lock() {
+        cache.insert(cache_key, (std::time::Instant::now(), value.clone()));
+    }
+    Ok(Json(value).into_response())
+}

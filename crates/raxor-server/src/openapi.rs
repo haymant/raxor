@@ -33,6 +33,7 @@ pub fn document() -> Value {
         "/api/v1/workspaces",
         "/api/v1/workspaces/{id}",
         "/api/v1/workspaces/{id}/worktrees",
+        "/api/v1/workspaces/{id}/git-status",
         "/api/v1/worktrees",
         "/api/v1/workflows/{id}",
         "/api/v1/workflows/{id}/snapshot",
