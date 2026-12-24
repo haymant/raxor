@@ -302,6 +302,36 @@ fn camel_to_snake(s: &str) -> String {
     out
 }
 
+/// D6 approval-policy rules validation: known capability keys only,
+/// each allow|approval|deny. Unknown keys/values are rejected so a
+/// typo in the editor (or API) cannot silently weaken a gate.
+pub fn validate_approval_rules(rules: &Value) -> Result<(), ApiError> {
+    let parsed;
+    let rules = if let Some(text) = rules.as_str() {
+        parsed = serde_json::from_str::<Value>(text).map_err(|_| bad("rules_json invalid JSON"))?;
+        &parsed
+    } else {
+        rules
+    };
+    let obj = rules
+        .as_object()
+        .ok_or_else(|| bad("approval policy rules must be an object"))?;
+    for (k, v) in obj {
+        if !matches!(
+            k.as_str(),
+            "readOnly" | "mutating" | "shell" | "network" | "extraDir"
+        ) {
+            return Err(bad(format!("unknown approval rule: {k}")));
+        }
+        if !matches!(v.as_str(), Some("allow" | "approval" | "deny")) {
+            return Err(bad(format!(
+                "approval rule {k} must be allow|approval|deny"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub async fn list_entity(
     State(st): State<AppState>,
     Path(name): Path<String>,
@@ -431,6 +461,20 @@ pub async fn create_entity(
             }
         }
         "profiles" | "approval-policies" => {
+            if name == "approval-policies" {
+                if let Some(rules) = obj.get("rules_json") {
+                    validate_approval_rules(rules)?;
+                }
+            }
+            if name == "profiles"
+                && obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|n| n.trim().is_empty())
+                    .unwrap_or(false)
+            {
+                return Err(bad("profile name must not be empty"));
+            }
             let id = obj
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -544,6 +588,20 @@ pub async fn patch_entity(
                     merged.insert(k.clone(), v.clone());
                 }
             }
+        }
+        if e.table == "approval_policies" {
+            if let Some(rules) = merged.get("rules_json") {
+                validate_approval_rules(rules)?;
+            }
+        }
+        if e.table == "profiles"
+            && merged
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| n.trim().is_empty())
+                .unwrap_or(false)
+        {
+            return Err(bad("profile name must not be empty"));
         }
         let next = cur["revision"].as_i64().unwrap_or(1) + 1;
         merged.insert("revision".into(), json!(next));

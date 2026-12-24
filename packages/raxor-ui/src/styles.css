@@ -1005,3 +1005,6 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-prompt-row { align-items: flex-start; gap: 8px; }
 .rx-prompt-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .rx-prompt-actions { display: inline-flex; gap: 4px; flex: none; }
+.rx-editor-head { margin: 16px 0 8px; font-size: 13px; }
+.rx-api-keys { margin: 0 0 8px; padding: 0; list-style: none; font-size: 12.5px; }
+.rx-api-keys li { padding: 2px 0; overflow-wrap: anywhere; }

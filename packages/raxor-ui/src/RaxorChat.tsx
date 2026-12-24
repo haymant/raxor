@@ -61,6 +61,7 @@ import { EffectsLeasesPanel, RunInspector } from "./ops.js";
 import {
   SavedPromptsPanel, insertPromptText, type SavedPrompt,
 } from "./prompts.js";
+import { ProfilePolicyPanel } from "./profile.js";
 export type { RaxorDialogId } from "./dialogs.js";
 
 /**
@@ -1375,7 +1376,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "connection", title: "ACP service", icon: <PlugZap size={15} />, w: 360, h: 460 },
     { id: "conversations", title: "Conversations", icon: <MessagesSquare size={15} />, w: 360, h: 520 },
     { id: "workspace", title: "Workspace", icon: <FolderGit2 size={15} />, w: 380, h: 420 },
-    { id: "agent", title: "Agent", icon: <Bot size={15} />, w: 340, h: 300 },
+    { id: "agent", title: "Agent", icon: <Bot size={15} />, w: 440, h: 640 },
     { id: "grants", title: "Capability grants", icon: <ShieldCheck size={15} />, w: 400, h: 360 },
     { id: "runs", title: "Runs", icon: <History size={15} />, w: 380, h: 360 },
     { id: "workflow", title: "Workflow", icon: <WorkflowIcon size={15} />, w: 780, h: 600 },
@@ -1591,21 +1592,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       </div>
     ) : notConnected,
     agent: status === "connected" ? (
-      <div className="rx-dialog-content" aria-label="Agent details">
-      {(() => {
-      const prof = profiles.find((p) => p.id === profileId);
-      const ag = agents.find((a) => a.id === prof?.agent_id);
-      return (
-      <dl className="rx-spec">
-      <dt>Profile</dt><dd>{prof?.name ?? profileId}
-      {prof?.revision ? ` · rev ${prof.revision}` : ""}</dd>
-      <dt>Agent</dt><dd>{ag?.name ?? prof?.agent_id ?? "—"}</dd>
-      <dt>Transport</dt><dd>{ag?.transport ?? "stdio"}</dd>
-      <dt>Model</dt><dd>{prof?.model_id ?? "(agent default)"}</dd>
-      </dl>
-      );
-      })()}
-      <p className="hint">⌘K opens the command palette.</p>
+      <div className="rx-dialog-content">
+      <ProfilePolicyPanel rest={rest} profileId={profileId} agents={agents}
+        onProfileSaved={(saved) => setProfiles((ps) =>
+          ps.some((p) => p.id === saved.id)
+            ? ps.map((p) => p.id === saved.id ? { ...p, ...saved } : p)
+            : [...ps, saved])} />
       </div>
     ) : notConnected,
     grants: status === "connected"

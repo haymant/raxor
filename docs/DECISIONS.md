@@ -121,3 +121,13 @@
   i18n framework for v1), C5 effort only via agent config options +
   guardrail-severity notice rendering, C6 approval gate unchanged +
   read-only per-file diff expansion in the card.
+- 2026-12-24 WAVES defaults accepted (LI): group 2 built as proposed —
+  B6 record-only usage ledger (`usage_events`, used/size/cost exactly
+  as reported, no pricing table; totals never sum snapshots — latest
+  occupancy + per-run cost deltas), B7 per-owner prompt library
+  (owner = API-key id, no sharing; ⌘K composer insert), D4 read-only
+  bound-root-checked cached git-status endpoint (projection prefers
+  it, derived fallback), D6 profile/policy editor dialog (profile
+  edits run scope, policy edits approve scope, both new revisions;
+  API-key admin stays CLI/REST, UI read-only ids/scopes/expiry, admin
+  key never in browser storage/network).

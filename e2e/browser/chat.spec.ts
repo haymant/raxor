@@ -2023,3 +2023,76 @@ test("D4: workspace dialog shows host git-status clean then dirty", async ({ pag
     { timeout: 10_000 });
   await closeDialog(page, "Workspace");
 });
+
+test("D6: profile/policy editor new revisions, keys read-only, no admin key in browser", async ({ page }) => {
+  const apiKeyRequests: { method: string; adminHeader: boolean }[] = [];
+  page.on("request", (r) => {
+    if (r.url().includes("/api/v1/api-keys")) {
+      apiKeyRequests.push({
+        method: r.method(),
+        adminHeader: !!r.headers()["x-raxor-admin-key"],
+      });
+    }
+  });
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("d6 hello");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("You said: d6 hello")).toBeVisible({ timeout: 15_000 });
+  const convId = await page.evaluate(
+    () => localStorage.getItem("raxor-conversation"));
+  const runsBefore = await (await fetch(
+    `${BASE}/api/v1/runs?conversation_id=${convId}`,
+    { headers: { authorization: `Bearer ${token}` } })).json();
+  const revBefore = runsBefore.items[0].profile_revision;
+
+  const dlg = await openDialog(page, "Agent");
+  await expect(dlg.getByLabel("Agent details")).toBeVisible();
+  await expect(dlg.getByLabel("Profile name")).toBeVisible({ timeout: 10_000 });
+  // API keys read-only list (bootstrap key has admin scope): ids +
+  // scopes shown, no admin-key input anywhere in the dialog.
+  const keys = dlg.locator('[data-slot="api-keys-readonly"]');
+  await expect(keys).toContainText("bootstrap", { timeout: 10_000 });
+  await expect(keys).toContainText("admin");
+  await expect(dlg.getByLabel(/admin key/i)).toHaveCount(0);
+
+  // Edit profile model -> new revision; old run keeps its revision.
+  await dlg.getByLabel("Profile model").fill("fake-model-d6");
+  await dlg.getByRole("button", { name: "Save profile (new revision)" }).click();
+  await expect(dlg.getByText(/Profile saved as revision \d+/))
+    .toBeVisible({ timeout: 10_000 });
+  const profile = await (await fetch(`${BASE}/api/v1/profiles/default`,
+    { headers: { authorization: `Bearer ${token}` } })).json();
+  expect(profile.model_id).toBe("fake-model-d6");
+  expect(profile.revision).toBeGreaterThan(revBefore);
+  const runsAfter = await (await fetch(
+    `${BASE}/api/v1/runs?conversation_id=${convId}`,
+    { headers: { authorization: `Bearer ${token}` } })).json();
+  expect(runsAfter.items[0].profile_revision).toBe(revBefore);
+
+  // Edit policy rule -> new policy revision.
+  await dlg.getByLabel("Policy rule shell").selectOption("deny");
+  await dlg.getByRole("button", { name: "Save policy (new revision)" }).click();
+  await expect(dlg.getByText(/Approval policy .* saved as revision \d+/))
+    .toBeVisible({ timeout: 10_000 });
+  const policy = await (await fetch(
+    `${BASE}/api/v1/approval-policies/default`,
+    { headers: { authorization: `Bearer ${token}` } })).json();
+  expect(policy.rules_json.shell).toBe("deny");
+  // Restore shell=approval for any later approval tests.
+  await dlg.getByLabel("Policy rule shell").selectOption("approval");
+  await dlg.getByRole("button", { name: "Save policy (new revision)" }).click();
+  await expect(dlg.getByText(/Approval policy .* saved as revision \d+/))
+    .toBeVisible({ timeout: 10_000 });
+  await closeDialog(page, "Agent");
+
+  // Admin key never in browser storage or on the wire: /api-keys was
+  // only ever GET without the admin header, and no storage key
+  // mentions admin.
+  expect(apiKeyRequests.length).toBeGreaterThan(0);
+  expect(apiKeyRequests.every((r) => r.method === "GET" && !r.adminHeader))
+    .toBe(true);
+  const storageKeys = await page.evaluate(() => [
+    ...Object.keys(localStorage), ...Object.keys(sessionStorage),
+  ]);
+  expect(storageKeys.some((k) => /admin/i.test(k))).toBe(false);
+});

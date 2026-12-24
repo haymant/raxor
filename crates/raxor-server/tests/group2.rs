@@ -542,3 +542,140 @@ fn urlencoding(s: &str) -> String {
         .replace('/', "%2F")
         .replace('.', "%2E")
 }
+
+// ---- D6: profile/policy editor scopes + revisions ----
+
+async fn make_key(app: &axum::Router, admin_token: &str, scopes: &[&str]) -> String {
+    let (s, b) = req(
+        app,
+        "POST",
+        "/api/v1/api-keys",
+        Some(admin_token),
+        &[],
+        Some(json!({"name": format!("key-{}", scopes.join("-")), "scopes": scopes})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{b}");
+    serde_json::from_str::<Value>(&b).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn d6_profile_run_scope_policy_approve_scope_new_revisions() {
+    let (_state, app, token, dir) = setup().await;
+    // A run first, so we can prove old runs keep their revision.
+    send_prompt(&app, &token, "conv-d6", "run-d6", "hello").await;
+    let run_before = get_json(&app, "/api/v1/runs/run-d6", &token).await;
+    let profile_before = get_json(&app, "/api/v1/profiles/default", &token).await;
+    assert_eq!(
+        run_before["profile_revision"], profile_before["revision"],
+        "{run_before} vs {profile_before}"
+    );
+
+    let run_key = make_key(&app, &token, &["read", "run"]).await;
+    let approve_key = make_key(&app, &token, &["read", "approve"]).await;
+
+    // Profile edit: run scope suffices, creates a new revision.
+    let (s, b) = req(
+        &app,
+        "PATCH",
+        "/api/v1/profiles/default",
+        Some(&run_key),
+        &[],
+        Some(json!({"model_id": "fake-model-x"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let saved: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(
+        saved["revision"].as_i64().unwrap(),
+        profile_before["revision"].as_i64().unwrap() + 1
+    );
+    assert_eq!(saved["model_id"], "fake-model-x");
+    // Old run unchanged.
+    let run_after = get_json(&app, "/api/v1/runs/run-d6", &token).await;
+    assert_eq!(
+        run_after["profile_revision"],
+        run_before["profile_revision"]
+    );
+
+    // Policy edit: run scope is NOT enough (403), approve scope is.
+    let rules = json!({"readOnly": "allow", "mutating": "approval",
+                       "shell": "deny", "network": "approval",
+                       "extraDir": "approval"});
+    let (s, b) = req(
+        &app,
+        "PATCH",
+        "/api/v1/approval-policies/default",
+        Some(&run_key),
+        &[],
+        Some(json!({"rules": rules})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+    let policy_before = get_json(&app, "/api/v1/approval-policies/default", &token).await;
+    let (s, b) = req(
+        &app,
+        "PATCH",
+        "/api/v1/approval-policies/default",
+        Some(&approve_key),
+        &[],
+        Some(json!({"rules": rules})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let saved: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(
+        saved["revision"].as_i64().unwrap(),
+        policy_before["revision"].as_i64().unwrap() + 1
+    );
+    assert_eq!(saved["rules_json"]["shell"], "deny", "{saved}");
+    // Previous policy revision retained verbatim.
+    let all = get_json(&app, "/api/v1/approval-policies?all=1", &token).await;
+    let old = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "default" && p["revision"] == policy_before["revision"])
+        .expect("old policy revision retained");
+    assert_eq!(old["rules_json"]["shell"], "approval", "{old}");
+
+    // Invalid rules rejected, no revision created.
+    let (s, _) = req(
+        &app,
+        "PATCH",
+        "/api/v1/approval-policies/default",
+        Some(&approve_key),
+        &[],
+        Some(json!({"rules": {"shell": "sometimes"}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = req(
+        &app,
+        "PATCH",
+        "/api/v1/approval-policies/default",
+        Some(&approve_key),
+        &[],
+        Some(json!({"rules": {"bogus": "allow"}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let policy_now = get_json(&app, "/api/v1/approval-policies/default", &token).await;
+    assert_eq!(policy_now["revision"], saved["revision"]);
+
+    // API-key list is admin-only and never carries hashes/tokens.
+    let (s, _) = req(&app, "GET", "/api/v1/api-keys", Some(&run_key), &[], None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let keys = get_json(&app, "/api/v1/api-keys", &token).await;
+    let text = keys.to_string();
+    assert!(!text.contains("token_hash"), "{text}");
+    assert!(keys["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|k| { k.get("id").is_some() && k.get("scopes_json").is_some() }));
+    std::fs::remove_dir_all(&dir).ok();
+}
