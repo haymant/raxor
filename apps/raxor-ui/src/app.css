@@ -637,25 +637,44 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-artifact-title { font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .rx-artifact-meta { font-family:ui-monospace,monospace; font-size:11px; color:var(--rx-muted); }
 .rx-panel-head { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-.rx-workflow-bar { display:flex; align-items:center; gap:6px; margin:6px 0; }
-.rx-workflow-zoom { font-family:ui-monospace,monospace; font-size:11px; color:var(--rx-muted); }
-.rx-workflow-svg { width:100%; height:auto; min-height:200px; background:var(--rx-surface-muted,transparent); border:1px solid var(--rx-border); border-radius:12px; cursor:grab; touch-action:none; }
-.rx-workflow-edge { fill:none; stroke:var(--rx-muted); stroke-width:1.5; opacity:.7; }
-.rx-workflow-arrow { fill:var(--rx-muted); }
-.rx-workflow-place { fill:var(--rx-surface); stroke:var(--rx-muted); stroke-width:1.5; }
-.rx-workflow-transition { fill:var(--rx-surface); stroke:var(--rx-border); stroke-width:1.5; }
-.rx-wf-class-deterministic { stroke-dasharray:4 3; }
-.rx-workflow-label { fill:var(--rx-text); font-size:11px; font-family:ui-monospace,monospace; pointer-events:none; }
-.rx-workflow-token { fill:#3b82f6; }
-.rx-wf-active .rx-workflow-transition, .rx-wf-token-active .rx-workflow-place { stroke:#3b82f6; stroke-width:2.5; }
-.rx-wf-done .rx-workflow-transition, .rx-wf-token-done .rx-workflow-place { stroke:#22c55e; }
-.rx-wf-token-failed .rx-workflow-place { stroke:var(--rx-danger); }
-.rx-wf-pending .rx-workflow-transition { stroke-dasharray:4 3; opacity:.75; }
-.rx-workflow-node { cursor:pointer; }
+.rx-workflow-bar { display:flex; align-items:center; gap:6px; margin:6px 0; font-size:12px; }
+.rx-workflow-flow { position:relative; height:300px; border:1px solid var(--rx-border); border-radius:12px; overflow:hidden; background:var(--rx-bg); }
+.rx-workflow-tall { height:520px; }
+.rx-workflow-flow .react-flow__attribution { display:none; }
+.rx-wf-handle { opacity:0; pointer-events:none; }
+.rx-wf-place { width:76px; height:76px; border-radius:50%; border:2px solid var(--rx-muted); background:var(--rx-surface); color:var(--rx-text); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; font-family:ui-monospace,monospace; font-size:10px; text-align:center; padding:6px; cursor:pointer; }
+.rx-wf-place.rx-wf-token-active, .rx-wf-place.rx-wf-token-waiting { border-color:#3b82f6; box-shadow:0 0 0 3px rgba(59,130,246,.25); }
+.rx-wf-place.rx-wf-token-done { border-color:#22c55e; }
+.rx-wf-place.rx-wf-token-failed, .rx-wf-place.rx-wf-token-cancelled { border-color:var(--rx-danger); }
+.rx-wf-place-label { overflow-wrap:anywhere; line-height:1.15; }
+.rx-wf-tokens { display:flex; align-items:center; gap:3px; font-size:10px; }
+.rx-wf-token { width:11px; height:11px; border-radius:50%; background:#3b82f6; display:inline-block; }
+.rx-wf-token-done { background:#22c55e; } .rx-wf-token-waiting { background:#f59e0b; }
+.rx-wf-token-failed, .rx-wf-token-cancelled { background:var(--rx-danger); }
+.rx-wf-end { font-size:8px; color:var(--rx-muted); }
+.rx-wf-transition { min-width:104px; max-width:140px; border:2px solid var(--rx-border); border-radius:8px; background:var(--rx-surface); color:var(--rx-text); display:flex; flex-direction:column; align-items:center; gap:1px; padding:8px 10px; font-family:ui-monospace,monospace; cursor:pointer; }
+.rx-wf-transition-label { font-size:12px; font-weight:600; overflow-wrap:anywhere; text-align:center; }
+.rx-wf-transition-action { font-size:10px; color:var(--rx-muted); text-transform:uppercase; letter-spacing:.06em; }
+.rx-wf-class-deterministic { border-style:dashed; }
+.rx-wf-transition.rx-wf-active { border-color:#3b82f6; box-shadow:0 0 0 3px rgba(59,130,246,.25); }
+.rx-wf-transition.rx-wf-done { border-color:#22c55e; }
+.rx-wf-transition.rx-wf-pending { opacity:.75; }
+.rx-wf-transition.rx-wf-enabled { outline:2px solid #f59e0b; outline-offset:2px; }
+.rx-wf-selected { outline:2px solid var(--rx-accent); outline-offset:2px; }
+.rx-workflow-flow .react-flow__edge.rx-wf-edge .react-flow__edge-path { stroke:var(--rx-muted); stroke-width:1.5; }
+.rx-workflow-flow .react-flow__edge.rx-wf-edge-error .react-flow__edge-path { stroke:var(--rx-danger); stroke-dasharray:5 4; }
+.rx-workflow-flow .react-flow__edge-text { font-size:10px; font-family:ui-monospace,monospace; fill:var(--rx-muted); }
+.rx-wf-tooltip { position:absolute; top:8px; right:8px; z-index:10; pointer-events:none; max-width:280px; }
+.rx-wf-card { background:var(--rx-surface); color:var(--rx-text); border:1px solid var(--rx-border); border-radius:12px; padding:10px 12px; font-size:12px; box-shadow:0 8px 24px rgba(0,0,0,.25); display:flex; flex-direction:column; gap:4px; }
+.rx-wf-card dl { margin:0; display:flex; flex-direction:column; gap:3px; }
+.rx-wf-card dl div { display:flex; gap:8px; }
+.rx-wf-card dt { color:var(--rx-muted); min-width:92px; font-family:ui-monospace,monospace; font-size:11px; }
+.rx-wf-card dd { margin:0; overflow-wrap:anywhere; }
+.rx-wf-card code { font-size:11px; overflow-wrap:anywhere; }
+.rx-wf-enabled-badge { align-self:flex-start; background:#f59e0b; color:#111; border-radius:999px; padding:1px 8px; font-size:10px; font-weight:700; text-transform:uppercase; }
 .rx-workflow-legend { display:flex; flex-wrap:wrap; gap:10px; font-size:11px; margin-top:6px; align-items:center; }
 .rx-wf-dot { width:8px; height:8px; border-radius:50%; display:inline-block; margin-right:4px; }
 .rx-wf-dot-active { background:#3b82f6; } .rx-wf-dot-done { background:#22c55e; }
 .rx-wf-dot-pending { background:transparent; border:1px dashed var(--rx-muted); }
-.rx-workflow-detail { font-size:12px; margin-top:6px; font-family:ui-monospace,monospace; }
-.rx-workflow-dialog { background:var(--rx-surface); color:var(--rx-text); border:1px solid var(--rx-border); border-radius:16px; padding:16px; width:min(960px,94vw); max-height:90vh; overflow:auto; }
-.rx-workflow-dialog .rx-workflow-svg { min-height:420px; }
+.rx-workflow-detail { margin-top:8px; }
+.rx-workflow-dialog { background:var(--rx-surface); color:var(--rx-text); border:1px solid var(--rx-border); border-radius:16px; padding:16px; width:min(1080px,96vw); max-height:92vh; overflow:auto; }

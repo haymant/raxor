@@ -609,8 +609,24 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await expect(diagram).toBeVisible({ timeout: 15_000 });
   await expect(diagram.locator('[data-node="p:done"]')).toBeVisible();
   await expect(diagram.locator('[data-node="t:prompt"]')).toBeVisible();
+  // xyflow canvas + edges rendered
+  await expect(diagram.locator(".react-flow__edge").first()).toBeVisible();
+  await expect(diagram).toContainText("color sets: run");
+  // Hover tooltip card: transition guard/action/retry/timeout
+  await diagram.locator('[data-node="t:prompt"]').hover();
+  const tip = diagram.locator('.rx-wf-tooltip [data-slot="workflow-tooltip"]');
+  await expect(tip).toBeVisible({ timeout: 10_000 });
+  await expect(tip).toContainText("guard");
+  await expect(tip).toContainText("agent");
+  await expect(tip).toContainText("retry");
+  await page.screenshot({ path: "test-results/xyflow-tooltip.png", fullPage: true });
+  // Click pins detail view
   await diagram.locator('[data-node="t:prompt"]').click();
-  await expect(diagram).toContainText("Transition prompt");
+  await expect(diagram.locator(".rx-workflow-detail")).toContainText("Transition prompt");
+  await expect(diagram.locator(".rx-workflow-detail")).toContainText("timeout");
+  // Place tooltip: token value/timestamps
+  await diagram.locator('[data-node="p:done"]').hover();
+  await expect(tip).toContainText("Place done");
   await page.getByRole("button", { name: "DAG", exact: true }).click();
   await expect(diagram).toContainText("DAG");
   await expect(diagram.locator('[data-node="t:complete"]')).toBeVisible();

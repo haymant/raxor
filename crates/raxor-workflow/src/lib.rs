@@ -5,37 +5,95 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeClass {
+    #[default]
     Deterministic,
     Semantic,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum JoinPolicy {
+    #[default]
     All,
     Any,
     Quorum,
     BestEffort,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FailurePolicy {
     FailFast,
+    #[default]
     WaitForAll,
     ContinueWithErrors,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Place {
     pub id: String,
     pub name: String,
+    /// Colored-Petri-Net color set name (typed tokens), goflow parity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_set: Option<String>,
+    #[serde(default)]
+    pub is_start: bool,
+    #[serde(default)]
+    pub is_end: bool,
 }
 
+/// What a transition *does* when it fires (goflow TransitionType parity,
+/// plus RAXOR-native agent/hitl kinds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    /// ACP agent task (semantic execution in the agent).
+    Agent,
+    /// Human-in-the-loop gate (approval / elicitation / manual form).
+    Hitl,
+    /// Deterministic in-process/hosted handler.
+    #[default]
+    Auto,
+    Tool,
+    Message,
+    Llm,
+    Manual,
+    Retriever,
+    /// Hierarchical sub-workflow invocation.
+    SubWorkflow,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RetryPolicy {
+    #[serde(default)]
+    pub max_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_ms: Option<u64>,
+    #[serde(default)]
+    pub retry_on_error: bool,
+}
+
+/// Explicit arc (edge). `inputs`/`outputs` on Transition remain the
+/// authoritative topology for old nets; arcs add expression/label and
+/// error routing. Direction is place->transition (consume, IN) or
+/// transition->place (produce, OUT).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Arc {
+    pub from: String,
+    pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Error/compensation arc: taken on failure instead of success.
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Transition {
     pub id: String,
     pub name: String,
@@ -48,6 +106,32 @@ pub struct Transition {
     pub failure: FailurePolicy,
     #[serde(default)]
     pub max_attempts: u32,
+    #[serde(default)]
+    pub action: ActionKind,
+    /// Guard annotation for observability; NOT evaluated by any engine
+    /// (formal projection only — see WORKFLOW-PETRI-MAP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
+    /// Place tokens route to on failure (error/compensation path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_place: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub input_mapping: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub output_mapping: HashMap<String, String>,
+    /// Hierarchical sub-workflow id when action == SubWorkflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_workflow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
 }
 fn default_join() -> JoinPolicy {
     JoinPolicy::All
@@ -56,9 +140,10 @@ fn default_failure() -> FailurePolicy {
     FailurePolicy::WaitForAll
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TokenStatus {
+    #[default]
     Active,
     Waiting,
     Done,
@@ -66,7 +151,7 @@ pub enum TokenStatus {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Token {
     pub id: String,
     pub place_id: String,
@@ -74,14 +159,61 @@ pub struct Token {
     pub parent_token_id: Option<String>,
     pub payload: serde_json::Value,
     pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkflowNet {
     pub id: String,
     pub revision: i64,
     pub places: Vec<Place>,
     pub transitions: Vec<Transition>,
+    /// Explicit arcs w/ expressions; empty = synthesize from
+    /// transition inputs/outputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub arcs: Vec<Arc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub color_sets: Vec<String>,
+}
+
+impl WorkflowNet {
+    /// All arcs: explicit ones if present, else synthesized IN/OUT arcs.
+    pub fn arcs(&self) -> Vec<Arc> {
+        if !self.arcs.is_empty() {
+            return self.arcs.clone();
+        }
+        self.transitions
+            .iter()
+            .flat_map(|t| {
+                t.inputs
+                    .iter()
+                    .map(|i| Arc {
+                        from: i.clone(),
+                        to: t.id.clone(),
+                        expression: None,
+                        label: None,
+                        is_error: false,
+                    })
+                    .chain(t.outputs.iter().map(|o| Arc {
+                        from: t.id.clone(),
+                        to: o.clone(),
+                        expression: None,
+                        label: None,
+                        is_error: false,
+                    }))
+                    .chain(t.error_place.iter().map(|e| Arc {
+                        from: t.id.clone(),
+                        to: e.clone(),
+                        expression: None,
+                        label: Some("error".into()),
+                        is_error: true,
+                    }))
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +287,16 @@ impl WorkflowState {
         self.tokens.push(token);
         self.sequence += 1;
         ev
+    }
+    /// Ids of all currently enabled transitions (goflow
+    /// /transitions/enabled parity).
+    pub fn enabled_transitions(&self) -> Vec<String> {
+        self.net
+            .transitions
+            .iter()
+            .filter(|t| self.enabled(&t.id))
+            .map(|t| t.id.clone())
+            .collect()
     }
     fn active_at(&self, place_id: &str) -> usize {
         self.tokens
@@ -238,6 +380,8 @@ impl WorkflowState {
                 parent_token_id: consumed.first().cloned(),
                 payload: merged.clone(),
                 attempt: 0,
+                created_at: None,
+                updated_at: None,
             });
         }
         self.sequence += 1;
@@ -469,6 +613,9 @@ pub fn run_projection_net(workflow_id: &str) -> WorkflowNet {
     let place = |id: &str| Place {
         id: id.into(),
         name: id.into(),
+        color_set: Some("run".into()),
+        is_start: id == "input",
+        is_end: matches!(id, "done" | "failed" | "cancelled"),
     };
     let tr = |id: &str, class: NodeClass, inputs: &[&str], outputs: &[&str]| Transition {
         id: id.into(),
@@ -479,6 +626,7 @@ pub fn run_projection_net(workflow_id: &str) -> WorkflowNet {
         join: JoinPolicy::All,
         failure: FailurePolicy::WaitForAll,
         max_attempts: 3,
+        ..Default::default()
     };
     WorkflowNet {
         id: workflow_id.into(),
@@ -495,15 +643,105 @@ pub fn run_projection_net(workflow_id: &str) -> WorkflowNet {
         .map(|p| place(p))
         .collect(),
         transitions: vec![
-            tr("prompt", NodeClass::Semantic, &["input"], &["running"]),
-            tr(
-                "approval",
-                NodeClass::Deterministic,
-                &["running"],
-                &["waiting_approval"],
-            ),
-            tr("complete", NodeClass::Semantic, &["running"], &["done"]),
+            Transition {
+                action: ActionKind::Agent,
+                description: Some("ACP agent executes the prompt".into()),
+                guard: Some("conversation bound && profile selected".into()),
+                timeout_ms: Some(1_800_000),
+                retry: Some(RetryPolicy {
+                    max_attempts: 3,
+                    backoff_ms: Some(250),
+                    retry_on_error: true,
+                }),
+                error_place: Some("failed".into()),
+                ..tr("prompt", NodeClass::Semantic, &["input"], &["running"])
+            },
+            Transition {
+                action: ActionKind::Hitl,
+                description: Some("Human approval / elicitation gate".into()),
+                guard: Some("permission requested && no matching grant".into()),
+                timeout_ms: Some(86_400_000),
+                error_place: Some("failed".into()),
+                ..tr(
+                    "approval",
+                    NodeClass::Deterministic,
+                    &["running"],
+                    &["waiting_approval"],
+                )
+            },
+            Transition {
+                action: ActionKind::Agent,
+                description: Some("Agent finishes; summary persisted".into()),
+                guard: Some("stop_reason == end_turn".into()),
+                error_place: Some("failed".into()),
+                ..tr("complete", NodeClass::Semantic, &["running"], &["done"])
+            },
+            Transition {
+                action: ActionKind::Auto,
+                description: Some("Run failed / cancelled routing".into()),
+                guard: Some("error || cancelled".into()),
+                ..tr("fail", NodeClass::Deterministic, &["running"], &["failed"])
+            },
         ],
+        arcs: vec![
+            Arc {
+                from: "input".into(),
+                to: "prompt".into(),
+                expression: Some("IN prompt".into()),
+                label: None,
+                is_error: false,
+            },
+            Arc {
+                from: "prompt".into(),
+                to: "running".into(),
+                expression: Some("OUT session".into()),
+                label: None,
+                is_error: false,
+            },
+            Arc {
+                from: "running".into(),
+                to: "approval".into(),
+                expression: Some("IN permission".into()),
+                label: None,
+                is_error: false,
+            },
+            Arc {
+                from: "approval".into(),
+                to: "waiting_approval".into(),
+                expression: Some("OUT decision".into()),
+                label: None,
+                is_error: false,
+            },
+            Arc {
+                from: "running".into(),
+                to: "complete".into(),
+                expression: Some("IN result".into()),
+                label: None,
+                is_error: false,
+            },
+            Arc {
+                from: "complete".into(),
+                to: "done".into(),
+                expression: Some("OUT summary".into()),
+                label: None,
+                is_error: false,
+            },
+            Arc {
+                from: "running".into(),
+                to: "fail".into(),
+                expression: Some("IN error".into()),
+                label: Some("error".into()),
+                is_error: true,
+            },
+            Arc {
+                from: "fail".into(),
+                to: "failed".into(),
+                expression: Some("OUT error".into()),
+                label: Some("error".into()),
+                is_error: true,
+            },
+        ],
+        color_sets: vec!["run".into()],
     }
 }
 
@@ -519,6 +757,7 @@ mod tests {
                 .map(|p| Place {
                     id: p.to_string(),
                     name: p.to_string(),
+                    ..Default::default()
                 })
                 .collect(),
             transitions: vec![Transition {
@@ -530,7 +769,9 @@ mod tests {
                 join,
                 failure: FailurePolicy::WaitForAll,
                 max_attempts: 3,
+                ..Default::default()
             }],
+            ..Default::default()
         }
     }
     fn tok(id: &str, place: &str) -> Token {
@@ -541,6 +782,7 @@ mod tests {
             parent_token_id: None,
             payload: serde_json::json!({"from": place}),
             attempt: 0,
+            ..Default::default()
         }
     }
     #[test]
@@ -631,8 +873,35 @@ mod tests {
             join: JoinPolicy::All,
             failure: FailurePolicy::FailFast,
             max_attempts: 1,
+            ..Default::default()
         };
         assert!(handle_deterministic(&sem, &[]).is_err());
         assert_eq!(run_projection_net("wf").places.len(), 6);
+    }
+    #[test]
+    fn extended_schema_back_compat() {
+        // Old graph_json (pre-extension) still deserializes.
+        let old = r#"{"id":"w","revision":1,"places":[{"id":"a","name":"a"}],
+          "transitions":[{"id":"t","name":"t","class":"semantic",
+          "inputs":["a"],"outputs":[]}]}"#;
+        let old_net: WorkflowNet = serde_json::from_str(old).unwrap();
+        assert_eq!(old_net.arcs().len(), 1);
+        assert_eq!(old_net.transitions[0].action, ActionKind::Auto);
+        // Projection net demonstrates mapped features.
+        let proj = run_projection_net("wf");
+        let prompt = &proj.transitions[0];
+        assert_eq!(prompt.action, ActionKind::Agent);
+        assert!(prompt.guard.is_some() && prompt.timeout_ms.is_some());
+        assert_eq!(proj.transitions[1].action, ActionKind::Hitl);
+        assert!(proj.arcs.iter().any(|a| a.is_error));
+        assert!(proj
+            .places
+            .iter()
+            .any(|p| p.is_end && p.color_set.is_some()));
+        // Enabled list (observability).
+        let mut s = WorkflowState::new(net(JoinPolicy::Any));
+        s.add_token(tok("t1", "a"));
+        assert_eq!(s.enabled_transitions(), vec!["join".to_string()]);
+        s.fire("join", &["o1".into()]).unwrap();
     }
 }

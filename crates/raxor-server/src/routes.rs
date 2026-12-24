@@ -717,11 +717,74 @@ pub async fn workflow_snapshot(State(st): State<AppState>, Path(id): Path<String
     } else {
         (vec![], vec![], vec![])
     };
+    // Enabled transitions + marking computed from graph_json + tokens
+    // (goflow /transitions/enabled + /marking parity).
+    let (enabled, marking) = compute_enabled(&rev, &places, &tokens);
     Ok(
         Json(json!({"workflow": wf, "revision": rev, "places": places,
-        "transitions": transitions, "tokens": tokens}))
+        "transitions": transitions, "tokens": tokens,
+        "enabled_transitions": enabled, "marking": marking}))
         .into_response(),
     )
+}
+
+fn compute_enabled(
+    rev: &Option<Value>,
+    places: &[Value],
+    tokens: &[Value],
+) -> (Vec<String>, Value) {
+    let Some(graph) = rev
+        .as_ref()
+        .and_then(|r| r["graph_json"].as_str())
+        .and_then(|g| serde_json::from_str::<raxor_workflow::WorkflowNet>(g).ok())
+    else {
+        return (vec![], json!({}));
+    };
+    let place_key: std::collections::HashMap<String, String> = places
+        .iter()
+        .filter_map(|p| {
+            Some((
+                p["id"].as_str()?.to_string(),
+                p["place_key"].as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    let mut state = raxor_workflow::WorkflowState::new(graph);
+    let mut marking = serde_json::Map::new();
+    for t in tokens {
+        let key = t["place_id"]
+            .as_str()
+            .and_then(|id| place_key.get(id).cloned())
+            .unwrap_or_default();
+        let status = match t["state"].as_str().unwrap_or("active") {
+            "waiting" => raxor_workflow::TokenStatus::Waiting,
+            "done" => raxor_workflow::TokenStatus::Done,
+            "failed" => raxor_workflow::TokenStatus::Failed,
+            "cancelled" => raxor_workflow::TokenStatus::Cancelled,
+            _ => raxor_workflow::TokenStatus::Active,
+        };
+        if let Some(a) = marking
+            .entry(key.clone())
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+        {
+            a.push(json!({
+                "id": t["token_key"], "state": t["state"],
+                "payload": t["provenance_json"],
+                "created_at": t["created_at"], "updated_at": t["updated_at"],
+            }));
+        }
+        state.tokens.push(raxor_workflow::Token {
+            id: t["token_key"].as_str().unwrap_or("main").into(),
+            place_id: key,
+            status,
+            payload: t["provenance_json"].clone(),
+            created_at: t["created_at"].as_str().map(str::to_string),
+            updated_at: t["updated_at"].as_str().map(str::to_string),
+            ..Default::default()
+        });
+    }
+    (state.enabled_transitions(), Value::Object(marking))
 }
 
 /// Approval decision — REST is authoritative and idempotent.
