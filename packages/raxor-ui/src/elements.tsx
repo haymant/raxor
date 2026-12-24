@@ -421,7 +421,7 @@ export function CommandPalette({ actions }: { actions: PaletteAction[] }) {
   );
 }
 
-// ---------- sidebar panels: permission grants / background runs / artifacts ----------
+// ---------- card panels (popup dialogs): permission grants / background runs / artifacts ----------
 function usePoll<T>(fn: () => Promise<T>, deps: any[], ms = 8000): T | null {
   const [value, setValue] = useState<T | null>(null);
   useEffect(() => {
@@ -435,7 +435,7 @@ function usePoll<T>(fn: () => Promise<T>, deps: any[], ms = 8000): T | null {
   return value;
 }
 
-export function GrantsPanel({ rest }: { rest: RestFn }) {
+export function GrantsPanel({ rest, bare = false }: { rest: RestFn; bare?: boolean }) {
   const grants = usePoll(async () => {
     const r = await rest("/capability-grants");
     return r.ok ? items(await r.json()) : [];
@@ -450,8 +450,8 @@ export function GrantsPanel({ rest }: { rest: RestFn }) {
     if (r.ok) setRevoked((m) => ({ ...m, [id]: true }));
   };
   return (
-    <section className="card" aria-label="Capability grants">
-      <h2>Capability grants</h2>
+    <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Capability grants"}>
+      {bare ? null : <h2>Capability grants</h2>}
       {active.length ? active.map((g) => (
         <div key={g.id} className="rx-panel-row">
           <span><code>{g.capability}</code>
@@ -467,15 +467,16 @@ export function GrantsPanel({ rest }: { rest: RestFn }) {
   );
 }
 
-export function RunsPanel({ rest, conversationId }: { rest: RestFn; conversationId: string }) {
+export function RunsPanel({ rest, conversationId, bare = false }: { rest: RestFn; conversationId: string; bare?: boolean }) {
   const runs = usePoll(async () => {
     const r = await rest(`/runs?conversation_id=${encodeURIComponent(conversationId)}`);
     return r.ok ? items(await r.json()).slice(0, 6) : [];
   }, [rest, conversationId]);
-  if (!runs?.length) return null;
+  if (!runs?.length) return bare
+    ? <p className="hint">No runs yet for this conversation.</p> : null;
   return (
-    <section className="card" aria-label="Runs">
-      <h2>Runs</h2>
+    <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Runs"}>
+      {bare ? null : <h2>Runs</h2>}
       {runs.map((r) => (
         <div key={r.id} className="rx-panel-row">
           <span className="muted">{String(r.created_at ?? "").slice(5, 16).replace("T", " ")}</span>
@@ -492,14 +493,15 @@ export function RunsPanel({ rest, conversationId }: { rest: RestFn; conversation
   );
 }
 
-export function ArtifactsPanel({ rest, conversationId }: { rest: RestFn; conversationId: string }) {
+export function ArtifactsPanel({ rest, conversationId, bare = false }: { rest: RestFn; conversationId: string; bare?: boolean }) {
   const artifacts = usePoll(async () => {
     const r = await rest("/artifacts");
     return r.ok ? items(await r.json())
       .filter((a) => !a.conversation_id || a.conversation_id === conversationId)
       .slice(0, 8) : [];
   }, [rest, conversationId]);
-  if (!artifacts?.length) return null;
+  if (!artifacts?.length) return bare
+    ? <p className="hint">No artifacts yet — attachments and agent-produced files appear here.</p> : null;
   const download = async (a: any) => {
     const r = await rest(`/artifacts/${a.id}/download`);
     if (!r.ok) return;
@@ -511,8 +513,8 @@ export function ArtifactsPanel({ rest, conversationId }: { rest: RestFn; convers
     URL.revokeObjectURL(url);
   };
   return (
-    <section className="card" aria-label="Artifacts">
-      <h2>Artifacts</h2>
+    <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Artifacts"}>
+      {bare ? null : <h2>Artifacts</h2>}
       {artifacts.map((a) => (
         <div key={a.id} className="rx-panel-row">
           <span><Paperclip size={12} aria-hidden /> {a.name ?? a.id.slice(0, 8)}
@@ -601,7 +603,7 @@ export function SessionActivity() {
 export function SessionActivityView({ log }: { log: any[] }) {
   if (!log.length) return null;
   return (
-    <details className="rx-session-activity" aria-label="Session activity" data-slot="session-activity">
+    <details className="rx-session-activity" aria-label="Session activity log" data-slot="session-activity">
       <summary>Session activity · {log.length}</summary>
       <ol className="rx-session-activity-list">
         {[...log].reverse().map((e, i) => (

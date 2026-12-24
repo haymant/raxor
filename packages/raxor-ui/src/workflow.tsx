@@ -1176,10 +1176,12 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
 }
 
 /** Sidebar panel: latest run's workflow, Petri/DAG toggle, live poll. */
-export function WorkflowPanel({ rest, conversationId }: {
-  rest: RestFn; conversationId: string;
+export function WorkflowPanel({ rest, conversationId, bare = false }: {
+  rest: RestFn; conversationId: string; bare?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  // In its popup dialog the diagram shows immediately; standalone
+  // (composable export) it stays collapsed until asked.
+  const [open, setOpen] = useState(bare);
   const [mode, setMode] = useState<"petri" | "dag">("petri");
   const [granularity, setGranularity] = useState<"run" | "tool">("run");
   // Diagram concise by default: aggregated index; Detailed expands
@@ -1282,9 +1284,9 @@ export function WorkflowPanel({ rest, conversationId }: {
   const shownEnabled = granularity === "tool" ? [] : enabled;
 
   return (
-    <section className="card" aria-label="Workflow">
+    <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Workflow"}>
       <div className="rx-panel-head">
-        <h2><WorkflowIcon size={14} aria-hidden /> Workflow</h2>
+        {bare ? <span /> : <h2><WorkflowIcon size={14} aria-hidden /> Workflow</h2>}
         <button type="button" className="ghost-btn" aria-expanded={open}
           onClick={() => setOpen(!open)}>
           {open ? "Hide diagram" : "Show diagram"}

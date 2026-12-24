@@ -1,4 +1,5 @@
-export { RaxorChat, type RaxorChatProps } from "./RaxorChat.js";
+export { RaxorChat, type RaxorChatProps, type RaxorDialogId } from "./RaxorChat.js";
+export { PopupDialog, type DialogGeometry } from "./dialogs.js";
 export { default } from "./RaxorChat.js";
 /** CopilotKit-style provider alias: RaxorChat is self-contained (it owns
  *  connection state), so the provider is the component itself; exported

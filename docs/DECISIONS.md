@@ -71,3 +71,13 @@
   (push layout desktop, overlay drawer <=900px, width persisted),
   conversation name double-click editable (PATCH /conversations/{id}
   title; existing endpoint, no server change).
+- 2026-12-24 shell redesign (LI, supersedes panel/drawer above): left
+  sidebar removed completely; chat is full-width always. Each former
+  panel card (ACP service, conversations, workspace, agent, capability
+  grants, runs, workflow, artifacts, session activity) is an
+  independent popup dialog invoked from its own header icon button:
+  draggable by title bar, corner-resizable, close/Esc-topmost,
+  multiple open with bring-to-front z-order, geometry persisted per
+  dialog (localStorage), cascade defaults, viewport-clamped.
+  `defaultOpenDialogs` prop (default ["connection"], auto-closes on
+  connect); `defaultPanelOpen` deprecated.

@@ -25,23 +25,29 @@ import {
 import { useAui, useAuiState } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
-  Archive, ArrowDown, ArrowUp, Check, ChevronLeft,
-  ChevronRight, Copy, Download, Ellipsis,
-  Menu, Mic, Moon, Paperclip, Plus, RefreshCw, Search, Square,
-  Sun, ThumbsUp, Volume2, X,
+  Activity, Archive, ArrowDown, ArrowUp, Bot, Check, ChevronLeft,
+  ChevronRight, Copy, Download, Ellipsis, FolderGit2, History,
+  MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
+  Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2,
+  Workflow as WorkflowIcon, X,
 } from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
 import {
   AcpSeedContext, AgentStatusPill, ApprovalNote, ArtifactsPanel, CommandPalette,
   ContextRing, DataPartView, DraftRestore, FeedbackDialogButton,
   GrantsPanel, ModeConfigSelects, NoticeToasts, PlanList, QuoteToolbar,
-  ReasoningText, SessionActivity, ToolTimelineStep, mergeAcpState, mergeSessionState,
+  ReasoningText, SessionActivityView, ToolTimelineStep, mergeAcpState, mergeSessionState,
   RunsPanel, SessionStatusStrip, SubagentList,
 } from "./elements.js";
 import {
   ApprovalCard, ArtifactCard, ElicitationCards, RecommendationCards,
 } from "./agents.js";
 import { WorkflowPanel } from "./workflow.js";
+import {
+  PopupDialog, clampGeometry, loadDialogGeometry, saveDialogGeometry,
+  type DialogGeometry, type RaxorDialogId,
+} from "./dialogs.js";
+export type { RaxorDialogId } from "./dialogs.js";
 
 /**
  * @raxor.ai/ui — the full RAXOR chat surface as a reusable component,
@@ -59,7 +65,12 @@ export interface RaxorChatProps {
   theme?: Theme;
   defaultTheme?: Theme;
   onThemeChange?: (theme: Theme) => void;
-  /** Show the left control panel initially (default true). */
+  /** Dialogs open initially. Default: ["connection"] until connected
+   *  (it auto-closes on connect). There is no left sidebar: every
+   *  former panel card is a popup dialog from a header icon. */
+  defaultOpenDialogs?: RaxorDialogId[];
+  /** @deprecated No sidebar anymore; false suppresses the default
+   *  connection dialog. Use defaultOpenDialogs. */
   defaultPanelOpen?: boolean;
 }
 const DEFAULT_SERVER = "http://127.0.0.1:8787";
@@ -359,6 +370,8 @@ interface ChatContext {
   onSessionInfo: (title: string) => void;
   onNewConversation: () => void;
   onTheme: (t: Theme) => void;
+  liveAcp?: any;
+  onLiveAcp: (acp: any) => void;
 }
 
 /** Inside the runtime provider: lift AG-UI state (/acp) to Chat for the
@@ -434,7 +447,7 @@ class ArtifactAttachmentAdapter {
 }
 
 function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
-  const [liveAcp, setLiveAcp] = useState<any>(undefined);
+  const liveAcp = ctx.liveAcp;
   const composerRef = useRef<((text: string) => void) | null>(null);
   const acp = mergeAcpState(ctx.acpSeed?.acp ?? ctx.acpSeed ?? {}, liveAcp ?? {});
   // available_commands_update -> SlashCommands: agent commands merged
@@ -555,8 +568,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <AcpSeedContext.Provider value={ctx.acpSeed}>
-      <AcpStateBridge onState={(next) =>
-          setLiveAcp((prev: any) => mergeAcpState(prev ?? {}, next ?? {}))}
+      <AcpStateBridge onState={(next) => ctx.onLiveAcp(next)}
         onSessionInfo={ctx.onSessionInfo}
         composerRef={composerRef} />
       <DraftRestore conversationId={ctx.conversationId} />
@@ -590,7 +602,6 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           </ThreadPrimitive.ScrollToBottom>
         </ThreadPrimitive.Viewport>
         <SessionStatusStrip fallbackTitle={ctx.conversationTitle} />
-        <SessionActivity />
         <ComposerPrimitive.TriggerPopoverRoot>
         <ComposerPrimitive.Root className="rx-composer">
             <ComposerPrimitive.TriggerPopover char="/" adapter={slash.adapter} className="rx-trigger-popover">
@@ -707,11 +718,36 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   const [session, setSession] = useState(0); // bump to remount chat on reconnect
   const [threadQuery, setThreadQuery] = useState("");
   const [acpSeed, setAcpSeed] = useState<any>(undefined);
-  const [drawerOpen, setDrawerOpen] = useState(() => props.defaultPanelOpen ?? window.innerWidth > 900);
-  const [panelWidth, setPanelWidth] = useState(() => {
-    const w = Number(localStorage.getItem("raxor-panel-width"));
-    return w >= 240 && w <= 560 ? w : 300;
-  });
+  const [liveAcp, setLiveAcp] = useState<any>(undefined);
+  // Popup card dialogs (no sidebar): open-order array = z-order,
+  // last is topmost. Geometry persisted per dialog.
+  const [openDialogs, setOpenDialogs] = useState<RaxorDialogId[]>(() =>
+    props.defaultOpenDialogs
+      ?? (props.defaultPanelOpen === false ? [] : ["connection"]));
+  const [dialogGeometry, setDialogGeometry] =
+    useState<Record<string, DialogGeometry>>(() => loadDialogGeometry());
+  const setGeometry = useCallback((id: RaxorDialogId, g: DialogGeometry) => {
+    setDialogGeometry((all) => {
+      const next = { ...all, [id]: g };
+      saveDialogGeometry(next);
+      return next;
+    });
+  }, []);
+  const focusDialog = useCallback((id: RaxorDialogId) => {
+    setOpenDialogs((open) => open[open.length - 1] === id
+      ? open : [...open.filter((d) => d !== id), id]);
+  }, []);
+  const closeDialog = useCallback((id: RaxorDialogId) => {
+    setOpenDialogs((open) => open.filter((d) => d !== id));
+  }, []);
+  const toggleDialog = useCallback((id: RaxorDialogId) => {
+    setOpenDialogs((open) => open.includes(id)
+      ? open.filter((d) => d !== id) : [...open, id]);
+  }, []);
+  const openDialog = useCallback((id: RaxorDialogId) => {
+    setOpenDialogs((open) => open.includes(id)
+      ? [...open.filter((d) => d !== id), id] : [...open, id]);
+  }, []);
   const [renaming, setRenaming] = useState<{ id: string; value: string; source: "header" | "list" } | null>(null);
   // User renames win over agent session_info titles (which would
   // otherwise revert the name on the next state update).
@@ -726,12 +762,16 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+  // Esc closes the topmost popup dialog (rename editing cancels first).
   useEffect(() => {
-    if (!drawerOpen) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && window.innerWidth <= 900) setDrawerOpen(false); };
+    if (!openDialogs.length) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || renaming) return;
+      closeDialog(openDialogs[openDialogs.length - 1]);
+    };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
-  }, [drawerOpen]);
+  }, [openDialogs, renaming, closeDialog]);
   const tokenRef = useRef(token);
   tokenRef.current = token;
 
@@ -804,6 +844,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       sessionStorage.setItem("raxor-token", tokenRef.current);
       setSession((s) => s + 1);
       setStatus("connected");
+      closeDialog("connection");
       void refreshThreads();
       void rest("/workspaces").then(async (r) => {
         if (r.ok) setWorkspaces(items(await r.json()));
@@ -812,7 +853,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       setStatus("error");
       setError(e?.message ?? String(e));
     }
-  }, [serverUrl, rest, profileId, refreshThreads]);
+  }, [serverUrl, rest, profileId, refreshThreads, closeDialog]);
 
   // Seed folded ACP state (commands/mode/config) before the first prompt
   // so the slash palette and composer selectors are populated.
@@ -846,6 +887,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   const disconnect = () => {
     setStatus("disconnected");
     setError("");
+    openDialog("connection");
   };
 
   const selectProfile = async (value: string) => {
@@ -930,14 +972,16 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   };
 
   const newConversation = () => {
-    if (window.innerWidth <= 900) setDrawerOpen(false);
+    closeDialog("conversations");
+    setLiveAcp(undefined);
     const id = crypto.randomUUID();
     localStorage.setItem("raxor-conversation", id);
     setConversationId(id);
   };
 
   const selectConversation = (id: string) => {
-    if (window.innerWidth <= 900) setDrawerOpen(false);
+    // Dialog stays open (browsing + double-click rename need it).
+    if (id !== conversationId) setLiveAcp(undefined);
     localStorage.setItem("raxor-conversation", id);
     setConversationId(id);
     const bound = threads.find((t) => t.id === id)?.primary_workspace_id ?? "";
@@ -968,13 +1012,250 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       .map((a) => ({ value: `agent:${a.id}`, label: `${a.name ?? a.id} · ${a.transport ?? "stdio"} (new profile)` })),
   ];
 
+  // Each former sidebar card = one popup dialog, invoked from its
+  // own header icon. Defaults cascade; geometry persists per dialog.
+  const dialogDefs: { id: RaxorDialogId; title: string;
+    icon: React.ReactNode; w: number; h: number }[] = [
+    { id: "connection", title: "ACP service", icon: <PlugZap size={15} />, w: 360, h: 460 },
+    { id: "conversations", title: "Conversations", icon: <MessagesSquare size={15} />, w: 360, h: 520 },
+    { id: "workspace", title: "Workspace", icon: <FolderGit2 size={15} />, w: 380, h: 420 },
+    { id: "agent", title: "Agent", icon: <Bot size={15} />, w: 340, h: 300 },
+    { id: "grants", title: "Capability grants", icon: <ShieldCheck size={15} />, w: 400, h: 360 },
+    { id: "runs", title: "Runs", icon: <History size={15} />, w: 380, h: 360 },
+    { id: "workflow", title: "Workflow", icon: <WorkflowIcon size={15} />, w: 780, h: 600 },
+    { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
+    { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
+  ];
+  const geometryFor = (id: RaxorDialogId): DialogGeometry => {
+    const def = dialogDefs.find((d) => d.id === id)!;
+    const idx = dialogDefs.indexOf(def);
+    return clampGeometry(dialogGeometry[id] ?? {
+      x: 20 + idx * 30, y: 48 + idx * 26, w: def.w, h: def.h,
+    });
+  };
+  const acpMerged = mergeAcpState(acpSeed?.acp ?? acpSeed ?? {}, liveAcp ?? {});
+  const activityLog: any[] = Array.isArray(acpMerged?.activity)
+    ? acpMerged.activity : [];
+  const notConnected = (
+    <p className="hint">Connect to the ACP service first — use the
+      plug icon in the header.</p>
+  );
+
+  const dialogContent: Record<RaxorDialogId, React.ReactNode> = {
+    connection: (
+      <div className="rx-dialog-content" aria-label="ACP service connection">
+      <label className="field">
+      <span>Server URL</span>
+      <input
+      value={serverUrl}
+      onChange={(e) => setServerUrl(e.target.value)}
+      placeholder="http://127.0.0.1:8787"
+      aria-label="Server URL"
+      disabled={status === "connected" || status === "connecting"}
+      />
+      </label>
+      <label className="field">
+      <span>API key</span>
+      <input
+      type="password"
+      value={token}
+      onChange={(e) => setToken(e.target.value)}
+      placeholder="rx_…"
+      aria-label="API key"
+      disabled={status === "connected" || status === "connecting"}
+      />
+      </label>
+      <p className="hint">
+      Bootstrap key: <code>RAXOR_LAKE_DIR/bootstrap-api-key.txt</code> on the
+      server host. Kept in this tab's session storage only.
+      </p>
+      {status === "connected" ? (
+      <>
+      <label className="field">
+      <span>Profile / agent</span>
+      <select
+      value={profileId}
+      onChange={(e) => void selectProfile(e.target.value)}
+      aria-label="Profile"
+      >
+      {profileOptions.map((o) => (
+      <option key={o.value} value={o.value}>{o.label}</option>
+      ))}
+      </select>
+      </label>
+      <button className="btn btn-ghost" onClick={disconnect}>Disconnect</button>
+      </>
+      ) : (
+      <button
+      className="btn btn-primary"
+      onClick={() => void connect()}
+      disabled={status === "connecting" || !serverUrl.trim() || !token.trim()}
+      >
+      {status === "connecting" ? "Connecting…" : "Connect"}
+      </button>
+      )}
+      {error ? <p className="rx-error" role="alert">{humanizeError(error)}</p> : null}
+      </div>
+    ),
+    conversations: status === "connected" ? (
+      <div className="rx-dialog-content" aria-label="Conversations list">
+      <div className="card-head">
+      <span />
+      <button className="ghost-btn" title="New conversation" data-tooltip="New conversation" onClick={newConversation}>+ New</button>
+      </div>
+      <input className="rx-thread-search" aria-label="Search conversations"
+      placeholder="Search conversations…" value={threadQuery}
+      onChange={(e) => setThreadQuery(e.target.value)} />
+      <nav className="threads">
+      {(() => {
+      const q = threadQuery.toLowerCase();
+      const shown = threads.filter((t) =>
+      !q || (t.title ?? t.id).toLowerCase().includes(q));
+      const day = (t: ThreadInfo) => {
+      const d = new Date(t.updated_at ?? t.created_at ?? 0);
+      const today = new Date(); today.setHours(0, 0, 0, 0);
+      const diff = Math.floor((today.getTime() - d.getTime()) / 86400000);
+      return diff <= 0 ? "Today" : diff === 1 ? "Yesterday" : "Earlier";
+      };
+      let lastGroup = "";
+      return shown.map((t) => {
+      const g = day(t);
+      const head = g !== lastGroup ? g : null;
+      lastGroup = g;
+      return (
+      <React.Fragment key={t.id}>
+      {head ? <div className="rx-thread-group">{head}</div> : null}
+      <div className="rx-thread-row">
+      {renaming?.id === t.id ? (
+      <input className="rx-rename-input" aria-label="Conversation name"
+      ref={(el) => { if (el && document.activeElement !== el) setTimeout(() => el.focus(), 50); }}
+      value={renaming.value}
+      onChange={(e) => setRenaming({ id: t.id, value: e.target.value, source: "list" })}
+      onKeyDown={(e) => {
+      if (e.key === "Enter") void commitRename();
+      if (e.key === "Escape") setRenaming(null);
+      }} />
+      ) : (
+      <button
+      className={`thread ${t.id === conversationId ? "active" : ""}`}
+      onClick={() => selectConversation(t.id)}
+      onDoubleClick={() => setRenaming({ id: t.id, value: t.title ?? "", source: "list" })}
+      title={t.title ?? t.id}
+      >
+      <span className="rx-thread-title"
+      title="Double-click to rename"
+      onClick={(e) => { if (e.detail > 1) e.stopPropagation(); }}
+      onDoubleClick={(e) => {
+      e.stopPropagation();
+      setRenaming({ id: t.id, value: t.title ?? "", source: "list" });
+      }}>
+      {t.title ?? t.id.slice(0, 8)}
+      </span>
+      {(t.updated_at ?? t.created_at) ? (
+      <span className="rx-thread-time">
+      {new Date(t.updated_at ?? t.created_at!)
+      .toLocaleString([], {
+      month: "short", day: "numeric",
+      hour: "2-digit", minute: "2-digit",
+      })}
+      </span>
+      ) : null}
+      </button>
+      )}
+      <button className="rx-thread-archive" aria-label="Archive conversation"
+      title="Archive"
+      onClick={() => void rest(`/conversations/${t.id}/archive`,
+      { method: "POST", body: "{}" }).then(() => refreshThreads())}>
+      <Archive size={14} />
+      </button>
+      </div>
+      </React.Fragment>
+      );
+      });
+      })()}
+      {!threads.length ? <p className="hint">No conversations yet — send a message.</p> : null}
+      </nav>
+      <button className="ghost-btn" title="Refresh conversations" data-tooltip="Refresh conversations" onClick={() => void refreshThreads()}>Refresh list</button>
+      </div>
+    ) : notConnected,
+    workspace: status === "connected" ? (
+      <div className="rx-dialog-content" aria-label="Workspace settings">
+      <label className="field">
+      <span>Authorized root</span>
+      <select value={workspaceId} aria-label="Workspace"
+      onChange={(e) => void selectWorkspace(e.target.value)}>
+      <option value="">(none — server default)</option>
+      {workspaces.map((w) => (
+      <option key={w.id} value={w.id}>{w.name ?? w.id} · {w.root_path}</option>
+      ))}
+      </select>
+      </label>
+      <label className="field">
+      <span>Register root path</span>
+      <input value={newRoot} onChange={(e) => setNewRoot(e.target.value)}
+      placeholder="/Users/you/git/project" aria-label="Workspace root path" />
+      </label>
+      <button className="btn btn-ghost" onClick={() => void registerWorkspace()}
+      disabled={!newRoot.trim()}>
+      Register workspace
+      </button>
+      {workspaceId ? (
+      <button className="btn btn-ghost" onClick={() => void createWorktree()}>
+      Create worktree for this conversation
+      </button>
+      ) : null}
+      {workspaceNotice ? <p className="hint" role="status">{workspaceNotice}</p> : null}
+      {workspaceFiles.length ? (
+      <p className="hint">{workspaceFiles.length} files available via @-mention.</p>
+      ) : null}
+      </div>
+    ) : notConnected,
+    agent: status === "connected" ? (
+      <div className="rx-dialog-content" aria-label="Agent details">
+      {(() => {
+      const prof = profiles.find((p) => p.id === profileId);
+      const ag = agents.find((a) => a.id === prof?.agent_id);
+      return (
+      <dl className="rx-spec">
+      <dt>Profile</dt><dd>{prof?.name ?? profileId}
+      {prof?.revision ? ` · rev ${prof.revision}` : ""}</dd>
+      <dt>Agent</dt><dd>{ag?.name ?? prof?.agent_id ?? "—"}</dd>
+      <dt>Transport</dt><dd>{ag?.transport ?? "stdio"}</dd>
+      <dt>Model</dt><dd>{prof?.model_id ?? "(agent default)"}</dd>
+      </dl>
+      );
+      })()}
+      <p className="hint">⌘K opens the command palette.</p>
+      </div>
+    ) : notConnected,
+    grants: status === "connected"
+      ? <GrantsPanel rest={rest} bare /> : notConnected,
+    runs: status === "connected"
+      ? <RunsPanel rest={rest} conversationId={conversationId} bare />
+      : notConnected,
+    workflow: status === "connected"
+      ? <WorkflowPanel rest={rest} conversationId={conversationId} bare />
+      : notConnected,
+    artifacts: status === "connected"
+      ? <ArtifactsPanel rest={rest} conversationId={conversationId} bare />
+      : notConnected,
+    activity: activityLog.length
+      ? <SessionActivityView log={activityLog} />
+      : <p className="hint">No session updates yet — title, commands,
+          usage, mode and notices will be recorded here.</p>,
+  };
+
   return (
-    <div className={`app rx-root${props.className ? ` ${props.className}` : ""}`} data-theme={theme} style={{ ["--rx-panel-width" as any]: `${panelWidth}px` }}>
+    <div className={`app rx-root${props.className ? ` ${props.className}` : ""}`} data-theme={theme}>
       <CommandPalette actions={[
         { id: "new", label: "New conversation", run: newConversation },
         { id: "dark", label: "Dark theme", run: () => setTheme("dark") },
         { id: "light", label: "Light theme", run: () => setTheme("light") },
         { id: "refresh", label: "Refresh conversations", run: () => void refreshThreads() },
+        { id: "dlg-connection", label: "Open ACP service dialog", run: () => openDialog("connection") },
+        { id: "dlg-conversations", label: "Open conversations dialog", run: () => openDialog("conversations") },
+        { id: "dlg-workspace", label: "Open workspace dialog", run: () => openDialog("workspace") },
+        { id: "dlg-workflow", label: "Open workflow dialog", run: () => openDialog("workflow") },
         ...(status === "connected" ? [{ id: "disconnect", label: "Disconnect", run: disconnect }] : []),
         ...threads.slice(0, 10).map((t) => ({
           id: `conv-${t.id}`, label: `Open: ${t.title ?? t.id.slice(0, 8)}`,
@@ -985,15 +1266,17 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         {(() => {
           const convTitle = threads.find((t) => t.id === conversationId)?.title ?? "";
           const actions = [
-            { id: "panel", label: "Toggle panel", icon: <Menu size={15} />,
-              run: () => setDrawerOpen(!drawerOpen), expanded: drawerOpen },
+            ...dialogDefs.map((d) => ({
+              id: `dlg-${d.id}`, label: d.title, icon: d.icon,
+              run: () => toggleDialog(d.id),
+              expanded: openDialogs.includes(d.id),
+            })),
             { id: "new", label: "New conversation", icon: <Plus size={15} />,
-              run: newConversation },
-            { id: "refresh", label: "Refresh conversations", icon: <RefreshCw size={15} />,
-              run: () => void refreshThreads() },
+              run: newConversation, expanded: undefined as boolean | undefined },
             { id: "theme", label: "Toggle theme",
               icon: theme === "dark" ? <Sun size={15} /> : <Moon size={15} />,
-              run: () => setTheme(theme === "dark" ? "light" : "dark") },
+              run: () => setTheme(theme === "dark" ? "light" : "dark"),
+              expanded: undefined as boolean | undefined },
           ];
           // Icon buttons take at most half the header width (36px each
           // incl. gap); the rest collapse into the overflow menu.
@@ -1029,6 +1312,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
                   <button key={a.id} className="rx-icon-btn rx-header-btn"
                     aria-label={a.label} title={a.label} data-tooltip={a.label}
                     aria-expanded={(a as any).expanded}
+                    aria-pressed={(a as any).expanded}
                     onClick={a.run}>{a.icon}</button>
                 ))}
                 {overflow.length ? (
@@ -1058,227 +1342,17 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         })()}
       </header>
 
-      <div className={`layout${drawerOpen ? " panel-open" : " panel-closed"}`}>
-        {drawerOpen ? (
-          <div className="rx-scrim" aria-hidden onClick={() => setDrawerOpen(false)} />
-        ) : null}
-        <aside className={`sidebar${drawerOpen ? " drawer-open" : ""}`}
-          aria-label="Control panel" role="dialog" aria-hidden={!drawerOpen}>
-          <section className="card" aria-label="ACP service connection">
-            <h2>ACP service</h2>
-            <label className="field">
-              <span>Server URL</span>
-              <input
-                value={serverUrl}
-                onChange={(e) => setServerUrl(e.target.value)}
-                placeholder="http://127.0.0.1:8787"
-                aria-label="Server URL"
-                disabled={status === "connected" || status === "connecting"}
-              />
-            </label>
-            <label className="field">
-              <span>API key</span>
-              <input
-                type="password"
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-                placeholder="rx_…"
-                aria-label="API key"
-                disabled={status === "connected" || status === "connecting"}
-              />
-            </label>
-            <p className="hint">
-              Bootstrap key: <code>RAXOR_LAKE_DIR/bootstrap-api-key.txt</code> on the
-              server host. Kept in this tab's session storage only.
-            </p>
-            {status === "connected" ? (
-              <>
-                <label className="field">
-                  <span>Profile / agent</span>
-                  <select
-                    value={profileId}
-                    onChange={(e) => void selectProfile(e.target.value)}
-                    aria-label="Profile"
-                  >
-                    {profileOptions.map((o) => (
-                      <option key={o.value} value={o.value}>{o.label}</option>
-                    ))}
-                  </select>
-                </label>
-                <button className="btn btn-ghost" onClick={disconnect}>Disconnect</button>
-              </>
-            ) : (
-              <button
-                className="btn btn-primary"
-                onClick={() => void connect()}
-                disabled={status === "connecting" || !serverUrl.trim() || !token.trim()}
-              >
-                {status === "connecting" ? "Connecting…" : "Connect"}
-              </button>
-            )}
-            {error ? <p className="rx-error" role="alert">{humanizeError(error)}</p> : null}
-          </section>
-
-          {status === "connected" ? (
-            <section className="card" aria-label="Conversations">
-              <div className="card-head">
-                <h2>Conversations</h2>
-                <button className="ghost-btn" title="New conversation" data-tooltip="New conversation" onClick={newConversation}>+ New</button>
-              </div>
-              <input className="rx-thread-search" aria-label="Search conversations"
-                placeholder="Search conversations…" value={threadQuery}
-                onChange={(e) => setThreadQuery(e.target.value)} />
-              <nav className="threads">
-                {(() => {
-                  const q = threadQuery.toLowerCase();
-                  const shown = threads.filter((t) =>
-                    !q || (t.title ?? t.id).toLowerCase().includes(q));
-                  const day = (t: ThreadInfo) => {
-                    const d = new Date(t.updated_at ?? t.created_at ?? 0);
-                    const today = new Date(); today.setHours(0, 0, 0, 0);
-                    const diff = Math.floor((today.getTime() - d.getTime()) / 86400000);
-                    return diff <= 0 ? "Today" : diff === 1 ? "Yesterday" : "Earlier";
-                  };
-                  let lastGroup = "";
-                  return shown.map((t) => {
-                    const g = day(t);
-                    const head = g !== lastGroup ? g : null;
-                    lastGroup = g;
-                    return (
-                      <React.Fragment key={t.id}>
-                        {head ? <div className="rx-thread-group">{head}</div> : null}
-                        <div className="rx-thread-row">
-                          {renaming?.id === t.id ? (
-                              <input className="rx-rename-input" aria-label="Conversation name"
-                                ref={(el) => { if (el && document.activeElement !== el) setTimeout(() => el.focus(), 50); }}
-                                value={renaming.value}
-                                onChange={(e) => setRenaming({ id: t.id, value: e.target.value, source: "list" })}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter") void commitRename();
-                                  if (e.key === "Escape") setRenaming(null);
-                                }} />
-                          ) : (
-                          <button
-                            className={`thread ${t.id === conversationId ? "active" : ""}`}
-                            onClick={() => selectConversation(t.id)}
-                            onDoubleClick={() => setRenaming({ id: t.id, value: t.title ?? "", source: "list" })}
-                            title={t.title ?? t.id}
-                          >
-                              <span className="rx-thread-title"
-                                title="Double-click to rename"
-                                onClick={(e) => { if (e.detail > 1) e.stopPropagation(); }}
-                                onDoubleClick={(e) => {
-                                  e.stopPropagation();
-                                  setRenaming({ id: t.id, value: t.title ?? "", source: "list" });
-                                }}>
-                                {t.title ?? t.id.slice(0, 8)}
-                              </span>
-                            {(t.updated_at ?? t.created_at) ? (
-                              <span className="rx-thread-time">
-                                {new Date(t.updated_at ?? t.created_at!)
-                                  .toLocaleString([], {
-                                    month: "short", day: "numeric",
-                                    hour: "2-digit", minute: "2-digit",
-                                  })}
-                              </span>
-                            ) : null}
-                          </button>
-                          )}
-                          <button className="rx-thread-archive" aria-label="Archive conversation"
-                            title="Archive"
-                            onClick={() => void rest(`/conversations/${t.id}/archive`,
-                              { method: "POST", body: "{}" }).then(() => refreshThreads())}>
-                            <Archive size={14} />
-                          </button>
-                        </div>
-                      </React.Fragment>
-                    );
-                  });
-                })()}
-                {!threads.length ? <p className="hint">No conversations yet — send a message.</p> : null}
-              </nav>
-              <button className="ghost-btn" title="Refresh conversations" data-tooltip="Refresh conversations" onClick={() => void refreshThreads()}>Refresh list</button>
-            </section>
-          ) : null}
-
-          {status === "connected" ? (
-            <section className="card" aria-label="Workspace">
-              <h2>Workspace</h2>
-              <label className="field">
-                <span>Authorized root</span>
-                <select value={workspaceId} aria-label="Workspace"
-                  onChange={(e) => void selectWorkspace(e.target.value)}>
-                  <option value="">(none — server default)</option>
-                  {workspaces.map((w) => (
-                    <option key={w.id} value={w.id}>{w.name ?? w.id} · {w.root_path}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="field">
-                <span>Register root path</span>
-                <input value={newRoot} onChange={(e) => setNewRoot(e.target.value)}
-                  placeholder="/Users/you/git/project" aria-label="Workspace root path" />
-              </label>
-              <button className="btn btn-ghost" onClick={() => void registerWorkspace()}
-                disabled={!newRoot.trim()}>
-                Register workspace
-              </button>
-              {workspaceId ? (
-                <button className="btn btn-ghost" onClick={() => void createWorktree()}>
-                  Create worktree for this conversation
-                </button>
-              ) : null}
-              {workspaceNotice ? <p className="hint" role="status">{workspaceNotice}</p> : null}
-              {workspaceFiles.length ? (
-                <p className="hint">{workspaceFiles.length} files available via @-mention.</p>
-              ) : null}
-            </section>
-          ) : null}
-
-          {status === "connected" ? (
-            <>
-              <section className="card" aria-label="Agent">
-                <h2>Agent</h2>
-                {(() => {
-                  const prof = profiles.find((p) => p.id === profileId);
-                  const ag = agents.find((a) => a.id === prof?.agent_id);
-                  return (
-                    <dl className="rx-spec">
-                      <dt>Profile</dt><dd>{prof?.name ?? profileId}
-                        {prof?.revision ? ` · rev ${prof.revision}` : ""}</dd>
-                      <dt>Agent</dt><dd>{ag?.name ?? prof?.agent_id ?? "—"}</dd>
-                      <dt>Transport</dt><dd>{ag?.transport ?? "stdio"}</dd>
-                      <dt>Model</dt><dd>{prof?.model_id ?? "(agent default)"}</dd>
-                    </dl>
-                  );
-                })()}
-                <p className="hint">⌘K opens the command palette.</p>
-              </section>
-              <GrantsPanel rest={rest} />
-              <RunsPanel rest={rest} conversationId={conversationId} />
-              <WorkflowPanel rest={rest} conversationId={conversationId} />
-              <ArtifactsPanel rest={rest} conversationId={conversationId} />
-            </>
-          ) : null}
-                  <div className="rx-panel-resize" role="separator" aria-orientation="vertical"
-            aria-label="Resize panel" title="Drag to resize panel"
-            onPointerDown={(e) => {
-              e.preventDefault();
-              const startX = e.clientX, startW = panelWidth;
-              const move = (ev: PointerEvent) => {
-                const w = Math.min(560, Math.max(240, startW + ev.clientX - startX));
-                setPanelWidth(w);
-                localStorage.setItem("raxor-panel-width", String(w));
-              };
-              const up = () => {
-                removeEventListener("pointermove", move);
-                removeEventListener("pointerup", up);
-              };
-              addEventListener("pointermove", move);
-              addEventListener("pointerup", up);
-            }} />
-</aside>
-
+      {openDialogs.map((id, i) => {
+        const def = dialogDefs.find((d) => d.id === id)!;
+        return (
+          <PopupDialog key={id} id={id} title={def.title} icon={def.icon}
+            geometry={geometryFor(id)} zIndex={60 + i}
+            onGeometry={setGeometry} onClose={closeDialog}
+            onFocus={focusDialog}>
+            {dialogContent[id]}
+          </PopupDialog>
+        );
+      })}
         <main className="centre">
           {agent ? (
             <Chat key={`${session}:${conversationId}`} agent={agent} ctx={{
@@ -1299,19 +1373,21 @@ export function RaxorChat(props: RaxorChatProps = {}) {
                 });
               },
               onNewConversation: newConversation, onTheme: setTheme,
+              liveAcp,
+              onLiveAcp: (next: any) =>
+                setLiveAcp((prev: any) => mergeAcpState(prev ?? {}, next ?? {})),
             }} />
           ) : (
             <div className="welcome">
               <h2>Connect to your ACP service</h2>
               <p>
-                Start <code>raxor-server</code>, paste its bootstrap API key on the
-                left, and connect. Then pick a profile — the fake agent for a smoke
+                Start <code>raxor-server</code>, paste its bootstrap API key in the
+                ACP service dialog, and connect. Then pick a profile — the fake agent for a smoke
                 test, or GitHub Copilot CLI on your Mac.
               </p>
             </div>
           )}
         </main>
-      </div>
     </div>
   );
 }

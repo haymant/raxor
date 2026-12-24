@@ -38,12 +38,36 @@ test.afterAll(() => proc?.kill());
 
 async function login(page: import("@playwright/test").Page) {
   await page.goto("/");
-  // Connection panel is visible before connecting, server URL prefilled.
+  // No sidebar: connection is a popup dialog, open by default,
+  // server URL prefilled; chat is full-width.
+  await expect(page.locator(".sidebar")).toHaveCount(0);
+  await expect(page.getByRole("dialog", { name: "ACP service", exact: true }))
+    .toBeVisible();
   await expect(page.getByLabel("Server URL")).toHaveValue("http://127.0.0.1:18788");
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder("Send a message…")).toBeVisible();
   await expect(page.getByRole("status")).toContainText("Connected");
+}
+
+
+/** Open a popup card dialog from its header icon (or overflow menu). */
+async function openDialog(page: import("@playwright/test").Page, name: string) {
+  const dlg = page.getByRole("dialog", { name, exact: true });
+  if (await dlg.isVisible().catch(() => false)) return dlg;
+  const btn = page.getByRole("button", { name, exact: true });
+  if (await btn.isVisible().catch(() => false)) {
+    await btn.click();
+  } else {
+    await page.getByRole("button", { name: "More header actions" }).click();
+    await page.getByRole("menuitem", { name, exact: true }).click();
+  }
+  await expect(dlg).toBeVisible();
+  return dlg;
+}
+async function closeDialog(page: import("@playwright/test").Page, name: string) {
+  await page.getByRole("button", { name: `Close ${name}`, exact: true }).click();
+  await expect(page.getByRole("dialog", { name, exact: true })).toBeHidden();
 }
 
 test("chat UI streams agent text and tool call", async ({ page }) => {
@@ -106,7 +130,9 @@ test("connection panel lists profiles incl. Copilot, theme param switches", asyn
   const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
   expect(lightBg).not.toBe(darkBg);
 
-  // Still connected after theme toggle; profile select is in the panel.
+  // Still connected after theme toggle; profile select is in the
+  // ACP service dialog.
+  await openDialog(page, "ACP service");
   const profile = page.getByLabel("Profile");
   await expect(profile).toBeVisible();
   await expect(profile.locator("option", { hasText: "Copilot" })).toHaveCount(1);
@@ -139,7 +165,7 @@ test("suggestion chip sends, attachment chip renders, regenerate reruns", async 
 
 test("history hydrates, feedback persists, attachment uploads to lake", async ({ page }) => {
   await login(page);
-  await page.getByRole("button", { name: "+ New" }).click();
+  await page.getByRole("button", { name: "New conversation", exact: true }).click();
   await page.getByPlaceholder(/Send a message/).fill("history probe");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText(/Hello from fake ACP agent/)).toBeVisible({ timeout: 15_000 });
@@ -192,6 +218,7 @@ test("slash commands, mentions, workspace panel", async ({ page }) => {
   await expect(page.getByText("Profiles")).toBeVisible({ timeout: 10_000 });
 
   // Register this repo as a workspace; files become mentionable.
+  await openDialog(page, "Workspace");
   await page.getByLabel("Workspace root path").fill(process.cwd().replace(/\/e2e$/, ""));
   await page.getByRole("button", { name: "Register workspace" }).click();
   await expect(page.getByText(/files available via @-mention/))
@@ -231,7 +258,7 @@ test("assistant-ui default composer style, dark+light screenshots", async ({ pag
 
 test("elements: draft restore, command palette, feedback dialog, panels", async ({ page }) => {
   await login(page);
-  await page.getByRole("button", { name: "+ New" }).click();
+  await page.getByRole("button", { name: "New conversation", exact: true }).click();
   const input = page.getByPlaceholder(/Send a message/);
   // Draft restore: type, reload, reconnect -> draft still waiting.
   await input.fill("Add a regression test for draft restore");
@@ -259,10 +286,14 @@ test("elements: draft restore, command palette, feedback dialog, panels", async 
   await expect(page.getByRole("dialog", { name: "Feedback" })).toBeVisible();
   await page.getByRole("button", { name: "Incomplete" }).click();
   await page.getByRole("button", { name: "Send feedback" }).click();
-  // Sidebar panels: agent card, grants, thread search.
-  await expect(page.getByLabel("Agent", { exact: true })).toBeVisible();
-  await expect(page.getByLabel("Capability grants")).toBeVisible();
+  // Card dialogs: agent, grants, conversations (multiple open at once).
+  await openDialog(page, "Agent");
+  await openDialog(page, "Capability grants");
+  await openDialog(page, "Conversations");
+  await expect(page.getByLabel("Agent details")).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Capability grants", exact: true })).toBeVisible();
   await expect(page.getByLabel("Search conversations")).toBeVisible();
+  await expect(page.locator(".rx-popup-dialog")).toHaveCount(3);
   await page.screenshot({ path: "test-results/elements-dark.png" });
   await page.goto("/?theme=light");
   await page.getByLabel("API key").fill(token);
@@ -271,35 +302,37 @@ test("elements: draft restore, command palette, feedback dialog, panels", async 
   await page.screenshot({ path: "test-results/elements-light.png" });
 });
 
-test("narrow viewport: panel is a header-menu drawer, chat full width", async ({ page }) => {
+test("narrow viewport: no sidebar, dialogs from header, chat full width", async ({ page }) => {
   await page.setViewportSize({ width: 480, height: 800 });
   await page.goto("/?theme=dark");
-  // Panel hidden by default; menu button in header opens the drawer.
-  const sidebar = page.locator(".sidebar");
-  await expect(sidebar).not.toHaveClass(/drawer-open/);
-  const menu = page.getByRole("button", { name: "Toggle panel" });
-  await expect(menu).toBeVisible();
-  await menu.click();
-  await expect(sidebar).toHaveClass(/drawer-open/);
-  await expect(page.locator(".rx-scrim")).toBeVisible();
+  await expect(page.locator(".sidebar")).toHaveCount(0);
+  // Connection dialog is open by default; connect from it.
+  const conn = page.getByRole("dialog", { name: "ACP service", exact: true });
+  await expect(conn).toBeVisible();
+  const connBox = (await conn.boundingBox())!;
+  expect(connBox.x).toBeGreaterThanOrEqual(0);
+  expect(connBox.x + connBox.width).toBeLessThanOrEqual(480);
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
-  // Esc closes; chat body is full-width and usable.
-  await page.keyboard.press("Escape");
-  await expect(sidebar).not.toHaveClass(/drawer-open/);
+  await expect(conn).toBeHidden(); // auto-closes on connect
+  // Chat body is full-width and usable.
   const input = page.getByPlaceholder(/Send a message/);
   await input.fill("hi tool");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText(/Hello from fake ACP agent/)).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText("acp.session_update")).toHaveCount(0);
   await expect(page.locator("details.rx-tool-step")).toHaveCount(2);
-  await page.screenshot({ path: "../../your_files/raxor-messages-narrow-dark-2026-12-24.png" });
-  // Selecting a conversation from the drawer closes it.
-  await menu.click();
-  await expect(sidebar).toHaveClass(/drawer-open/);
-  await page.locator(".sidebar").getByRole("button", { name: "+ New" }).click();
-  await expect(sidebar).not.toHaveClass(/drawer-open/);
+  await page.screenshot({ path: "../../your_files/raxor-dialogs-narrow-dark-2026-12-24.png" });
+  // Conversations dialog opens from header/overflow; Esc closes it.
+  const conv = await openDialog(page, "Conversations");
+  await expect(conv.getByLabel("Search conversations")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(conv).toBeHidden();
+  // New conversation from the dialog closes it.
+  const conv2 = await openDialog(page, "Conversations");
+  await conv2.getByRole("button", { name: "+ New" }).click();
+  await expect(conv2).toBeHidden();
 });
 
 test("desktop conversation: message pair, actions, timeline screenshot", async ({ page }) => {
@@ -308,8 +341,12 @@ test("desktop conversation: message pair, actions, timeline screenshot", async (
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
-  // Desktop: tiny header with panel toggle, sidebar in flow.
-  await expect(page.getByRole("button", { name: "Toggle panel" })).toBeVisible();
+  // Desktop: tiny header with dialog icons, no sidebar, chat full width.
+  await expect(page.locator(".sidebar")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Conversations", exact: true }))
+    .toBeVisible();
+  await expect(page.getByRole("button", { name: "Workflow", exact: true }))
+    .toBeVisible();
   await page.getByPlaceholder(/Send a message/).fill("hi tool");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText(/Tool finished/)).toBeVisible({ timeout: 15_000 });
@@ -334,7 +371,7 @@ test("ACP mapping: plan/notice/subagent/usage/mode/slash/title, no spec-sheet", 
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
-  await page.getByRole("button", { name: "+ New" }).click();
+  await page.getByRole("button", { name: "New conversation", exact: true }).click();
 
   // Mode + config selectors seeded from session/new before first prompt.
   // Every composer select carries a VISIBLE purpose label; the fake
@@ -388,8 +425,10 @@ test("ACP mapping: plan/notice/subagent/usage/mode/slash/title, no spec-sheet", 
   // usage_update -> real context ring (42k/200k), not chars/4 estimate.
   await expect(page.getByLabel("Context 42000 of 200000 tokens")).toBeVisible();
   // session_info_update -> thread title without polling.
-  await expect(page.locator(".sidebar").getByText("Fake: hi tool mapping"))
+  const convDlg = await openDialog(page, "Conversations");
+  await expect(convDlg.getByText("Fake: hi tool mapping"))
     .toBeVisible({ timeout: 10_000 });
+  await closeDialog(page, "Conversations");
   // Reasoning collapsed after run; timeline intact.
   await expect(page.locator("details.rx-reasoning-group")).not.toHaveAttribute("open", "");
   await expect(page.locator("details.rx-tool-step")).toHaveCount(2);
@@ -421,7 +460,7 @@ test("reload + switch restore reasoning/tools/plan/approval/title/usage", async 
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
-  await page.getByRole("button", { name: "+ New" }).click();
+  await page.getByRole("button", { name: "New conversation", exact: true }).click();
 
   // Thought + tools + plan + notice + approval in one run.
   await page.getByPlaceholder(/Send a message/).fill("tool permission persist probe");
@@ -456,9 +495,11 @@ test("reload + switch restore reasoning/tools/plan/approval/title/usage", async 
     await expect(page.getByLabel("Agent plan")).toContainText("Inspect workspace");
     await expect(page.getByLabel("Subagents")).toContainText("Research helper");
     await expect(page.locator(".rx-toast")).toContainText("Fake agent notice");
-    // session_info title in sidebar + status strip; usage visible.
-    await expect(page.locator(".sidebar").getByText(/Fake: permission again/))
+    // session_info title in conversations dialog + status strip.
+    const convDlg = await openDialog(page, "Conversations");
+    await expect(convDlg.getByText(/Fake: permission again/))
       .toBeVisible({ timeout: 10_000 });
+    await closeDialog(page, "Conversations");
     const strip = page.getByLabel("Session status");
     await expect(strip).toBeVisible();
     await expect(strip).toContainText("21%");
@@ -477,9 +518,10 @@ test("reload + switch restore reasoning/tools/plan/approval/title/usage", async 
     path: "../../your_files/raxor-persist-after-reload-dark-2026-12-24.png" });
 
   // Switch away and back: same restoration.
-  await page.getByRole("button", { name: "+ New" }).click();
+  await page.getByRole("button", { name: "New conversation", exact: true }).click();
   await expect(page.locator("details.rx-tool-step")).toHaveCount(0);
-  await page.locator(".sidebar").getByText(/Fake: permission again/).click();
+  const switchDlg = await openDialog(page, "Conversations");
+  await switchDlg.getByText(/Fake: permission again/).click();
   await assertRestored();
 });
 
@@ -488,6 +530,7 @@ test("workspace binding sets agent cwd; outside permission HITL; activity log pe
   // Register a fresh workspace root (like LI's ~/Downloads/test3) AFTER
   // connect seeded a session in the lake dir.
   const wsRoot = mkdtempSync(join(tmpdir(), "raxor-ws-test3-"));
+  await openDialog(page, "Workspace");
   await page.getByLabel("Workspace root path").fill(wsRoot);
   await page.getByRole("button", { name: "Register workspace" }).click();
   await expect(page.getByText(/Agent session will \(re\)start in/))
@@ -509,10 +552,10 @@ test("workspace binding sets agent cwd; outside permission HITL; activity log pe
   const step = page.locator("details.rx-tool-step").first();
   await expect(step).toHaveAttribute("data-status", "complete");
 
-  // Session-activity log: mapped updates visible as a record.
-  const activity = page.getByLabel("Session activity");
+  // Session-activity log dialog: mapped updates visible as a record.
+  const activity = await openDialog(page, "Session activity");
   await expect(activity).toBeVisible();
-  await activity.locator("> summary").click();
+  await activity.locator("summary").click();
   await expect(activity).toContainText("commands available");
   await expect(activity).toContainText("Usage 42k/200k (21%)");
   await expect(activity).toContainText("Title updated:");
@@ -524,9 +567,9 @@ test("workspace binding sets agent cwd; outside permission HITL; activity log pe
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
-  const activity2 = page.getByLabel("Session activity");
+  const activity2 = await openDialog(page, "Session activity");
   await expect(activity2).toBeVisible({ timeout: 15_000 });
-  await activity2.locator("> summary").click();
+  await activity2.locator("summary").click();
   await expect(activity2).toContainText("commands available");
   await expect(activity2).toContainText("Usage 42k/200k (21%)");
   await expect(page.getByLabel("Session status")).toContainText("21%");
@@ -610,8 +653,8 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await page.getByRole("button", { name: "Allow Once" }).click();
   await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
 
-  // Workflow diagram: Petri + DAG from latest run snapshot
-  await page.getByRole("button", { name: "Show diagram" }).click();
+  // Workflow diagram dialog: Petri + DAG from latest run snapshot
+  await openDialog(page, "Workflow");
   const diagram = page.locator('[data-slot="workflow-diagram"]');
   await expect(diagram).toBeVisible({ timeout: 15_000 });
   await expect(diagram.locator('[data-node="p:done"]')).toBeVisible();
@@ -683,7 +726,7 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await expect(dialog2.locator('[data-slot="approval-card"]').first()).toBeVisible();
   await dialog2.locator(".rx-workflow-detail").scrollIntoViewIfNeeded();
   await page.screenshot({ path: "test-results/petri-concise-detail.png" });
-  await page.getByRole("button", { name: "Close" }).click();
+  await page.getByRole("button", { name: "Close", exact: true }).click();
   // Detailed expands the full version chain on demand
   await page.getByRole("button", { name: "Detailed" }).click();
   await expect(diagram.locator('[data-node="p:context v0"]')).toBeVisible();
@@ -693,7 +736,7 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await expect(page.getByRole("dialog", { name: "Workflow diagram expanded" }))
     .toBeVisible();
   await page.screenshot({ path: "test-results/petri-refine-tool-level.png", fullPage: true });
-  await page.getByRole("button", { name: "Close" }).click();
+  await page.getByRole("button", { name: "Close", exact: true }).click();
   await page.getByRole("button", { name: "Run level" }).click();
   await expect(diagram).toContainText("color sets: run");
   await page.getByRole("button", { name: "Expand diagram" }).click();
@@ -702,65 +745,91 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await page.screenshot({ path: "test-results/agents-workflow.png", fullPage: true });
 });
 
-test("shell: tiny header, resizable panel persists, dblclick rename", async ({ page }) => {
+test("shell: tiny header, popup dialogs drag/resize/persist, dblclick rename", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 860 });
   await login(page);
   const headerH = await page.locator(".topbar").evaluate(
     (el) => el.getBoundingClientRect().height);
   expect(headerH).toBeLessThanOrEqual(40);
-  // Icon buttons carry tooltips.
-  await expect(page.getByRole("button", { name: "Toggle panel" }))
-    .toHaveAttribute("data-tooltip", "Toggle panel");
-  // Drag panel edge wider; width persists across reload.
-  const sidebar = page.locator(".sidebar");
-  const before = (await sidebar.boundingBox())!.width;
-  const handle = page.locator(".rx-panel-resize");
-  const hb = (await handle.boundingBox())!;
-  await page.mouse.move(hb.x + 3, hb.y + 200);
+  await expect(page.locator(".sidebar")).toHaveCount(0);
+  // Every card has a header icon with tooltip.
+  for (const name of ["ACP service", "Conversations", "Workspace", "Agent",
+    "Capability grants", "Runs", "Workflow", "Artifacts", "Session activity"]) {
+    await expect(page.getByRole("button", { name, exact: true }))
+      .toHaveAttribute("data-tooltip", name);
+  }
+  // Open two dialogs at once; drag + resize the conversations one.
+  const conv = await openDialog(page, "Conversations");
+  const agentDlg = await openDialog(page, "Agent");
+  await expect(page.locator(".rx-popup-dialog")).toHaveCount(2);
+  const before = (await conv.boundingBox())!;
+  const titlebar = conv.locator(".rx-popup-titlebar");
+  const tb = (await titlebar.boundingBox())!;
+  await page.mouse.move(tb.x + 60, tb.y + 14);
   await page.mouse.down();
-  await page.mouse.move(hb.x + 103, hb.y + 200, { steps: 10 });
+  await page.mouse.move(tb.x + 160, tb.y + 74, { steps: 10 });
   await page.mouse.up();
-  await expect.poll(async () => (await sidebar.boundingBox())!.width)
-    .toBeGreaterThan(before + 60);
-  const widened = (await sidebar.boundingBox())!.width;
+  await expect.poll(async () => (await conv.boundingBox())!.x)
+    .toBeGreaterThan(before.x + 60);
+  const handle = conv.locator(".rx-popup-resize");
+  const hb = (await handle.boundingBox())!;
+  await page.mouse.move(hb.x + 9, hb.y + 9);
+  await page.mouse.down();
+  await page.mouse.move(hb.x + 109, hb.y + 69, { steps: 10 });
+  await page.mouse.up();
+  await expect.poll(async () => (await conv.boundingBox())!.width)
+    .toBeGreaterThan(before.width + 60);
+  const moved = (await conv.boundingBox())!;
+  await page.screenshot({ path: "../../your_files/raxor-dialogs-open-2026-12-24.png" });
+  // Esc closes only the topmost dialog (dragging conversations
+  // brought it to front, above agent).
+  await page.keyboard.press("Escape");
+  await expect(conv).toBeHidden();
+  await expect(agentDlg).toBeVisible();
+  await closeDialog(page, "Agent");
+  // Geometry persists across reload.
   await page.reload();
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
-  await expect.poll(async () => (await sidebar.boundingBox())!.width)
-    .toBeGreaterThan(widened - 5);
+  const conv2 = await openDialog(page, "Conversations");
+  const restored = (await conv2.boundingBox())!;
+  expect(Math.abs(restored.x - moved.x)).toBeLessThan(6);
+  expect(Math.abs(restored.width - moved.width)).toBeLessThan(6);
   // Send so the conversation exists, then double-click rename in list.
+  await closeDialog(page, "Conversations");
   await page.getByPlaceholder(/Send a message/).fill("rename probe");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText(/Hello from fake ACP agent/).last())
     .toBeVisible({ timeout: 15_000 });
-  await page.getByRole("button", { name: "Refresh list" }).click();
-  const title = page.locator(".rx-thread-title").first();
+  const conv3 = await openDialog(page, "Conversations");
+  await conv3.getByRole("button", { name: "Refresh list" }).click();
+  const title = conv3.locator(".rx-thread-title").first();
   await title.dblclick();
   const editor = page.getByLabel("Conversation name").last();
   await editor.fill("Renamed conversation");
   await expect(editor).toHaveValue("Renamed conversation");
   await page.keyboard.press("Enter");
-  await expect(page.locator(".rx-thread-title").first())
+  await expect(conv3.locator(".rx-thread-title").first())
     .toHaveText("Renamed conversation");
   await expect(page.locator(".rx-conv-name")).toHaveText("Renamed conversation");
-  await page.screenshot({ path: "../../your_files/raxor-lib-shell-2026-12-24.png" });
-  // Header toggle hides/shows the panel dialog.
-  await page.getByRole("button", { name: "Toggle panel" }).click();
-  await expect(sidebar).toBeHidden();
-  await page.getByRole("button", { name: "Toggle panel" }).click();
-  await expect(sidebar).toBeVisible();
+  await page.screenshot({ path: "../../your_files/raxor-dialogs-shell-2026-12-24.png" });
+  // Header icon toggles the dialog closed/open.
+  await page.getByRole("button", { name: "Conversations", exact: true }).click();
+  await expect(conv3).toBeHidden();
+  await page.getByRole("button", { name: "Conversations", exact: true }).click();
+  await expect(conv3).toBeVisible();
 });
 
 test("responsive header: title truncates, buttons <=50%, overflow menu works", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto("/?theme=dark");
+  // Connection dialog open by default; connect closes it.
   await page.getByLabel("API key").fill(token);
-  // Panel is a drawer at narrow width; open it to connect.
-  await page.getByRole("button", { name: "Toggle panel" }).click();
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
-  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog", { name: "ACP service", exact: true }))
+    .toBeHidden();
   const header = page.locator(".topbar");
   const headerBox = (await header.boundingBox())!;
   const actionsBox = (await page.locator(".rx-header-actions").boundingBox())!;
@@ -773,6 +842,11 @@ test("responsive header: title truncates, buttons <=50%, overflow menu works", a
   await expect(themeItem).toBeVisible();
   await themeItem.click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  // Overflow menu opens card dialogs too.
+  const wf = await openDialog(page, "Workflow");
+  await expect(wf).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(wf).toBeHidden();
   // Long title truncates with ellipsis instead of overlapping buttons.
   await page.evaluate(() => {
     const el = document.querySelector(".rx-conv-name")!;
@@ -787,5 +861,5 @@ test("responsive header: title truncates, buttons <=50%, overflow menu works", a
   const titleBox = (await title.boundingBox())!;
   const actionsBox2 = (await page.locator(".rx-header-actions").boundingBox())!;
   expect(titleBox.x + titleBox.width).toBeLessThanOrEqual(actionsBox2.x + 1);
-  await page.screenshot({ path: "../../your_files/raxor-lib-header-narrow-2026-12-24.png" });
+  await page.screenshot({ path: "../../your_files/raxor-dialogs-header-narrow-2026-12-24.png" });
 });
