@@ -658,6 +658,67 @@ export function SessionActivityView({ log }: { log: any[] }) {
     </details>
   );
 }
+/** B6 usage ledger totals for the session dialog: run + conversation
+ *  totals exactly as the agent reported them (record-only; RAXOR has
+ *  no pricing table). Latest used/size is context occupancy, cost
+ *  total is the sum of per-run reported-cost deltas. */
+export function formatCost(cost: any): string {
+  if (!cost || typeof cost.amount !== "number") return "";
+  return `${cost.currency ?? ""} ${cost.amount.toFixed(4)}`.trim();
+}
+export function UsageTotalsPanel({ rest, conversationId }: {
+  rest: RestFn; conversationId: string;
+}) {
+  const totals = usePoll(async () => {
+    const r = await rest(
+      `/conversations/${encodeURIComponent(conversationId)}/usage`);
+    return r.ok ? await r.json() : null;
+  }, [rest, conversationId], 4000);
+  if (!totals) return null;
+  const latest = totals.latest ?? {};
+  const runs: any[] = Array.isArray(totals.runs) ? totals.runs : [];
+  const costTotals: any[] = Array.isArray(totals.cost_totals)
+    ? totals.cost_totals : [];
+  return (
+    <section className="rx-usage-totals" data-slot="usage-totals"
+      aria-label="Usage totals">
+      <h3>Usage (as reported by agent)</h3>
+      {totals.events ? (
+        <>
+          <p className="rx-usage-line">
+            Conversation:{" "}
+            {typeof latest.used === "number" ? (
+              <strong>{latest.used.toLocaleString()}
+                {typeof latest.size === "number"
+                  ? ` / ${latest.size.toLocaleString()}` : ""} tokens</strong>
+            ) : <strong>no token count reported</strong>}
+            {costTotals.length
+              ? <> · {costTotals.map(formatCost).join(" + ")}</> : null}
+            <span className="muted"> · {totals.run_count} run
+              {totals.run_count === 1 ? "" : "s"} · {totals.events} usage
+              event{totals.events === 1 ? "" : "s"}</span>
+          </p>
+          <ul className="rx-usage-runs">
+            {[...runs].reverse().slice(0, 5).map((r) => (
+              <li key={r.run_id}>
+                <span className="muted">run {String(r.run_id).slice(0, 8)}</span>{" "}
+                {typeof r.used === "number"
+                  ? `${r.used.toLocaleString()}${typeof r.size === "number"
+                      ? ` / ${r.size.toLocaleString()}` : ""} tokens`
+                  : "—"}
+                {r.cost_delta ? <> · +{formatCost(r.cost_delta)}</> : null}
+                <span className="muted"> · {r.events} event
+                  {r.events === 1 ? "" : "s"}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      ) : (
+        <p className="hint">No usage reported yet for this conversation.</p>
+      )}
+    </section>
+  );
+}
 export function usePlanState(): any[] {
   const state = useAgUiState<any>();
   const seed = useSeedState();

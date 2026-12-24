@@ -40,6 +40,64 @@ pub async fn apply_agent_title(pool: &crate::db::Db, conversation_id: &str, titl
     .await;
 }
 
+/// Wave B6 record-only usage ledger: fold one ACP `usage_update`
+/// into `usage_events`, exactly as reported (used/size/cost; no
+/// pricing table, cost is never derived). Idempotent fold: replaying
+/// the run's latest reported triple inserts nothing (the INSERT's
+/// NOT EXISTS guard compares against the run's newest row), while a
+/// changed triple — or the same triple again after a different one —
+/// is a new ledger row. Returns rows inserted (0 = duplicate fold).
+pub async fn record_usage_event(
+    pool: &crate::db::Db,
+    run_id: &str,
+    conversation_id: &str,
+    session_record_id: &str,
+    upd: &Value,
+) -> u64 {
+    if upd["sessionUpdate"] != "usage_update" {
+        return 0;
+    }
+    let used = upd["used"].as_i64();
+    let size = upd["size"].as_i64();
+    let cost_amount = upd["cost"]["amount"].as_f64();
+    let cost_currency = upd["cost"]["currency"].as_str().map(str::to_string);
+    if used.is_none() && size.is_none() && cost_amount.is_none() {
+        return 0; // nothing reported; never fabricate a row
+    }
+    let reported = json!({
+        "used": upd["used"], "size": upd["size"], "cost": upd["cost"],
+    });
+    let dedupe_key = raxor_core::sha256_hex(reported.to_string().as_bytes());
+    execute(
+        pool,
+        "INSERT INTO usage_events (id,seq,run_id,conversation_id,session_id,\
+         used,size,cost_amount,cost_currency,reported_json,dedupe_key,created_at) \
+         SELECT ?, (SELECT COALESCE(MAX(seq),0)+1 FROM usage_events), \
+         ?,?,?,?,?,?,?,?,?,? \
+         WHERE NOT EXISTS (SELECT 1 FROM usage_events WHERE run_id=? \
+           AND dedupe_key=? \
+           AND seq=(SELECT MAX(seq) FROM usage_events WHERE run_id=?))",
+        &[
+            json!(new_id()),
+            json!(run_id),
+            json!(conversation_id),
+            json!(session_record_id),
+            used.map(|v| json!(v)).unwrap_or(Value::Null),
+            size.map(|v| json!(v)).unwrap_or(Value::Null),
+            cost_amount.map(|v| json!(v)).unwrap_or(Value::Null),
+            cost_currency.map(|v| json!(v)).unwrap_or(Value::Null),
+            json!(reported.to_string()),
+            json!(dedupe_key.clone()),
+            json!(now_rfc3339()),
+            json!(run_id),
+            json!(dedupe_key),
+            json!(run_id),
+        ],
+    )
+    .await
+    .unwrap_or(0)
+}
+
 pub fn make_cursor(sequence: i64) -> String {
     format!("seq:{sequence}")
 }
@@ -2062,6 +2120,8 @@ async fn drive_prompt(
                             apply_agent_title(&st.pool, &conversation_id, title).await;
                         }
                     }
+                    record_usage_event(&st.pool, &run_id, &conversation_id,
+                        &session_record_id, upd).await;
                     emit_update(&emitter, upd, &message_id, &mut upd_state).await;
                     maybe_capture_artifact(&st, &emitter, &conversation_id, upd, &mut upd_state).await;
                     emit_activity(&emitter, &handle).await;
@@ -2082,6 +2142,8 @@ async fn drive_prompt(
                 prompt_done = Some(done.unwrap_or_else(|_| Err(anyhow::anyhow!("prompt task lost"))));
                 while let Ok(msg) = events_rx.try_recv() {
                     if msg["method"] == "session/update" {
+                        record_usage_event(&st.pool, &run_id, &conversation_id,
+                            &session_record_id, &msg["params"]["update"]).await;
                         emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
                         maybe_capture_artifact(&st, &emitter, &conversation_id, &msg["params"]["update"], &mut upd_state).await;
                     }
@@ -2819,6 +2881,8 @@ async fn drive_resume(
                 let Ok(msg) = ev else { break };
                 idle = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
                 if msg["method"] == "session/update" {
+                    record_usage_event(&st.pool, &run_id, &conversation_id,
+                        &session_record_id, &msg["params"]["update"]).await;
                     emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
                     maybe_capture_artifact(&st, &emitter, &conversation_id, &msg["params"]["update"], &mut upd_state).await;
                     emit_activity(&emitter, &handle).await;
@@ -2850,6 +2914,8 @@ async fn drive_resume(
                 // Drain trailing updates, then finish.
                 while let Ok(msg) = rx.try_recv() {
                     if msg["method"] == "session/update" {
+                        record_usage_event(&st.pool, &run_id, &conversation_id,
+                            &session_record_id, &msg["params"]["update"]).await;
                         emit_update(&emitter, &msg["params"]["update"], &message_id, &mut upd_state).await;
                         maybe_capture_artifact(&st, &emitter, &conversation_id, &msg["params"]["update"], &mut upd_state).await;
                     }

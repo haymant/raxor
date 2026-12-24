@@ -48,3 +48,13 @@ describe("C5 effort + guardrail", () => {
     expect(isGuardrailNotice(undefined)).toBe(false);
   });
 });
+
+import { formatCost } from "./elements";
+describe("B6 usage totals formatting", () => {
+  it("cost exactly as reported, absent cost is empty", () => {
+    expect(formatCost({ amount: 0.0123, currency: "USD" })).toBe("USD 0.0123");
+    expect(formatCost({ amount: 1.5 })).toBe("1.5000");
+    expect(formatCost(null)).toBe("");
+    expect(formatCost({ currency: "USD" })).toBe("");
+  });
+});

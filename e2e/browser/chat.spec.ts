@@ -1954,3 +1954,17 @@ test("C6: approval card expands per-file diffs, gate unchanged", async ({ page }
   await card.getByRole("button", { name: "Allow Once" }).click();
   await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
 });
+
+test("B6: usage ledger totals in session dialog match fake agent", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("usage please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("You said: usage please")).toBeVisible({ timeout: 15_000 });
+  const dlg = await openDialog(page, "Session activity");
+  const totals = dlg.locator('[data-slot="usage-totals"]');
+  // Fake agent reports used=42000 size=200000 cost USD 0.0123.
+  await expect(totals).toContainText("42,000 / 200,000 tokens", { timeout: 15_000 });
+  await expect(totals).toContainText("USD 0.0123");
+  await expect(totals).toContainText("1 run");
+  await closeDialog(page, "Session activity");
+});

@@ -138,6 +138,12 @@ pub fn router(state: AppState) -> Router {
             post(bridge::acp_set_config),
         )
         .route("/api/v1/runs/{id}/events", get(routes::run_events))
+        .route("/api/v1/usage-events", get(routes::list_usage_events))
+        .route(
+            "/api/v1/conversations/{id}/usage",
+            get(routes::conversation_usage),
+        )
+        .route("/api/v1/runs/{id}/usage", get(routes::run_usage))
         .route(
             "/api/v1/workflows/{id}/snapshot",
             get(routes::workflow_snapshot),

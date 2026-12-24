@@ -1662,3 +1662,186 @@ pub async fn workspace_files(
     items.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     Ok(Json(json!({"items": items})).into_response())
 }
+
+// ---------- Wave B6: usage ledger (record-only) ----------
+
+/// Fold ledger rows (seq order) into run + conversation totals.
+/// `used`/`size` are context occupancy as reported and `cost` is the
+/// agent's cumulative figure, so totals never sum snapshots: a run's
+/// cost delta is its latest reported cost minus the conversation's
+/// latest cost before the run (a drop means the agent reset its
+/// counter, so the run delta is its latest figure). Conversation
+/// cost total = sum of run deltas per currency, which telescopes to
+/// the latest cumulative figure for a single session. No pricing
+/// table: currencies/amounts are only ever as reported.
+pub fn usage_totals(events: &[Value]) -> Value {
+    #[derive(Default)]
+    struct RunAcc {
+        run_id: String,
+        events: i64,
+        used: Option<i64>,
+        size: Option<i64>,
+        cost_amount: Option<f64>,
+        cost_currency: Option<String>,
+        baseline_used: Option<i64>,
+        baseline_cost: Option<(f64, Option<String>)>,
+        first_at: Option<String>,
+        last_at: Option<String>,
+    }
+    let mut runs: Vec<RunAcc> = Vec::new();
+    let mut latest_used: Option<i64> = None;
+    let mut latest_size: Option<i64> = None;
+    let mut latest_cost: Option<(f64, Option<String>)> = None;
+    for e in events {
+        let run_id = e["run_id"].as_str().unwrap_or("").to_string();
+        let idx = match runs.iter().position(|r| r.run_id == run_id) {
+            Some(i) => i,
+            None => {
+                runs.push(RunAcc {
+                    run_id,
+                    baseline_used: latest_used,
+                    baseline_cost: latest_cost.clone(),
+                    first_at: e["created_at"].as_str().map(str::to_string),
+                    ..Default::default()
+                });
+                runs.len() - 1
+            }
+        };
+        let r = &mut runs[idx];
+        r.events += 1;
+        r.last_at = e["created_at"].as_str().map(str::to_string);
+        if let Some(u) = e["used"].as_i64() {
+            r.used = Some(u);
+            latest_used = Some(u);
+        }
+        if let Some(s) = e["size"].as_i64() {
+            r.size = Some(s);
+            latest_size = Some(s);
+        }
+        if let Some(c) = e["cost_amount"].as_f64() {
+            let cur = e["cost_currency"].as_str().map(str::to_string);
+            r.cost_amount = Some(c);
+            r.cost_currency = cur.clone();
+            latest_cost = Some((c, cur));
+        }
+    }
+    let mut cost_totals: Vec<(Option<String>, f64)> = Vec::new();
+    let run_values: Vec<Value> = runs
+        .iter()
+        .map(|r| {
+            let cost_delta = r.cost_amount.map(|c| match &r.baseline_cost {
+                Some((base, cur)) if *cur == r.cost_currency && c >= *base => c - base,
+                _ => c,
+            });
+            if let Some(d) = cost_delta {
+                match cost_totals
+                    .iter_mut()
+                    .find(|(cur, _)| *cur == r.cost_currency)
+                {
+                    Some((_, total)) => *total += d,
+                    None => cost_totals.push((r.cost_currency.clone(), d)),
+                }
+            }
+            json!({
+                "run_id": r.run_id,
+                "events": r.events,
+                "used": r.used,
+                "size": r.size,
+                "used_delta": match (r.used, r.baseline_used) {
+                    (Some(u), Some(b)) => json!(u - b),
+                    (Some(u), None) => json!(u),
+                    _ => Value::Null,
+                },
+                "cost": r.cost_amount.map(|c| json!({
+                    "amount": c, "currency": r.cost_currency })),
+                "cost_delta": cost_delta.map(|d| json!({
+                    "amount": d, "currency": r.cost_currency })),
+                "first_at": r.first_at,
+                "last_at": r.last_at,
+            })
+        })
+        .collect();
+    json!({
+        "events": events.len(),
+        "runs": run_values,
+        "run_count": runs.len(),
+        "latest": {
+            "used": latest_used,
+            "size": latest_size,
+            "cost": latest_cost.map(|(c, cur)| json!({
+                "amount": c, "currency": cur })),
+        },
+        "cost_totals": cost_totals.iter().map(|(cur, total)| json!({
+            "amount": total, "currency": cur })).collect::<Vec<_>>(),
+    })
+}
+
+async fn usage_events_for(st: &AppState, conversation_id: &str) -> Result<Vec<Value>, ApiError> {
+    Ok(fetch_all(
+        &st.pool,
+        "SELECT * FROM usage_events WHERE conversation_id = ? ORDER BY seq",
+        &[json!(conversation_id)],
+    )
+    .await?)
+}
+
+/// GET /api/v1/usage-events?conversation_id=&run_id= — raw ledger rows.
+pub async fn list_usage_events(
+    State(st): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let (clauses, binds) = query_filter(&q, &["conversation_id", "run_id"]);
+    let mut sql = "SELECT * FROM usage_events".to_string();
+    if !clauses.is_empty() {
+        sql.push_str(&format!(" WHERE {}", clauses.join(" AND ")));
+    }
+    sql.push_str(" ORDER BY seq LIMIT 1000");
+    let rows = fetch_all(&st.pool, &sql, &binds).await?;
+    Ok(Json(json!({ "items": rows })).into_response())
+}
+
+/// GET /api/v1/conversations/{id}/usage — conversation totals + per-run
+/// breakdown. Empty totals (not 404) before the first run, so the
+/// session dialog can render it for a brand-new conversation.
+pub async fn conversation_usage(
+    State(st): State<AppState>,
+    Path(conv_id): Path<String>,
+) -> ApiResult {
+    let events = usage_events_for(&st, &conv_id).await?;
+    let mut totals = usage_totals(&events);
+    totals["conversation_id"] = json!(conv_id);
+    Ok(Json(totals).into_response())
+}
+
+/// GET /api/v1/runs/{id}/usage — one run's totals, with its cost
+/// delta measured against the conversation baseline before the run.
+pub async fn run_usage(State(st): State<AppState>, Path(run_id): Path<String>) -> ApiResult {
+    let run = fetch_one(
+        &st.pool,
+        "SELECT conversation_id FROM runs WHERE id = ?",
+        &[json!(run_id.clone())],
+    )
+    .await?
+    .ok_or_else(|| not_found("run"))?;
+    let conv_id = run["conversation_id"].as_str().unwrap_or("").to_string();
+    let events = usage_events_for(&st, &conv_id).await?;
+    let totals = usage_totals(&events);
+    let mine = totals["runs"]
+        .as_array()
+        .and_then(|rs| rs.iter().find(|r| r["run_id"] == run_id).cloned())
+        .unwrap_or_else(|| {
+            json!({"run_id": run_id, "events": 0, "used": null, "size": null,
+                   "used_delta": null, "cost": null, "cost_delta": null})
+        });
+    Ok(Json(json!({
+        "conversation_id": conv_id,
+        "run": mine,
+        "conversation": {
+            "events": totals["events"],
+            "run_count": totals["run_count"],
+            "latest": totals["latest"],
+            "cost_totals": totals["cost_totals"],
+        },
+    }))
+    .into_response())
+}

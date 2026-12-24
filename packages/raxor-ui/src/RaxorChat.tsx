@@ -39,7 +39,7 @@ import {
   GrantsPanel, ModeConfigSelects, NoticeToasts, PlanList, QuoteToolbar,
   ReasoningText, SessionActivityView, ToolTimelineStep, mergeAcpState, mergeSessionState,
   daySeparatorLabel, formatElapsed, formatMessageTime, sameDay,
-  RunsPanel, SessionStatusStrip, SubagentList,
+  RunsPanel, SessionStatusStrip, SubagentList, UsageTotalsPanel,
 } from "./elements.js";
 import {
   ApprovalDecisionProvider, ApprovalInterruptCards, ApprovalsQueue,
@@ -1573,10 +1573,15 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     ) : notConnected,
     ops: status === "connected"
       ? <EffectsLeasesPanel rest={rest} /> : notConnected,
-    activity: activityLog.length
-      ? <SessionActivityView log={activityLog} />
-      : <p className="hint">No session updates yet — title, commands,
-          usage, mode and notices will be recorded here.</p>,
+    activity: status === "connected" ? (
+      <div className="rx-dialog-content" aria-label="Session activity">
+      <UsageTotalsPanel rest={rest} conversationId={conversationId} />
+      {activityLog.length
+        ? <SessionActivityView log={activityLog} />
+        : <p className="hint">No session updates yet — title, commands,
+            usage, mode and notices will be recorded here.</p>}
+      </div>
+    ) : notConnected,
   };
 
   return (
