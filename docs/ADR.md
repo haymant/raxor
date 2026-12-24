@@ -461,6 +461,21 @@ Use a single React + TypeScript application shell that can be served as a web SP
 
 `@raxtor/ui` must provide the CLI entry point (`packages/raxor-ui-cli/` with `"name": "@raxtor/ui"`) so `npx @raxtor/ui` works. Publishing to npm under `https://www.npmjs.com/settings/raxtor/packages` via GitHub Actions OIDC/trusted publishing is first-release scope. **[SUPERSEDED: org is `raxor.ai` (npmjs.com/settings/raxor.ai/packages); `@raxor.ai/ui` is now also the component library name — CLI/library name collision unresolved; nothing published yet, first publish needs LI npm auth. See Revision / RELEASE-SETUP.md.]** Do not invent a second incompatible protocol for embedding. Tauri-specific IPC may be defined using RIGA as a reference, but it is a local transport optimization to `raxor-server`, not ACP implemented in the React package.
 
+**Mention/slash registry (recorded 2026-12-24, Wave B10).** Slash
+commands come from two sources merged in one palette: local commands
+(`/new`, `/dark`, `/light`, executed client-side) and agent commands
+from ACP `available_commands_update` (name + description + optional
+`input.hint`). Selecting an agent command inserts `/name ` plus the
+hint as a *selected* `<hint>` placeholder in the composer (typing
+replaces it; B10 workaround for the composer adapter, which cannot
+prefill/select) and sending passes the literal text to the agent as
+the prompt — RAXOR does not parse or execute agent commands.
+Mentions (`@`) complete from three registries: profiles, agents, and
+workspace files (bound workspace, capped list); selecting inserts a
+directive reference into the prompt text. Neither registry is
+persisted server-side; agent commands re-arrive via session updates
+and the folded session state seed.
+
 First desktop target is macOS. Windows/Linux builds are later. Offline mode means local-only stdio ACP + SQLite + local lake; the local architecture must permit it, but offline UX/sync/migration is deferred.
 
 ## 15. Repository and toolchain

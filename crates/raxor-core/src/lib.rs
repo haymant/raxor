@@ -7,13 +7,15 @@ pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// RFC 3339 UTC timestamp for now, without a chrono dependency.
+/// RFC 3339 UTC timestamp for now (millisecond precision, so run
+/// timing / trace durations are measurable; B9/D1), without a
+/// chrono dependency.
 pub fn now_rfc3339() -> String {
-    let secs = SystemTime::now()
+    let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    rfc3339_from_unix(secs)
+        .unwrap_or_default();
+    let base = rfc3339_from_unix(dur.as_secs() as i64);
+    format!("{}.{:03}Z", &base[..base.len() - 1], dur.subsec_millis())
 }
 
 pub fn rfc3339_from_unix(secs: i64) -> String {

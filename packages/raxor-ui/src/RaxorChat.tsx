@@ -37,6 +37,7 @@ import {
   ContextRing, DataPartView, DraftRestore, FeedbackDialogButton,
   GrantsPanel, ModeConfigSelects, NoticeToasts, PlanList, QuoteToolbar,
   ReasoningText, SessionActivityView, ToolTimelineStep, mergeAcpState, mergeSessionState,
+  daySeparatorLabel, formatElapsed, formatMessageTime, sameDay,
   RunsPanel, SessionStatusStrip, SubagentList,
 } from "./elements.js";
 import {
@@ -133,8 +134,35 @@ function MessageView() {
   const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
   const messageId = useAuiState((st: any) => String(st.message?.id ?? ""));
   const msgAnchor = messageId ? `message:${messageId}` : undefined;
+  // B9: persisted created_at (metadata.custom) or runtime createdAt;
+  // day separator when the previous message is another day; elapsed
+  // from run timing (history) or stream timing (live, set once).
+  const metaKey = useAuiState((st: any) => {
+    const msgs = st.thread?.messages ?? [];
+    const idx = msgs.findIndex((m: any) => m.id === st.message?.id);
+    const mine = idx >= 0 ? msgs[idx] : st.message;
+    const prev = idx > 0 ? msgs[idx - 1] : null;
+    const at = (m: any) => m?.metadata?.custom?.raxorCreatedAt
+      ?? (m?.createdAt ? new Date(m.createdAt).toISOString() : "");
+    const elapsed = mine?.metadata?.custom?.elapsedMs
+      ?? mine?.metadata?.timing?.totalStreamTime ?? "";
+    return `${at(mine)}|${prev ? at(prev) : ""}|${elapsed}`;
+  });
+  const [atIso, prevIso, elapsedRaw] = metaKey.split("|");
+  const at = atIso ? new Date(atIso) : null;
+  const prevAt = prevIso ? new Date(prevIso) : null;
+  const showDay = !!at && (!prevAt || !sameDay(at, prevAt));
+  const elapsedMs = elapsedRaw ? Number(elapsedRaw) : NaN;
+  const timeLabel = at && !Number.isNaN(at.getTime())
+    ? formatMessageTime(at) : "";
   return (
     <MessagePrimitive.Root className="rx-msg">
+      {showDay ? (
+        <div className="rx-day-separator" role="separator"
+          aria-label={daySeparatorLabel(at!)}>
+          <span>{daySeparatorLabel(at!)}</span>
+        </div>
+      ) : null}
       <MessagePrimitive.If user>
         <div className="rx-bubble rx-bubble-user" data-rx-anchor={msgAnchor}>
           {/* Live-sent attachments ride on message.attachments;
@@ -163,6 +191,10 @@ function MessageView() {
             ),
           }} />
         </div>
+        {timeLabel ? (
+          <time className="rx-msg-time rx-msg-time-user"
+            dateTime={atIso}>{timeLabel}</time>
+        ) : null}
       </MessagePrimitive.If>
       <MessagePrimitive.If assistant>
         <div className="rx-bubble rx-bubble-assistant" data-rx-anchor={msgAnchor}>
@@ -291,6 +323,15 @@ function MessageView() {
               </ActionBarPrimitive.Reload>
               <MoreActions />
             </ActionBarPrimitive.Root>
+            {timeLabel ? (
+              <time className="rx-msg-time" dateTime={atIso}
+                title={at?.toLocaleString()}>
+                {timeLabel}
+                {Number.isFinite(elapsedMs) && elapsedMs > 0
+                  ? <span className="rx-msg-elapsed"> · {formatElapsed(elapsedMs)}</span>
+                  : null}
+              </time>
+            ) : null}
             <BranchPickerPrimitive.Root className="rx-branch" hideWhenSingleBranch>
               <BranchPickerPrimitive.Previous className="rx-action" aria-label="Previous branch"><ChevronLeft size={14} /></BranchPickerPrimitive.Previous>
               <BranchPickerPrimitive.Number />/<BranchPickerPrimitive.Count />
@@ -468,8 +509,75 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           description: [c.description,
             c.input?.hint ? `<${c.input.hint}>` : ""].filter(Boolean).join(" · "),
           execute: () => {
-            // After removeOnExecute strips the trigger text.
-            setTimeout(() => composerRef.current?.(`/${c.name} `), 0);
+            // B10: prefill the <hint> as a selected placeholder so
+            // typing replaces it (composer setText + textarea
+            // selection; the slash adapter itself cannot).
+            const hint = c.input?.hint ? `<${c.input.hint}>` : "";
+            setTimeout(() => {
+              if (!hint) {
+                composerRef.current?.(`/${c.name} `);
+                return;
+              }
+              const ta = document.querySelector<HTMLTextAreaElement>(
+                ".rx-composer-input");
+              if (!ta) {
+                composerRef.current?.(`/${c.name} ${hint}`);
+                return;
+              }
+              // Install the interceptor before setText/selection so
+              // even immediate typing cannot race it.
+              setTimeout(() => {
+                ta.focus();
+                const start = ta.value.indexOf(hint);
+                if (start >= 0 && value === null) {
+                  ta.setSelectionRange(start, start + hint.length);
+                }
+              }, 30);
+                // The composer tracks/restores its own cursor, so a
+                // native selection replacement garbles/loses chars
+                // on the first keystrokes. Intercept the typing
+                // burst: replace the placeholder through setText
+                // with a closure-tracked value until blur/Enter/
+                // navigation hands editing back to the composer.
+                let value: string | null = null;
+                const cleanup = () => {
+                  ta.removeEventListener("keydown", onKey, true);
+                  ta.removeEventListener("blur", cleanup);
+                };
+                const onKey = (e: KeyboardEvent) => {
+                  if (value === null) {
+                    if (!ta.value.includes(hint)) { cleanup(); return; }
+                    if (e.key === "Backspace" || e.key === "Delete") {
+                      e.preventDefault(); cleanup();
+                      composerRef.current?.(`/${c.name} `);
+                      return;
+                    }
+                    if (!(e.key.length === 1
+                        && !e.metaKey && !e.ctrlKey && !e.altKey)) return;
+                    value = `/${c.name} `;
+                  }
+                  if (e.key === "Enter" || e.key === "Escape"
+                      || e.key.startsWith("Arrow") || e.key === "Tab") {
+                    cleanup(); return;
+                  }
+                  if (e.key === "Backspace") {
+                    e.preventDefault();
+                    value = value.slice(0, -1);
+                  } else if (e.key.length === 1
+                      && !e.metaKey && !e.ctrlKey && !e.altKey) {
+                    e.preventDefault();
+                    value += e.key;
+                  } else return;
+                  composerRef.current?.(value);
+                  setTimeout(() => {
+                    ta.focus();
+                    ta.setSelectionRange(ta.value.length, ta.value.length);
+                  }, 0);
+                };
+              ta.addEventListener("keydown", onKey, true);
+              ta.addEventListener("blur", cleanup);
+              composerRef.current?.(`/${c.name} ${hint}`);
+            }, 0);
           },
         })),
     ],
@@ -577,6 +685,22 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             ? allRows.filter((r: any) =>
                 !(r.role === "assistant" && r.run_id === resumeRunId))
             : allRows;
+          // B9: run timing for per-message elapsed.
+          const runTiming = new Map<string, number>();
+          try {
+            const rr = await agent.rest(
+              `/runs?conversation_id=${encodeURIComponent(ctx.conversationId)}`);
+            if (rr.ok) {
+              for (const run of items(await rr.json())) {
+                const start = Date.parse(run.started_at ?? run.created_at ?? "");
+                const end = Date.parse(run.completed_at ?? "");
+                if (run.id && Number.isFinite(start) && Number.isFinite(end)
+                    && end >= start) {
+                  runTiming.set(run.id, end - start);
+                }
+              }
+            }
+          } catch { /* timing is best-effort */ }
           const messages = rows
             // Legacy rows from the CUSTOM acp.session_update era never render.
             .filter((r: any) => {
@@ -599,6 +723,13 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                 : null;
               return {
                 id: r.id, role: r.role,
+                createdAt: r.created_at ? new Date(r.created_at) : new Date(),
+                metadata: { custom: {
+                  raxorCreatedAt: r.created_at ?? null,
+                  runId: r.run_id ?? null,
+                  sequence: r.sequence ?? null,
+                  elapsedMs: r.run_id ? runTiming.get(r.run_id) ?? null : null,
+                } },
                 content: parts?.length
                   ? parts
                   : [{ type: "text", text }],
@@ -715,6 +846,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               <Plus size={18} />
             </ComposerPrimitive.AddAttachment>
             <ModeConfigSelects seed={acp}
+              fallbackModel={ctx.profiles.find((p) => p.id === ctx.profileId)?.model_id}
+              modelPersistKey={`${ctx.conversationId}:${ctx.profileId}`}
               onSetMode={(m) => void setMode(m)}
               onSetConfig={(id, v) => void setConfig(id, v)} />
             <span className="rx-composer-spacer" />

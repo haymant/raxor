@@ -451,7 +451,12 @@ test("ACP mapping: plan/notice/subagent/usage/mode/slash/title, no spec-sheet", 
   await page.screenshot({
     path: "../../your_files/raxor-acp-map-slash-dark-2026-12-24.png" });
   await page.getByText("/compact").click();
-  await expect(input).toHaveValue("/compact ", { timeout: 10_000 });
+  // B10: hint prefilled as selected placeholder, typing replaces it.
+  await expect(input).toHaveValue("/compact <focus instructions>",
+    { timeout: 10_000 });
+  await expect.poll(() => input.evaluate((el: HTMLTextAreaElement) =>
+    el.value.slice(el.selectionStart ?? 0, el.selectionEnd ?? 0)))
+    .toBe("<focus instructions>");
 });
 
 test("reload + switch restore reasoning/tools/plan/approval/title/usage", async ({ page }) => {
@@ -1464,4 +1469,71 @@ test("B4: embedded half-width container contains dialogs", async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 700 });
   await page.waitForTimeout(400);
   expect(await within(wf)).toBe(true);
+});
+
+test("B5/B9/B10: model selector persists, timestamps/separators, slash hint", async ({ page }) => {
+  await login(page);
+  // B5: model selector round-trips + persists per conversation/profile.
+  const model = page.getByLabel("Model");
+  await expect(model).toBeVisible({ timeout: 15_000 });
+  await model.selectOption("fake-2");
+  await expect(model).toHaveValue("fake-2", { timeout: 10_000 });
+  const persisted = await page.evaluate(() =>
+    Object.entries(localStorage).filter(([k]) => k.startsWith("raxor-model:")));
+  expect(persisted.length).toBeGreaterThan(0);
+  expect(persisted[0][1]).toBe("fake-2");
+  await expect(page.locator('[data-slot="model-selector"]')).toBeVisible();
+
+  // Agent commands arrive with the first prompt's session updates.
+  await page.getByPlaceholder(/Send a message/).fill("seed commands");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/).last())
+    .toBeVisible({ timeout: 15_000 });
+  // B10: slash hint placeholder selected + replaceable by typing.
+  const input = page.getByPlaceholder(/Send a message/);
+  await input.click();
+  await input.pressSequentially("/");
+  await expect(page.getByText("/compact")).toBeVisible({ timeout: 10_000 });
+  await page.getByText("/compact").click();
+  await expect(input).toHaveValue("/compact <focus instructions>",
+    { timeout: 10_000 });
+  await page.keyboard.type("keep decisions");
+  await expect(input).toHaveValue("/compact keep decisions");
+  await input.fill("");
+
+  // B9 seeded history: two days via REST import timestamps.
+  const convId = `b9-${Date.now()}`;
+  const headers = { authorization: `Bearer ${token}`,
+    "content-type": "application/json" };
+  await fetch(`${BASE}/api/v1/conversations`, { method: "POST", headers,
+    body: JSON.stringify({ id: convId, title: "B9 seeded" }) });
+  const yesterday = new Date(Date.now() - 86400000).toISOString();
+  const today = new Date().toISOString();
+  for (const [seq, role, text, at] of [
+    [1, "user", "yesterday question", yesterday],
+    [2, "assistant", "yesterday answer", yesterday],
+    [3, "user", "today question", today],
+    [4, "assistant", "today answer", today],
+  ] as const) {
+    const r = await fetch(`${BASE}/api/v1/messages`, { method: "POST", headers,
+      body: JSON.stringify({ conversation_id: convId, role, sequence: seq,
+        created_at: at, content: { text },
+        parts: [{ type: "text", text }] }) });
+    expect(r.ok).toBe(true);
+  }
+  await page.evaluate((id) => localStorage.setItem("raxor-conversation", id), convId);
+  await reconnect(page);
+  await expect(page.getByText("yesterday answer")).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator(".rx-day-separator")).toHaveCount(2);
+  await expect(page.locator(".rx-day-separator").first()).toContainText("Yesterday");
+  await expect(page.locator(".rx-day-separator").last()).toContainText("Today");
+  await expect(page.locator(".rx-msg-time").first()).toBeVisible();
+  // Live run then reload: elapsed from run timing in footer.
+  await page.getByPlaceholder(/Send a message/).fill("timing probe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/).last())
+    .toBeVisible({ timeout: 15_000 });
+  await reconnect(page);
+  await expect(page.locator(".rx-msg-elapsed").last())
+    .toBeVisible({ timeout: 15_000 });
 });

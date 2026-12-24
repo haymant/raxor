@@ -261,6 +261,9 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "content_json",
                 "parts_json",
                 "sequence",
+                // B9: import/seed history with original timestamps;
+                // bridge-written rows always stamp server time.
+                "created_at",
             ],
         },
         _ => return None,

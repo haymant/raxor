@@ -15,6 +15,28 @@ import { CodeBlock, guessCodeLanguage } from "./highlight.js";
  */
 
 export type RestFn = (path: string, init?: RequestInit) => Promise<Response>;
+
+// ---------- B9 timestamps / day separators / timing ----------
+export function daySeparatorLabel(d: Date, now = new Date()): string {
+  const start = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((start(now) - start(d)) / 86400000);
+  if (diff === 0) return "Today";
+  if (diff === 1) return "Yesterday";
+  return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric",
+    ...(d.getFullYear() !== now.getFullYear() ? { year: "numeric" } : {}) });
+}
+export function sameDay(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth()
+    && a.getDate() === b.getDate();
+}
+export function formatMessageTime(d: Date): string {
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+export function formatElapsed(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
+  return `${Math.floor(ms / 60000)}m ${Math.round((ms % 60000) / 1000)}s`;
+}
 const items = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
 
 // ---------- tool use: code diff / terminal block ----------
@@ -868,10 +890,27 @@ export function NoticeToasts() {
  *  dropped when real modes exist, so mode never renders twice.
  *  Inline budget is two labelled selects (mode + model first); the
  *  rest go into a "More settings" popover to keep the composer compact. */
-export function ModeConfigSelects({ seed, onSetMode, onSetConfig }: {
+/** B5: first-class model selector state. Agent config option
+ *  (category/id "model") wins and round-trips set_config_option;
+ *  else profile model_id shows read-only; else no dead control. */
+export function modelSelectorState(configs: any[], fallbackModel?: string):
+  { kind: "select"; option: any } | { kind: "readonly"; model: string }
+  | { kind: "none" } {
+  const option = configs.find((o) => o?.category === "model" || o?.id === "model");
+  if (option) return { kind: "select", option };
+  if (fallbackModel) return { kind: "readonly", model: fallbackModel };
+  return { kind: "none" };
+}
+
+export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
+  fallbackModel, modelPersistKey }: {
   seed?: any;
   onSetMode: (modeId: string) => void;
   onSetConfig: (configId: string, value: any) => void;
+  /** Profile model_id, shown read-only when agent exposes no model option. */
+  fallbackModel?: string;
+  /** Persist model choice per conversation+profile (localStorage). */
+  modelPersistKey?: string;
 }) {
   const live = useAcpState();
   const [moreOpen, setMoreOpen] = useState(false);
@@ -910,8 +949,30 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig }: {
     // Model first (ModelSelector), then agent order.
     .sort((a: any, b: any) =>
       (a.category === "model" ? 0 : 1) - (b.category === "model" ? 0 : 1));
-  if (!modes.length && !configs.length && !acp.currentModeId) return null;
-  const inlineBudget = Math.max(0, 2 - (modes.length || acp.currentModeId ? 1 : 0));
+  const modelState = modelSelectorState(configs, fallbackModel);
+  // Restore persisted model choice once per conversation+profile
+  // when the agent's model option appears and differs.
+  const appliedModelRef = useRef("");
+  useEffect(() => {
+    if (!modelPersistKey || modelState.kind !== "select") return;
+    const saved = localStorage.getItem(`raxor-model:${modelPersistKey}`);
+    const opt = modelState.option;
+    const current = opt.kind?.currentValue ?? opt.currentValue;
+    const values = (opt.kind?.options ?? opt.options ?? [])
+      .flatMap((o: any) => Array.isArray(o.options) ? o.options : [o])
+      .map((o: any) => o.value);
+    const stamp = `${modelPersistKey}:${saved}`;
+    if (saved && saved !== current && values.includes(saved)
+        && appliedModelRef.current !== stamp) {
+      appliedModelRef.current = stamp;
+      onSetConfig(opt.id, saved);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modelPersistKey, JSON.stringify(modelState)]);
+  if (!modes.length && !configs.length && !acp.currentModeId
+      && modelState.kind === "none") return null;
+  const inlineBudget = Math.max(0, 2 - (modes.length || acp.currentModeId ? 1 : 0)
+    - (modelState.kind === "readonly" ? 1 : 0));
   const inline = configs.slice(0, inlineBudget);
   const overflow = configs.slice(inlineBudget);
 
@@ -931,12 +992,20 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig }: {
     }
     const flat = options.flatMap((o: any) =>
       Array.isArray(o.options) ? o.options : [o]);
+    const isModel = opt.category === "model" || opt.id === "model";
     return (
-      <label key={opt.id} className="rx-select-wrap" title={opt.description ?? label}>
-        <span className="rx-select-label">{label}</span>
-        <select className="rx-mode-select" aria-label={label}
+      <label key={opt.id} className="rx-select-wrap" title={opt.description ?? label}
+        data-slot={isModel ? "model-selector" : undefined}>
+        <span className="rx-select-label">{isModel ? "Model" : label}</span>
+        <select className="rx-mode-select" aria-label={isModel ? "Model" : label}
           value={current ?? flat[0]?.value}
-          onChange={(e) => onSetConfig(opt.id, e.target.value)}>
+          onChange={(e) => {
+            if (isModel && modelPersistKey) {
+              localStorage.setItem(
+                `raxor-model:${modelPersistKey}`, e.target.value);
+            }
+            onSetConfig(opt.id, e.target.value);
+          }}>
           {flat.map((o: any) => (
             <option key={o.value} value={o.value} title={o.description}>
               {o.name ?? o.value}
@@ -964,6 +1033,13 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig }: {
         <span className="rx-select-wrap" title="Agent mode">
           <span className="rx-select-label">Mode</span>
           <span className="rx-select-value">{acp.currentModeId}</span>
+        </span>
+      ) : null}
+      {modelState.kind === "readonly" ? (
+        <span className="rx-select-wrap" title="Model from profile (agent exposes no model selector)"
+          data-slot="model-selector-readonly">
+          <span className="rx-select-label">Model</span>
+          <span className="rx-select-value">{modelState.model}</span>
         </span>
       ) : null}
       {inline.map(configControl)}

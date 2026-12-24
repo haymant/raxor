@@ -886,3 +886,14 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 :root[data-theme="dark"] .hljs-type { color: #67e8f9; }
 .rx-root[data-theme="dark"] .hljs-attr,
 :root[data-theme="dark"] .hljs-attr { color: #f9a8d4; }
+
+/* B9 timestamps / day separators */
+.rx-day-separator { display: flex; align-items: center; gap: 10px;
+  margin: 10px 0 2px; color: var(--rx-muted); font-size: 11px;
+  font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.rx-day-separator::before, .rx-day-separator::after {
+  content: ""; flex: 1; border-top: 1px solid var(--rx-border); }
+.rx-msg-time { color: var(--rx-muted); font-size: 11px;
+  font-variant-numeric: tabular-nums; }
+.rx-msg-time-user { align-self: flex-end; margin-top: 2px; }
+.rx-msg-elapsed { color: var(--rx-muted); }
