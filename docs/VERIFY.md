@@ -1,0 +1,241 @@
+# Verifying RAXOR features by hand (Mac)
+
+Date: 2026-12-25. Baseline: `3ae7f83`. Every feature below was
+re-verified on 2026-12-25 with its Playwright test against the real
+server + deterministic fake ACP agent (10/10 passed, one test per
+feature). The fake agent is the reference: it emits exactly the ACP
+shapes these features consume, so a pass proves the RAXOR side.
+Where a feature needs the agent to *produce* something (citations,
+generative parts, frontend-tool calls, effort options, guardrail
+notices, usage numbers), Copilot/OpenCode only show it if they emit
+that shape — absence with a real agent is an agent-capability gap,
+not proof the feature is broken. Those cases are marked
+**agent-dependent**.
+
+## Setup (once)
+
+```bash
+cd ~/git/haymant/raxor && git pull
+cargo build -p raxor-server -p raxor-fake-agent   # fake sits beside server binary
+cargo run -p raxor-server                          # terminal 1, 127.0.0.1:8787
+npx pnpm@12.30.1 install && npx pnpm@12.30.1 dev:ui # terminal 2, http://127.0.0.1:5173
+```
+
+Open <http://127.0.0.1:5173>. The **ACP service** dialog is open by
+default: Server URL `http://127.0.0.1:8787`, API key from
+`.raxor-lake/bootstrap-api-key.txt` (or your `RAXOR_LAKE_DIR`), then
+**Connect**. The seeded **Default (fake agent)** profile is selected
+unless you changed it — all prompts below assume the fake profile
+and a fresh conversation (header **New conversation** icon) unless
+stated. Dialogs open from the tiny header icons (hover for tooltips;
+narrow windows put them under the **⋯** overflow menu).
+
+Automated equivalent for everything below:
+
+```bash
+cargo build -p raxor-server -p raxor-fake-agent
+cd e2e && npx playwright test -g "B6:|B8:|C1:|C2:|C3:|C5:|C6:|D4:|D5:|D6:"
+```
+
+(first run only: `npx playwright install chromium`).
+
+---
+
+## 1. Usage ledger (B6) — agent-dependent numbers
+
+1. Send: `usage please`
+2. Wait for `You said: usage please`.
+3. Open the **Session activity** dialog (Activity header icon).
+
+Expected: a usage-totals line `42,000 / 200,000 tokens · USD 0.0123 ·
+1 run` (the fake agent reports used=42000, size=200000, cost
+USD 0.0123 on every prompt). Send another prompt and reopen: runs
+increment, cost accumulates by delta, token count stays the latest
+snapshot (never summed). The ledger is record-only — RAXOR has no
+pricing table; with Copilot it shows whatever `usage_update` Copilot
+sends, or nothing if it sends none.
+
+Test: `npx playwright test -g "B6:"` ·
+`cargo test -p raxor-server b6_`
+
+## 2. Citations contract (B8) — agent-dependent producer
+
+1. Send: `sources sample please`
+
+Expected: text citing `[1]`/`[2]` rendered as inline citation chips
+linking to `https://example.com/raxor-spec`, plus a sources list
+("RAXOR protocol spec", "RAXOR summary") under the message. Reload +
+reconnect: chips and list persist.
+
+Negative check: send `malformed sources please` → reply
+`Malformed sources sent.` with **no** new sources card and no
+`javascript:` link (malformed `raxor.sources` parts degrade to
+state-only). RAXOR never fabricates citations; a real agent must
+emit the `raxor.sources` v1 data part.
+
+Test: `npx playwright test -g "B8:"` ·
+`cargo test -p raxor-server b8_ dataparts`
+
+## 3. Edit / branch fork (C1)
+
+1. Send `branch alpha original`, wait for the reply.
+2. Send `branch beta original`, wait for the second reply.
+3. Hover the **second user message** → **Edit message** (pencil).
+4. Change text to `branch beta edited` → **Save & branch**.
+
+Expected: edited message replaces the original in view, chip
+`Edited · new branch`, a branch note saying the session was
+**resumed** (fake advertises resume), and a BranchPicker
+(`‹ 2/2 ›`-style) on the message. **Previous branch** shows
+`branch beta original`; **Next branch** returns to the edited text.
+Reload + reconnect: both branches still navigable. Honest gap: ACP
+load/resume has no fork-point parameter, so a resumed fork may carry
+original-branch context — the UI labels the continuation mode.
+
+Test: `npx playwright test -g "C1:"` ·
+`cargo test -p raxor-server c1_`
+
+## 4. Frontend tools (C2) — host-page feature, agent-dependent call
+
+Frontend tools are registered by the embedding host page, so use the
+built-in harness: open <http://127.0.0.1:5173/?host=frontend-tools>
+(connect as usual). A `Host value: host-value-42` strip sits above
+the chat; the harness registers `get_host_value` (read) and
+`set_host_value` (mutating, confirm required).
+
+1. Send: `please use the frontend get value`
+   → reply `Frontend tool result received: …host-value-42…`; the
+   tool-call part with its result is persisted (survives reload).
+2. Send: `please use the frontend set value`
+   → a confirm card for `set_host_value` appears and the host value
+   is still `host-value-42`. Click **Confirm** → host strip becomes
+   `host-set-by-agent`, result returns to the agent.
+3. Send it again and click **Decline** → host value unchanged, agent
+   receives a "declined frontend tool" error result.
+
+With Copilot this only fires if the agent calls a declared frontend
+tool by name (turn-boundary only; ACP has no mid-prompt channel) —
+real-agent compliance is unverified.
+
+Test: `npx playwright test -g "C2:"` ·
+`cargo test -p raxor-server c2_`
+
+## 5. Generative-UI allowlist (C3) — agent-dependent producer
+
+1. Send `chart sample please` → bar-chart card "Runs per day"
+   (Mon 3, Tue 7, Wed 5 runs).
+2. Send `table sample please` → table card "Scores" (alpha/beta).
+3. Send `invalid chart please` → reply `Invalid chart sent.` and
+   **no** new card: unknown kinds (`pie-chart`) are state-only.
+   Allowlist is `table` / `spec-sheet` / `bar-chart`, server-validated
+   and size-capped; no arbitrary HTML/component from the agent.
+4. Reload + reconnect: both cards persist.
+
+Test: `npx playwright test -g "C3:"` ·
+`cargo test -p raxor-server dataparts`
+
+## 6. Effort via config + guardrail notice (C5) — agent-dependent
+
+Effort: with the fake profile the composer shows a labelled
+**Effort** select (Medium) beside Mode/Model — it is an agent
+config option (`thought_level` category), round-tripped via
+`session/set_config_option`. Change it to **High**; it stays High
+after the next prompt. RAXOR invents no effort parameter: if
+Copilot exposes no such option, no Effort select appears (check
+Session activity → "ACP shape diagnostics" for what it sent).
+
+Guardrail: send `guardrail please` → a persistent alert
+`Guardrail: part of the response was filtered` (role=alert) above
+the reply, dismissible via its close button. It appears only when
+the agent sends a notice with guardrail severity.
+
+Test: `npx playwright test -g "C5:"`
+
+## 7. Diff expansion in approval card (C6)
+
+1. Send: `diff permission please`
+2. Approval card appears gating "Edit greeting files" with two
+   per-file diffs: `greeting.txt` (+2 −1) and `notes.md`, collapsed.
+3. Expand `greeting.txt` → `-hello world` / `+hello RAXOR` lines;
+   expand `notes.md` → `+# Notes`. Inspection is read-only.
+4. Click **Allow Once** → `Permission granted; command ran.`
+   One gate decides the whole tool call; there is no per-hunk
+   accept (needs agent protocol support).
+
+With Copilot, the same expansion appears whenever its permission
+request carries ACP diff content.
+
+Test: `npx playwright test -g "C6:"`
+
+## 8. Git-status endpoint (D4)
+
+1. Open the **Workspace** dialog (folder header icon).
+2. Enter a git repo path you own (e.g. `~/git/haymant/raxor`) in
+   **Workspace root path** → **Register workspace**.
+
+Expected: a git-status line with branch name and `clean` (or your
+repo's real state), read host-side from the bound root. Then modify
+a tracked file and create an untracked file in that repo, click
+**Refresh git status** → `dirty (staged 0, unstaged 1, untracked 1)`
+(counts per your changes). Paths outside the bound root are
+rejected server-side; the Petri worktree token prefers this live
+status and falls back to history-derived state.
+
+Test: `npx playwright test -g "D4:"` ·
+`cargo test -p raxor-server d4_`
+
+## 9. Petri subagent substitution (D5)
+
+1. Send: `hi tool d5 probe` — wait for `Tool finished.` and the
+   Subagents card ("Research helper").
+2. Open the **Workflow** dialog → title-bar toggle **Tool level**.
+
+Expected: a substitution transition `Subagent: Research helper`
+labelled `substitution · subagent`, with two fusion places
+(context in/out ports) and fusion arcs; readonly version unchanged.
+Drag the substitution node, reload + reconnect, reopen Workflow →
+Tool level: the node is where you left it (layout persists).
+Optional: **Export diagram JSON** (download icon in the diagram
+toolbar), start a New conversation, import the file (upload icon /
+drag-drop) → "Imported snapshot" banner with the substitution node
+rendered from the file alone. Observability only — substitution
+does not execute anything. With Copilot, a substitution node appears
+only if it emits subagent updates.
+
+Test: `npx playwright test -g "D5:"`
+
+## 10. Profile / policy editor (D6)
+
+1. Send any prompt first (e.g. `d6 hello`) so a run exists.
+2. Open the **Agent** dialog (Bot header icon).
+
+Expected: profile editor (name/model/…), an API-keys **read-only**
+list (ids/scopes, e.g. `bootstrap … admin`) and **no admin-key input
+anywhere** — key admin stays CLI/REST, the admin key never enters
+the browser. Change **Profile model** to e.g. `fake-model-d6` →
+**Save profile (new revision)** → `Profile saved as revision N`;
+earlier runs keep their original profile revision (Runs dialog).
+Change **Policy rule shell** to `deny` → **Save policy (new
+revision)** → `Approval policy … saved as revision N` (set it back
+to `approval` afterwards if you want approval cards in later
+checks). Policy mutations require approve scope server-side.
+
+Test: `npx playwright test -g "D6:"` ·
+`cargo test -p raxor-server d6_`
+
+---
+
+## Summary
+
+| # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |
+|---|---|---|---|---|
+| 1 | Usage ledger | `usage please` | Session activity dialog | numbers yes |
+| 2 | Citations | `sources sample please` / `malformed sources please` | inline chips + sources list | producer yes |
+| 3 | Edit/branch | edit 2nd user message | BranchPicker + chip | continuation mode |
+| 4 | Frontend tools | `?host=frontend-tools`, `please use the frontend get/set value` | host strip + confirm card | call yes |
+| 5 | Generative UI | `chart sample` / `table sample` / `invalid chart please` | chart/table cards | producer yes |
+| 6 | Effort + guardrail | composer Effort select; `guardrail please` | composer; alert banner | both yes |
+| 7 | Diff expansion | `diff permission please` | approval card file diffs | diff content |
+| 8 | Git status | register a repo path | Workspace dialog status line | no |
+| 9 | Subagent substitution | `hi tool d5 probe` | Workflow → Tool level | subagent updates |
+| 10 | Profile/policy editor | any prompt, then Agent dialog | editor + read-only keys | no |

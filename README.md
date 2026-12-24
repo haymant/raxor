@@ -6,6 +6,7 @@ browser/Tauri clients. `@raxor.ai/react` is a headless React package on
 `@ag-ui/client` following CopilotKit UI conventions (no CopilotKit dependency).
 
 See `docs/ADR.md`, `docs/DECISIONS.md`, `docs/PROGRESS.md`.
+To verify features by hand with the fake agent, see `docs/VERIFY.md`.
 
 ## Quick start (local)
 
