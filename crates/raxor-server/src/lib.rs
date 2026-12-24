@@ -13,9 +13,69 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
+use axum::http::{header, HeaderValue, Method};
 use config::Config;
 use std::sync::Arc;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+/// CORS allowlist (Wave A4): `RAXOR_SERVER_PUBLIC_ORIGIN` is a
+/// comma-separated list of exact origins (e.g.
+/// `https://chat.example.com,https://admin.example.com`); when set,
+/// only those origins may call the API from a browser. When unset
+/// (local dev), only loopback origins (localhost / 127.0.0.1 / ::1,
+/// any port) are allowed — never `Any`, so a foreign website cannot
+/// drive a visitor's browser against a reachable raxor-server.
+pub fn parse_public_origins(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(|o| o.trim().trim_end_matches('/').to_string())
+        .filter(|o| !o.is_empty())
+        .collect()
+}
+
+pub fn origin_allowed(origin: &str, allowlist: &[String]) -> bool {
+    let origin = origin.trim_end_matches('/');
+    if !allowlist.is_empty() {
+        return allowlist.iter().any(|o| o == origin);
+    }
+    // Dev default: loopback only, any port, http or https.
+    let Some((scheme, host_port)) = origin.split_once("://") else {
+        return false;
+    };
+    if scheme != "http" && scheme != "https" {
+        return false;
+    }
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        // [::1]:5173
+        match rest.split_once(']') {
+            Some((h, _)) => h,
+            None => return false,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+pub fn cors_layer(public_origin: Option<&str>) -> CorsLayer {
+    let allowlist = parse_public_origins(public_origin);
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
+            origin
+                .to_str()
+                .map(|o| origin_allowed(o, &allowlist))
+                .unwrap_or(false)
+        }))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+        .max_age(std::time::Duration::from_secs(3600))
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -38,10 +98,7 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
 }
 
 pub fn router(state: AppState) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+    let cors = cors_layer(state.cfg.public_origin.as_deref());
     Router::new()
         .route("/ag-ui", post(bridge::ag_ui))
         .route("/api/v1/health", get(routes::health))

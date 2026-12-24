@@ -1,0 +1,212 @@
+//! Wave A acceptance tests (docs/WAVES.md): A1 reattach, A3
+//! user-title-wins, A4 CORS, A5 attachment ACP leg, A6/A7 approval
+//! queue + nested subagent approval (server legs).
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use raxor_server::{build_state, config::Config, router};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+fn fake_bin() -> String {
+    if let Ok(p) = std::env::var("RAXOR_FAKE_AGENT_BIN") {
+        return p;
+    }
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug/raxor-fake-agent");
+    p.to_string_lossy().to_string()
+}
+
+async fn setup() -> (axum::Router, String, std::path::PathBuf) {
+    setup_with_origin(None).await
+}
+
+async fn setup_with_origin(
+    public_origin: Option<String>,
+) -> (axum::Router, String, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("raxor-wa-{}", raxor_core::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config {
+        database_url: format!("sqlite://{}/raxor.db", dir.display()),
+        lake_dir: dir.join("lake"),
+        admin_api_key: None,
+        bootstrap_keys_env: None,
+        public_origin,
+        bind: "127.0.0.1:0".into(),
+        fake_agent_bin: fake_bin(),
+        acp_tunnel_token: None,
+        remote_acp_url: None,
+        max_artifact_bytes: 1024 * 1024,
+    };
+    let state = build_state(cfg).await.unwrap();
+    let token = std::fs::read_to_string(dir.join("lake/bootstrap-api-key.txt"))
+        .unwrap()
+        .trim()
+        .to_string();
+    (router(state), token, dir)
+}
+
+async fn req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let body = match body {
+        Some(v) => {
+            b = b.header("content-type", "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let res = app.clone().oneshot(b.body(body).unwrap()).await.unwrap();
+    let status = res.status();
+    let hdrs = res.headers().clone();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24)
+        .await
+        .unwrap();
+    (status, hdrs, String::from_utf8_lossy(&bytes).to_string())
+}
+
+async fn post(app: &axum::Router, uri: &str, token: &str, body: Value) -> (StatusCode, String) {
+    let (s, _, b) = req(app, "POST", uri, Some(token), &[], Some(body)).await;
+    (s, b)
+}
+
+async fn get_json(app: &axum::Router, uri: &str, token: &str) -> Value {
+    let (s, _, b) = req(app, "GET", uri, Some(token), &[], None).await;
+    assert_eq!(s, StatusCode::OK, "GET {uri}: {b}");
+    serde_json::from_str(&b).unwrap()
+}
+
+fn events(sse: &str) -> Vec<Value> {
+    sse.lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .filter_map(|d| serde_json::from_str(d.trim()).ok())
+        .collect()
+}
+
+fn text_of(ev: &[Value]) -> String {
+    ev.iter()
+        .filter(|e| e["type"] == "TEXT_MESSAGE_CONTENT")
+        .filter_map(|e| e["delta"].as_str())
+        .collect()
+}
+
+// ---------- A4: CORS tightening ----------
+
+#[tokio::test]
+async fn cors_dev_default_loopback_only() {
+    let (app, _token, dir) = setup().await;
+    // Preflight from a loopback dev origin: allowed, echoed back.
+    let (s, hdrs, _) = req(
+        &app,
+        "OPTIONS",
+        "/api/v1/conversations",
+        None,
+        &[
+            ("origin", "http://localhost:5173"),
+            ("access-control-request-method", "POST"),
+            ("access-control-request-headers", "authorization,content-type"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("access-control-allow-origin").unwrap(),
+        "http://localhost:5173"
+    );
+    // 127.0.0.1 any port also allowed (Playwright/Vite dev).
+    let (s, hdrs, _) = req(
+        &app,
+        "OPTIONS",
+        "/ag-ui",
+        None,
+        &[
+            ("origin", "http://127.0.0.1:5173"),
+            ("access-control-request-method", "POST"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("access-control-allow-origin").unwrap(),
+        "http://127.0.0.1:5173"
+    );
+    // Foreign origin: no allow-origin header (browser blocks it).
+    let (_s, hdrs, _) = req(
+        &app,
+        "OPTIONS",
+        "/api/v1/conversations",
+        None,
+        &[
+            ("origin", "https://evil.example.com"),
+            ("access-control-request-method", "POST"),
+        ],
+        None,
+    )
+    .await;
+    assert!(
+        hdrs.get("access-control-allow-origin").is_none(),
+        "foreign origin must not be allowed: {hdrs:?}"
+    );
+    // Lookalike hosts are not loopback.
+    assert!(!raxor_server::origin_allowed(
+        "http://localhost.evil.example.com",
+        &[]
+    ));
+    assert!(!raxor_server::origin_allowed("http://127.0.0.1.evil.com", &[]));
+    assert!(raxor_server::origin_allowed("http://[::1]:5173", &[]));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn cors_public_origin_allowlist() {
+    let (app, _token, dir) =
+        setup_with_origin(Some("https://chat.example.com, https://admin.example.com/".into()))
+            .await;
+    let (s, hdrs, _) = req(
+        &app,
+        "OPTIONS",
+        "/api/v1/conversations",
+        None,
+        &[
+            ("origin", "https://chat.example.com"),
+            ("access-control-request-method", "GET"),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        hdrs.get("access-control-allow-origin").unwrap(),
+        "https://chat.example.com"
+    );
+    // With an explicit allowlist, loopback is no longer implicitly allowed.
+    let (_s, hdrs, _) = req(
+        &app,
+        "OPTIONS",
+        "/api/v1/conversations",
+        None,
+        &[
+            ("origin", "http://localhost:5173"),
+            ("access-control-request-method", "GET"),
+        ],
+        None,
+    )
+    .await;
+    assert!(hdrs.get("access-control-allow-origin").is_none());
+    std::fs::remove_dir_all(&dir).ok();
+}
