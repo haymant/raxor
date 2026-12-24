@@ -168,7 +168,7 @@ function MessageView() {
         </div>
       ) : null}
       <MessagePrimitive.If user>
-        <div className="rx-bubble rx-bubble-user" data-rx-anchor={msgAnchor}>
+        <div className="rx-bubble rx-bubble-user" dir="auto" data-rx-anchor={msgAnchor}>
           {/* Live-sent attachments ride on message.attachments;
               after reload they return as image/file content parts. */}
           <MessagePrimitive.Attachments>
@@ -201,7 +201,7 @@ function MessageView() {
         ) : null}
       </MessagePrimitive.If>
       <MessagePrimitive.If assistant>
-        <div className="rx-bubble rx-bubble-assistant" data-rx-anchor={msgAnchor}>
+        <div className="rx-bubble rx-bubble-assistant" dir="auto" data-rx-anchor={msgAnchor}>
           <MessagePrimitive.GroupedParts
             groupBy={groupPartByType({
               reasoning: ["group-reasoning"],
@@ -844,7 +844,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                 <span key={queueItem.id} className="rx-queued-chip"
                   data-slot="queued-message">
                   <span className="rx-queued-label">Queued</span>
-                  <QueueItemPrimitive.Text className="rx-queued-text" />
+                  <QueueItemPrimitive.Text className="rx-queued-text" dir="auto" />
                   <QueueItemPrimitive.Remove className="rx-queued-remove"
                     aria-label="Cancel queued message"
                     title="Cancel queued message">
@@ -867,8 +867,12 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             )}
           </ComposerPrimitive.Attachments>
           </div>
+          {/* E8: dir="auto" on message bubbles + composer (+ queued
+              chips) so mixed-direction content renders sanely; no
+              i18n framework / full RTL layout for v1 (WAVES E8). */}
           <ComposerPrimitive.Input
             className="rx-composer-input"
+            dir="auto"
             placeholder="Send a message…  (/ commands, @ mentions)"
             aria-label="Message"
             rows={1}

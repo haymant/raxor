@@ -1885,3 +1885,25 @@ test("B3: LaTeX math lazy assistant-only, currency + raw HTML sanitized", async 
   await expect(user).toContainText("$y^2$");
   await expect(user.locator(".katex")).toHaveCount(0);
 });
+
+test("E8: dir=auto message/composer, RTL text renders rtl", async ({ page }) => {
+  await login(page);
+  const input = page.getByPlaceholder("Send a message…");
+  await expect(input).toHaveAttribute("dir", "auto");
+  // Arabic (RTL) in the composer flips its direction.
+  await input.fill("مرحبا بالعالم");
+  await expect.poll(() => input.evaluate(
+    (el) => getComputedStyle(el).direction)).toBe("rtl");
+  await page.getByRole("button", { name: "Send" }).click();
+  const user = page.locator(".rx-bubble-user").last();
+  await expect(user).toHaveAttribute("dir", "auto");
+  await expect.poll(() => user.evaluate(
+    (el) => getComputedStyle(el).direction)).toBe("rtl");
+  // Assistant echo starts with Latin, so its bubble stays ltr —
+  // direction is per-message, not a global flip.
+  const assistant = page.locator(".rx-bubble-assistant").last();
+  await expect(assistant).toContainText("You said:", { timeout: 15_000 });
+  await expect(assistant).toHaveAttribute("dir", "auto");
+  await expect.poll(() => assistant.evaluate(
+    (el) => getComputedStyle(el).direction)).toBe("ltr");
+});

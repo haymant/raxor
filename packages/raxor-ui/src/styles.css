@@ -982,3 +982,8 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-md .katex-display { overflow-x: auto; overflow-y: hidden;
   padding: 4px 0; margin: 8px 0; }
 .rx-md .katex { font-size: 1.05em; }
+
+/* E8 dir=auto: per-message/composer direction from first strong
+   character; alignment follows direction, layout stays LTR shell. */
+.rx-bubble[dir="auto"], .rx-composer-input[dir="auto"],
+.rx-queued-text[dir="auto"] { unicode-bidi: plaintext; text-align: start; }
