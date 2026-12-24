@@ -210,3 +210,50 @@ async fn cors_public_origin_allowlist() {
     assert!(hdrs.get("access-control-allow-origin").is_none());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---------- A3: user-title-wins ----------
+
+#[tokio::test]
+async fn user_title_wins_over_agent_session_info() {
+    let (app, token, dir) = setup().await;
+    // Conversation created by a run adopts the agent title.
+    let (s, _body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({"threadId": "conv-title-1", "runId": "run-title-1",
+               "messages": [{"id": "m1", "role": "user", "content": "hello title"}],
+               "forwardedProps": {}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let conv = get_json(&app, "/api/v1/conversations/conv-title-1", &token).await;
+    assert_eq!(conv["title"], "Fake: hello title", "{conv}");
+    assert_eq!(conv["title_source"], "agent", "{conv}");
+
+    // User rename via PATCH, then another run: agent title must not clobber.
+    let (s, _, body) = req(
+        &app,
+        "PATCH",
+        "/api/v1/conversations/conv-title-1",
+        Some(&token),
+        &[],
+        Some(json!({"title": "My renamed thread"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let (s, _body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({"threadId": "conv-title-1", "runId": "run-title-2",
+               "messages": [{"id": "m2", "role": "user", "content": "another prompt"}],
+               "forwardedProps": {}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let conv = get_json(&app, "/api/v1/conversations/conv-title-1", &token).await;
+    assert_eq!(conv["title"], "My renamed thread", "{conv}");
+    assert_eq!(conv["title_source"], "user", "{conv}");
+    std::fs::remove_dir_all(&dir).ok();
+}

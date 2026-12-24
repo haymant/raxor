@@ -70,6 +70,7 @@ pub fn entity(name: &str) -> Option<Entity> {
             columns: &[
                 "id",
                 "title",
+                "title_source",
                 "active_session_id",
                 "primary_workspace_id",
                 "primary_worktree_id",
@@ -385,6 +386,16 @@ pub async fn create_entity(
             }
         }
         "conversations" => {
+            // A3: a title supplied at creation is the user's.
+            if obj
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|t| !t.is_empty())
+                .unwrap_or(false)
+            {
+                obj.entry("title_source".to_string())
+                    .or_insert(json!("user"));
+            }
             if let Some(ws) = obj.get("primary_workspace_id").and_then(|v| v.as_str()) {
                 let row = fetch_one(
                     &st.pool,
@@ -522,7 +533,20 @@ pub async fn patch_entity(
         return Ok(Json(row).into_response());
     }
     let data = normalize(&e, &body);
-    let obj = data.as_object().cloned().unwrap_or_default();
+    let mut obj = data.as_object().cloned().unwrap_or_default();
+    // A3 user-title-wins: a REST rename marks the title user-owned so
+    // later agent session_info titles cannot clobber it. Clearing the
+    // title hands ownership back (agent may fill it again).
+    if e.table == "conversations" && obj.contains_key("title") {
+        let user_owned = obj["title"]
+            .as_str()
+            .map(|t| !t.trim().is_empty())
+            .unwrap_or(false);
+        obj.insert(
+            "title_source".into(),
+            if user_owned { json!("user") } else { Value::Null },
+        );
+    }
     let mut sets = Vec::new();
     let mut binds = Vec::new();
     for (k, v) in &obj {

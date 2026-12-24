@@ -82,7 +82,7 @@ type ConnStatus = "disconnected" | "connecting" | "connected" | "error";
 
 interface Profile { id: string; name?: string; agent_id?: string; model_id?: string; description?: string; revision?: number }
 interface AgentInfo { id: string; name?: string; transport?: string }
-interface ThreadInfo { id: string; title?: string; archived_at?: string | null; created_at?: string; updated_at?: string; primary_workspace_id?: string | null }
+interface ThreadInfo { id: string; title?: string; title_source?: string | null; archived_at?: string | null; created_at?: string; updated_at?: string; primary_workspace_id?: string | null }
 interface WorkspaceInfo { id: string; name?: string; root_path?: string; vcs_kind?: string }
 
 const items = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
@@ -1007,7 +1007,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     setRenaming(null);
     if (!title) return;
     titleOverrides.current[id] = title;
-    setThreads((ts) => ts.map((t) => t.id === id ? { ...t, title } : t));
+    setThreads((ts) => ts.map((t) => t.id === id
+      ? { ...t, title, title_source: "user" } : t));
     await rest(`/conversations/${id}`, {
       method: "PATCH", body: JSON.stringify({ title }),
     }).catch(() => undefined);
@@ -1379,7 +1380,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
               profileId, profiles, agents, workspaceFiles,
               acpSeed, onAcpSeed: (state: any) => setAcpSeed((prev: any) => mergeSessionState(prev, state)),
               onSessionInfo: (title) => {
+                // A3: user rename wins over agent session_info title,
+                // in-memory override and durable title_source alike.
                 if (titleOverrides.current[conversationId]) return;
+                if (threads.find((t) => t.id === conversationId)
+                  ?.title_source === "user") return;
                 setThreads((ts) => {
                 const found = ts.some((t) => t.id === conversationId);
                 const next = found

@@ -24,6 +24,22 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
 
+/// Wave A3 user-title-wins: an ACP `session_info_update` title fills
+/// only unset/agent-owned conversation titles. A user rename (REST
+/// PATCH, `title_source='user'`) is never clobbered by the agent.
+pub async fn apply_agent_title(pool: &crate::db::Db, conversation_id: &str, title: &str) {
+    if title.is_empty() {
+        return;
+    }
+    let _ = execute(
+        pool,
+        "UPDATE conversations SET title=?, title_source='agent', updated_at=? \
+         WHERE id=? AND (title_source IS NULL OR title_source='agent')",
+        &[json!(title), json!(now_rfc3339()), json!(conversation_id)],
+    )
+    .await;
+}
+
 pub fn make_cursor(sequence: i64) -> String {
     format!("seq:{sequence}")
 }
@@ -104,12 +120,7 @@ impl AcpHandle {
             .as_str()
             .filter(|t| !t.is_empty())
         {
-            let _ = execute(
-                &pool,
-                "UPDATE conversations SET title=?, updated_at=? WHERE id=?",
-                &[json!(title), json!(now_rfc3339()), json!(conversation_id)],
-            )
-            .await;
+            apply_agent_title(&pool, &conversation_id, title).await;
         }
     }
     pub async fn ingest(&self, line: &str) {
@@ -1886,10 +1897,9 @@ async fn drive_prompt(
                     if upd["sessionUpdate"] == "session_info_update" {
                         if let Some(title) = upd["title"].as_str().filter(|t| !t.is_empty()) {
                             // ThreadList title without polling (LI mapping):
-                            // persist so /conversations reflects it too.
-                            let _ = execute(&st.pool,
-                                "UPDATE conversations SET title=?, updated_at=? WHERE id=?",
-                                &[json!(title), json!(now_rfc3339()), json!(conversation_id)]).await;
+                            // persist so /conversations reflects it too —
+                            // unless the user renamed it (A3).
+                            apply_agent_title(&st.pool, &conversation_id, title).await;
                         }
                     }
                     emit_update(&emitter, upd, &message_id, &mut upd_state).await;
