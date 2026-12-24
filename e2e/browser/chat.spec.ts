@@ -375,16 +375,16 @@ test("ACP mapping: plan/notice/subagent/usage/mode/slash/title, no spec-sheet", 
 
   // Mode + config selectors seeded from session/new before first prompt.
   // Every composer select carries a VISIBLE purpose label; the fake
-  // agent's mode-mirror config option is deduped against session modes
-  // and Permissions overflows into "More settings" (LI: three mystery
-  // dropdowns "Agent/Agent/Manual").
+  // agent's mode-mirror config option is deduped against session modes,
+  // Mode/Model/Effort (C5) sit inline and Permissions overflows into
+  // "More settings" (LI: three mystery dropdowns "Agent/Agent/Manual").
   const mode = page.getByLabel("Agent mode");
   await expect(mode).toBeVisible({ timeout: 15_000 });
   await expect(mode).toHaveValue("agent");
   await expect(page.getByLabel("Model")).toBeVisible();
   const selects = page.locator(".rx-mode-selects");
-  await expect(selects.locator(".rx-select-label")).toHaveText(["Mode", "Model"]);
-  await expect(selects.locator(":scope > .rx-select-wrap select")).toHaveCount(2);
+  await expect(selects.locator(".rx-select-label")).toHaveText(["Mode", "Model", "Effort"]);
+  await expect(selects.locator(":scope > .rx-select-wrap select")).toHaveCount(3);
   await page.getByRole("button", { name: "More session settings" }).click();
   const permissions = page.getByLabel("Permissions");
   await expect(permissions).toBeVisible();
