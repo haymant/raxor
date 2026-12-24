@@ -240,7 +240,7 @@ fn main() {
                     // A1: slow stream so a client can reload/disconnect
                     // mid-run and reattach via runId+eventCursor.
                     chunk(&mut out, &session, "Stream part one. ");
-                    std::thread::sleep(std::time::Duration::from_millis(1200));
+                    std::thread::sleep(std::time::Duration::from_millis(3000));
                     update(
                         &mut out,
                         &session,
@@ -250,7 +250,7 @@ fn main() {
                         "content":[{"type":"content","content":{"type":"text",
                             "text":"streamed\n"}}]}),
                     );
-                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    std::thread::sleep(std::time::Duration::from_millis(2500));
                     chunk(&mut out, &session, "Stream part two.");
                 } else if text.contains("recommend") {
                     update(

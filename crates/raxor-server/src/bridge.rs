@@ -2560,6 +2560,16 @@ async fn resume_run(
             parked_list.push((gate.response.clone(), parked));
         }
     }
+    // The parent run settled when it parked; the continuation is this
+    // new run. Mark it completed so reattach/queue never resurrect a
+    // decided gate as still-waiting (A1/A6 interaction).
+    let _ = execute(
+        &st.pool,
+        "UPDATE runs SET status='completed', completed_at=? \
+         WHERE id=? AND status='waiting_approval'",
+        &[json!(now_rfc3339()), json!(parent_run.clone())],
+    )
+    .await;
     let resume_message_id = parked_list
         .first()
         .map(|(_, parked)| parked.message_id.clone());

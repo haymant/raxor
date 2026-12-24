@@ -133,6 +133,16 @@ function MessageView() {
     <MessagePrimitive.Root className="rx-msg">
       <MessagePrimitive.If user>
         <div className="rx-bubble rx-bubble-user">
+          {/* Live-sent attachments ride on message.attachments;
+              after reload they return as image/file content parts. */}
+          <MessagePrimitive.Attachments>
+            {() => (
+              <span className="rx-attachment rx-attachment-sent">
+                <AttachmentPrimitive.unstable_Thumb className="rx-attachment-thumb" />
+                <AttachmentPrimitive.Name />
+              </span>
+            )}
+          </MessagePrimitive.Attachments>
           <MessagePrimitive.Parts components={{
             Text: () => <MarkdownTextPrimitive />,
             Image: (part: any) => part.image ? (
@@ -523,6 +533,17 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                   if (found.length) { run = found[0]; break; }
                 }
               }
+            }
+            if (run?.status === "waiting_approval") {
+              // Only reattach a park whose gate is still pending; a
+              // decided gate's continuation already persisted.
+              const [a, e] = await Promise.all([
+                agent.rest(`/approvals?status=pending&conversation_id=${encodeURIComponent(ctx.conversationId)}`),
+                agent.rest(`/elicitations?status=pending&conversation_id=${encodeURIComponent(ctx.conversationId)}`),
+              ]);
+              const pending = (a.ok ? items(await a.json()).length : 0)
+                + (e.ok ? items(await e.json()).length : 0);
+              if (!pending) run = null;
             }
             if (run && ["running", "waiting_approval"].includes(run.status)) {
               resumeRunId = run.id;

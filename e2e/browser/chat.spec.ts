@@ -1164,3 +1164,150 @@ test("dialog chrome: maximise/restore, visible close, workflow controls in title
   await closeBtn.click();
   await expect(wf).toBeHidden();
 });
+
+// ---------- Wave A ----------
+
+async function reconnect(page: import("@playwright/test").Page) {
+  await page.reload();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/))
+    .toBeVisible({ timeout: 15_000 });
+}
+
+test("A1: reload mid-stream reattaches, parts complete exactly once", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder(/Send a message/).fill("stream please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Stream part one/)).toBeVisible({ timeout: 15_000 });
+  // Reload while the run is still streaming server-side.
+  await reconnect(page);
+  await expect(page.getByText(/Stream part two/)).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText(/Stream part one/)).toHaveCount(1);
+  await expect(page.getByText(/Stream part two/)).toHaveCount(1);
+  await expect(page.getByText("Stream step").first()).toBeVisible();
+});
+
+test("A1: reload while parked on approval restores the card", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder(/Send a message/).fill("permission please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByRole("alertdialog", { name: "Approval required" }))
+    .toBeVisible({ timeout: 15_000 });
+  await reconnect(page);
+  await expect(page.getByRole("alertdialog", { name: "Approval required" }))
+    .toBeVisible({ timeout: 20_000 });
+  await page.getByRole("button", { name: "Allow Once" }).click();
+  await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText(/Permission granted/)).toHaveCount(1);
+});
+
+test("A3: user rename wins over agent title across runs", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder(/Send a message/).fill("title probe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/).last())
+    .toBeVisible({ timeout: 15_000 });
+  const conv = await openDialog(page, "Conversations");
+  await conv.getByRole("button", { name: "Refresh list" }).click();
+  await conv.locator(".rx-thread-title").first().dblclick();
+  const editor = page.getByLabel("Conversation name").last();
+  await editor.fill("My renamed thread");
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".rx-conv-name")).toHaveText("My renamed thread");
+  await closeDialog(page, "Conversations");
+  // Next run emits a fresh agent session_info title; user title stays.
+  await page.getByPlaceholder(/Send a message/).fill("second prompt");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/You said: second prompt/))
+    .toBeVisible({ timeout: 15_000 });
+  await expect(page.locator(".rx-conv-name")).toHaveText("My renamed thread");
+  const conv2 = await openDialog(page, "Conversations");
+  await conv2.getByRole("button", { name: "Refresh list" }).click();
+  await expect(conv2.locator(".rx-thread-title").first())
+    .toHaveText("My renamed thread");
+});
+
+test("A5: image+file attachments reach agent as blocks, render back", async ({ page }) => {
+  await login(page);
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+    "base64");
+  for (const file of [
+    { name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("hello attachment") },
+    { name: "pic.png", mimeType: "image/png", buffer: png },
+  ]) {
+    const chooserPromise = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: "Attach file" }).click();
+    await (await chooserPromise).setFiles(file);
+    await expect(page.locator(".rx-attachment", { hasText: file.name }))
+      .toBeVisible();
+  }
+  await page.getByPlaceholder(/Send a message/).fill("look at these");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Received content blocks:/))
+    .toBeVisible({ timeout: 15_000 });
+  const echo = await page.getByText(/Received content blocks:/).textContent();
+  expect(echo).toContain("image");
+  expect(echo).toContain("resource");
+  // Render back in the user bubble (live attachment chips).
+  await expect(page.locator(".rx-bubble-user .rx-attachment-sent",
+    { hasText: "notes.txt" })).toBeVisible();
+  await expect(page.locator(".rx-bubble-user .rx-attachment-sent",
+    { hasText: "pic.png" })).toBeVisible();
+  // And after reload (persisted user parts).
+  await reconnect(page);
+  await expect(page.locator(".rx-bubble-user .rx-file-part").last())
+    .toContainText("notes.txt", { timeout: 15_000 });
+  await expect(page.locator(".rx-bubble-user img.rx-image-part"))
+    .toHaveCount(1);
+});
+
+test("A6: approvals queue across conversations resumes only decided run", async ({ page }) => {
+  await login(page);
+  const conv1 = await page.evaluate(
+    () => localStorage.getItem("raxor-conversation"));
+  await page.getByPlaceholder(/Send a message/).fill("permission please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByRole("alertdialog", { name: "Approval required" }))
+    .toBeVisible({ timeout: 15_000 });
+  // Park a second conversation.
+  await page.getByRole("button", { name: "New conversation", exact: true }).click();
+  await page.getByPlaceholder(/Send a message/).fill("permission please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByRole("alertdialog", { name: "Approval required" }))
+    .toBeVisible({ timeout: 15_000 });
+  // Queue shows both; decide the older (non-current) one from queue.
+  const queue = await openDialog(page, "Approvals queue");
+  const rows = queue.locator('[data-slot="queue-approval"]');
+  await expect(rows).toHaveCount(2, { timeout: 15_000 });
+  await rows.filter({ hasNotText: "this conversation" })
+    .getByRole("button", { name: "Allow Once" }).click();
+  await expect(rows).toHaveCount(1, { timeout: 20_000 });
+  await closeDialog(page, "Approvals queue");
+  // Current conversation still parked: decide in thread.
+  await page.getByRole("button", { name: "Allow Once" }).click();
+  await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
+  // The queue-decided conversation completed server-side and
+  // hydrates with the continuation when opened.
+  await page.evaluate((id) => localStorage.setItem("raxor-conversation", id!), conv1);
+  await reconnect(page);
+  await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
+});
+
+test("A7: subagent approval answered in task card, not duplicated", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder(/Send a message/)
+    .fill("subagent permission please");
+  await page.getByRole("button", { name: "Send" }).click();
+  const taskCard = page.locator('[data-slot="task-card"]');
+  await expect(taskCard).toBeVisible({ timeout: 15_000 });
+  const inCard = taskCard.locator('[data-slot="subagent-approval"]');
+  await expect(inCard.getByRole("alertdialog", { name: "Approval required" }))
+    .toBeVisible({ timeout: 15_000 });
+  // Exactly one approval card on the page (no main-thread duplicate).
+  await expect(page.getByRole("alertdialog", { name: "Approval required" }))
+    .toHaveCount(1);
+  await inCard.getByRole("button", { name: "Allow Once" }).click();
+  await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
+});
