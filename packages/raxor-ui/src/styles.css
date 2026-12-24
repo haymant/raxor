@@ -689,7 +689,8 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-workflow-flow .react-flow__edge.selected .react-flow__edge-path { stroke:var(--rx-accent); stroke-width:2.5; }
 
 /* ---- Library shell: tiny header, popup card dialogs, tooltips ---- */
-.app.rx-root { height: 100%; min-height: 0; background: var(--rx-bg); color: var(--rx-text);
+.app.rx-root { height: 100%; min-height: 0; position: relative;
+  overflow: hidden; background: var(--rx-bg); color: var(--rx-text);
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
 .topbar { height: 36px; min-height: 36px; padding: 0 8px; gap: 8px; }
 .brand { font-size: 12px; }

@@ -1421,3 +1421,47 @@ test("B2: syntax highlighting lazy, themed, plain fallback", async ({ page }) =>
   await expect(step.locator('.rx-terminal .rx-code-block[data-language="bash"]'))
     .toBeAttached();
 });
+
+test("B4: embedded half-width container contains dialogs", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await page.goto("/?embed=half");
+  const embed = page.locator('[data-embed="half"]');
+  const embedBox = (await embed.boundingBox())!;
+  expect(embedBox.width).toBeLessThanOrEqual(641);
+  expect(embedBox.x).toBeGreaterThanOrEqual(639);
+  // Connection dialog opens inside the container, not the viewport.
+  const conn = page.getByRole("dialog", { name: "ACP service", exact: true });
+  await expect(conn).toBeVisible();
+  const within = async (loc: import("@playwright/test").Locator) => {
+    const b = (await loc.boundingBox())!;
+    const c = (await embed.boundingBox())!;
+    return b.x >= c.x - 1 && b.y >= c.y - 1
+      && b.x + b.width <= c.x + c.width + 1
+      && b.y + b.height <= c.y + c.height + 1;
+  };
+  expect(await within(conn)).toBe(true);
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
+  // Workflow dialog (default 780 wide) clamps to the 640 container;
+  // dragging it far right/down cannot escape.
+  const wf = await openDialog(page, "Workflow");
+  expect(await within(wf)).toBe(true);
+  const tb = (await wf.locator(".rx-popup-titlebar").boundingBox())!;
+  await page.mouse.move(tb.x + 60, tb.y + 14);
+  await page.mouse.down();
+  await page.mouse.move(1270, 840, { steps: 12 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  expect(await within(wf)).toBe(true);
+  // Maximise fills the container, not the viewport.
+  await page.getByRole("button", { name: "Maximise Workflow" }).click();
+  const maxed = (await wf.boundingBox())!;
+  expect(maxed.width).toBeLessThanOrEqual(embedBox.width);
+  expect(await within(wf)).toBe(true);
+  await page.getByRole("button", { name: "Restore Workflow" }).click();
+  // Shrinking the window keeps it inside the (now smaller) container.
+  await page.setViewportSize({ width: 900, height: 700 });
+  await page.waitForTimeout(400);
+  expect(await within(wf)).toBe(true);
+});

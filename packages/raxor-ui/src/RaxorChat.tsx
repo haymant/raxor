@@ -48,8 +48,9 @@ import {
   WorkflowPanel, WorkflowTitleControls, type WorkflowViewState,
 } from "./workflow.js";
 import {
-  PopupDialog, clampGeometry, loadDialogGeometry, saveDialogGeometry,
-  type DialogGeometry, type RaxorDialogId,
+  PopupDialog, clampGeometry, dialogGeometryKey, loadDialogGeometry,
+  saveDialogGeometry,
+  type DialogBounds, type DialogGeometry, type RaxorDialogId,
 } from "./dialogs.js";
 import { MarkdownCodeHighlighter } from "./highlight.js";
 export type { RaxorDialogId } from "./dialogs.js";
@@ -783,9 +784,28 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       ?? (props.defaultPanelOpen === false ? [] : ["connection"]));
   const [dialogGeometry, setDialogGeometry] =
     useState<Record<string, DialogGeometry>>(() => loadDialogGeometry());
+  // B4: dialogs are container-relative. Track the root size; clamp
+  // + persist geometry per container-size bucket.
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [containerBounds, setContainerBounds] = useState<DialogBounds>(
+    () => ({ w: window.innerWidth, h: window.innerHeight }));
+  const boundsRef = useRef(containerBounds);
+  boundsRef.current = containerBounds;
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(([e]) => {
+      const next = { w: e.contentRect.width, h: e.contentRect.height };
+      setContainerBounds((prev) =>
+        Math.abs(prev.w - next.w) < 1 && Math.abs(prev.h - next.h) < 1
+          ? prev : next);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const setGeometry = useCallback((id: RaxorDialogId, g: DialogGeometry) => {
     setDialogGeometry((all) => {
-      const next = { ...all, [id]: g };
+      const next = { ...all, [dialogGeometryKey(id, boundsRef.current)]: g };
       saveDialogGeometry(next);
       return next;
     });
@@ -1128,9 +1148,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   const geometryFor = (id: RaxorDialogId): DialogGeometry => {
     const def = dialogDefs.find((d) => d.id === id)!;
     const idx = dialogDefs.indexOf(def);
-    return clampGeometry(dialogGeometry[id] ?? {
-      x: 20 + idx * 30, y: 48 + idx * 26, w: def.w, h: def.h,
-    });
+    return clampGeometry(
+      dialogGeometry[dialogGeometryKey(id, containerBounds)]
+        ?? dialogGeometry[id] ?? {
+          x: 20 + idx * 30, y: 48 + idx * 26, w: def.w, h: def.h,
+        },
+      containerBounds);
   };
   const acpMerged = mergeAcpState(acpSeed?.acp ?? acpSeed ?? {}, liveAcp ?? {});
   const activityLog: any[] = Array.isArray(acpMerged?.activity)
@@ -1357,7 +1380,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   };
 
   return (
-    <div className={`app rx-root${props.className ? ` ${props.className}` : ""}`} data-theme={theme}>
+    <div ref={rootRef}
+      className={`app rx-root${props.className ? ` ${props.className}` : ""}`} data-theme={theme}>
       <CommandPalette actions={[
         { id: "new", label: "New conversation", run: newConversation },
         { id: "dark", label: "Dark theme", run: () => setTheme("dark") },
@@ -1457,7 +1481,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         const def = dialogDefs.find((d) => d.id === id)!;
         return (
           <PopupDialog key={id} id={id} title={def.title} icon={def.icon}
-            geometry={geometryFor(id)} zIndex={60 + i}
+            geometry={geometryFor(id)} bounds={containerBounds}
+            zIndex={60 + i}
             onGeometry={setGeometry} onClose={closeDialog}
             onFocus={focusDialog}
             titleTooltip={id === "workflow" ? workflowMeta : undefined}

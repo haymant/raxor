@@ -26,24 +26,45 @@ export function saveDialogGeometry(all: Record<string, DialogGeometry>) {
   try { localStorage.setItem(GEOMETRY_KEY, JSON.stringify(all)); } catch { /* private mode */ }
 }
 
-/** Clamp a geometry into the viewport (near-fullscreen sheet on narrow). */
-export function clampGeometry(g: DialogGeometry): DialogGeometry {
-  const vw = window.innerWidth, vh = window.innerHeight;
-  const w = Math.max(240, Math.min(g.w, vw - 12));
-  const h = Math.max(180, Math.min(g.h, vh - 44));
+export interface DialogBounds { w: number; h: number }
+
+/** Clamp a geometry into its container (B4: the <RaxorChat/> root,
+ *  not the viewport, so embedded sub-regions contain their dialogs).
+ *  Without bounds, falls back to the viewport (standalone use). */
+export function clampGeometry(
+  g: DialogGeometry, bounds?: DialogBounds,
+): DialogGeometry {
+  const vw = bounds?.w ?? window.innerWidth;
+  const vh = bounds?.h ?? window.innerHeight;
+  const w = Math.max(Math.min(240, vw - 12), Math.min(g.w, vw - 12));
+  const h = Math.max(Math.min(180, vh - 44), Math.min(g.h, vh - 44));
   return {
     w, h,
-    x: Math.max(4, Math.min(g.x, vw - w - 4)),
-    y: Math.max(40, Math.min(g.y, vh - h - 4)),
+    x: Math.max(4, Math.min(g.x, Math.max(4, vw - w - 4))),
+    y: Math.max(40, Math.min(g.y, Math.max(40, vh - h - 4))),
   };
 }
 
+/** Persisted geometry is bucketed by container size (100px cells)
+ *  so a half-width embed and a full-page host keep separate,
+ *  sane geometries instead of fighting over one record. */
+export function dialogGeometryKey(
+  id: RaxorDialogId, bounds?: DialogBounds,
+): string {
+  if (!bounds) return id;
+  const cell = (n: number) => Math.round(n / 100) * 100;
+  return `${id}@${cell(bounds.w)}x${cell(bounds.h)}`;
+}
+
 export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
-  onClose, onFocus, titleBarControls, titleTooltip, children }: {
+  onClose, onFocus, titleBarControls, titleTooltip, bounds, children }: {
   id: RaxorDialogId;
   title: string;
   icon?: React.ReactNode;
   geometry: DialogGeometry;
+  /** Container size: dialog positions absolute inside it and
+   *  clamps drag/resize/maximise to it (B4). */
+  bounds?: DialogBounds;
   zIndex: number;
   onGeometry: (id: RaxorDialogId, g: DialogGeometry) => void;
   onClose: (id: RaxorDialogId) => void;
@@ -58,6 +79,8 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
 }) {
   const geoRef = useRef(geometry);
   geoRef.current = geometry;
+  const boundsRef = useRef(bounds);
+  boundsRef.current = bounds;
   // Maximised is a view state only: the persisted geometry is left
   // untouched so restore returns exactly where the dialog was.
   const [maximised, setMaximised] = useState(false);
@@ -84,7 +107,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
         ...start,
         x: start.x + ev.clientX - startX,
         y: start.y + ev.clientY - startY,
-      }));
+      }, boundsRef.current));
     };
     const up = () => {
       removeEventListener("pointermove", move);
@@ -106,7 +129,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
         ...start,
         w: start.w + ev.clientX - startX,
         h: start.h + ev.clientY - startY,
-      }));
+      }, boundsRef.current));
     };
     const up = () => {
       removeEventListener("pointermove", move);
@@ -116,16 +139,24 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
     addEventListener("pointerup", up);
   }, [id, onFocus, onGeometry]);
 
-  // Keep the dialog inside the viewport when the window shrinks.
+  // Keep the dialog inside its container when it (or the window)
+  // shrinks; geometry restore is bucketed per container size by
+  // the host, this clamp is the safety net for in-between sizes.
   useEffect(() => {
+    if (!maximisedRef.current && bounds) {
+      const clamped = clampGeometry(geoRef.current, bounds);
+      if (JSON.stringify(clamped) !== JSON.stringify(geoRef.current)) {
+        onGeometry(id, clamped);
+      }
+    }
     const onResize = () => {
       if (!maximisedRef.current) {
-        onGeometry(id, clampGeometry(geoRef.current));
+        onGeometry(id, clampGeometry(geoRef.current, boundsRef.current));
       }
     };
     addEventListener("resize", onResize);
     return () => removeEventListener("resize", onResize);
-  }, [id, onGeometry]);
+  }, [id, onGeometry, bounds?.w, bounds?.h]);
 
   const toggleMaximised = useCallback(() => {
     onFocus(id);
@@ -141,8 +172,10 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
       data-maximised={maximised || undefined}
       data-minimised={minimised || undefined}
       style={maximised && !minimised
-        ? { left: 6, top: 42, right: 6, bottom: 6, zIndex }
+        ? { position: bounds ? "absolute" : "fixed",
+            left: 6, top: 42, right: 6, bottom: 6, zIndex }
         : {
+          position: bounds ? "absolute" : "fixed",
           left: geometry.x, top: geometry.y,
           width: geometry.w,
           height: minimised ? undefined : geometry.h, zIndex,
