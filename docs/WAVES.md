@@ -13,7 +13,9 @@ projection) are **not** listed here.
 Classification: **H** = implementable here (this VM/repo, fake agent + CI
 prove it) · **X** = external-blocked (LI auth / Mac / accounts) ·
 **D** = needs LI decision first (proposed default given; silence ≠ approval).
-Counts: **39 items — 15 H, 19 D, 5 X.**
+Counts: **40 items — 16 H, 19 D, 5 X** (S1 LI refinement added 2026-12-24).
+Wave B H (B2/B4/B5/B9/B10), Wave D H (D1/D2/D3) and S1 done 2026-12-24
+(local commits, not pushed); remaining H: none. D/X items await LI.
 Status field per item: `not-started` unless noted. Waves ordered by
 value/dependency; within a wave, order is suggested sequence.
 
@@ -33,7 +35,7 @@ value/dependency; within a wave, order is suggested sequence.
 
 | # | Item | Class | Scope | Acceptance tests | Status |
 |---|---|---|---|---|---|
-| S1 | Petri/DAG click scrolls history + highlights | H | No bottom detail panels: clicking node/token/edge scrolls chat body to mapped assistant-ui element(s) via stable `data-rx-anchor` (message/part/tool/approval/elicitation/artifact ids; tool qualified by message id), flash ring; aggregated concise nodes scroll to first + highlight all; dialog stays open/movable, minimise-to-title-bar option (no auto-shrink — navigating from diagram); hover keeps formal card; one-line nav status. | Playwright: tool node → timeline steps in viewport + highlighted (≥2 aggregated); guard → pending approval card highlighted; dialog stays open, minimise/expand; unit anchors. | done — anchors in chat (message/part/tool/approval/elicitation/artifact), `NetDetail.anchors` + arc anchors, run-level slice mapping, bottom detail removed, minimise in dialog title bar. Evidence below after gate. |
+| S1 | Petri/DAG click scrolls history + highlights | H | No bottom detail panels: clicking node/token/edge scrolls chat body to mapped assistant-ui element(s) via stable `data-rx-anchor` (message/part/tool/approval/elicitation/artifact ids; tool qualified by message id), flash ring; aggregated concise nodes scroll to first + highlight all; dialog stays open/movable, minimise-to-title-bar option (no auto-shrink — navigating from diagram); hover keeps formal card; one-line nav status. | Playwright: tool node → timeline steps in viewport + highlighted (≥2 aggregated); guard → pending approval card highlighted; dialog stays open, minimise/expand; unit anchors. | done — anchors in chat (message/part/tool/approval/elicitation/artifact), `NetDetail.anchors` + arc anchors, run-level slice mapping, bottom detail removed, minimise in dialog title bar. Playwright diagram-click test (aggregated tool node → ≥2 steps highlighted, first in viewport; guard → approval card; minimise/expand) + unit anchors. |
 
 ## Wave B — daily-driver UX
 

@@ -92,23 +92,40 @@ async fn get_json(app: &axum::Router, uri: &str, token: &str) -> Value {
 async fn unknown_effect_resolved_once_second_rejected_and_audited() {
     let (app, token, _dir) = setup().await;
     // Record an unknown effect; idempotent replay returns same row.
-    let (s, b) = post(&app, "/api/v1/workflow-effects", &token, json!({
-        "idempotency_key": "eff-1", "status": "unknown",
-        "transition_id": "tool", "intent": {"op": "send"}
-    })).await;
+    let (s, b) = post(
+        &app,
+        "/api/v1/workflow-effects",
+        &token,
+        json!({
+            "idempotency_key": "eff-1", "status": "unknown",
+            "transition_id": "tool", "intent": {"op": "send"}
+        }),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let effect: Value = serde_json::from_str(&b).unwrap();
     let id = effect["id"].as_str().unwrap().to_string();
-    let (s, b) = post(&app, "/api/v1/workflow-effects", &token, json!({
-        "idempotency_key": "eff-1", "status": "unknown"
-    })).await;
+    let (s, b) = post(
+        &app,
+        "/api/v1/workflow-effects",
+        &token,
+        json!({
+            "idempotency_key": "eff-1", "status": "unknown"
+        }),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["id"], json!(id));
 
     // Resolve once: accepted, provenance recorded.
-    let (s, b) = post(&app, &format!("/api/v1/workflow-effects/{id}/resolve"),
-        &token, json!({"resolution": "succeeded", "note": "provider confirmed",
-            "decided_by": "operator", "idempotency_key": "res-1"})).await;
+    let (s, b) = post(
+        &app,
+        &format!("/api/v1/workflow-effects/{id}/resolve"),
+        &token,
+        json!({"resolution": "succeeded", "note": "provider confirmed",
+            "decided_by": "operator", "idempotency_key": "res-1"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     let resolved: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(resolved["status"], "succeeded");
@@ -116,16 +133,30 @@ async fn unknown_effect_resolved_once_second_rejected_and_audited() {
     assert!(resolved["resolved_at"].as_str().is_some());
 
     // Idempotent replay of the accepted resolution: still OK.
-    let (s, _) = post(&app, &format!("/api/v1/workflow-effects/{id}/resolve"),
-        &token, json!({"resolution": "succeeded", "idempotency_key": "res-1"})).await;
+    let (s, _) = post(
+        &app,
+        &format!("/api/v1/workflow-effects/{id}/resolve"),
+        &token,
+        json!({"resolution": "succeeded", "idempotency_key": "res-1"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK);
 
     // Second, different resolution: rejected 409 and audited.
-    let (s, b) = post(&app, &format!("/api/v1/workflow-effects/{id}/resolve"),
-        &token, json!({"resolution": "failed", "decided_by": "operator"})).await;
+    let (s, b) = post(
+        &app,
+        &format!("/api/v1/workflow-effects/{id}/resolve"),
+        &token,
+        json!({"resolution": "failed", "decided_by": "operator"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT, "{b}");
-    let audit = get_json(&app,
-        &format!("/api/v1/workflow-effects/{id}/resolutions"), &token).await;
+    let audit = get_json(
+        &app,
+        &format!("/api/v1/workflow-effects/{id}/resolutions"),
+        &token,
+    )
+    .await;
     let rows = audit["items"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "{audit}");
     assert_eq!(rows[0]["outcome"], "accepted");
@@ -141,44 +172,87 @@ async fn unknown_effect_resolved_once_second_rejected_and_audited() {
 async fn lease_claim_conflict_expiry_fencing_and_release() {
     let (app, token, _dir) = setup().await;
     let future = "2999-01-01T00:00:00Z";
-    let (s, b) = post(&app, "/api/v1/workflow-leases", &token, json!({
-        "token_id": "tok1", "transition_id": "tool", "owner_id": "w1",
-        "lease_expires_at": future
-    })).await;
+    let (s, b) = post(
+        &app,
+        "/api/v1/workflow-leases",
+        &token,
+        json!({
+            "token_id": "tok1", "transition_id": "tool", "owner_id": "w1",
+            "lease_expires_at": future
+        }),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
     let lease: Value = serde_json::from_str(&b).unwrap();
     let lease_id = lease["id"].as_str().unwrap().to_string();
 
     // Another owner cannot claim while active.
-    let (s, _) = post(&app, "/api/v1/workflow-leases", &token, json!({
-        "token_id": "tok1", "transition_id": "tool", "owner_id": "w2",
-        "lease_expires_at": future
-    })).await;
+    let (s, _) = post(
+        &app,
+        "/api/v1/workflow-leases",
+        &token,
+        json!({
+            "token_id": "tok1", "transition_id": "tool", "owner_id": "w2",
+            "lease_expires_at": future
+        }),
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT);
 
     // Release by non-owner rejected; by owner ok.
-    let (s, _) = post(&app, &format!("/api/v1/workflow-leases/{lease_id}/release"),
-        &token, json!({"owner_id": "w2"})).await;
+    let (s, _) = post(
+        &app,
+        &format!("/api/v1/workflow-leases/{lease_id}/release"),
+        &token,
+        json!({"owner_id": "w2"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::CONFLICT);
-    let (s, b) = post(&app, &format!("/api/v1/workflow-leases/{lease_id}/release"),
-        &token, json!({"owner_id": "w1"})).await;
+    let (s, b) = post(
+        &app,
+        &format!("/api/v1/workflow-leases/{lease_id}/release"),
+        &token,
+        json!({"owner_id": "w1"}),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["status"], "released");
+    assert_eq!(
+        serde_json::from_str::<Value>(&b).unwrap()["status"],
+        "released"
+    );
 
     // Expired lease reclaimed with bumped fencing epoch.
-    let (s, b) = post(&app, "/api/v1/workflow-leases", &token, json!({
-        "token_id": "tok2", "transition_id": "tool", "owner_id": "w1",
-        "lease_expires_at": "2000-01-01T00:00:00Z", "fencing_epoch": 3
-    })).await;
+    let (s, b) = post(
+        &app,
+        "/api/v1/workflow-leases",
+        &token,
+        json!({
+            "token_id": "tok2", "transition_id": "tool", "owner_id": "w1",
+            "lease_expires_at": "2000-01-01T00:00:00Z", "fencing_epoch": 3
+        }),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    let (s, b) = post(&app, "/api/v1/workflow-leases", &token, json!({
-        "token_id": "tok2", "transition_id": "tool", "owner_id": "w2",
-        "lease_expires_at": future
-    })).await;
+    let (s, b) = post(
+        &app,
+        "/api/v1/workflow-leases",
+        &token,
+        json!({
+            "token_id": "tok2", "transition_id": "tool", "owner_id": "w2",
+            "lease_expires_at": future
+        }),
+    )
+    .await;
     assert_eq!(s, StatusCode::CREATED, "{b}");
-    assert_eq!(serde_json::from_str::<Value>(&b).unwrap()["fencing_epoch"], 4);
+    assert_eq!(
+        serde_json::from_str::<Value>(&b).unwrap()["fencing_epoch"],
+        4
+    );
 
     let list = get_json(&app, "/api/v1/workflow-leases?status=active", &token).await;
-    assert!(list["items"].as_array().unwrap().iter()
+    assert!(list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
         .any(|l| l["owner_id"] == "w2"));
 }

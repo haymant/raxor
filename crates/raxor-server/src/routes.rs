@@ -1252,13 +1252,9 @@ pub async fn delete_artifact(State(st): State<AppState>, Path(id): Path<String>)
     Ok(Json(json!({"deleted": true})).into_response())
 }
 
-
 // ---------- Wave D3: scheduler/effects/leases ops (ADR §12) ----------
 
-fn query_filter(
-    q: &HashMap<String, String>,
-    allowed: &[&str],
-) -> (Vec<String>, Vec<Value>) {
+fn query_filter(q: &HashMap<String, String>, allowed: &[&str]) -> (Vec<String>, Vec<Value>) {
     let mut clauses = Vec::new();
     let mut binds = Vec::new();
     for col in allowed {
@@ -1286,10 +1282,7 @@ pub async fn list_effects(
 
 /// Record an effect intent/outcome. Idempotent on idempotency_key:
 /// replay returns the existing row, never a duplicate effect.
-pub async fn create_effect(
-    State(st): State<AppState>,
-    Json(body): Json<Value>,
-) -> ApiResult {
+pub async fn create_effect(State(st): State<AppState>, Json(body): Json<Value>) -> ApiResult {
     let key = body["idempotency_key"]
         .as_str()
         .filter(|k| !k.is_empty())
@@ -1448,8 +1441,7 @@ pub async fn list_leases(
     State(st): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
-    let (clauses, binds) =
-        query_filter(&q, &["status", "owner_id", "token_id", "transition_id"]);
+    let (clauses, binds) = query_filter(&q, &["status", "owner_id", "token_id", "transition_id"]);
     let mut sql = "SELECT * FROM workflow_leases".to_string();
     if !clauses.is_empty() {
         sql.push_str(&format!(" WHERE {}", clauses.join(" AND ")));
@@ -1462,10 +1454,7 @@ pub async fn list_leases(
 /// Claim a lease. An active unexpired lease for the same
 /// token+transition held by another owner conflicts; an expired
 /// lease is reclaimed with a bumped fencing epoch.
-pub async fn create_lease(
-    State(st): State<AppState>,
-    Json(body): Json<Value>,
-) -> ApiResult {
+pub async fn create_lease(State(st): State<AppState>, Json(body): Json<Value>) -> ApiResult {
     for req in ["token_id", "transition_id", "owner_id", "lease_expires_at"] {
         if body[req].as_str().filter(|v| !v.is_empty()).is_none() {
             return Err(bad(format!("{req} required")));

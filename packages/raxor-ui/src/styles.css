@@ -833,7 +833,7 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 
 /* Diagram scroll-to-element (LI refinement): flash ring on the
    mapped history element(s); dialog stays open, minimise reveals. */
-[data-rx-anchor] { scroll-margin-block: 80px; border-radius: 10px; }
+[data-rx-anchor] { scroll-margin-block: 80px; }
 .rx-anchor-highlight {
   outline: 3px solid var(--rx-accent); outline-offset: 3px;
   animation: rx-anchor-flash 1s ease-in-out 3;
