@@ -4,6 +4,7 @@ import {
   MarkdownTextPrimitive, escapeCurrencyDollars,
 } from "@assistant-ui/react-markdown";
 import { MarkdownCodeHighlighter } from "./highlight.js";
+import { linkifyCitations, parseSources, type RaxorSource } from "./dataparts.js";
 
 /**
  * B3 LaTeX/math: remark-math + rehype-katex, assistant text only
@@ -72,6 +73,20 @@ export function hasMath(text: string): boolean {
 export function AssistantMarkdown() {
   const text = useAuiState((s: any) =>
     s.part?.type === "text" ? String(s.part.text ?? "") : "");
+  // B8 inline citations: [n] markers resolve against this message's
+  // raxor.sources data part (producer-sent, server-validated). No
+  // sources part -> brackets stay literal text.
+  const sourcesKey = useAuiState((s: any) => {
+    const parts = s.message?.content ?? [];
+    const part = parts.find((p: any) =>
+      p?.type === "data" && p?.name === "raxor.sources");
+    return part ? JSON.stringify(part.data ?? null) : "";
+  });
+  const sources: RaxorSource[] = React.useMemo(() => {
+    if (!sourcesKey) return [];
+    try { return parseSources(JSON.parse(sourcesKey)) ?? []; }
+    catch { return []; }
+  }, [sourcesKey]);
   const [plugins, setPlugins] = useState<MathPlugins | null>(pluginsLoaded);
   const wantsMath = hasMath(text);
   useEffect(() => {
@@ -82,13 +97,50 @@ export function AssistantMarkdown() {
       .catch(() => undefined); // raw TeX text fallback
     return () => { live = false; };
   }, [wantsMath, plugins]);
+  const preprocess = React.useCallback(
+    (t: string) => linkifyCitations(preprocessMath(t), sources.length),
+    [sources.length],
+  );
+  const components = React.useMemo(() => ({
+    SyntaxHighlighter: MarkdownCodeHighlighter,
+    // Citation chips: raxor-source:n links (from linkifyCitations)
+    // render as superscript [n] linking to the source URL when the
+    // producer gave one; ordinary links keep default behaviour.
+    a: ({ href, children, ...rest }: any) => {
+      const m = typeof href === "string"
+        ? href.match(/^raxor-source:(\d+)$/) : null;
+      if (m) {
+        const source = sources[Number(m[1]) - 1];
+        const label = `[${m[1]}]`;
+        return (
+          <sup className="rx-citation" data-slot="inline-citation">
+            {source?.url ? (
+              <a href={source.url} target="_blank" rel="noreferrer noopener"
+                title={source.title} aria-label={`Source ${m[1]}: ${source.title}`}>
+                {label}
+              </a>
+            ) : (
+              <span title={source?.title}>{label}</span>
+            )}
+          </sup>
+        );
+      }
+      return <a href={href} {...rest}>{children}</a>;
+    },
+  }), [sources]);
   return (
     <MarkdownTextPrimitive
       className="rx-md"
-      components={{ SyntaxHighlighter: MarkdownCodeHighlighter }}
+      // react-markdown strips unknown protocols; keep our citation
+      // scheme, apply the usual allowlist to everything else.
+      urlTransform={(url: string) =>
+        /^raxor-source:\d+$/.test(url)
+        || /^(https?|mailto|tel):/i.test(url)
+        || /^[#/]/.test(url) ? url : ""}
+      components={components as any}
       remarkPlugins={plugins?.remark}
       rehypePlugins={plugins?.rehype}
-      preprocess={preprocessMath}
+      preprocess={preprocess}
     />
   );
 }

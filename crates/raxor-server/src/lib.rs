@@ -2,6 +2,7 @@
 pub mod auth;
 pub mod bridge;
 pub mod config;
+pub mod dataparts;
 pub mod db;
 pub mod openapi;
 pub use raxor_protocol as protocol;

@@ -1493,6 +1493,24 @@ pub fn fold_session_update(state: &mut Value, upd: &Value) {
                 }
             }
         }
+        "raxor_data_part" => {
+            // B8/C3 producer part: valid parts render from the
+            // persisted message part, so state keeps only a marker +
+            // activity line; malformed/unknown degrades to state-only.
+            let parts = crate::dataparts::extract_data_parts(upd);
+            let valid: Vec<&(String, Value)> = parts
+                .iter()
+                .filter(|(name, data)| crate::dataparts::validate_data_part(name, data).is_ok())
+                .collect();
+            if valid.is_empty() {
+                state["acp"]["lastUpdate"] = upd.clone();
+            } else {
+                for (name, _) in valid {
+                    state["acp"]["lastDataPart"] = json!(name);
+                    push_activity(state, "data_part", format!("Data part: {name}"));
+                }
+            }
+        }
         "agent_message_chunk"
         | "agent_thought_chunk"
         | "user_message_chunk"
@@ -1514,6 +1532,28 @@ fn state_delta(path: &str, value: Value) -> Value {
 /// cards — that was the "acp.session_update" spam bug: CUSTOM events
 /// render as tool-call parts in @assistant-ui/react-ag-ui).
 pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> Vec<Value> {
+    let mut ev = translate_update_inner(upd, message_id, st);
+    // B8/C3 typed data parts (agent `raxor_data_part` update or tool
+    // `_meta` payload): server-validated against the static allowlist
+    // in dataparts.rs. Valid -> CUSTOM event + persisted data part;
+    // unknown/malformed/oversize -> state-only, never rendered.
+    // RAXOR never fabricates these payloads.
+    for (name, data) in crate::dataparts::extract_data_parts(upd) {
+        match crate::dataparts::validate_data_part(&name, &data) {
+            Ok(normalized) => {
+                st.push_data_part(&name, normalized.clone());
+                ev.push(json!({"type":"CUSTOM","name":name,"value":normalized}));
+            }
+            Err(reason) => {
+                eprintln!("raxor: data part {name:?} rejected ({reason}) -> state");
+                ev.push(state_delta("/acp/lastUpdate", upd.clone()));
+            }
+        }
+    }
+    ev
+}
+
+fn translate_update_inner(upd: &Value, message_id: &str, st: &mut UpdateState) -> Vec<Value> {
     let mut ev = Vec::new();
     match upd["sessionUpdate"].as_str().unwrap_or("") {
         "agent_message_chunk" => {
@@ -1704,6 +1744,8 @@ pub fn translate_update(upd: &Value, message_id: &str, st: &mut UpdateState) -> 
             json!(normalize_suggestions(upd)),
         )),
         "user_message_chunk" => {} // echo of our own prompt; already shown
+        // Producer data part: handled (validated) in translate_update.
+        "raxor_data_part" => {}
         other => {
             // compaction_*, subagent_update, session_message*, future
             // variants: state only, logged, never a message-stream card.
@@ -3610,5 +3652,65 @@ mod tests {
         let nulls = serde_json::json!({"loadSession": false,
             "sessionCapabilities": {"resume": null}});
         assert_eq!(super::plan_session_setup(&nulls, Some("s1")), vec![New]);
+    }
+
+    #[test]
+    fn b8_sources_part_valid_custom_malformed_state_only() {
+        // Agent producer: dedicated raxor_data_part update.
+        let mut st = super::UpdateState::default();
+        let ev = super::translate_update(
+            &serde_json::json!({"sessionUpdate": "raxor_data_part",
+                "name": "raxor.sources",
+                "data": {"version": 1, "sources": [
+                    {"title": "Spec", "url": "https://example.com/spec"}]}}),
+            "m1",
+            &mut st,
+        );
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0]["type"], "CUSTOM");
+        assert_eq!(ev[0]["name"], "raxor.sources");
+        assert_eq!(st.parts[0]["type"], "data");
+        assert_eq!(st.parts[0]["name"], "raxor.sources");
+        // Tool producer: _meta on tool_call_update rides along.
+        let mut st = super::UpdateState::default();
+        super::translate_update(
+            &serde_json::json!({"sessionUpdate": "tool_call",
+                "toolCallId": "tc-1", "title": "Search", "kind": "search",
+                "status": "pending", "rawInput": {"query": "spec"}}),
+            "m1",
+            &mut st,
+        );
+        let ev = super::translate_update(
+            &serde_json::json!({"sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1", "status": "completed",
+                "content": [{"type": "content",
+                    "content": {"type": "text", "text": "found"}}],
+                "_meta": {"raxor.sources": {"sources": [{"title": "Spec"}]}}}),
+            "m1",
+            &mut st,
+        );
+        assert!(ev
+            .iter()
+            .any(|e| e["type"] == "CUSTOM" && e["name"] == "raxor.sources"));
+        assert!(st.parts.iter().any(|p| p["name"] == "raxor.sources"));
+        // Malformed (javascript: URL) and unknown parts: state-only,
+        // no CUSTOM, nothing persisted as a part.
+        for upd in [
+            serde_json::json!({"sessionUpdate": "raxor_data_part",
+                "name": "raxor.sources",
+                "data": {"sources": [{"title": "x",
+                    "url": "javascript:alert(1)"}]}}),
+            serde_json::json!({"sessionUpdate": "raxor_data_part",
+                "name": "raxor.unknown", "data": {}}),
+        ] {
+            let mut st = super::UpdateState::default();
+            let ev = super::translate_update(&upd, "m1", &mut st);
+            assert_eq!(ev.len(), 1, "{upd}");
+            assert_eq!(ev[0]["type"], "STATE_DELTA");
+            assert!(st.parts.is_empty());
+            let mut state = serde_json::json!({"plan": [], "acp": {}});
+            super::fold_session_update(&mut state, &upd);
+            assert_eq!(state["acp"]["lastUpdate"], upd);
+        }
     }
 }

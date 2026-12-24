@@ -639,6 +639,41 @@ fn main() {
                             "text":"# RAXOR\n"}}]}),
                     );
                     chunk(&mut out, &session, "Tool finished.");
+                } else if text.contains("malformed sources") {
+                    // B8: malformed raxor.sources (no title, javascript:
+                    // URL) must degrade to state-only, never render.
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"raxor_data_part",
+                        "name":"raxor.sources",
+                        "data":{"version":1,"sources":[
+                            {"url":"javascript:alert(1)"}]}}),
+                    );
+                    chunk(&mut out, &session, "Malformed sources sent.");
+                } else if text.contains("sources sample") {
+                    // B8: agent-produced raxor.sources data part; the
+                    // text cites sources by 1-based position [1]/[2].
+                    chunk(
+                        &mut out,
+                        &session,
+                        "The protocol is specified [1] and summarized [2]. ",
+                    );
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"raxor_data_part",
+                        "name":"raxor.sources",
+                        "data":{"version":1,"sources":[
+                            {"title":"RAXOR protocol spec",
+                             "url":"https://example.com/raxor-spec",
+                             "publisher":"Example","publishedAt":"2026-12-24",
+                             "snippet":"The wire contract."},
+                            {"title":"RAXOR summary",
+                             "url":"https://example.com/raxor-summary",
+                             "publisher":"Example"}]}}),
+                    );
+                    chunk(&mut out, &session, "Sources attached.");
                 } else if text.contains("guardrail") {
                     // C5: content-filter status arrives only as an
                     // agent notice with guardrail severity.

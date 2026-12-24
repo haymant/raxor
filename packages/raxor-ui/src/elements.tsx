@@ -7,6 +7,7 @@ import {
   useAuiState,
 } from "@assistant-ui/react";
 import { CodeBlock, guessCodeLanguage } from "./highlight.js";
+import { SourcesView } from "./dataparts.js";
 
 /**
  * RAXOR exploitation of assistant-ui /elements patterns (see
@@ -87,6 +88,10 @@ export function ApprovalNote({ name, data }: { name?: string; data: any }) {
 export function DataPartView({ name, data }: { name?: string; data: any }) {
   if (String(name ?? "").startsWith("raxor.approval."))
     return <ApprovalNote name={name} data={data} />;
+  // B8 citations (malformed -> SourcesView renders null, state-only).
+  if (name === "raxor.sources") return <SourcesView data={data} />;
+  // Unknown raxor.* parts are state-only, never spec-sheet cards.
+  if (String(name ?? "").startsWith("raxor.")) return null;
   if (Array.isArray(data) && data.length && data.every((r) => r && typeof r === "object")) {
     const cols = [...new Set(data.flatMap((r) => Object.keys(r)))];
     return (

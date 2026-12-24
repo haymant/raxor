@@ -131,3 +131,16 @@
   edits run scope, policy edits approve scope, both new revisions;
   API-key admin stays CLI/REST, UI read-only ids/scopes/expiry, admin
   key never in browser storage/network).
+- 2026-12-24 WAVES defaults accepted (LI): group 3 B8 built as
+  proposed — citations are producer-sent only. Contract:
+  `raxor.sources` v1 data part (`{version:1, sources:[{id?, title,
+  url?, publisher?, snippet?, publishedAt?}]}`), emitted by an agent
+  as ACP `session/update` `{sessionUpdate:"raxor_data_part",
+  name:"raxor.sources", data}` or by a tool under `_meta`
+  (`{"raxor.sources": {...}}` on tool_call/tool_call_update).
+  Server-validated (≤32 sources, ≤32KiB, title required, http(s)
+  URLs only, duplicate ids rejected); valid parts persist as data
+  parts and render as a Sources list with inline `[n]` citation
+  chips (1-based position); unknown/malformed parts degrade to
+  state-only (`/acp/lastUpdate`) and never render. RAXOR does not
+  fabricate citations — no sources part, no chips.

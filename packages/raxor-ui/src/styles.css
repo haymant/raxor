@@ -269,6 +269,22 @@ body {
 .rx-chart { display: flex; align-items: flex-end; gap: 4px; height: 96px; }
 .rx-bar { flex: 1; min-width: 6px; border-radius: 4px 4px 0 0; background: var(--rx-muted); opacity: .55; }
 .rx-bar-last { background: var(--rx-accent); opacity: 1; }
+/* B8 citations: inline [n] chips + sources list */
+.rx-citation { font-size: 10px; line-height: 0; margin: 0 1px; }
+.rx-citation a { color: var(--rx-accent); text-decoration: none;
+  border: 1px solid var(--rx-border); border-radius: 999px; padding: 0 4px; }
+.rx-citation a:hover { text-decoration: underline; }
+.rx-sources { border: 1px solid var(--rx-border); border-radius: 12px;
+  padding: 10px 14px; margin: 8px 0; background: var(--rx-surface); }
+.rx-sources-title { font-weight: 600; font-size: 12px; color: var(--rx-muted);
+  text-transform: uppercase; letter-spacing: .04em; margin-bottom: 6px; }
+.rx-sources-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.rx-source { display: flex; gap: 8px; font-size: 13px; }
+.rx-source-index { color: var(--rx-muted); font-family: ui-monospace, monospace;
+  font-size: 12px; }
+.rx-source-body a { color: var(--rx-accent); }
+.rx-source-meta { color: var(--rx-muted); }
+.rx-source-snippet { display: block; color: var(--rx-muted); font-size: 12px; }
 .rx-quote-toolbar { background: var(--rx-text); color: var(--rx-bg); border-radius: 999px;
   padding: 3px; box-shadow: 0 8px 24px rgb(0 0 0 / .3); z-index: 70; }
 .rx-quote-btn { border: 0; background: none; color: inherit; cursor: pointer;

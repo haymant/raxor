@@ -62,6 +62,7 @@ import {
   SavedPromptsPanel, insertPromptText, type SavedPrompt,
 } from "./prompts.js";
 import { ProfilePolicyPanel } from "./profile.js";
+import { SourcesView } from "./dataparts.js";
 export type { RaxorDialogId } from "./dialogs.js";
 
 /**
@@ -278,6 +279,10 @@ function MessageView() {
                   // a spec-sheet card; unknown raxor.* stays state-only.
                   if (String(part.name ?? "").startsWith("raxor.approval."))
                     return <ApprovalNote name={part.name} data={part.data} />;
+                  // B8 citations: producer-sent, server-validated;
+                  // malformed payloads render nothing (state-only).
+                  if (part.name === "raxor.sources")
+                    return <SourcesView data={part.data} />;
                   if (part.name === "raxor.artifact")
                     return <ArtifactCard data={part.data}
                       onDownload={(id, name) => void downloadArtifact(agent, id, name)}

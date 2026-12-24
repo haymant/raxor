@@ -2096,3 +2096,32 @@ test("D6: profile/policy editor new revisions, keys read-only, no admin key in b
   ]);
   expect(storageKeys.some((k) => /admin/i.test(k))).toBe(false);
 });
+
+test("B8: sources part renders citations; malformed degrades state-only", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("sources sample please");
+  await page.getByRole("button", { name: "Send" }).click();
+  const sources = page.locator('[data-slot="sources"]');
+  await expect(sources).toBeVisible({ timeout: 15_000 });
+  await expect(sources).toContainText("RAXOR protocol spec");
+  await expect(sources).toContainText("RAXOR summary");
+  await expect(sources.getByRole("link", { name: "RAXOR protocol spec" }))
+    .toHaveAttribute("href", "https://example.com/raxor-spec");
+  // Inline [1]/[2] markers became citation chips linking to sources.
+  const chips = page.locator('[data-slot="inline-citation"]');
+  await expect(chips).toHaveCount(2);
+  await expect(chips.first().getByRole("link"))
+    .toHaveAttribute("href", "https://example.com/raxor-spec");
+  // Persisted part survives reload + reconnect.
+  await page.reload();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.locator('[data-slot="sources"]')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-slot="inline-citation"]')).toHaveCount(2);
+  // Malformed sources (javascript: URL, no title): no card, no link.
+  await page.getByPlaceholder("Send a message…").fill("malformed sources please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Malformed sources sent.")).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-slot="sources"]')).toHaveCount(1);
+  await expect(page.locator('a[href^="javascript:"]')).toHaveCount(0);
+});

@@ -429,13 +429,18 @@ design, not text-only:
   ContextDisplay shows ring + `% · used/size` label with a click
   breakdown; the persisted last notice reappears as a dismissible
   callout.
-- **CUSTOM audit**: the bridge emits exactly three CUSTOM names —
-  `raxor.approval.auto_granted`, `raxor.approval.requested`,
-  `raxor.approval.decided` — all rendered as muted shield notes in
-  the timeline (persisted as data parts), never spec-sheet cards.
-  Unknown `raxor.*` data parts are state-only in the renderer.
-  (`raxor.suggestions` is handled in the headless store but never
-  emitted.)
+- **CUSTOM audit**: the bridge emits `raxor.approval.auto_granted`,
+  `raxor.approval.requested`, `raxor.approval.decided` (muted shield
+  notes), `raxor.elicitation.requested`/`raxor.elicitation.answered`,
+  `raxor.artifact` (artifact card), and producer-sent typed data
+  parts validated against the static allowlist in
+  `crates/raxor-server/src/dataparts.rs` — `raxor.sources` (B8
+  citations: Sources list + inline `[n]` chips; producers are
+  agents via `raxor_data_part` session/update or tools via `_meta`,
+  RAXOR never fabricates citations). All persist as data parts.
+  Unknown/malformed `raxor.*` data parts degrade to state-only and
+  never render. (`raxor.suggestions` is handled in the headless
+  store but never emitted.)
 
 ### Agents 57–65 + DAG/Petri extension (LI, 2026-12-24)
 
