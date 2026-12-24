@@ -644,10 +644,13 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await page.getByRole("button", { name: "Tool level" }).click();
   await expect(diagram).toContainText("color sets: context", { timeout: 15_000 });
   await expect(diagram.locator('[data-node^="p:context v0…v"]')).toBeVisible();
+  // Classified source places with dashed readonly arcs
+  await expect(diagram.locator('[data-source="worktree"]')).toBeVisible();
+  await expect(diagram.locator(".rx-wf-edge-readonly").first()).toBeVisible();
   await expect(diagram).toContainText("enrich-context");
   await expect(diagram).toContainText("side-effect");
   const nodeCount = await diagram.locator("[data-node]").count();
-  expect(nodeCount).toBeLessThanOrEqual(18);
+  expect(nodeCount).toBeLessThanOrEqual(24);
   const guardNode = diagram.locator('[data-node^="t:approve:"]').first();
   await expect(guardNode).toBeVisible();
   await guardNode.hover();
@@ -667,6 +670,11 @@ test("agents 57-65: plan/subagent/task, option+question flow, recommendation, ar
   await diagram.locator('[data-node^="p:context v0…v"]').click();
   await expect(detail.locator('[data-slot="context-display"]')).toBeVisible();
   await expect(detail).toContainText("versions");
+  // Source place detail = tool timeline elements from that source
+  await diagram.locator('[data-source="worktree"]').click();
+  await expect(detail).toContainText("source place");
+  await expect(detail.locator('[data-slot="tool-timeline-step"]').first())
+    .toBeVisible();
   await page.getByRole("button", { name: "Expand diagram" }).click();
   const dialog2 = page.getByRole("dialog", { name: "Workflow diagram expanded" });
   await expect(dialog2).toBeVisible();

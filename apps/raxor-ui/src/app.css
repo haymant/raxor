@@ -679,6 +679,9 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-workflow-detail { margin-top:8px; }
 .rx-workflow-dialog { background:var(--rx-surface); color:var(--rx-text); border:1px solid var(--rx-border); border-radius:16px; padding:16px; width:min(1080px,96vw); max-height:92vh; overflow:auto; }
 
+.rx-wf-source-place { border-style:dashed; border-color:#14b8a6; background:transparent; width:88px; height:88px; }
+.rx-wf-place-sublabel { font-size:9px; color:var(--rx-muted); overflow-wrap:anywhere; line-height:1.1; }
+.rx-workflow-flow .react-flow__edge.rx-wf-edge-readonly .react-flow__edge-path { stroke:#14b8a6; stroke-dasharray:7 5; stroke-width:1.5; }
 .rx-workflow-flow .react-flow__edge.rx-wf-edge-read .react-flow__edge-path { stroke:#3b82f6; stroke-dasharray:2 4; stroke-width:1.5; }
 .rx-workflow-flow .react-flow__edge.rx-wf-edge-guard .react-flow__edge-path { stroke:#f59e0b; stroke-dasharray:6 3; stroke-width:1.5; }
 .rx-wf-elements { display:flex; flex-direction:column; gap:8px; margin-top:6px; }

@@ -306,11 +306,83 @@ same components chat renders, extracted so both views share them):
 
 Hover remains a compact summary card; click is the element detail.
 
+## Source places: readonly edges + worktree token (LI proposal, 2026-12-24)
+
+LI: explore/grep/read and other non-side-effect tool calls modelled as
+dashed readonly edges from classified context places (workspace
+worktree, different data sources); maybe worktree version/commits as
+different tokens. Suggestion adopted, with one refinement:
+
+### Model
+
+- **Classified source places** are fusion/read places: one shared place
+  per source per conversation, dashed-border circle, token never
+  consumed by a read. Sources: `worktree`, `lake` (artifact lake),
+  `web`, `external` (filesystem outside the bound root — kept distinct
+  from `web` so aggregation does not merge fetches with local reads),
+  `session` (agent memory/session), `user` (user input/attachments).
+- **Readonly arc** (teal dashed, `arc_kind=readonly`): source place →
+  tool transition. The transition node is **kept**, not collapsed to a
+  direct source→context edge: it carries identity, status, guard,
+  aggregation (`Read ×12`) and element detail; the arc carries the
+  readonly semantics. A direct edge would lose failure/guard state.
+- **Observe vs enrich** is decided by incorporation, not by tool name
+  alone: observe = result inspected, not incorporated into the context
+  color (no version bump, arc bound `incorporated=no`); enrich =
+  result incorporated as the next context-token version
+  (`incorporated=yes`). Same source, same dashed arc, different
+  context-token effect — formally a read/test arc in both cases, with
+  the output arc expression differing.
+- **Writes** (transform/side-effect targeting worktree/lake/external)
+  get a solid produce arc transition → source place: the source token
+  is the thing changed. Reads never change it; writes version it.
+- **Aggregation** in concise mode is by source+class+kind+verb, so
+  `Read ×12` from the worktree and `Fetch ×3` from web stay separate.
+  Concise bound is now ≤8 places (context + ≤6 sources + failed) +
+  2×8 transitions, independent of history length.
+
+### Worktree token (commits are versions, not places)
+
+The worktree is **one colored token** in the `worktree` source place:
+`{root, name, branch, head, version, dirtyWrites, writes[], commits[]}`.
+`version` increments per transform/side-effect write to the worktree —
+a projection version, not a git object. Commits are **token versions
+in provenance** (detail lists `commit <hash> on <branch>`), not
+separate places: a place per commit would explode the concise index
+and commits are states of the same token, exactly like context
+versions. Branch/HEAD are parsed from tool titles/results when present
+(e.g. `[main abc1234]`); the bound root/branch come from the
+conversation's workspace/worktree rows. `dirtyWrites` counts writes
+since the last observed commit — derived, **not** `git status`.
+
+Other source tokens: lake = artifact ids/versions, web = URLs fetched,
+external/session/user = targets. Detail for a source place renders the
+same elements as chat: tool timeline steps from that source, artifact
+cards, provenance activity, workspace root/branch.
+
+### Classification + limits
+
+`classifyToolSource` (workflow.tsx): URL/fetch → web; artifact/lake →
+lake; memory/recall → session; attachment/upload → user; absolute path
+inside bound root → worktree, outside → external; relative path →
+worktree (agent cwd is the bound root); file/git/build titles →
+worktree; otherwise session. Limits, honestly: no git API in the
+projection (branch/HEAD/dirty are derived from history, may be absent
+or stale); classification is heuristic over ACP kind/title/targets and
+can mislabel (detail shows the target so it is checkable); a tool
+reading several sources is attributed to its first target only.
+
 ## Discussion items for LI
 
 1. Projection granularity: run-level + tool-level both shipped; project
    subagents as substitution transitions with fusion-place context next?
 2. Which observed attributes matter most in tooltip/detail (guard, retry,
    timeout, cost, model)?
-3. Color sets beyond `run` (tool, approval, artifact tokens)?
+3. Color sets beyond `run`/`context`/sources (tool, approval tokens)?
 4. Ever need authored nets / engine, or projection-only permanently?
+5. Source places: keep `web` and `external` distinct (adopted), or merge
+   as one web/external place? Show source places in run-level net too,
+   or tool-level only (current)?
+6. Worktree token: worth a real server git-status endpoint (branch/HEAD/
+   dirty from the host) to replace derived values, or is projection
+   derivation enough for observability?

@@ -30,10 +30,14 @@ import { ApprovalCard, ArtifactCard } from "./agents";
 interface NetDetail {
   parts?: any[]; approvals?: any[]; artifacts?: any[];
   provenance?: string[]; versions?: number; count?: number;
+  source?: SourceKind; targets?: string[];
+  workspace?: { root?: string; name?: string; branch?: string };
 }
 interface NetPlace {
   id: string; name: string;
   color_set?: string; is_start?: boolean; is_end?: boolean;
+  /** Classified source (fusion/read) place, rendered dashed. */
+  source?: SourceKind; sublabel?: string;
   detail?: NetDetail;
 }
 interface NetTransition {
@@ -48,6 +52,7 @@ interface NetTransition {
   output_mapping?: Record<string, string>;
   /** Tool-level projection (docs/WORKFLOW-PETRI-MAP.md §CPN refinement). */
   tool_class?: ToolClass;
+  source?: SourceKind;
   guard_detail?: [string, string][];
   detail?: NetDetail;
 }
@@ -55,8 +60,9 @@ interface NetArc {
   from: string; to: string;
   expression?: string; label?: string; is_error?: boolean;
   /** read = test arc (context inspected, version advances by enrichment);
-   *  guard = HITL predicate arc. */
-  arc_kind?: "read" | "guard" | "consume" | "produce";
+   *  readonly = dashed source arc (no token consumed from the source
+   *  place); guard = HITL predicate arc. */
+  arc_kind?: "read" | "readonly" | "guard" | "consume" | "produce";
   detail?: NetDetail & { bound?: [string, string][] };
 }
 interface Net {
@@ -117,6 +123,188 @@ const CLASS_ARC: Record<ToolClass, { label: string; kind: NetArc["arc_kind"] }> 
 };
 
 /**
+ * Classified source places (LI proposal, docs/WORKFLOW-PETRI-MAP.md
+ * §Source places): non-side-effect tool calls draw a dashed readonly
+ * arc from the place their data came from. Source places are fusion/
+ * read places — one shared place per source per conversation, token
+ * never consumed by a read. The transition node is kept (not a direct
+ * source→context edge) because it carries identity, status, guard,
+ * aggregation and element detail; the arc carries the readonly
+ * semantics.
+ */
+export type SourceKind =
+  | "worktree" | "lake" | "web" | "external" | "session" | "user";
+
+export const SOURCE_LABEL: Record<SourceKind, string> = {
+  worktree: "worktree", lake: "artifact lake", web: "web",
+  external: "external fs", session: "session/memory", user: "user input",
+};
+
+export interface ProjectionOptions {
+  workspaceRoot?: string; workspaceName?: string; branch?: string;
+}
+
+const READONLY_CLASSES: ToolClass[] = ["enrich-context", "observe"];
+
+function collectStrings(v: any, out: string[], depth = 0): void {
+  if (depth > 4 || out.length > 40) return;
+  if (typeof v === "string") { out.push(v); return; }
+  if (Array.isArray(v)) { v.forEach((x) => collectStrings(x, out, depth + 1)); return; }
+  if (v && typeof v === "object") {
+    Object.values(v).forEach((x) => collectStrings(x, out, depth + 1));
+  }
+}
+
+/** Target strings a tool call acted on (locations, raw input, title). */
+export function toolTargets(part: any): string[] {
+  const args = part?.args ?? {};
+  const out: string[] = [];
+  collectStrings(args.locations, out);
+  collectStrings(args.input, out);
+  if (args.title) out.push(String(args.title));
+  return [...new Set(out)].slice(0, 12);
+}
+
+const URL_RE = /https?:\/\/[^\s"')\]]+/;
+const ABS_PATH_RE = /(?:\/[\w.@-]+)+\/?/;
+const REL_PATH_RE = /(?:[\w.@-]+\/)+[\w.@-]+|[\w-]+\.[A-Za-z]{1,8}\b/;
+
+export function classifyToolSource(
+  part: any, opts: ProjectionOptions = {},
+): { source: SourceKind; target?: string } {
+  const args = part?.args ?? {};
+  const kind = String(args.kind ?? "other").toLowerCase();
+  const title = String(args.title ?? part?.toolName ?? "");
+  const targets = toolTargets(part);
+  const hay = `${title} ${targets.join(" ")}`;
+  const url = hay.match(URL_RE)?.[0];
+  if (url || kind === "fetch") return { source: "web", target: url ?? title };
+  if (/\b(artifact|lake)\b/i.test(hay)) {
+    return { source: "lake", target: targets.find((t) => /artifact/i.test(t)) ?? title };
+  }
+  if (/\b(memory|recall|conversation history|session history|prior (chat|conversation))\b/i.test(hay)) {
+    return { source: "session", target: title };
+  }
+  if (/\b(user (input|attachment|upload)|uploaded|attachment)\b/i.test(hay)) {
+    return { source: "user", target: title };
+  }
+  const abs = targets.map((t) => t.match(ABS_PATH_RE)?.[0]).find(Boolean)
+    ?? title.match(ABS_PATH_RE)?.[0];
+  const root = opts.workspaceRoot?.replace(/\/$/, "");
+  if (abs) {
+    const inside = root ? abs === root || abs.startsWith(`${root}/`) : false;
+    // Without a known root an absolute path cannot be proven inside
+    // the worktree; label it external rather than guessing.
+    return { source: inside ? "worktree" : "external", target: abs };
+  }
+  const rel = targets.map((t) => t.match(REL_PATH_RE)?.[0]).find(Boolean);
+  if (rel || ["read", "search", "edit", "delete", "move"].includes(kind)
+    || /\b(files?|grep|glob|git|cargo|npm|pnpm|test|build)\b/i.test(title)) {
+    // Relative paths resolve against the agent cwd = bound worktree.
+    return { source: "worktree", target: rel ?? title };
+  }
+  if (kind === "execute") return { source: "worktree", target: title };
+  return { source: "session", target: title };
+}
+
+export interface WorktreeToken {
+  root?: string; name?: string; branch?: string; head?: string;
+  /** Projection version: +1 per transform/side-effect write to the
+   *  worktree. Not a git object — see docs for limits. */
+  version: number;
+  /** Writes since last observed commit (derived, not `git status`). */
+  dirtyWrites: number;
+  writes: string[];
+  commits: { hash: string; branch?: string; at: number }[];
+}
+
+/** Worktree state as one colored token; commits are token versions in
+ *  its provenance, not separate places. Branch/HEAD are parsed from
+ *  tool titles/results when present — the projection has no git API. */
+export function deriveWorktreeToken(
+  tools: any[], opts: ProjectionOptions = {},
+): WorktreeToken {
+  const wt: WorktreeToken = {
+    root: opts.workspaceRoot, name: opts.workspaceName,
+    branch: opts.branch, version: 0, dirtyWrites: 0, writes: [], commits: [],
+  };
+  tools.forEach((p, i) => {
+    const args = p.args ?? {};
+    const title = String(args.title ?? p.toolName ?? "Tool call");
+    const cls = classifyToolCall(String(args.kind ?? "other"), title);
+    const { source } = classifyToolSource(p, opts);
+    const text = `${title} ${typeof p.result === "string" ? p.result : JSON.stringify(p.result ?? "")}`;
+    const bracket = text.match(/\[([\w./-]+)\s+([0-9a-f]{7,40})\]/);
+    const committed = text.match(/\bcommit(?:ted)?\s+([0-9a-f]{7,40})\b/i);
+    if (bracket || committed) {
+      const hash = (bracket?.[2] ?? committed?.[1])!;
+      if (!wt.commits.some((c) => c.hash === hash)) {
+        wt.commits.push({ hash, branch: bracket?.[1] ?? wt.branch, at: i });
+      }
+      wt.head = hash;
+      if (bracket?.[1]) wt.branch = bracket[1];
+      wt.dirtyWrites = 0;
+    }
+    const branchM = text.match(/\bbranch[:\s]+([\w./-]+)/i);
+    if (branchM && !wt.branch) wt.branch = branchM[1];
+    if (source === "worktree"
+      && (cls === "transform-token" || cls === "side-effect")
+      && !(bracket || committed)) {
+      wt.version += 1;
+      wt.dirtyWrites += 1;
+      wt.writes.push(title.slice(0, 60));
+    }
+  });
+  return wt;
+}
+
+interface SourceAcc {
+  parts: any[]; targets: string[]; artifacts: any[];
+}
+
+function sourcePlace(
+  source: SourceKind, acc: SourceAcc, opts: ProjectionOptions,
+  worktree: WorktreeToken,
+): { place: NetPlace; token: WfToken } {
+  const targets = [...new Set(acc.targets)].slice(0, 24);
+  const payload: any = source === "worktree"
+    ? { ...worktree, writes: worktree.writes.slice(-12) }
+    : source === "lake"
+      ? { artifacts: acc.artifacts.map((a) => a?.artifactId ?? a?.id ?? "artifact") }
+      : source === "web"
+        ? { urls: targets.filter((t) => URL_RE.test(t)) }
+        : { targets: targets.slice(0, 8) };
+  const sublabel = source === "worktree"
+    ? [worktree.branch, worktree.head?.slice(0, 7),
+       `wt v${worktree.version}`].filter(Boolean).join(" · ")
+    : `${acc.parts.length} read${acc.parts.length === 1 ? "" : "s"}`;
+  return {
+    place: {
+      id: `source:${source}`, name: SOURCE_LABEL[source],
+      color_set: source, source, sublabel,
+      detail: {
+        source, parts: acc.parts, targets, artifacts: acc.artifacts,
+        count: acc.parts.length,
+        workspace: source === "worktree"
+          ? { root: opts.workspaceRoot, name: opts.workspaceName,
+              branch: worktree.branch } : undefined,
+        provenance: source === "worktree"
+          ? [
+              ...worktree.commits.map((c) =>
+                `commit ${c.hash.slice(0, 7)}${c.branch ? ` on ${c.branch}` : ""}`),
+              ...worktree.writes.slice(-8).map((w) => `write: ${w}`),
+            ]
+          : targets.slice(0, 12),
+      },
+    },
+    token: {
+      placeKey: `source:${source}`, state: "active",
+      id: source, payload,
+    },
+  };
+}
+
+/**
  * Tool-level projection net derived from persisted message parts +
  * approval rows. Conversation context is one colored token whose color
  * is versioned (ctx v0 -> v1 -> ...); each tool call is a transition;
@@ -144,7 +332,8 @@ const approvalTarget = (a: any): string => {
   } catch { return ""; }
 };
 
-export function buildToolNet(parts: any[], approvals: any[]):
+export function buildToolNet(parts: any[], approvals: any[],
+  opts: ProjectionOptions = {}):
   { net: Net; tokens: WfToken[] } | null {
   const tools = parts.filter((p) => p?.type === "tool-call"
     && !String(p.toolName ?? "").startsWith("acp.")).slice(-24);
@@ -156,6 +345,8 @@ export function buildToolNet(parts: any[], approvals: any[]):
   const places: NetPlace[] = [];
   const transitions: NetTransition[] = [];
   const arcs: NetArc[] = [];
+  const sources = new Map<SourceKind, SourceAcc>();
+  const worktree = deriveWorktreeToken(tools, opts);
   let version = 0;
   let cur = "ctx0";
   places.push({ id: cur, name: "context v0", color_set: "context", is_start: true });
@@ -164,6 +355,14 @@ export function buildToolNet(parts: any[], approvals: any[]):
     const title = String(args.title ?? p.toolName ?? "Tool call");
     const kind = String(args.kind ?? "other");
     const cls = classifyToolCall(kind, title);
+    const { source, target } = classifyToolSource(p, opts);
+    const acc = sources.get(source)
+      ?? { parts: [], targets: [], artifacts: [] };
+    acc.parts.push(p);
+    if (target) acc.targets.push(target);
+    acc.artifacts.push(
+      ...(artifactsByTool(parts).get(String(p.toolCallId ?? "")) ?? []));
+    sources.set(source, acc);
     const status = String(args.status ?? (p.isError ? "failed" : "completed"));
     const approval = byTool.get(String(p.toolCallId ?? ""));
     let input = cur;
@@ -205,8 +404,9 @@ export function buildToolNet(parts: any[], approvals: any[]):
     const tid = `tool${i}`;
     transitions.push({
       id: tid, name: title.slice(0, 42), class: "semantic", action: "tool",
-      tool_class: cls, inputs: [input], outputs: [next],
-      description: `${cls} · ACP kind=${kind} · status=${status}`,
+      tool_class: cls, source, inputs: [input], outputs: [next],
+      description: `${cls} · source=${SOURCE_LABEL[source]}`
+        + `${target ? ` · ${target}` : ""} · ACP kind=${kind} · status=${status}`,
       guard: cls === "side-effect"
         ? "side effect: capability policy / HITL guard applies" : undefined,
       error_place: status === "failed" ? "tool_failed" : undefined,
@@ -221,6 +421,25 @@ export function buildToolNet(parts: any[], approvals: any[]):
       label: `${CLASS_ARC[cls].label} v${bump ? version - 1 : version}→v${version}`,
     });
     arcs.push({ from: tid, to: next, label: "OUT context", arc_kind: "produce" });
+    if (READONLY_CLASSES.includes(cls)) {
+      // Dashed readonly arc: source token inspected, never consumed.
+      // Observe = result not incorporated (no context version bump);
+      // enrich = result incorporated into the next context color.
+      arcs.push({
+        from: `source:${source}`, to: tid, arc_kind: "readonly",
+        label: cls === "observe" ? "readonly · observe" : "readonly",
+        detail: { bound: [["source", SOURCE_LABEL[source]],
+          ...(target ? [["target", target] as [string, string]] : []),
+          ["incorporated", cls === "observe" ? "no" : "yes"]] },
+      });
+    } else if (source === "worktree" || source === "lake" || source === "external") {
+      arcs.push({
+        from: tid, to: `source:${source}`, arc_kind: "produce",
+        label: source === "worktree" ? "write · wt version+1" : "write",
+        detail: { bound: [["source", SOURCE_LABEL[source]],
+          ...(target ? [["target", target] as [string, string]] : [])] },
+      });
+    }
     if (status === "failed") {
       arcs.push({ from: tid, to: "tool_failed", label: "error", is_error: true });
     }
@@ -230,15 +449,21 @@ export function buildToolNet(parts: any[], approvals: any[]):
     places.push({ id: "tool_failed", name: "tool_failed", color_set: "context", is_end: true });
   }
   const lastFailed = tools.some((p) => p.isError || p.args?.status === "failed");
+  const sourceTokens: WfToken[] = [];
+  for (const [source, acc] of sources) {
+    const built = sourcePlace(source, acc, opts, worktree);
+    places.push(built.place);
+    sourceTokens.push(built.token);
+  }
   return {
     net: {
       id: "tool-projection", revision: 1, places, transitions, arcs,
-      color_sets: ["context"],
+      color_sets: ["context", ...sources.keys()],
     },
     tokens: [{
       placeKey: cur, state: lastFailed ? "failed" : "done",
       id: "context", payload: { version, tools: tools.length },
-    }],
+    }, ...sourceTokens],
   };
 }
 
@@ -248,7 +473,8 @@ export function buildToolNet(parts: any[], approvals: any[]):
  * aggregated by class+kind+verb ("Read ×12 ENRICH-CONTEXT"), guard
  * transitions grouped, and the whole context version chain collapses
  * to ONE place ("context v0…v{n}"). Node count is bounded
- * (<= 2 places + 2*MAX_CONCISE_GROUPS transitions) regardless of
+ * (<= 8 places incl. classified sources + 2*MAX_CONCISE_GROUPS
+ * transitions) regardless of
  * history length; detail panes render the grouped history items with
  * the same assistant-ui elements as chat. Detailed mode = buildToolNet.
  */
@@ -256,11 +482,13 @@ export const MAX_CONCISE_GROUPS = 8;
 
 interface ToolGroup {
   key: string; cls?: ToolClass; kind: string; verb: string;
+  source?: SourceKind; targets: string[];
   parts: any[]; approvals: any[]; artifacts: any[];
   versionFrom: number; versionTo: number; failed: number;
 }
 
-export function buildConciseToolNet(parts: any[], approvals: any[]):
+export function buildConciseToolNet(parts: any[], approvals: any[],
+  opts: ProjectionOptions = {}):
   { net: Net; tokens: WfToken[] } | null {
   const tools = parts.filter((p) => p?.type === "tool-call"
     && !String(p.toolName ?? "").startsWith("acp."));
@@ -277,19 +505,22 @@ export function buildConciseToolNet(parts: any[], approvals: any[]):
     const title = String(args.title ?? p.toolName ?? "Tool call");
     const kind = String(args.kind ?? "other");
     const cls = classifyToolCall(kind, title);
+    const { source, target } = classifyToolSource(p, opts);
     const verb = (title.match(/[A-Za-z]+/)?.[0] ?? "Tool")
       .replace(/^./, (c) => c.toUpperCase());
-    const key = `${cls}|${kind}|${verb}`;
+    const key = `${source}|${cls}|${kind}|${verb}`;
     const from = version;
     if (cls !== "observe") version += 1;
     const approval = byTool.get(String(p.toolCallId ?? ""));
     const last = groups[groups.length - 1];
     const group: ToolGroup = last?.key === key ? last : {
-      key, cls, kind, verb, parts: [], approvals: [], artifacts: [],
+      key, cls, kind, verb, source, targets: [],
+      parts: [], approvals: [], artifacts: [],
       versionFrom: from, versionTo: version, failed: 0,
     };
     if (group !== last) groups.push(group);
     group.parts.push(p);
+    if (target) group.targets.push(target);
     group.versionTo = version;
     if (approval) group.approvals.push(approval);
     group.artifacts.push(...(artifacts.get(String(p.toolCallId ?? "")) ?? []));
@@ -303,6 +534,7 @@ export function buildConciseToolNet(parts: any[], approvals: any[]):
       const m = merged.get(g.key);
       if (!m) { merged.set(g.key, { ...g }); continue; }
       m.parts.push(...g.parts);
+      m.targets.push(...g.targets);
       m.approvals.push(...g.approvals);
       m.artifacts.push(...g.artifacts);
       m.failed += g.failed;
@@ -315,7 +547,7 @@ export function buildConciseToolNet(parts: any[], approvals: any[]):
     const keep = sorted.slice(0, MAX_CONCISE_GROUPS - 1);
     const rest = sorted.slice(MAX_CONCISE_GROUPS - 1);
     const other: ToolGroup = {
-      key: "other", kind: "other", verb: "Other",
+      key: "other", kind: "other", verb: "Other", targets: [],
       parts: rest.flatMap((g) => g.parts),
       approvals: rest.flatMap((g) => g.approvals),
       artifacts: rest.flatMap((g) => g.artifacts),
@@ -339,6 +571,27 @@ export function buildConciseToolNet(parts: any[], approvals: any[]):
   if (anyFailed) {
     places.push({ id: "tool_failed", name: "tool_failed",
       color_set: "context", is_end: true });
+  }
+  // Classified source places: at most one per SourceKind (6), so the
+  // concise bound becomes <= 8 places + 2*MAX_CONCISE_GROUPS transitions.
+  const worktree = deriveWorktreeToken(tools, opts);
+  const sourceTokens: WfToken[] = [];
+  {
+    const accs = new Map<SourceKind, SourceAcc>();
+    for (const g of groups) {
+      if (!g.source) continue;
+      const acc = accs.get(g.source)
+        ?? { parts: [], targets: [], artifacts: [] };
+      acc.parts.push(...g.parts);
+      acc.targets.push(...g.targets);
+      acc.artifacts.push(...g.artifacts);
+      accs.set(g.source, acc);
+    }
+    for (const [source, acc] of accs) {
+      const built = sourcePlace(source, acc, opts, worktree);
+      places.push(built.place);
+      sourceTokens.push(built.token);
+    }
   }
   const transitions: NetTransition[] = [];
   const arcs: NetArc[] = [];
@@ -377,9 +630,11 @@ export function buildConciseToolNet(parts: any[], approvals: any[]):
     transitions.push({
       id: `tool${i}`,
       name: n > 1 ? `${g.verb} ×${n}` : firstTitle.slice(0, 42),
-      class: "semantic", action: "tool", tool_class: g.cls,
+      class: "semantic", action: "tool", tool_class: g.cls, source: g.source,
       inputs: ["context"], outputs: ["context"],
-      description: `${g.cls ?? "mixed"} · ACP kind=${g.kind} · ${n} call${n === 1 ? "" : "s"}`
+      description: `${g.cls ?? "mixed"}`
+        + `${g.source ? ` · source=${SOURCE_LABEL[g.source]}` : ""}`
+        + ` · ACP kind=${g.kind} · ${n} call${n === 1 ? "" : "s"}`
         + (g.failed ? ` · ${g.failed} failed` : ""),
       guard: g.cls === "side-effect"
         ? "side effect: capability policy / HITL guard applies" : undefined,
@@ -397,6 +652,26 @@ export function buildConciseToolNet(parts: any[], approvals: any[]):
     arcs.push({ from: `tool${i}`, to: "context",
       arc_kind: "produce",
       detail: { bound: [["context", `v${g.versionTo}`]] } });
+    if (g.source && g.cls && READONLY_CLASSES.includes(g.cls)) {
+      arcs.push({
+        from: `source:${g.source}`, to: `tool${i}`, arc_kind: "readonly",
+        label: g.cls === "observe" ? "readonly · observe" : "readonly",
+        detail: { bound: [["source", SOURCE_LABEL[g.source]],
+          ["calls", String(n)],
+          ["incorporated", g.cls === "observe" ? "no" : "yes"],
+          ...(g.targets.length
+            ? [["targets", [...new Set(g.targets)].slice(0, 4).join(", ")] as [string, string]]
+            : [])] },
+      });
+    } else if (g.source
+      && ["worktree", "lake", "external"].includes(g.source)) {
+      arcs.push({
+        from: `tool${i}`, to: `source:${g.source}`, arc_kind: "produce",
+        label: g.source === "worktree" ? "write · wt version+1" : "write",
+        detail: { bound: [["source", SOURCE_LABEL[g.source]],
+          ["calls", String(n)]] },
+      });
+    }
     if (g.failed) {
       arcs.push({ from: `tool${i}`, to: "tool_failed", label: "error",
         is_error: true,
@@ -406,12 +681,14 @@ export function buildConciseToolNet(parts: any[], approvals: any[]):
   return {
     net: {
       id: "tool-projection-concise", revision: 1, places, transitions,
-      arcs, color_sets: ["context"], hub: true, concise: true,
+      arcs, hub: true, concise: true,
+      color_sets: ["context",
+        ...places.filter((pl) => pl.source).map((pl) => pl.source!)],
     },
     tokens: [{
       placeKey: "context", state: anyFailed ? "failed" : "done",
       id: "context", payload: { version, tools: tools.length },
-    }],
+    }, ...sourceTokens],
   };
 }
 
@@ -450,6 +727,7 @@ export function layoutLayers(
 type PlaceData = {
   label: string; state: string; tokens: WfToken[];
   colorSet?: string; isStart?: boolean; isEnd?: boolean;
+  source?: SourceKind; sublabel?: string;
 };
 type TransitionData = {
   label: string; state: string; cls: string; action: string;
@@ -459,9 +737,12 @@ type TransitionData = {
 function PlaceNode({ data, selected }: NodeProps<Node<PlaceData>>) {
   const count = data.tokens.length;
   return (
-    <div className={`rx-wf-place rx-wf-${data.state}${selected ? " rx-wf-selected" : ""}`}
+    <div className={`rx-wf-place rx-wf-${data.state}`
+        + `${data.source ? " rx-wf-source-place" : ""}`
+        + `${selected ? " rx-wf-selected" : ""}`}
       data-node={`p:${data.label}`} data-state={data.state}
-      role="img" aria-label={`Place ${data.label}, ${data.state}, ${count} token${count === 1 ? "" : "s"}`}>
+      data-source={data.source}
+      role="img" aria-label={`${data.source ? "Source place" : "Place"} ${data.label}, ${data.state}, ${count} token${count === 1 ? "" : "s"}`}>
       <Handle type="target" position={Position.Left} className="rx-wf-handle" />
       {count > 0 ? (
         <span className="rx-wf-tokens" aria-hidden>
@@ -472,6 +753,8 @@ function PlaceNode({ data, selected }: NodeProps<Node<PlaceData>>) {
         </span>
       ) : null}
       <span className="rx-wf-place-label">{data.label}</span>
+      {data.sublabel
+        ? <span className="rx-wf-place-sublabel">{data.sublabel}</span> : null}
       {data.isEnd ? <span className="rx-wf-end" aria-hidden>■</span> : null}
       <Handle type="source" position={Position.Right} className="rx-wf-handle" />
     </div>
@@ -506,6 +789,7 @@ function transitionRows(t: NetTransition): [string, string][] {
     ["join / failure", `${t.join ?? "all"} / ${t.failure ?? "wait_for_all"}`],
   ];
   if (t.tool_class) rows.push(["tool class", t.tool_class]);
+  if (t.source) rows.push(["source", SOURCE_LABEL[t.source]]);
   if (t.description) rows.push(["description", t.description]);
   if (t.guard) rows.push(["guard", t.guard]);
   for (const [k, v] of t.guard_detail ?? []) rows.push([`guard.${k}`, v]);
@@ -569,6 +853,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
             data: {
               label: p.name, tokens: here, colorSet: p.color_set,
               isStart: p.is_start, isEnd: p.is_end,
+              source: p.source, sublabel: p.sublabel,
               state: here.length ? `token-${here[0].state}` : "empty",
             } satisfies PlaceData,
           };
@@ -614,12 +899,16 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       // transitions stacked right; arcs read left->right and produce
       // back into the same place (versioned token color).
       const ts = rawNodes.filter((n) => n.type === "transition");
-      ts.forEach((n, i) => pos.set(n.id, { x: 330, y: i * 104 }));
+      ts.forEach((n, i) => pos.set(n.id, { x: 640, y: i * 104 }));
       const midY = Math.max(0, (ts.length - 1) * 52);
+      const srcs = rawNodes.filter((n) => n.type === "place"
+        && (n.data as PlaceData).source);
+      srcs.forEach((n, i) => pos.set(n.id,
+        { x: 0, y: midY + (i - (srcs.length - 1) / 2) * 118 }));
       for (const n of rawNodes) {
-        if (n.type === "place") {
+        if (n.type === "place" && !(n.data as PlaceData).source) {
           pos.set(n.id, n.id === "p:tool_failed"
-            ? { x: 620, y: midY } : { x: 0, y: midY });
+            ? { x: 940, y: midY } : { x: 320, y: midY });
         }
       }
     }
@@ -630,6 +919,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       label: e.arc?.label ?? e.arc?.expression,
       animated: e.arc?.is_error ? false : undefined,
       className: e.arc?.is_error ? "rx-wf-edge-error"
+        : e.arc?.arc_kind === "readonly" ? "rx-wf-edge-readonly"
         : e.arc?.arc_kind === "read" ? "rx-wf-edge-read"
         : e.arc?.arc_kind === "guard" ? "rx-wf-edge-guard" : "rx-wf-edge",
       markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
@@ -657,8 +947,40 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       const parts = detailContext?.parts ?? [];
       const chars = parts.reduce((n, part) =>
         n + String(part?.text ?? "").length, 0);
+      const srcParts = place?.detail?.parts ?? [];
       return (
         <div className="rx-wf-elements" data-slot="workflow-detail-elements">
+          {place?.source ? (
+            <>
+              <div className="muted">
+                source place · {SOURCE_LABEL[place.source]} · readonly
+                fusion place (token never consumed by reads)
+                {place.detail?.workspace?.root
+                  ? <> · {place.detail.workspace.name ?? "workspace"}{" "}
+                      <code>{place.detail.workspace.root}</code>
+                      {place.detail.workspace.branch
+                        ? <> · branch {place.detail.workspace.branch}</> : null}</>
+                  : null}
+              </div>
+              {place.detail?.provenance?.length ? (
+                <SessionActivityView log={place.detail.provenance
+                  .map((text) => ({ text }))} />
+              ) : null}
+              {srcParts.length ? (
+                <div className="rx-tool-timeline" aria-label="Tool timeline">
+                  <div className="rx-tool-timeline-head">
+                    {srcParts.length} calls from this source
+                  </div>
+                  {srcParts.slice(0, 12).map((part, i) => (
+                    <ToolTimelineStep key={part.toolCallId ?? i} {...part} />
+                  ))}
+                </div>
+              ) : null}
+              {(place.detail?.artifacts ?? []).slice(0, 4).map((data, i) => (
+                <ArtifactCard key={data?.artifactId ?? i} data={data} />
+              ))}
+            </>
+          ) : null}
           {place?.color_set === "context" ? (
             <>
               <ContextDisplayView tokens={Math.round(chars / 4)}
@@ -766,7 +1088,11 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       const here = tokens.filter((t) => t.placeKey === key);
       return (
         <div className="rx-wf-card" data-slot="workflow-tooltip" role="status">
-          <strong>Place {key}</strong>
+          <strong>{place?.source ? "Source place" : "Place"} {place?.name ?? key}</strong>
+          {place?.source
+            ? <div>source: {SOURCE_LABEL[place.source]} · readonly fusion place</div>
+            : null}
+          {place?.sublabel ? <div>{place.sublabel}</div> : null}
           {place?.color_set ? <div>color set: {place.color_set}</div> : null}
           {place?.is_start ? <div>start place</div> : null}
           {place?.is_end ? <div>end place</div> : null}
@@ -838,7 +1164,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         <span><i className="rx-wf-dot rx-wf-dot-active" /> token / active</span>
         <span><i className="rx-wf-dot rx-wf-dot-done" /> done</span>
         <span><i className="rx-wf-dot rx-wf-dot-pending" /> pending</span>
-        <span>○ place · ▭ transition · hover for card · click node/arc for element detail</span>
+        <span>○ place · ╌○ source place (readonly) · ▭ transition · hover for card · click node/arc for element detail</span>
       </div>
       {selected ? (
         <div className="rx-workflow-detail">{card(selected, true)}</div>
@@ -862,6 +1188,7 @@ export function WorkflowPanel({ rest, conversationId }: {
   const [snap, setSnap] = useState<any>(null);
   const [toolData, setToolData] = useState<{ parts: any[]; approvals: any[] }>(
     { parts: [], approvals: [] });
+  const [projOpts, setProjOpts] = useState<ProjectionOptions>({});
   const [expanded, setExpanded] = useState(false);
   useEffect(() => {
     if (!open) return;
@@ -887,6 +1214,32 @@ export function WorkflowPanel({ rest, conversationId }: {
           approvals: ar.ok ? items(await ar.json()) : [],
         });
       }
+      // Bound workspace/worktree root for source classification +
+      // worktree token (branch from the worktree row when present).
+      try {
+        const cr = await rest(`/conversations/${cid}`);
+        if (cr.ok) {
+          const conv = await cr.json();
+          let opts: ProjectionOptions = {};
+          if (conv?.primary_worktree_id) {
+            const wr = await rest(
+              `/workspace_worktrees/${conv.primary_worktree_id}`);
+            if (wr.ok) {
+              const wt = await wr.json();
+              opts = { workspaceRoot: wt.root_path, branch: wt.branch,
+                workspaceName: wt.branch };
+            }
+          }
+          if (!opts.workspaceRoot && conv?.primary_workspace_id) {
+            const wr = await rest(`/workspaces/${conv.primary_workspace_id}`);
+            if (wr.ok) {
+              const ws = await wr.json();
+              opts = { workspaceRoot: ws.root_path, workspaceName: ws.name };
+            }
+          }
+          if (live) setProjOpts(opts);
+        }
+      } catch { /* projection degrades to relative-path heuristics */ }
       const r = await rest(`/runs?conversation_id=${cid}`);
       if (!r.ok) return;
       const runs = items(await r.json());
@@ -921,9 +1274,9 @@ export function WorkflowPanel({ rest, conversationId }: {
   const enabled: string[] = snap?.enabled_transitions ?? [];
   const toolNet = useMemo(
     () => density === "concise"
-      ? buildConciseToolNet(toolData.parts, toolData.approvals)
-      : buildToolNet(toolData.parts, toolData.approvals),
-    [toolData, density]);
+      ? buildConciseToolNet(toolData.parts, toolData.approvals, projOpts)
+      : buildToolNet(toolData.parts, toolData.approvals, projOpts),
+    [toolData, density, projOpts]);
   const shownNet = granularity === "tool" ? toolNet?.net ?? null : net;
   const shownTokens = granularity === "tool" ? toolNet?.tokens ?? [] : tokens;
   const shownEnabled = granularity === "tool" ? [] : enabled;

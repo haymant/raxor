@@ -79,7 +79,8 @@ describe("concise tool net (diagram as index over history)", () => {
     const names = built.net.transitions.map((t) => t.name);
     expect(names).toContain("Read ×12");
     expect(names).toContain("Write ×5");
-    expect(built.net.places).toHaveLength(1);
+    expect(built.net.places.filter((pl) => !pl.source)).toHaveLength(1);
+    expect(built.net.places.some((pl) => pl.source === "worktree")).toBe(true);
     expect(built.net.places[0].name).toBe("context v0…v18");
     expect(built.net.places[0].detail?.versions).toBe(18);
     const guard = built.net.transitions.find((t) => t.action === "hitl")!;
@@ -102,7 +103,7 @@ describe("concise tool net (diagram as index over history)", () => {
     });
     const built = buildConciseToolNet(parts, [])!;
     const nodes = built.net.places.length + built.net.transitions.length;
-    expect(nodes).toBeLessThanOrEqual(2 + 2 * MAX_CONCISE_GROUPS);
+    expect(nodes).toBeLessThanOrEqual(8 + 2 * MAX_CONCISE_GROUPS);
     const total = built.net.transitions
       .reduce((n, t) => n + (t.detail?.count ?? 0), 0);
     expect(total).toBe(600);
@@ -112,5 +113,75 @@ describe("concise tool net (diagram as index over history)", () => {
     const built = buildConciseToolNet(
       [mk(1, "other", "Check status"), mk(2, "other", "List sessions")], [])!;
     expect(built.net.places[0].name).toBe("context v0…v0");
+  });
+});
+
+import { classifyToolSource, deriveWorktreeToken } from "./workflow";
+
+describe("classified source places + readonly arcs", () => {
+  const opts = { workspaceRoot: "/Users/x/repo", workspaceName: "repo" };
+  const mk = (title: string, kind: string, input?: any, result?: any) => ({
+    type: "tool-call", toolCallId: title,
+    args: { title, kind, status: "completed", input }, result,
+  });
+
+  it("classifies source by target", () => {
+    expect(classifyToolSource(mk("Read README.md", "read", { path: "README.md" }), opts).source)
+      .toBe("worktree");
+    expect(classifyToolSource(mk("Read /Users/x/repo/src/a.ts", "read",
+      { path: "/Users/x/repo/src/a.ts" }), opts).source).toBe("worktree");
+    expect(classifyToolSource(mk("Read /etc/hosts", "read",
+      { path: "/etc/hosts" }), opts).source).toBe("external");
+    expect(classifyToolSource(mk("Fetch https://example.com/docs", "fetch"), opts).source)
+      .toBe("web");
+    expect(classifyToolSource(mk("Load artifact abc", "read"), opts).source)
+      .toBe("lake");
+    expect(classifyToolSource(mk("Recall memory of prior chat", "other"), opts).source)
+      .toBe("session");
+  });
+
+  it("readonly dashed arcs from source places; observe not incorporated", () => {
+    const parts = [
+      mk("Read README.md", "read", { path: "README.md" }),
+      mk("Fetch https://example.com", "fetch"),
+      mk("Check status", "other"),
+    ];
+    const built = buildToolNet(parts, [], opts)!;
+    const srcs = built.net.places.filter((pl) => pl.source).map((pl) => pl.source);
+    expect(srcs).toContain("worktree");
+    expect(srcs).toContain("web");
+    const ro = built.net.arcs!.filter((a) => a.arc_kind === "readonly");
+    expect(ro).toHaveLength(3);
+    expect(ro.some((a) => a.from === "source:worktree")).toBe(true);
+    const observe = ro.find((a) => a.label?.includes("observe"))!;
+    expect(observe.detail?.bound).toContainEqual(["incorporated", "no"]);
+    // source tokens present, never consumed: one per source place
+    expect(built.tokens.some((t) => t.placeKey === "source:worktree")).toBe(true);
+  });
+
+  it("worktree token versions on writes; commits are provenance", () => {
+    const parts = [
+      mk("Read README.md", "read", { path: "README.md" }),
+      mk("Write summary.md", "edit", { path: "summary.md" }),
+      mk("Run git commit", "execute", { command: "git commit -m x" },
+        "[main abc1234] x"),
+      mk("Write notes.md", "edit", { path: "notes.md" }),
+    ];
+    const wt = deriveWorktreeToken(parts, opts);
+    expect(wt.version).toBe(2); // two writes; commit is not a write bump
+    expect(wt.head).toBe("abc1234");
+    expect(wt.branch).toBe("main");
+    expect(wt.commits).toHaveLength(1);
+    expect(wt.dirtyWrites).toBe(1); // one write since commit
+    const built = buildConciseToolNet(parts, [], opts)!;
+    const place = built.net.places.find((pl) => pl.source === "worktree")!;
+    expect(place.sublabel).toContain("main");
+    expect(place.sublabel).toContain("abc1234");
+    expect(place.detail?.provenance?.some((t) => t.includes("commit abc1234")))
+      .toBe(true);
+    // aggregation is by source+class: Read and Write stay separate
+    const names = built.net.transitions.map((t) => t.name);
+    expect(names.some((n) => n.startsWith("Read"))).toBe(true);
+    expect(names.some((n) => n.startsWith("Write"))).toBe(true);
   });
 });
