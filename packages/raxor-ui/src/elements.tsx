@@ -1265,10 +1265,10 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
         <span className="rx-more-settings" ref={moreRef}>
           <button type="button" className="rx-more-settings-btn"
             aria-label="More session settings" aria-expanded={moreOpen}
-            title={overflow.map((o: any) => o.name ?? o.id).join(", ")}
+            title={`More session settings: ${overflow.map((o: any) => o.name ?? o.id).join(", ")}`}
             onClick={() => setMoreOpen((v) => !v)}>
             <SlidersHorizontal size={13} aria-hidden />
-            <span>{overflow.length} more</span>
+            <span>+{overflow.length}</span>
           </button>
           {moreOpen ? (
             <span className="rx-more-settings-pop" role="group"

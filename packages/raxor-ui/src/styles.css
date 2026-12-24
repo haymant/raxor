@@ -203,7 +203,7 @@ body {
 }
 .rx-composer-spacer { flex: 1; min-width: 0; }
 .rx-icon-btn {
-  width: 32px; height: 32px; border-radius: 999px; border: 0;
+  width: 32px; height: 32px; flex: none; border-radius: 999px; border: 0;
   background: transparent; color: var(--rx-muted); font-size: 18px;
   cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
 }
@@ -235,9 +235,17 @@ body {
   /* Keep values (incl. N/A) visible on one line: drop the
      MODE/MODEL/EFFORT labels, values truncate instead. */
   .rx-select-label { display: none; }
-  .rx-mode-select, .rx-select-value { max-width: 64px; }
+  .rx-mode-select, .rx-select-value { max-width: 72px; }
   .rx-select-wrap { padding: 3px 4px 3px 8px; gap: 4px; overflow: hidden; }
   .rx-context-label { display: none; }
+  /* Crowded toolbar: context ring + dictation yield to the pills
+     (context also in the session strip; dictation returns wider),
+     so pill values stay readable instead of 1-letter truncations. */
+  .rx-composer-toolbar .rx-context-wrap,
+  .rx-composer-toolbar [aria-label="Dictate"],
+  .rx-composer-toolbar [aria-label="Stop dictation"] { display: none; }
+  .rx-composer-toolbar { gap: 4px; }
+  .rx-mode-selects { gap: 4px; }
 }
 .rx-bubble-user {
   background: var(--rx-surface); color: inherit; border-radius: 24px;
@@ -464,9 +472,11 @@ body {
 .rx-attachments:empty { display: none; }
 .rx-attachment {
   align-self: flex-start; border-radius: 12px; padding: 5px 6px 5px 10px;
-  background: var(--rx-bg);
+  background: var(--rx-bg); display: inline-flex; align-items: center;
+  gap: 6px; white-space: nowrap; max-width: 100%; box-sizing: border-box;
+  overflow: hidden; text-overflow: ellipsis;
 }
-.rx-attachment-remove { display: inline-flex; padding: 2px; }
+.rx-attachment-remove { display: inline-flex; padding: 2px; flex: none; }
 /* Scroll-to-bottom pill floats clear of content. */
 .rx-scroll-bottom {
   position: sticky; bottom: 12px; z-index: 5; flex: none;
@@ -529,20 +539,22 @@ body {
 
 .rx-mode-selects {
   display: inline-flex; align-items: center; gap: 6px;
-  flex-wrap: nowrap; min-width: 0;
-  overflow-x: auto; scrollbar-width: none;
+  flex-wrap: nowrap; min-width: 0; flex: 0 1 auto;
+  /* No scroll row: pills shrink/truncate instead, so the "+N"
+     overflow trigger is always visible (LI 2026-12-25: it was
+     scrolled out of sight at narrow widths). */
 }
-.rx-mode-selects::-webkit-scrollbar { display: none; }
 /* Labelled composer selects: visible purpose label + value in one pill,
    so "Mode Agent / Model Fake 1" never reads as mystery dropdowns.
    Pills never wrap to a second line (LI 2026-12-25): long values
    truncate with ellipsis instead. */
 .rx-select-wrap {
   display: inline-flex; align-items: center; gap: 6px;
+  height: 28px; box-sizing: border-box;
   border: 1px solid var(--rx-border); background: var(--rx-bg);
   border-radius: 999px; padding: 3px 6px 3px 10px;
   font-size: 12px; color: var(--rx-text); cursor: pointer;
-  white-space: nowrap; min-width: 0; flex: none;
+  white-space: nowrap; min-width: 0; flex: 0 1 auto; overflow: hidden;
 }
 .rx-select-label {
   color: var(--rx-muted); font-size: 10.5px; font-weight: 600;
@@ -558,6 +570,7 @@ body {
   font: inherit; font-size: 12px; max-width: 150px; cursor: pointer;
   padding: 1px 0; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; min-width: 0;
+  flex: 1 1 auto; width: 100%;
 }
 .rx-mode-select:focus-visible { outline: 2px solid var(--rx-accent); border-radius: 6px; }
 .rx-mode-chip {
@@ -565,13 +578,18 @@ body {
   border: 1px solid var(--rx-border); border-radius: 999px;
   padding: 4px 10px; font-size: 12px; color: var(--rx-muted);
 }
-.rx-more-settings { position: relative; display: inline-flex; }
+.rx-more-settings { position: relative; display: inline-flex; flex: none; }
+/* Overflow trigger: compact "+N" pill, same height as the labelled
+   pills, never shrinks/wraps to two rows (LI 2026-12-25). Hidden
+   control names live in the tooltip + popover. */
 .rx-more-settings-btn {
-  display: inline-flex; align-items: center; gap: 5px;
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 28px; box-sizing: border-box; flex: none; white-space: nowrap;
   border: 1px solid var(--rx-border); background: var(--rx-bg);
-  color: var(--rx-muted); border-radius: 999px; padding: 4px 10px;
+  color: var(--rx-muted); border-radius: 999px; padding: 3px 9px;
   font: inherit; font-size: 12px; cursor: pointer;
 }
+.rx-more-settings-btn svg { flex: none; }
 .rx-more-settings-btn:hover { color: var(--rx-text); }
 .rx-more-settings-pop {
   position: absolute; left: 0; bottom: calc(100% + 8px); z-index: 30;
@@ -609,7 +627,7 @@ body {
 }
 .rx-session-item strong { color: var(--rx-text); font-weight: 600; }
 /* ContextDisplay: ring + visible % label + click breakdown. */
-.rx-context-wrap { position: relative; display: inline-flex; }
+.rx-context-wrap { position: relative; display: inline-flex; flex: none; white-space: nowrap; }
 .rx-context-ring {
   display: inline-flex; align-items: center; gap: 6px;
   border: 0; background: transparent; color: var(--rx-muted);
@@ -1039,11 +1057,12 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   border: 1px dashed var(--rx-border); border-radius: 10px;
   padding: 4px 8px; font-size: 13px; color: var(--rx-muted);
   background: var(--rx-surface); }
-.rx-queued-label { font-size: 11px; font-weight: 600;
+.rx-queued-label { font-size: 11px; font-weight: 600; flex: none;
+  white-space: nowrap;
   text-transform: uppercase; letter-spacing: .04em; color: var(--rx-accent); }
-.rx-queued-text { flex: 1; overflow-wrap: anywhere; color: var(--rx-text); }
+.rx-queued-text { flex: 1; min-width: 0; overflow-wrap: anywhere; color: var(--rx-text); }
 .rx-queued-remove { border: 0; background: none; color: var(--rx-muted);
-  cursor: pointer; display: inline-flex; padding: 2px; }
+  cursor: pointer; display: inline-flex; padding: 2px; flex: none; }
 .rx-queued-remove:hover { color: var(--rx-danger); }
 
 /* B3 KaTeX math (assistant text): block math scrolls, never widens

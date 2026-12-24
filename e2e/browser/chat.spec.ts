@@ -386,7 +386,48 @@ test("ACP mapping: plan/notice/subagent/usage/mode/slash/title, no spec-sheet", 
   const selects = page.locator(".rx-mode-selects");
   await expect(selects.locator(".rx-select-label")).toHaveText(["Mode", "Model", "Effort"]);
   await expect(selects.locator(":scope > .rx-select-wrap select")).toHaveCount(3);
-  await page.getByRole("button", { name: "More session settings" }).click();
+  // Overflow trigger: compact single-line "+1" pill (not "1 more"
+  // wrapping to two rows, LI 2026-12-25), same height as the
+  // labelled pills, tooltip names the hidden control.
+  const overflowBtn = page.getByRole("button", { name: "More session settings" });
+  await expect(overflowBtn).toHaveText("+1");
+  await expect(overflowBtn).toHaveAttribute("title", /Permissions/);
+  const pillHeights = await page.locator(
+    ".rx-mode-selects > .rx-select-wrap, .rx-more-settings-btn")
+    .evaluateAll((els) => els.map((el) =>
+      Math.round(el.getBoundingClientRect().height)));
+  expect(new Set(pillHeights).size).toBe(1);
+  const wideBox = await page.locator(".rx-composer").boundingBox();
+  if (wideBox) {
+    await page.screenshot({
+      path: "../../your_files/raxor-overflow-wide-tmp.png",
+      clip: { x: wideBox.x, y: wideBox.y, width: wideBox.width,
+        height: wideBox.height } });
+  }
+  await page.setViewportSize({ width: 420, height: 800 });
+  await page.waitForTimeout(300);
+  const narrowTops = await page.locator(
+    ".rx-mode-selects > .rx-select-wrap, .rx-more-settings-btn")
+    .evaluateAll((els) => els.map((el) =>
+      Math.round(el.getBoundingClientRect().top)));
+  expect(Math.max(...narrowTops) - Math.min(...narrowTops)).toBeLessThan(4);
+  // Overflow pill must be actually visible inside the composer at
+  // narrow width, not scrolled/clipped out of the pill row.
+  const narrowBox0 = await page.locator(".rx-composer").boundingBox();
+  const overflowBox = await overflowBtn.boundingBox();
+  expect(narrowBox0 && overflowBox).toBeTruthy();
+  expect(overflowBox!.x).toBeGreaterThanOrEqual(narrowBox0!.x);
+  expect(overflowBox!.x + overflowBox!.width)
+    .toBeLessThanOrEqual(narrowBox0!.x + narrowBox0!.width);
+  const narrowBox = await page.locator(".rx-composer").boundingBox();
+  if (narrowBox) {
+    await page.screenshot({
+      path: "../../your_files/raxor-overflow-narrow-tmp.png",
+      clip: { x: narrowBox.x, y: narrowBox.y, width: narrowBox.width,
+        height: narrowBox.height } });
+  }
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await overflowBtn.click();
   const permissions = page.getByLabel("Permissions");
   await expect(permissions).toBeVisible();
   await expect(permissions).toHaveValue("manual");
