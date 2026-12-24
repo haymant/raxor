@@ -1048,3 +1048,8 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-edit-input { width:100%; box-sizing:border-box; background:var(--rx-surface); color:var(--rx-text); border:1px solid var(--rx-border); border-radius:10px; padding:8px; font:inherit; }
 .rx-edit-actions { display:flex; align-items:center; gap:8px; justify-content:flex-end; font-size:12px; }
 .rx-edit-save { font-weight:600; }
+
+/* D5 Petri subagent substitution + fusion port places */
+.rx-wf-transition.rx-wf-substitution { border-style:double; border-width:4px; border-color:#c084fc; }
+.rx-wf-place.rx-wf-fusion-place { border-style:dashed; border-color:#c084fc; width:88px; height:88px; }
+.rx-wf-edge-fusion path { stroke:#c084fc; stroke-dasharray:2 4; }

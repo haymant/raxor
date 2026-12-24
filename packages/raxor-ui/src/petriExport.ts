@@ -30,7 +30,8 @@ export interface PetriExport {
    *  keyed by xyflow node id (`p:<place>` / `t:<transition>`). */
   positions: Record<string, { x: number; y: number }>;
   /** Embedded linear history for detail equivalence. */
-  history: { messages: any[]; parts: any[]; approvals: any[] };
+  history: { messages: any[]; parts: any[]; approvals: any[];
+    subagents?: any[] };
   projection?: Record<string, any>;
 }
 
@@ -66,6 +67,7 @@ export function buildPetriExport(input: Omit<PetriExport, "schema" | "exportedAt
       messages: input.history?.messages ?? [],
       parts: input.history?.parts ?? [],
       approvals: input.history?.approvals ?? [],
+      subagents: input.history?.subagents ?? [],
     },
     projection: input.projection,
   });
@@ -174,6 +176,8 @@ export function parsePetriExport(text: string): PetriImportResult {
         parts: Array.isArray(historyRaw.parts) ? historyRaw.parts : [],
         approvals: Array.isArray(historyRaw.approvals)
           ? historyRaw.approvals : [],
+        subagents: Array.isArray(historyRaw.subagents)
+          ? historyRaw.subagents : [],
       },
       projection: isObj(raw.projection) ? raw.projection : undefined,
     }),

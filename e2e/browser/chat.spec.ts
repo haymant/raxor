@@ -1188,6 +1188,7 @@ test("workflow drag past edge: bounded, never blanks, fit recovers", async ({ pa
   const box = (await done.boundingBox())!;
   const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
   await page.mouse.move(cx, cy);
+  await page.waitForTimeout(300);
   await page.mouse.down();
   await page.mouse.move(flow.x + flow.width - 6, cy, { steps: 12 });
   await page.waitForTimeout(4_300);
@@ -2253,4 +2254,75 @@ test("C1: edit forks a branch, both branches navigable after reload", async ({ p
   await expect(page.getByText("branch beta original", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Next branch" }).first().click();
   await expect(page.getByText("branch beta edited", { exact: true })).toBeVisible();
+});
+
+test("D5: subagent substitution renders, layout persists, export/import", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("hi tool d5 probe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Tool finished/)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByLabel("Subagents")).toContainText("Research helper");
+
+  const dlg = await openDialog(page, "Workflow");
+  await dlg.getByRole("button", { name: "Tool level" }).click();
+  const diagram = page.locator('[data-slot="workflow-diagram"]');
+  const sub = diagram.locator('[data-substitution="true"]');
+  await expect(sub).toBeVisible({ timeout: 15_000 });
+  await expect(sub).toContainText("Subagent: Research helper");
+  await expect(sub).toContainText("substitution · subagent");
+  await expect(diagram.locator('[data-fusion="true"]')).toHaveCount(2);
+  await expect(diagram.locator(".rx-wf-edge-fusion")).toHaveCount(3);
+
+  const transformOf = async () => sub.evaluate((el) =>
+    (el.closest(".react-flow__node") as HTMLElement).style.transform);
+  const before = await transformOf();
+
+  // Drag the substitution node; layout persists across reload.
+  // Settle first: poll-arriving nodes refit the viewport once.
+  await page.waitForTimeout(700);
+  const box = (await sub.boundingBox())!;
+  const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  await page.mouse.move(cx - 45, cy - 25, { steps: 6 });
+  await page.mouse.move(cx - 90, cy - 50, { steps: 6 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  await expect.poll(transformOf).not.toBe(before);
+  const dragged = await transformOf();
+
+  await page.reload();
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder("Send a message…"))
+    .toBeVisible({ timeout: 15_000 });
+  const dlg2 = await openDialog(page, "Workflow");
+  await dlg2.getByRole("button", { name: "Tool level" }).click();
+  await expect(sub).toBeVisible({ timeout: 15_000 });
+  await expect.poll(transformOf).toBe(dragged);
+
+  // Export carries substitution + subagent history; import renders it
+  // in a fresh conversation from the file alone.
+  const downloadPromise = page.waitForEvent("download");
+  await diagram.getByRole("button", { name: "Export diagram JSON" }).click();
+  const download = await downloadPromise;
+  const exportPath = "test-results/d5-petri-export.json";
+  await download.saveAs(exportPath);
+  const exported = JSON.parse(readFileSync(exportPath, "utf8"));
+  expect(exported.net.transitions.some(
+    (t: any) => t.substitution?.sessionId === "fake-child-1")).toBeTruthy();
+  expect(exported.net.places.filter((pl: any) => pl.fusion)).toHaveLength(2);
+  expect(exported.net.color_sets).toContain("subagent");
+  expect(exported.history.subagents.length).toBeGreaterThan(0);
+
+  await page.getByRole("button", { name: "New conversation", exact: true })
+    .click();
+  await page.waitForTimeout(600);
+  await dlg2.locator('input[type="file"]').setInputFiles(exportPath);
+  await expect(dlg2.locator("[data-slot=\"workflow-import-banner\"]"))
+    .toContainText("Imported snapshot", { timeout: 15_000 });
+  await expect(sub).toBeVisible({ timeout: 15_000 });
+  await expect(diagram.locator('[data-fusion="true"]')).toHaveCount(2);
+  await page.screenshot({ path: "test-results/d5-substitution.png" });
 });

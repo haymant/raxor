@@ -530,3 +530,138 @@ describe("D4 git-status preference", () => {
     }
   });
 });
+
+import {
+  embeddedDetailItems, mergeRunNets, normalizeSubagents,
+} from "./workflow";
+import {
+  buildPetriExport, parsePetriExport, serializePetriExport,
+} from "./petriExport";
+
+describe("D5 subagent substitution transitions", () => {
+  const parts = [
+    { type: "reasoning", text: "plan", __messageId: "a1", __partIndex: 0 },
+    { type: "tool-call", toolCallId: "tc-1", __messageId: "a1",
+      args: { title: "Fetch https://example.com/spec", kind: "fetch", status: "completed" } },
+    { type: "tool-call", toolCallId: "tc-2", __messageId: "a1",
+      args: { title: "Read /outside/secret.md", kind: "read", status: "completed" } },
+    { type: "text", text: "done", __messageId: "a1", __partIndex: 3 },
+  ];
+  const subagents = [{
+    sessionId: "fake-child-1", title: "Research helper",
+    description: "Reads files in parallel", status: "working",
+    transcript: [{ role: "assistant", text: "Child: scanned 3 files" }],
+  }];
+  const approvals = [{
+    id: "ap-1", tool_call_id: "tc-9", capability: "shell.exec",
+    status: "approved", scope: "allow_once",
+    target_json: JSON.stringify({ subagentSessionId: "fake-child-1" }),
+  }];
+
+  it("concise: substitution + fusion ports + subagent colour set", () => {
+    const built = buildConciseToolNet(parts, approvals, { subagents })!;
+    const sub = built.net.transitions.find((t) => t.substitution)!;
+    expect(sub.action).toBe("sub_workflow");
+    expect(sub.sub_workflow).toBe("fake-child-1");
+    expect(sub.substitution?.socketPlace).toBe("context");
+    expect(sub.substitution?.fusionPlaces).toHaveLength(2);
+    expect(sub.guard).toContain("nested approval");
+    expect(sub.detail?.anchors).toContain("subagent:fake-child-1");
+    const ports = built.net.places.filter((pl) => pl.fusion);
+    expect(ports).toHaveLength(2);
+    expect(ports.map((pl) => pl.color_set).sort())
+      .toEqual(["context", "subagent"]);
+    expect(built.net.color_sets).toContain("subagent");
+    // Fusion arcs socket<->ports; context version unchanged.
+    const fusion = built.net.arcs!.filter((a) => a.arc_kind === "fusion");
+    expect(fusion).toHaveLength(3);
+    expect(fusion.some((a) => a.from === "context")).toBe(true);
+    expect(fusion.some((a) => a.to === "context")).toBe(true);
+    // Subagent token on port-in while working.
+    const tok = built.tokens.find((t) => t.id === "subagent:fake-child-1")!;
+    expect(tok.placeKey).toContain("port-in");
+    expect(tok.state).toBe("active");
+    // web vs external remain distinct classified sources.
+    const sources = built.net.places.filter((pl) => pl.source)
+      .map((pl) => pl.source);
+    expect(sources).toContain("web");
+    expect(sources).toContain("external");
+  });
+
+  it("detailed: substitution fused with terminal context socket", () => {
+    const built = buildToolNet(parts, approvals, { subagents })!;
+    const sub = built.net.transitions.find((t) => t.substitution)!;
+    expect(sub.substitution?.socketPlace).toMatch(/^ctx/);
+    expect(built.net.color_sets).toContain("subagent");
+    // No version bump from the substitution itself (readonly parts).
+    expect(built.tokens[0].payload.version).toBe(0);
+  });
+
+  it("done subagent token lands on port-out; normalize dedupes/caps", () => {
+    const built = buildConciseToolNet(parts, [], {
+      subagents: [{ sessionId: "c1", title: "Helper", status: "completed" }],
+    })!;
+    const tok = built.tokens.find((t) => t.id === "subagent:c1")!;
+    expect(tok.placeKey).toContain("port-out");
+    expect(tok.state).toBe("done");
+    expect(normalizeSubagents({
+      a: { title: "A", state: { status: "done" } },
+      b: { title: "B" },
+    }).map((x) => x.sessionId)).toEqual(["a", "b"]);
+    expect(normalizeSubagents(null)).toEqual([]);
+  });
+
+  it("forest: substitution only on latest prompt subnet", () => {
+    const messages = [
+      { id: "u1", role: "user", sequence: 1, text: "first" },
+      { id: "a1", role: "assistant", sequence: 2, text: "done" },
+      { id: "u2", role: "user", sequence: 3, text: "second" },
+      { id: "a2", role: "assistant", sequence: 4, text: "done" },
+    ];
+    const units = derivePromptUnits(messages, parts, []);
+    const built = buildForestToolNet(units, { subagents })!;
+    const subs = built.net.transitions.filter((t) => t.substitution);
+    expect(subs).toHaveLength(1);
+    expect(subs[0].subnet).toBe(`prompt-${units.length - 1}`);
+    expect(built.net.color_sets).toContain("subagent");
+  });
+
+  it("run-level net gains no source or substitution places", () => {
+    const net = {
+      id: "run", revision: 1,
+      places: [{ id: "input", name: "input", color_set: "run" },
+        { id: "done", name: "done", color_set: "run" }],
+      transitions: [{ id: "prompt", name: "prompt", class: "semantic",
+        inputs: ["input"], outputs: ["done"] }],
+      color_sets: ["run"],
+    };
+    const merged = mergeRunNets([{ net: net as any, tokens: [], enabled: [] }])!;
+    expect(merged.net.places.some((pl: any) => pl.source)).toBe(false);
+    expect(merged.net.places.some((pl: any) => pl.fusion)).toBe(false);
+    expect(merged.net.transitions.some((t: any) => t.substitution)).toBe(false);
+    expect(merged.net.color_sets).toEqual(["run"]);
+  });
+
+  it("export/import round-trips substitution + subagent history", () => {
+    const built = buildConciseToolNet(parts, approvals, { subagents })!;
+    const exp = buildPetriExport({
+      title: "D5", view: { mode: "petri", granularity: "tool",
+        density: "concise", promptSelection: "latest" },
+      net: built.net, tokens: built.tokens, enabled: [],
+      positions: { "t:sub:fake-child-1": { x: 640, y: 208 } },
+      history: { messages: [], parts, approvals, subagents },
+    });
+    const parsed = parsePetriExport(serializePetriExport(exp));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    const sub = parsed.value.net.transitions
+      .find((t: any) => t.substitution);
+    expect(sub.substitution.sessionId).toBe("fake-child-1");
+    expect(parsed.value.positions["t:sub:fake-child-1"])
+      .toEqual({ x: 640, y: 208 });
+    const items = embeddedDetailItems(
+      ["subagent:fake-child-1"], parsed.value.history);
+    expect(items[0].title).toContain("Research helper");
+    expect(items[0].body).toContain("scanned 3 files");
+  });
+});

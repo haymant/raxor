@@ -877,7 +877,8 @@ export function SubagentListView({ subs, renderApproval }: {
         const open = openId === sub.sessionId;
         return (
           <div key={sub.sessionId} className="rx-subagent-card"
-            data-slot="task-card" data-state={status}>
+            data-slot="task-card" data-state={status}
+            data-rx-anchor={`subagent:${sub.sessionId}`}>
             <button type="button" className="rx-task-head"
               aria-expanded={transcript.length ? open : undefined}
               disabled={!transcript.length}

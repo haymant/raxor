@@ -163,6 +163,9 @@ interface NetPlace {
   color_set?: string; is_start?: boolean; is_end?: boolean;
   /** Classified source (fusion/read) place, rendered dashed. */
   source?: SourceKind; sublabel?: string;
+  /** D5 fusion port place of a subagent substitution transition:
+   *  the port is fused with the parent context socket place. */
+  fusion?: boolean; socket_for?: string;
   subnet?: string;
   detail?: NetDetail;
 }
@@ -185,6 +188,14 @@ interface NetTransition {
    *  adjacent segments is inferred, not proven — see map doc. */
   seq?: number; batch?: number; concurrent?: boolean; lane?: number;
   subnet?: string;
+  /** D5 hierarchical substitution: this transition stands for a
+   *  whole subagent subnet (observability only — nothing executes);
+   *  port places fuse with the parent context socket. */
+  substitution?: {
+    sessionId: string; title: string; status: string;
+    model?: string; description?: string; transcriptCount: number;
+    fusionPlaces: string[]; socketPlace: string;
+  };
   detail?: NetDetail;
 }
 interface NetArc {
@@ -195,7 +206,7 @@ interface NetArc {
    *  readonly = dashed source arc (no token consumed from the source
    *  place); guard = HITL predicate arc. */
   arc_kind?: "read" | "readonly" | "guard" | "consume" | "produce" | "plan"
-    | "causal" | "fork" | "join" | "human";
+    | "causal" | "fork" | "join" | "human" | "fusion";
   detail?: NetDetail & { bound?: [string, string][] };
 }
 interface Net {
@@ -287,9 +298,50 @@ export interface GitStatusInfo {
   checked_at?: string; cached?: boolean;
 }
 
+/** D5 subagent as observed in folded ACP state (subagent_update +
+ *  session_message transcript). Conversation-level latest state:
+ *  ACP fold carries no run linkage, so the panel attaches these to
+ *  the latest prompt unit only, never fabricating per-run timing. */
+export interface SubagentInfo {
+  sessionId: string; title?: string; description?: string;
+  model?: string; status?: string;
+  transcript?: { role?: string; text?: string }[];
+}
+
+/** Normalize folded-state subagents (map or array, state.status or
+ *  flat status) into a bounded, deduped list. */
+export function normalizeSubagents(input: any): SubagentInfo[] {
+  const list: any[] = Array.isArray(input)
+    ? input
+    : input && typeof input === "object"
+      ? Object.entries(input).map(([sessionId, v]: [string, any]) =>
+          ({ sessionId, ...(v ?? {}) }))
+      : [];
+  const seen = new Set<string>();
+  const out: SubagentInfo[] = [];
+  for (const raw of list) {
+    const sessionId = String(raw?.sessionId ?? raw?.id ?? "");
+    if (!sessionId || seen.has(sessionId)) continue;
+    seen.add(sessionId);
+    out.push({
+      sessionId,
+      title: raw.title ? String(raw.title) : undefined,
+      description: raw.description ? String(raw.description) : undefined,
+      model: raw.model ? String(raw.model) : undefined,
+      status: String(raw.state?.status ?? raw.status ?? "working"),
+      transcript: Array.isArray(raw.transcript) ? raw.transcript : [],
+    });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
 export interface ProjectionOptions {
   workspaceRoot?: string; workspaceName?: string; branch?: string;
   gitStatus?: GitStatusInfo;
+  /** D5 subagents projected as substitution transitions (tool-level
+   *  nets only; run-level nets never gain source/subagent places). */
+  subagents?: SubagentInfo[];
   /** Prompt unit being projected (prompt/reasoning/final mapping).
    *  Absent = legacy parts-only projection (unit tests, standalone). */
   promptUnit?: PromptUnit;
@@ -804,6 +856,114 @@ function humanTransition(
   };
 }
 
+/**
+ * D5 subagent substitution transitions (hierarchical CPN,
+ * observability only): each observed subagent is ONE substitution
+ * transition standing for its whole child subnet. Its in/out port
+ * places are fusion places fused with the parent context socket
+ * place — the child reads the shared context (readonly fusion arc,
+ * context version unchanged) and its result returns as provenance
+ * append to the same context version (no observed write in the
+ * parent parts, so no version bump; child tool calls that did
+ * appear in parts already bumped separately). The subagent token
+ * carries the `subagent` colour set (clean addition beyond
+ * run/context/sources; web/external source places stay distinct
+ * and tool-level only). Nested approvals raised by the child are
+ * guard detail on the substitution, anchored to the task card.
+ */
+export function appendSubagentSubstitutions(
+  places: NetPlace[], transitions: NetTransition[], arcs: NetArc[],
+  contextPlace: string, subagents: SubagentInfo[] | undefined,
+  approvals: any[], seqBase?: number,
+): WfToken[] {
+  const tokens: WfToken[] = [];
+  const subs = normalizeSubagents(subagents ?? []);
+  subs.forEach((sub, i) => {
+    const safe = sub.sessionId.replace(/[^\w.-]+/g, "_");
+    const tid = `sub:${safe}`;
+    const portIn = `sub:${safe}:port-in`;
+    const portOut = `sub:${safe}:port-out`;
+    const title = sub.title ?? sub.sessionId;
+    const status = sub.status ?? "working";
+    const done = ["done", "completed", "complete"].includes(status);
+    const failed = ["failed", "error", "cancelled"].includes(status);
+    const anchors = [`subagent:${sub.sessionId}`];
+    const nested = approvals.filter((a) => {
+      try {
+        const tj = typeof a?.target_json === "string"
+          ? JSON.parse(a.target_json) : a?.target_json;
+        return tj?.subagentSessionId === sub.sessionId;
+      } catch { return false; }
+    });
+    places.push({
+      id: portIn, name: "port in · context", color_set: "context",
+      fusion: true, socket_for: tid, sublabel: "fusion socket",
+      detail: { anchors, count: 1,
+        provenance: [`fused with ${contextPlace} (shared context)`] },
+    });
+    places.push({
+      id: portOut, name: "port out · result", color_set: "subagent",
+      fusion: true, socket_for: tid, sublabel: status,
+      detail: { anchors, count: 1,
+        provenance: [`subagent ${title} · ${status}`,
+          ...(sub.transcript ?? []).slice(-3)
+            .map((t) => `${t.role ?? "assistant"}: ${String(t.text ?? "").slice(0, 120)}`)] },
+    });
+    transitions.push({
+      id: tid,
+      name: `Subagent: ${title}`.slice(0, 42),
+      class: "semantic", action: "sub_workflow",
+      sub_workflow: sub.sessionId,
+      seq: seqBase != null ? seqBase + i : undefined,
+      inputs: [portIn], outputs: [portOut],
+      assignee: sub.model ?? "subagent",
+      guard: nested.length
+        ? `nested approval: ${nested.map((a) => a.capability ?? "tool").join(", ")}`
+        : undefined,
+      guard_detail: nested.length ? [
+        ["nested approvals", String(nested.length)],
+        ["decision", nested.map((a) =>
+          `${a.status ?? "pending"}${a.scope ? ` (${a.scope})` : ""}`).join(", ")],
+      ] : undefined,
+      description: `substitution transition for subagent subnet `
+        + `${sub.sessionId} (${status})`
+        + `${sub.description ? ` · ${sub.description}` : ""}`
+        + ` · port places fused with context socket ${contextPlace}`
+        + ` · observability only, child subnet not executed here`
+        + ` · transcript ${(sub.transcript ?? []).length} message(s)`,
+      substitution: {
+        sessionId: sub.sessionId, title, status,
+        model: sub.model, description: sub.description,
+        transcriptCount: (sub.transcript ?? []).length,
+        fusionPlaces: [portIn, portOut], socketPlace: contextPlace,
+      },
+      detail: { anchors, approvals: nested, count: 1 },
+    });
+    arcs.push({ from: contextPlace, to: portIn, arc_kind: "fusion",
+      label: "fusion socket · context (readonly)",
+      detail: { anchors, bound: [["fusion", `${portIn} ≡ ${contextPlace}`],
+        ["context", "version unchanged (readonly)"]] } });
+    arcs.push({ from: portIn, to: tid, arc_kind: "fusion",
+      label: "port in", detail: { anchors } });
+    arcs.push({ from: tid, to: portOut, arc_kind: "produce",
+      label: `OUT subagent result · ${status}`,
+      detail: { anchors, bound: [["subagent", sub.sessionId],
+        ["status", status]] } });
+    arcs.push({ from: portOut, to: contextPlace, arc_kind: "fusion",
+      label: "fusion · result → context provenance",
+      detail: { anchors, bound: [["fusion", `${portOut} ≡ ${contextPlace}`],
+        ["context", "provenance append, version unchanged"]] } });
+    tokens.push({
+      placeKey: done || failed ? portOut : portIn,
+      state: failed ? "failed" : done ? "done" : "active",
+      id: `subagent:${sub.sessionId}`,
+      payload: { sessionId: sub.sessionId, title, status,
+        transcript: (sub.transcript ?? []).length },
+    });
+  });
+  return tokens;
+}
+
 export function buildToolNet(parts: any[], approvals: any[],
   opts: ProjectionOptions = {}):
   { net: Net; tokens: WfToken[] } | null {
@@ -1186,6 +1346,14 @@ export function buildToolNet(parts: any[], approvals: any[],
     places.push({ id: "tool_failed", name: "tool_failed", color_set: "context", is_end: true });
   }
   const anyFailed = tools.some((p) => p.isError || p.args?.status === "failed");
+  // D5: subagent substitution transitions fused with the terminal
+  // context socket (observability only).
+  const socketPlace = [...places].reverse()
+    .find((pl) => pl.color_set === "context" && pl.id.startsWith("ctx"))?.id
+    ?? "ctx0";
+  const subTokens = appendSubagentSubstitutions(
+    places, transitions, arcs, socketPlace, opts.subagents, approvals,
+    segments.length + 2);
   const sourceTokens: WfToken[] = [];
   for (const [source, acc] of sources) {
     const built = sourcePlace(source, acc, opts, worktree);
@@ -1202,6 +1370,7 @@ export function buildToolNet(parts: any[], approvals: any[],
     net: {
       id: "tool-projection", revision: 1, places, transitions, arcs,
       color_sets: ["context", ...(finalPlace ? ["answer"] : []),
+        ...(subTokens.length ? ["subagent"] : []),
         ...sources.keys()],
     },
     tokens: [{
@@ -1212,7 +1381,7 @@ export function buildToolNet(parts: any[], approvals: any[],
         incorporated: [...incorporated],
         provenance: [...provenance],
         ...(finalPart ? { answer: String(finalPart.text).slice(0, 160) } : {}) },
-    }, ...sourceTokens],
+    }, ...sourceTokens, ...subTokens],
   };
 }
 
@@ -1664,11 +1833,16 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
       label: "next prompt", arc_kind: "human",
       detail: { anchors: promptAnchors(unit) } });
   }
+  // D5 substitution transitions fused with the collapsed context
+  // socket (tool-level only; run-level nets stay source-free).
+  const subTokens = appendSubagentSubstitutions(
+    places, transitions, arcs, "context", opts.subagents, approvals);
   return {
     net: {
       id: "tool-projection-concise", revision: 1, places, transitions,
       arcs, hub: true, concise: true,
       color_sets: ["context", ...(finalPart ? ["answer"] : []),
+        ...(subTokens.length ? ["subagent"] : []),
         ...places.filter((pl) => pl.source).map((pl) => pl.source!)],
     },
     tokens: [{
@@ -1679,7 +1853,7 @@ export function buildConciseToolNet(parts: any[], approvals: any[],
         incorporated: [...incorporated],
         ...(finalPart
           ? { answer: String(finalPart.text).slice(0, 160) } : {}) },
-    }, ...sourceTokens],
+    }, ...sourceTokens, ...subTokens],
   };
 }
 
@@ -1703,8 +1877,13 @@ export function buildForestToolNet(
   const seenSources = new Set<string>();
   const subnets: { id: string; label: string }[] = [];
   for (const unit of shown) {
+    // D5: folded subagent state is conversation-latest with no run
+    // linkage; attach substitution transitions to the latest shown
+    // prompt subnet only.
     const built = buildConciseToolNet(unit.parts, unit.approvals,
-      { ...opts, promptUnit: unit, suppressHumanStubs: true });
+      { ...opts, promptUnit: unit, suppressHumanStubs: true,
+        subagents: unit === shown[shown.length - 1]
+          ? opts.subagents : undefined });
     if (!built) continue;
     const prefix = `u${unit.index}:`;
     const subnet = `prompt-${unit.index}`;
@@ -1816,7 +1995,10 @@ export function annotateRunNet(net: Net, unit?: PromptUnit | null): Net {
     transitions: net.transitions.map(withAnchors) };
 }
 
-/** Forest of server run-projection nets (one subnet per prompt run). */
+/** Forest of server run-projection nets (one subnet per prompt run).
+ *  D5: source places and subagent substitution transitions are
+ *  tool-level only — the run-level net deliberately gains neither
+ *  (web/external stay distinct classified sources at tool level). */
 export function mergeRunNets(
   entries: { net: Net; tokens: WfToken[]; enabled: string[];
     unit?: PromptUnit | null }[],
@@ -1940,12 +2122,12 @@ export function layoutLayers(
 type PlaceData = {
   label: string; state: string; tokens: WfToken[];
   colorSet?: string; isStart?: boolean; isEnd?: boolean;
-  source?: SourceKind; sublabel?: string;
+  source?: SourceKind; sublabel?: string; fusion?: boolean;
 };
 type TransitionData = {
   label: string; state: string; cls: string; action: string;
   enabled: boolean; transition: NetTransition;
-  seq?: number; concurrent?: boolean;
+  seq?: number; concurrent?: boolean; substitution?: boolean;
 };
 
 function PlaceNode({ data, selected }: NodeProps<Node<PlaceData>>) {
@@ -1953,10 +2135,12 @@ function PlaceNode({ data, selected }: NodeProps<Node<PlaceData>>) {
   return (
     <div className={`rx-wf-place rx-wf-${data.state}`
         + `${data.source ? " rx-wf-source-place" : ""}`
+        + `${data.fusion ? " rx-wf-fusion-place" : ""}`
         + `${selected ? " rx-wf-selected" : ""}`}
       data-node={`p:${data.label}`} data-state={data.state}
       data-source={data.source}
-      role="img" aria-label={`${data.source ? "Source place" : "Place"} ${data.label}, ${data.state}, ${count} token${count === 1 ? "" : "s"}`}>
+      data-fusion={data.fusion || undefined}
+      role="img" aria-label={`${data.fusion ? "Fusion port place" : data.source ? "Source place" : "Place"} ${data.label}, ${data.state}, ${count} token${count === 1 ? "" : "s"}`}>
       <Handle type="target" position={Position.Left} className="rx-wf-handle" />
       {count > 0 ? (
         <span className="rx-wf-tokens" aria-hidden>
@@ -1978,16 +2162,20 @@ function PlaceNode({ data, selected }: NodeProps<Node<PlaceData>>) {
 function TransitionNode({ data, selected }: NodeProps<Node<TransitionData>>) {
   return (
     <div className={`rx-wf-transition rx-wf-class-${data.cls} rx-wf-${data.state}`
+      + `${data.substitution ? " rx-wf-substitution" : ""}`
       + `${data.enabled ? " rx-wf-enabled" : ""}${selected ? " rx-wf-selected" : ""}`}
       data-node={`t:${data.label}`} data-state={data.state}
-      role="img" aria-label={`Transition ${data.label}, ${data.action}, ${data.state}${data.enabled ? ", enabled" : ""}`}>
+      data-substitution={data.substitution || undefined}
+      role="img" aria-label={`${data.substitution ? "Substitution transition" : "Transition"} ${data.label}, ${data.action}, ${data.state}${data.enabled ? ", enabled" : ""}`}>
       <Handle type="target" position={Position.Left} className="rx-wf-handle" />
       {data.seq != null
         ? <span className="rx-wf-seq" aria-hidden>#{data.seq}</span> : null}
       {data.concurrent
         ? <span className="rx-wf-concurrent" aria-hidden>∥</span> : null}
       <span className="rx-wf-transition-label">{data.label}</span>
-      <span className="rx-wf-transition-action">{data.action}</span>
+      <span className="rx-wf-transition-action">
+        {data.substitution ? "substitution · subagent" : data.action}
+      </span>
       <Handle type="source" position={Position.Right} className="rx-wf-handle" />
     </div>
   );
@@ -2056,6 +2244,7 @@ function sameNodeData(a: any, b: any): boolean {
     && a.enabled === b.enabled && a.source === b.source
     && a.sublabel === b.sublabel && a.isStart === b.isStart
     && a.isEnd === b.isEnd && a.colorSet === b.colorSet
+    && a.fusion === b.fusion && a.substitution === b.substitution
     && a.seq === b.seq && a.concurrent === b.concurrent
     && tokenSig(a) === tokenSig(b);
 }
@@ -2082,6 +2271,13 @@ function transitionRows(t: NetTransition): [string, string][] {
   for (const [k, v] of t.guard_detail ?? []) rows.push([`guard.${k}`, v]);
   if (t.assignee) rows.push(["assignee (HITL)", t.assignee]);
   if (t.sub_workflow) rows.push(["sub-workflow", t.sub_workflow]);
+  if (t.substitution) {
+    rows.push(["substitution",
+      `subagent ${t.substitution.sessionId} · ${t.substitution.status}`]);
+    rows.push(["fusion places",
+      `${t.substitution.fusionPlaces.join(", ")} ≡ socket ${t.substitution.socketPlace}`]);
+    rows.push(["transcript", `${t.substitution.transcriptCount} message(s)`]);
+  }
   const retry = t.retry?.max_attempts ?? t.max_attempts;
   if (retry) {
     rows.push(["retry",
@@ -2146,7 +2342,8 @@ function storeNodePositions(layoutKey: string, pos: NodePositions | null) {
  *  imported-snapshot detail (chat may be deleted). */
 export function embeddedDetailItems(
   anchors: string[],
-  ctx?: { parts: any[]; approvals: any[]; messages?: any[] },
+  ctx?: { parts: any[]; approvals: any[]; messages?: any[];
+    subagents?: any[] },
 ): { key: string; title: string; body: string }[] {
   const parts = ctx?.parts ?? [];
   const approvals = ctx?.approvals ?? [];
@@ -2195,6 +2392,15 @@ export function embeddedDetailItems(
       const [, kind, ord] = anchor.split(":");
       const part = parts.filter((p: any) => p?.type === kind)[Number(ord)];
       if (part) push(anchor, kind, textOf(part));
+    } else if (anchor.startsWith("subagent:")) {
+      const sub = (ctx?.subagents ?? []).find((x: any) =>
+        `subagent:${x.sessionId}` === anchor);
+      if (sub) push(anchor,
+        `Subagent ${sub.title ?? sub.sessionId} · ${sub.status ?? sub.state?.status ?? "working"}`,
+        [sub.description,
+          ...(sub.transcript ?? []).map((t: any) =>
+            `${t.role ?? "assistant"}: ${t.text ?? ""}`)]
+          .filter(Boolean).join("\n"));
     } else if (anchor.startsWith("artifact:")) {
       const part = parts.find((p: any) =>
         JSON.stringify(p).includes(anchor.slice("artifact:".length)));
@@ -2214,7 +2420,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
   enabled?: string[];
   tall?: boolean;
   /** Chat-history items for run-level detail (same elements as chat). */
-  detailContext?: { parts: any[]; approvals: any[]; messages?: any[] };
+  detailContext?: { parts: any[]; approvals: any[]; messages?: any[]; subagents?: any[] };
   /** Persistence scope for dragged positions (conversation + net +
    *  granularity + mode, supplied by WorkflowPanel). */
   layoutKey?: string;
@@ -2376,7 +2582,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
             data: {
               label: p.name, tokens: here, colorSet: p.color_set,
               isStart: p.is_start, isEnd: p.is_end,
-              source: p.source, sublabel: p.sublabel,
+              source: p.source, sublabel: p.sublabel, fusion: p.fusion,
               state: here.length ? `token-${here[0].state}` : "empty",
             } satisfies PlaceData,
           };
@@ -2389,6 +2595,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
             action: t.tool_class ?? t.action ?? "auto",
             state: tState(t), enabled: enabled.includes(t.id), transition: t,
             seq: t.seq, concurrent: t.concurrent,
+            substitution: !!t.substitution,
           } satisfies TransitionData,
         })),
       ];
@@ -2401,6 +2608,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
           label: t.name, cls: t.class, action: t.action ?? "auto",
           state: tState(t), enabled: enabled.includes(t.id), transition: t,
           seq: t.seq, concurrent: t.concurrent,
+          substitution: !!t.substitution,
         } satisfies TransitionData,
       }));
       rawEdges = [];
@@ -2489,6 +2697,16 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
           ts.forEach((n, i) => pos.set(n.id, { x: 640, y: rowY + i * 88 }));
           for (const n of nodesHere) {
             if (n.type !== "place") continue;
+            if ((n.data as PlaceData).fusion) {
+              // Fusion port places sit between context socket and
+              // their substitution transition row.
+              const tid = n.id.replace(/^p:/, "t:")
+                .replace(/:port-(in|out)$/, "");
+              const idx = Math.max(0, ts.findIndex((t) => t.id === tid));
+              pos.set(n.id, { x: 470,
+                y: rowY + idx * 88 + (n.id.endsWith("port-out") ? 44 : -6) });
+              continue;
+            }
             const isDone = n.id.endsWith(":done")
               || n.id.endsWith(":tool_failed")
               || n.id.endsWith(":next-prompt");
@@ -2535,7 +2753,13 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       srcs.forEach((n, i) => pos.set(n.id,
         { x: 0, y: midY + (i - (srcs.length - 1) / 2) * 118 }));
       for (const n of rawNodes) {
-        if (n.type === "place" && !(n.data as PlaceData).source) {
+        if (n.type === "place" && (n.data as PlaceData).fusion) {
+          const tid = n.id.replace(/^p:/, "t:")
+            .replace(/:port-(in|out)$/, "");
+          const idx = Math.max(0, ts.findIndex((t) => t.id === tid));
+          pos.set(n.id, { x: 470,
+            y: idx * 104 + (n.id.endsWith("port-out") ? 52 : -8) });
+        } else if (n.type === "place" && !(n.data as PlaceData).source) {
           pos.set(n.id, n.id === "p:tool_failed" || n.id === "p:next-prompt"
             ? { x: 940, y: midY + 110 }
             : n.id === "p:done" ? { x: 940, y: midY }
@@ -2554,6 +2778,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
       className: e.arc?.is_error ? "rx-wf-edge-error"
         : e.arc?.arc_kind === "readonly" ? "rx-wf-edge-readonly"
         : e.arc?.arc_kind === "read" ? "rx-wf-edge-read"
+        : e.arc?.arc_kind === "fusion" ? "rx-wf-edge-fusion"
         : e.arc?.arc_kind === "guard" ? "rx-wf-edge-guard"
         : e.arc?.arc_kind === "plan" ? "rx-wf-edge-plan"
         : e.arc?.arc_kind === "causal" ? "rx-wf-edge-causal"
@@ -2613,6 +2838,23 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
     nodeCache.current = cache;
     return ns;
   }, [layoutNodes, overrides, selected, measured, extent]);
+
+  // D5: nodes can arrive after first paint via poll (subagent
+  // substitution + fusion ports). Refit only when the node SET
+  // changes and the user has not dragged anything — otherwise new
+  // nodes land off-pane/under the zoom controls, while a user's
+  // viewport/layout is never disturbed.
+  const flowInstanceRef = useRef<any>(null);
+  const nodeSigRef = useRef<string>("");
+  useEffect(() => {
+    const sig = nodes.map((n) => n.id).sort().join("|");
+    const prev = nodeSigRef.current;
+    nodeSigRef.current = sig;
+    if (prev && prev !== sig && !draggingRef.current
+      && Object.keys(overridesRef.current).length === 0) {
+      flowInstanceRef.current?.fitView(FIT_VIEW_OPTIONS);
+    }
+  }, [nodes]);
 
   const edges = useMemo(() => {
     const cache = new Map<string, Edge>();
@@ -2773,6 +3015,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
           key={flowEpoch}
           nodes={nodes} edges={edges} nodeTypes={nodeTypes}
           fitView fitViewOptions={FIT_VIEW_OPTIONS}
+          onInit={(instance) => { flowInstanceRef.current = instance; }}
           minZoom={0.2} maxZoom={2.5}
           nodesDraggable panOnDrag nodesConnectable={false}
           elementsSelectable
@@ -2867,7 +3110,7 @@ export function WorkflowDiagram({ net, tokens, mode, enabled = [], tall = false,
         <span><i className="rx-wf-dot rx-wf-dot-active" /> token / active</span>
         <span><i className="rx-wf-dot rx-wf-dot-done" /> done</span>
         <span><i className="rx-wf-dot rx-wf-dot-pending" /> pending</span>
-        <span>○ place · ╌○ source (readonly) · ▭ transition · #n observed order · ∥ concurrent batch (inferred) · result→reasoning causal arc · version = writes only · drag nodes · click scrolls history</span>
+        <span>○ place · ╌○ source (readonly) · ▭ transition · ▭▭ substitution (subagent, fusion ports) · #n observed order · ∥ concurrent batch (inferred) · result→reasoning causal arc · version = writes only · drag nodes · click scrolls history</span>
       </div>
       {navStatus ? (
         <div className="rx-wf-nav-status muted" role="status"
@@ -3016,7 +3259,8 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
   const [snaps, setSnaps] = useState<any[]>([]);
   const [toolData, setToolData] = useState<{
     parts: any[]; approvals: any[]; messages: any[];
-  }>({ parts: [], approvals: [], messages: [] });
+    subagents: SubagentInfo[];
+  }>({ parts: [], approvals: [], messages: [], subagents: [] });
   const [projOpts, setProjOpts] = useState<ProjectionOptions>({});
   // Imported self-contained snapshot (export/import JSON): renders
   // without the original conversation; live poll keeps running
@@ -3055,9 +3299,11 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
     const load = async () => {
       if (draggingRef.current) return;
       const cid = encodeURIComponent(conversationId);
-      const [mr, ar] = await Promise.all([
+      const [mr, ar, sr] = await Promise.all([
         rest(`/messages?conversation_id=${cid}`),
         rest(`/approvals?conversation_id=${cid}`),
+        // D5: folded ACP state (subagents) lives on session rows.
+        rest(`/sessions?conversation_id=${cid}`).catch(() => null),
       ]);
       if (live && mr.ok) {
         const rows = items(await mr.json())
@@ -3075,7 +3321,28 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
               { ...part, __messageId: r.id, __partIndex: i }))
             : [];
         });
+        // Merge subagents across branch session rows (latest row
+        // wins per session id); conversation-latest state only.
+        const subMap: Record<string, any> = {};
+        if (sr?.ok) {
+          for (const row of items(await sr.json())) {
+            const state = typeof row.state_json === "string"
+              ? (() => { try { return JSON.parse(row.state_json); }
+                  catch { return {}; } })()
+              : row.state_json ?? {};
+            const acp = state.acp ?? state;
+            for (const [id, sub] of Object.entries(acp.subagents ?? {})) {
+              subMap[id] = { ...(subMap[id] ?? {}), ...(sub as any) };
+            }
+            const latest = acp.subagentUpdate;
+            if (latest?.sessionId) {
+              subMap[latest.sessionId] = {
+                ...(subMap[latest.sessionId] ?? {}), ...latest };
+            }
+          }
+        }
         const nextTool = {
+          subagents: normalizeSubagents(subMap),
           parts,
           messages: rows.map((r: any) => ({
             id: r.id, role: r.role, sequence: r.sequence,
@@ -3232,14 +3499,19 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
     if (promptSelection === "all") {
       // Forest subnets are concise per prompt (bounded); Detailed
       // applies to a single selected/latest prompt.
-      return buildForestToolNet(units, projOpts);
+      return buildForestToolNet(units,
+        { ...projOpts, subagents: toolData.subagents });
     }
     if (!selectedUnit) return null;
-    const opts = { ...projOpts, promptUnit: selectedUnit };
+    // D5: subagent state is conversation-latest (no run linkage);
+    // only the latest prompt unit carries substitution transitions.
+    const isLatest = selectedUnit === units[units.length - 1];
+    const opts = { ...projOpts, promptUnit: selectedUnit,
+      subagents: isLatest ? toolData.subagents : undefined };
     return density === "concise"
       ? buildConciseToolNet(selectedUnit.parts, selectedUnit.approvals, opts)
       : buildToolNet(selectedUnit.parts, selectedUnit.approvals, opts);
-  }, [units, selectedUnit, promptSelection, density, projOpts]);
+  }, [units, selectedUnit, promptSelection, density, projOpts, toolData.subagents]);
   const liveNet = granularity === "tool" ? toolNet?.net ?? null
     : runNet?.net ?? null;
   const shownNet = imported ? imported.net as Net : liveNet;
