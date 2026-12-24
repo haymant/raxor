@@ -16,4 +16,19 @@ cargo run -p raxor-server              # reads DATABASE_URL / RAXOR_LAKE_DIR (re
 npx pnpm@12.30.1 install && npx pnpm@12.30.1 dev:ui
 ```
 
+## Agent profiles
+
+Seeded ACP agents: fake (deterministic), GitHub Copilot CLI
+(`copilot --acp --stdio`), and OpenCode (`opencode acp`, stdio
+nd-JSON). In the ACP service dialog use **Add Copilot profile** /
+**Add OpenCode profile** (or pick the agent in Profile / agent) to
+create+select a profile; workspace binding sets the session cwd for
+both. OpenCode prerequisite on the server host: OpenCode CLI on
+PATH and `opencode auth login` done once in a terminal (it reuses
+those provider credentials; if a GUI-launched server can't find it,
+the profile command must be the absolute `which opencode` path).
+If a Mode/Model pill says "not exposed", Session activity →
+"ACP shape diagnostics" shows the sanitized mode/config shape the
+agent actually sent.
+
 License: MIT OR Apache-2.0.

@@ -38,7 +38,7 @@ import {
   ContextRing, DataPartView, DraftRestore, FeedbackDialogButton,
   GrantsPanel, ModeConfigSelects, NoticeToasts, PlanList, QuoteToolbar,
   ReasoningText, SessionActivityView, ToolTimelineStep, mergeAcpState, mergeSessionState,
-  daySeparatorLabel, formatElapsed, formatMessageTime, sameDay,
+  acpShapeSummary, daySeparatorLabel, formatElapsed, formatMessageTime, sameDay,
   RunsPanel, SessionStatusStrip, SubagentList, UsageTotalsPanel,
 } from "./elements.js";
 import {
@@ -1667,6 +1667,24 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       ))}
       </select>
       </label>
+      <div className="rx-profile-templates">
+        <button className="btn btn-ghost"
+          onClick={() => void selectProfile(
+            profiles.find((p) => p.agent_id === "copilot")?.id ?? "agent:copilot")}>
+          Add Copilot profile</button>
+        <button className="btn btn-ghost"
+          onClick={() => void selectProfile(
+            profiles.find((p) => p.agent_id === "opencode")?.id ?? "agent:opencode")}>
+          Add OpenCode profile</button>
+      </div>
+      <p className="hint">
+        OpenCode runs <code>opencode acp</code> (stdio) on the server
+        host — prerequisite: OpenCode CLI on PATH there and
+        <code> opencode auth login</code> done once in a terminal.
+        Workspace binding sets its session cwd, same as Copilot.
+        Select the profile above (or Add) then send a prompt to test
+        whether Copilot is the issue.
+      </p>
       <button className="btn btn-ghost" onClick={disconnect}>Disconnect</button>
       </>
       ) : (
@@ -1858,6 +1876,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         ? <SessionActivityView log={activityLog} />
         : <p className="hint">No session updates yet — title, commands,
             usage, mode and notices will be recorded here.</p>}
+      <details className="rx-acp-diagnostics" data-slot="acp-shape-diagnostics">
+        <summary>ACP shape diagnostics (mode/config received)</summary>
+        <pre>{acpShapeSummary(acpMerged)}</pre>
+        <p className="hint">Sanitized: keys/ids/categories only.
+          Screenshot this if a Mode/Model pill says “not exposed”.</p>
+      </details>
       </div>
     ) : notConnected,
   };

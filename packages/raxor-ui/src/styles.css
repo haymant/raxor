@@ -1069,3 +1069,6 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-wf-transition.rx-wf-substitution { border-style:double; border-width:4px; border-color:#c084fc; }
 .rx-wf-place.rx-wf-fusion-place { border-style:dashed; border-color:#c084fc; width:88px; height:88px; }
 .rx-wf-edge-fusion path { stroke:#c084fc; stroke-dasharray:2 4; }
+.rx-profile-templates { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; }
+.rx-acp-diagnostics { font-size:12px; margin-top:10px; }
+.rx-acp-diagnostics pre { white-space:pre-wrap; word-break:break-word; border:1px solid var(--rx-border); border-radius:10px; background:var(--rx-surface); padding:8px 10px; max-height:220px; overflow:auto; }

@@ -1057,6 +1057,28 @@ export function normalizeModes(acp: any): any[] {
   return raw.filter((m: any) => m?.id)
     .map((m: any) => ({ ...m, name: m.name ?? m.label ?? m.id }));
 }
+/** Sanitized shape summary of raw ACP mode/config state for
+ *  diagnostics (LI 2026-12-25: Copilot model pill missing — a
+ *  screenshot of this reveals the agent's actual shape). Keys, ids,
+ *  categories and option counts only; no free-text values. */
+export function acpShapeSummary(acp: any): string {
+  if (!acp || typeof acp !== "object") return "acp state: (none)";
+  const modes = normalizeModes(acp);
+  const configs = normalizeConfigOptions(acp);
+  const lines = [
+    `acp keys: ${Object.keys(acp).sort().join(", ") || "(none)"}`,
+    `modes (${modes.length}): ${modes.map((m: any) => m.id).join(", ") || "(none)"}`
+      + ` current=${acp.currentModeId ?? acp.modes?.currentModeId ?? "(none)"}`,
+    `configOptions (${configs.length}):`,
+    ...configs.map((o: any) => {
+      const { options, current, isBoolean } = configOptionParts(o);
+      return `  id=${o.id} category=${o.category ?? "(none)"}`
+        + ` type=${isBoolean ? "boolean" : "select"} options=${options.length}`
+        + ` current=${typeof current === "string" ? current.slice(0, 40) : typeof current}`;
+    }),
+  ];
+  return lines.join("\n");
+}
 export function normalizeConfigOptions(acp: any): any[] {
   const raw = Array.isArray(acp?.configOptions) ? acp.configOptions
     : Array.isArray(acp?.config_options) ? acp.config_options
@@ -1133,25 +1155,14 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modelPersistKey, JSON.stringify(modelState)]);
-  if (!modes.length && !configs.length && !currentModeId
-      && modelState.kind === "none") {
-    // Labelled fallback, never a silent gap: the agent/session has
-    // not exposed mode/model/permissions (yet). Seeding retries in
-    // RaxorChat; this pill explains the absence instead of hiding it.
-    return (
-      <span className="rx-mode-selects">
-        <span className="rx-select-wrap" data-slot="config-fallback"
-          title="This agent session has not exposed mode/model/permissions options to RAXOR. If it should, reconnect or start a new conversation so session setup re-runs.">
-          <span className="rx-select-label">Mode / Model</span>
-          <span className="rx-select-value">not exposed by agent</span>
-        </span>
-      </span>
-    );
-  }
+  // Model pill/fallback ALWAYS renders (LI 2026-12-25: Copilot
+  // exposes modes but no model config, and the old fallback only
+  // showed when modes AND configs were both empty — so no model
+  // pill at all). Same for Mode when absent.
   // Inline: Mode + Model + Effort (three labelled selects max);
   // the rest (permissions, …) overflow into "More settings".
-  const inlineBudget = Math.max(0, 3 - (modes.length || currentModeId ? 1 : 0)
-    - (modelState.kind === "readonly" ? 1 : 0));
+  const inlineBudget = Math.max(0, 3 - 1
+    - (modelState.kind === "select" ? 0 : 1));
   const inline = configs.slice(0, inlineBudget);
   const overflow = configs.slice(inlineBudget);
 
@@ -1213,12 +1224,24 @@ export function ModeConfigSelects({ seed, onSetMode, onSetConfig,
           <span className="rx-select-label">Mode</span>
           <span className="rx-select-value">{currentModeId}</span>
         </span>
-      ) : null}
+      ) : (
+        <span className="rx-select-wrap" data-slot="mode-fallback"
+          title="This agent session has not exposed modes to RAXOR. See Session activity → ACP shape diagnostics.">
+          <span className="rx-select-label">Mode</span>
+          <span className="rx-select-value">not exposed</span>
+        </span>
+      )}
       {modelState.kind === "readonly" ? (
         <span className="rx-select-wrap" title="Model from profile (agent exposes no model selector)"
           data-slot="model-selector-readonly">
           <span className="rx-select-label">Model</span>
           <span className="rx-select-value">{modelState.model}</span>
+        </span>
+      ) : modelState.kind === "none" ? (
+        <span className="rx-select-wrap" data-slot="model-fallback"
+          title="This agent session has not exposed a model selector to RAXOR, and the profile sets no model_id. See Session activity → ACP shape diagnostics for what the agent sent.">
+          <span className="rx-select-label">Model</span>
+          <span className="rx-select-value">not exposed by agent</span>
         </span>
       ) : null}
       {inline.map(configControl)}

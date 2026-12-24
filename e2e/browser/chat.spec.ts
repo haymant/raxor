@@ -561,7 +561,7 @@ test("workspace binding sets agent cwd; outside permission HITL; activity log pe
   // Session-activity log dialog: mapped updates visible as a record.
   const activity = await openDialog(page, "Session activity");
   await expect(activity).toBeVisible();
-  await activity.locator("summary").click();
+  await activity.locator(".rx-session-activity > summary").click();
   await expect(activity).toContainText("commands available");
   await expect(activity).toContainText("Usage 42k/200k (21%)");
   await expect(activity).toContainText("Title updated:");
@@ -575,7 +575,7 @@ test("workspace binding sets agent cwd; outside permission HITL; activity log pe
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
   const activity2 = await openDialog(page, "Session activity");
   await expect(activity2).toBeVisible({ timeout: 15_000 });
-  await activity2.locator("summary").click();
+  await activity2.locator(".rx-session-activity > summary").click();
   await expect(activity2).toContainText("commands available");
   await expect(activity2).toContainText("Usage 42k/200k (21%)");
   await expect(page.getByLabel("Session status")).toContainText("21%");
@@ -2368,4 +2368,30 @@ test("D5: subagent substitution renders, layout persists, export/import", async 
   await expect(sub).toBeVisible({ timeout: 15_000 });
   await expect(diagram.locator('[data-fusion="true"]')).toHaveCount(2);
   await page.screenshot({ path: "test-results/d5-substitution.png" });
+});
+
+test("OpenCode profile template + ACP shape diagnostics + model pill", async ({ page }) => {
+  await login(page);
+  // Model pill always present (selector here; fallback otherwise).
+  await expect(page.locator('[data-slot="model-selector"]'))
+    .toBeVisible({ timeout: 15_000 });
+  const dlg = await openDialog(page, "ACP service");
+  await expect(dlg.getByRole("button", { name: "Add OpenCode profile" }))
+    .toBeVisible();
+  await expect(dlg.getByRole("button", { name: "Add Copilot profile" }))
+    .toBeVisible();
+  await expect(dlg).toContainText("opencode acp");
+  await dlg.getByRole("button", { name: "Add OpenCode profile" }).click();
+  // Profile created+selected (agent seeded server-side; not run here).
+  await expect(dlg.getByLabel("Profile")).toHaveValue("opencode",
+    { timeout: 10_000 });
+  await page.screenshot({
+    path: "../../your_files/raxor-opencode-profile-2026-12-25.png",
+  });
+  // Diagnostics reveal received mode/config shape.
+  const act = await openDialog(page, "Session activity");
+  const diag = act.locator('[data-slot="acp-shape-diagnostics"]');
+  await diag.locator("summary").click();
+  await expect(diag).toContainText("configOptions");
+  await expect(diag).toContainText("id=model");
 });

@@ -204,6 +204,11 @@ async fn seed(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
     exec_ignore(pool, "INSERT INTO execution_hosts (id, kind, name, platform, status, created_at, updated_at) VALUES ('local','local','Local host',?,'active',?,?)", &[platform.into(), now.clone().into(), now.clone().into()]).await;
     exec_ignore(pool, "INSERT INTO agents (id,name,transport,command,args_json,enabled,created_at,updated_at) VALUES ('fake','Fake ACP agent (deterministic)','stdio',?,'[]',1,?,?)", &[cfg.fake_agent_bin.clone().into(), now.clone().into(), now.clone().into()]).await;
     exec_ignore(pool, "INSERT INTO agents (id,name,transport,command,args_json,enabled,created_at,updated_at) VALUES ('copilot','GitHub Copilot CLI','stdio','copilot','[\"--acp\",\"--stdio\"]',1,?,?)", &[now.clone().into(), now.clone().into()]).await;
+    // OpenCode ACP: `opencode acp` stdio nd-JSON, protocol v1
+    // (opencode.ai/docs/cli/acp). Prereq on host: opencode CLI on
+    // PATH + `opencode auth login` done; cwd comes from workspace
+    // binding at session/new, same as Copilot.
+    exec_ignore(pool, "INSERT INTO agents (id,name,transport,command,args_json,enabled,created_at,updated_at) VALUES ('opencode','OpenCode','stdio','opencode','[\"acp\"]',1,?,?)", &[now.clone().into(), now.clone().into()]).await;
     exec_ignore(pool, "INSERT INTO approval_policies (id,revision,name,rules_json,created_at) VALUES ('default',1,'Default','{\"readOnly\":\"allow\",\"mutating\":\"approval\",\"shell\":\"approval\",\"network\":\"approval\",\"extraDir\":\"approval\"}',?)", &[now.clone().into()]).await;
     exec_ignore(pool, "INSERT INTO profiles (id,revision,name,agent_id,approval_policy_id,created_at,updated_at) VALUES ('default',1,'Default (fake agent)','fake','default',?,?)", &[now.clone().into(), now.clone().into()]).await;
     // Env bootstrap keys: id:sha256hex:scope+scope[:expires_at], comma-separated.

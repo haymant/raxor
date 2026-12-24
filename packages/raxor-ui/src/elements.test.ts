@@ -83,3 +83,20 @@ describe("config option shape normalization", () => {
       .toEqual([{ id: "model", currentValue: "a", options: ["a"] }]);
   });
 });
+
+import { acpShapeSummary } from "./elements";
+describe("acp shape diagnostics", () => {
+  it("summarizes modes/configs, sanitized", () => {
+    const s = acpShapeSummary({
+      modes: { availableModes: [{ id: "agent" }], currentModeId: "agent" },
+      configOptions: [{ id: "permissions", category: "permissions",
+        currentValue: "manual", options: ["manual", "auto"] }],
+      secretThing: "should-not-appear-value",
+    });
+    expect(s).toContain("modes (1): agent");
+    expect(s).toContain("id=permissions category=permissions");
+    expect(s).not.toContain("should-not-appear-value");
+    // Copilot-like: modes present, no model -> summary shows absence
+    expect(s).not.toContain("id=model");
+  });
+});
