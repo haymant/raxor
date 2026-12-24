@@ -144,3 +144,19 @@
   chips (1-based position); unknown/malformed parts degrade to
   state-only (`/acp/lastUpdate`) and never render. RAXOR does not
   fabricate citations — no sources part, no chips.
+- 2026-12-24 WAVES defaults accepted (LI): group 3 C2 built as
+  proposed — frontend tools in `@raxor.ai/ui` via the
+  `frontendTools` registration prop on `<RaxorChat/>`. Declared per
+  run in AG-UI `tools` (server-validated names/schemas, malformed
+  declaration = 400), catalogued to the agent in the ACP prompt;
+  the agent calls one by emitting a tool_call with the declared
+  name and ending its turn (ACP has no mid-prompt tool-result
+  channel, so calls are turn-boundary: run finishes with
+  `pendingToolCallIds`). Execution is client-side in the host
+  handler; mutating tools require an approval-style confirm first
+  (decline returns an error result, handler never runs); results
+  are recorded as persisted tool-call parts and returned to the
+  agent as a labelled prompt on the follow-up run. No
+  client-originated shared-state writes: the result is the only
+  channel back. An agent-claimed result for a frontend-owned call
+  is ignored.

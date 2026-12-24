@@ -100,6 +100,7 @@ fn main() {
     let mut lines = stdin.lock().lines();
     let mut out = std::io::stdout().lock();
     let mut session_counter = 0u64;
+    let mut frontend_counter = 0u64;
     let mut current_mode = "agent".to_string();
     let mut model = "fake-1".to_string();
     let mut permissions = "manual".to_string();
@@ -237,11 +238,32 @@ fn main() {
                     .as_array()
                     .cloned()
                     .unwrap_or_default();
-                let text: String = prompt_blocks
+                let full_text: String = prompt_blocks
                     .iter()
                     .filter_map(|b| b["text"].as_str())
                     .collect::<Vec<_>>()
                     .join(" ");
+                // C2: the bridge appends a frontend-tool catalog
+                // block; triggers/echo use the user text only, tool
+                // names are parsed from the catalog JSON.
+                let (text, frontend_tools): (String, Vec<String>) =
+                    match full_text.split_once("[raxor frontend tools]") {
+                        Some((user, catalog)) => {
+                            let names = catalog
+                                .split_once('[')
+                                .and_then(|(_, rest)| rest.split_once("]. To call"))
+                                .and_then(|(json, _)| {
+                                    serde_json::from_str::<Value>(&format!("[{json}]")).ok()
+                                })
+                                .and_then(|v| v.as_array().cloned())
+                                .unwrap_or_default()
+                                .iter()
+                                .filter_map(|t| t["name"].as_str().map(str::to_string))
+                                .collect();
+                            (user.trim().to_string(), names)
+                        }
+                        None => (full_text.clone(), Vec::new()),
+                    };
                 // A5: echo non-text content block types received, so
                 // tests can prove attachments reached the agent as
                 // ACP image/resource/audio blocks, not flattened text.
@@ -269,7 +291,9 @@ fn main() {
                     update(&mut out, &session, upd);
                 }
                 let parallel = text.contains("parallel");
-                if text.contains("tool") {
+                let frontend_call = text.contains("frontend") && !frontend_tools.is_empty();
+                let frontend_result = text.starts_with("[frontend tool result]");
+                if text.contains("tool") && !frontend_call && !frontend_result {
                     // Plan + notice + subagent + thought + tool all arrive
                     // BEFORE any agent_message_chunk: the client must
                     // initialize the assistant container for early events.
@@ -555,6 +579,45 @@ fn main() {
                     || text.contains("artifact")
                 {
                     // handled above
+                } else if frontend_result {
+                    // C2: result returned from the host page.
+                    chunk(
+                        &mut out,
+                        &session,
+                        &format!("Frontend tool result received: {text}"),
+                    );
+                } else if frontend_call {
+                    // C2: call a host-registered frontend tool by
+                    // name and end the turn; the client executes it.
+                    let name = if text.contains("set") {
+                        frontend_tools
+                            .iter()
+                            .find(|n| n.contains("set"))
+                            .unwrap_or(&frontend_tools[0])
+                    } else {
+                        frontend_tools
+                            .iter()
+                            .find(|n| !n.contains("set"))
+                            .unwrap_or(&frontend_tools[0])
+                    }
+                    .clone();
+                    frontend_counter += 1;
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"tool_call",
+                        "toolCallId":format!("tc-frontend-{frontend_counter}"),
+                        "name":name,
+                        "title":name,"kind":"other","status":"pending",
+                        "rawInput": if name.contains("set") {
+                            json!({"value":"host-set-by-agent"})
+                        } else { json!({}) }}),
+                    );
+                    chunk(
+                        &mut out,
+                        &session,
+                        &format!("Calling frontend tool {name}."),
+                    );
                 } else if text.contains("permission") || outside {
                     // Ask permission and block for the client's response.
                     send(

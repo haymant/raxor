@@ -2125,3 +2125,57 @@ test("B8: sources part renders citations; malformed degrades state-only", async 
   await expect(page.locator('[data-slot="sources"]')).toHaveCount(1);
   await expect(page.locator('a[href^="javascript:"]')).toHaveCount(0);
 });
+
+test("C2: host frontend tools execute client-side, mutating requires confirm, result persisted", async ({ page }) => {
+  await page.goto("/?host=frontend-tools");
+  await page.getByLabel("API key").fill(token);
+  await page.getByRole("button", { name: "Connect" }).click();
+  await expect(page.getByPlaceholder("Send a message…")).toBeVisible();
+  await expect(page.getByTestId("host-value")).toContainText("host-value-42");
+  // Read tool: agent calls get_host_value, host handler runs, result
+  // returns to the agent on the follow-up run.
+  await page.getByPlaceholder("Send a message…")
+    .fill("please use the frontend get value");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Frontend tool result received/))
+    .toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText(/host-value-42/).first()).toBeVisible();
+  // Tool-call part with result persisted server-side.
+  const convId = await page.evaluate(
+    () => localStorage.getItem("raxor-conversation"));
+  await expect.poll(async () => {
+    const res = await fetch(
+      `${BASE}/api/v1/messages?conversation_id=${convId}`,
+      { headers: { authorization: `Bearer ${token}` } });
+    const rows = (await res.json()).items ?? [];
+    return rows.some((r: any) => (r.parts_json ?? []).some((p: any) =>
+      p.type === "tool-call" && p.toolName === "get_host_value"
+      && p.frontend === true
+      && String(p.result ?? "").includes("host-value-42")));
+  }, { timeout: 10_000 }).toBe(true);
+  // Mutating tool: confirm card first; host state unchanged until
+  // the user confirms.
+  await page.getByPlaceholder("Send a message…")
+    .fill("please use the frontend set value");
+  await page.getByRole("button", { name: "Send" }).click();
+  const confirm = page.locator('[data-slot="frontend-tool-confirm"]');
+  await expect(confirm).toBeVisible({ timeout: 20_000 });
+  await expect(confirm).toContainText("set_host_value");
+  await expect(page.getByTestId("host-value")).toContainText("host-value-42");
+  await confirm.getByRole("button", { name: "Confirm" }).click();
+  await expect(page.getByTestId("host-value"))
+    .toContainText("host-set-by-agent", { timeout: 10_000 });
+  await expect(page.getByText(/Frontend tool result received/).last())
+    .toBeVisible({ timeout: 20_000 });
+  // Decline path: mutating call declined -> handler never runs,
+  // error result returns to the agent.
+  await page.getByPlaceholder("Send a message…")
+    .fill("please use the frontend set value again");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(confirm).toBeVisible({ timeout: 20_000 });
+  await confirm.getByRole("button", { name: "Decline" }).click();
+  await expect(page.locator("p", { hasText: "declined frontend tool" }).last())
+    .toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId("host-value"))
+    .toContainText("host-set-by-agent");
+});

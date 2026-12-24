@@ -1088,6 +1088,12 @@ pub struct UpdateState {
     /// toolCallId -> (title, kind) known from a parked approval, so a
     /// resume run's orphan tool_call_update keeps its real label.
     pub known_tools: HashMap<String, (String, String)>,
+    /// C2 frontend tools declared by the host for this run
+    /// (AG-UI RunAgentInput.tools). A tool_call naming one is
+    /// client-executed: it stays pending, the run finishes with
+    /// pendingToolCallIds, and the result returns on the next run.
+    pub frontend_tools: std::collections::HashSet<String>,
+    pub pending_frontend: Vec<String>,
 }
 
 impl UpdateState {
@@ -1606,6 +1612,25 @@ fn translate_update_inner(upd: &Value, message_id: &str, st: &mut UpdateState) -
             // the step without a second channel.
             let mut args = json!({"title":title,"kind":kind,
                 "status":upd["status"].as_str().unwrap_or("pending")});
+            // C2: host-declared frontend tool — client executes it
+            // (mutating ones only after an approval-style confirm in
+            // the UI); the agent must not also produce its result.
+            let is_frontend = st.frontend_tools.contains(&name)
+                && !matches!(upd["status"].as_str(), Some("completed" | "failed"));
+            if is_frontend {
+                // Args on the wire are the raw arguments object so
+                // the client's schema validation/execute see exactly
+                // what the host declared; the persisted part carries
+                // the frontend marker as a sibling field.
+                args = if upd["rawInput"].is_object() {
+                    upd["rawInput"].clone()
+                } else {
+                    json!({})
+                };
+                if !st.pending_frontend.contains(&tc) {
+                    st.pending_frontend.push(tc.clone());
+                }
+            }
             if !upd["rawInput"].is_null() {
                 args["input"] = upd["rawInput"].clone();
             }
@@ -1615,6 +1640,15 @@ fn translate_update_inner(upd: &Value, message_id: &str, st: &mut UpdateState) -
                 }
             }
             st.upsert_tool_part(&tc, &name, &args);
+            if is_frontend {
+                if let Some(part) = st
+                    .parts
+                    .iter_mut()
+                    .find(|p| p["type"] == "tool-call" && p["toolCallId"] == tc.as_str())
+                {
+                    part["frontend"] = json!(true);
+                }
+            }
             ev.push(json!({"type":"TOOL_CALL_START","toolCallId":tc,
                 "toolCallName":name,"parentMessageId":message_id}));
             ev.push(json!({"type":"TOOL_CALL_ARGS","toolCallId":tc,"delta":args.to_string()}));
@@ -1662,7 +1696,10 @@ fn translate_update_inner(upd: &Value, message_id: &str, st: &mut UpdateState) -
                     "delta":args.to_string()}));
                 ev.push(json!({"type":"TOOL_CALL_END","toolCallId":tc}));
             }
-            if matches!(upd["status"].as_str(), Some("completed" | "failed")) {
+            if st.pending_frontend.contains(&tc) {
+                // Frontend-owned call: only the client's result (next
+                // run) settles it; an agent-claimed result is ignored.
+            } else if matches!(upd["status"].as_str(), Some("completed" | "failed")) {
                 let already = st.tools.get(&tc).map(|t| t.2).unwrap_or(false);
                 if !already {
                     if let Some(t) = st.tools.get_mut(&tc) {
@@ -2118,6 +2155,7 @@ async fn drive_prompt(
     conversation_id: String,
     thread_id: String,
     prompt_blocks: Vec<Value>,
+    frontend_tools: Vec<Value>,
 ) {
     let run_id = emitter.run_id.clone();
     let acp_session = handle
@@ -2145,6 +2183,7 @@ async fn drive_prompt(
     }
     let message_id = new_id();
     let mut upd_state = UpdateState::default();
+    upd_state.frontend_tools = frontend_tool_names(&frontend_tools);
     let mut prompt_done: Option<anyhow::Result<Value>> = None;
     let mut parked = false;
     loop {
@@ -2242,10 +2281,18 @@ async fn drive_prompt(
                 &[json!(status), json!(now_rfc3339()), json!(run_id)],
             )
             .await;
+            // C2: pending frontend calls finish the run AG-UI-style;
+            // the client executes them and returns results next run.
+            let outcome = if upd_state.pending_frontend.is_empty() {
+                json!({"type":"success"})
+            } else {
+                json!({"type":"success",
+                    "pendingToolCallIds": upd_state.pending_frontend})
+            };
             emitter
                 .emit(
                     json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
-                "outcome":{"type":"success"}}),
+                "outcome":outcome}),
                 )
                 .await;
         }
@@ -2427,6 +2474,109 @@ pub fn extract_prompt(input: &Value, capabilities: &Value) -> Option<PromptInput
     None
 }
 
+/// C2 frontend tools: host-registered client tools declared per run
+/// in AG-UI `tools`. Validated + capped here; execution is entirely
+/// client-side (mutating tools confirm in the UI first), results are
+/// recorded as tool-call parts, and no client-originated shared-state
+/// writes exist — the only return channel is the tool result on the
+/// next run.
+pub fn parse_frontend_tools(input: &Value) -> Result<Vec<Value>, String> {
+    let Some(raw) = input.get("tools") else {
+        return Ok(Vec::new());
+    };
+    let raw = raw.as_array().ok_or("tools must be an array")?;
+    if raw.len() > 32 {
+        return Err("at most 32 frontend tools".into());
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut tools = Vec::new();
+    for tool in raw {
+        let name = tool["name"].as_str().unwrap_or("");
+        let valid_name = !name.is_empty()
+            && name.len() <= 64
+            && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !valid_name {
+            return Err(format!("invalid frontend tool name {name:?}"));
+        }
+        if seen.iter().any(|n| n == name) {
+            return Err(format!("duplicate frontend tool {name:?}"));
+        }
+        seen.push(name.to_string());
+        let description = tool["description"].as_str().unwrap_or("");
+        if description.chars().count() > 1000 {
+            return Err(format!("frontend tool {name} description too long"));
+        }
+        let parameters = if tool["parameters"].is_null() {
+            json!({"type": "object", "properties": {}})
+        } else if tool["parameters"].is_object() {
+            tool["parameters"].clone()
+        } else {
+            return Err(format!("frontend tool {name} parameters must be an object"));
+        };
+        if parameters.to_string().len() > 16 * 1024 {
+            return Err(format!("frontend tool {name} parameters oversize"));
+        }
+        tools.push(json!({"name": name, "description": description,
+                          "parameters": parameters}));
+    }
+    Ok(tools)
+}
+
+pub fn frontend_tool_names(tools: &[Value]) -> std::collections::HashSet<String> {
+    tools
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Catalog block appended to the ACP prompt so the agent knows the
+/// host's frontend tools and the call contract. ACP has no
+/// frontend-tool channel: the agent calls one by emitting a
+/// tool_call named exactly as declared (rawInput = arguments) and
+/// ending its turn; the client executes it and the result returns
+/// as a labelled prompt on the next run.
+pub fn frontend_tool_catalog(tools: &[Value]) -> String {
+    format!(
+        "\n[raxor frontend tools] The host page registered these \
+         client-side tools: {}. To call one, emit a tool_call whose \
+         name is exactly the tool name with rawInput set to the \
+         arguments object, then end your turn. The host executes it \
+         (mutating tools require user confirmation) and the result \
+         returns in the next message as [frontend tool result].",
+        Value::Array(tools.to_vec())
+    )
+}
+
+/// Trailing tool-role messages = frontend tool results returning on
+/// a follow-up run: [(toolCallId, content)]. Empty when the last
+/// message is anything else (a normal user prompt that merely has
+/// tool results earlier in history is not a follow-up).
+pub fn extract_frontend_tool_results(input: &Value) -> Vec<(String, String)> {
+    let Some(messages) = input["messages"].as_array() else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for m in messages.iter().rev() {
+        if m["role"] != "tool" {
+            break;
+        }
+        let Some(tc) = m["toolCallId"].as_str().filter(|t| !t.is_empty()) else {
+            break;
+        };
+        let content = match &m["content"] {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        };
+        results.push((tc.to_string(), content));
+    }
+    results.reverse();
+    results
+}
+
 pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiResult {
     let thread_id = input["threadId"].as_str().unwrap_or("").to_string();
     if thread_id.is_empty() {
@@ -2557,9 +2707,22 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     .await?
     .unwrap_or(conv);
 
+    // C2: host-declared frontend tools for this run (validated;
+    // malformed declarations are a host bug -> 400, never silently
+    // dropped or executed).
+    let frontend_tools =
+        parse_frontend_tools(&input).map_err(|e| bad(format!("frontend tools: {e}")))?;
     let resume = input["resume"].as_array().cloned().unwrap_or_default();
     if !resume.is_empty() {
-        return resume_run(st, thread_id, run_id, conversation_id, resume).await;
+        return resume_run(
+            st,
+            thread_id,
+            run_id,
+            conversation_id,
+            resume,
+            frontend_tools,
+        )
+        .await;
     }
 
     let profile_id = forwarded["profileId"]
@@ -2581,16 +2744,57 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
         .await
         .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))?;
     let capabilities = handle.capabilities.lock().await.clone();
-    let prompt = extract_prompt(&input, &capabilities).unwrap_or(PromptInput {
-        id: None,
-        text: String::new(),
-        blocks: vec![json!({"type": "text", "text": ""})],
-        parts: vec![],
-    });
+    // C2 follow-up run: trailing tool-role messages are frontend tool
+    // results returning to the agent. They are not a user message —
+    // the result is recorded on the original tool-call part
+    // (backfilled below) and delivered to the agent as a labelled
+    // prompt, since ACP has no mid-prompt tool-result channel.
+    let tool_results = extract_frontend_tool_results(&input);
+    let prompt = if tool_results.is_empty() {
+        extract_prompt(&input, &capabilities).unwrap_or(PromptInput {
+            id: None,
+            text: String::new(),
+            blocks: vec![json!({"type": "text", "text": ""})],
+            parts: vec![],
+        })
+    } else {
+        let text = tool_results
+            .iter()
+            .map(|(tc, content)| format!("[frontend tool result] toolCallId={tc} result={content}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        PromptInput {
+            id: None,
+            blocks: vec![json!({"type": "text", "text": text.clone()})],
+            text: String::new(), // not persisted as a user message
+            parts: vec![],
+        }
+    };
     let prompt_msg_id = prompt.id.clone();
     let prompt_text = prompt.text.clone();
-    let prompt_blocks = prompt.blocks.clone();
+    let mut prompt_blocks = prompt.blocks.clone();
     let prompt_parts = prompt.parts.clone();
+    if !frontend_tools.is_empty() {
+        prompt_blocks.push(json!({"type": "text",
+            "text": frontend_tool_catalog(&frontend_tools)}));
+    }
+    if !tool_results.is_empty() {
+        let parts: Vec<Value> = tool_results
+            .iter()
+            .map(|(tc, content)| {
+                let failed = serde_json::from_str::<Value>(content)
+                    .map(|v| v.get("error").is_some())
+                    .unwrap_or(false);
+                let mut part = json!({"type": "tool-call",
+                    "toolCallId": tc, "result": content});
+                if failed {
+                    part["isError"] = json!(true);
+                }
+                part
+            })
+            .collect();
+        backfill_tool_results(&st, &conversation_id, "", &parts).await;
+    }
     let now = now_rfc3339();
     execute(&st.pool,
         "INSERT INTO runs (id,conversation_id,acp_session_id,profile_id,profile_revision,workspace_id,worktree_id,status,created_at,started_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -2653,6 +2857,7 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
             conversation_id,
             thread_id,
             prompt_blocks,
+            frontend_tools,
         )
         .await;
     });
@@ -2665,6 +2870,7 @@ async fn resume_run(
     run_id: String,
     conversation_id: String,
     resume: Vec<Value>,
+    frontend_tools: Vec<Value>,
 ) -> ApiResult {
     // Each entry is a durable gate: approval (permission) or
     // elicitation (option list / question flow). REST record is
@@ -2863,6 +3069,7 @@ async fn resume_run(
             conversation_id,
             decision_notes,
             resume_message_id,
+            frontend_tools,
         )
         .await;
     });
@@ -2881,6 +3088,7 @@ async fn drive_resume(
     conversation_id: String,
     decision_notes: Vec<(String, Value)>,
     resume_message_id: Option<String>,
+    frontend_tools: Vec<Value>,
 ) {
     let run_id = emitter.run_id.clone();
     // Live continuation needs a fresh message id: react-ag-ui drops
@@ -2890,6 +3098,7 @@ async fn drive_resume(
     let message_id = new_id();
     let persist_message_id = resume_message_id.unwrap_or_else(|| message_id.clone());
     let mut upd_state = UpdateState::default();
+    upd_state.frontend_tools = frontend_tool_names(&frontend_tools);
     // The decision itself is part of the durable record (muted note in
     // the timeline, live and after reload).
     for (note_name, note) in decision_notes {
@@ -3002,10 +3211,16 @@ async fn drive_resume(
         &[json!(now_rfc3339()), json!(run_id)],
     )
     .await;
+    let outcome = if upd_state.pending_frontend.is_empty() {
+        json!({"type":"success"})
+    } else {
+        json!({"type":"success",
+            "pendingToolCallIds": upd_state.pending_frontend})
+    };
     emitter
         .emit(
             json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
-        "outcome":{"type":"success"}}),
+        "outcome":outcome}),
         )
         .await;
 }
@@ -3712,5 +3927,88 @@ mod tests {
             super::fold_session_update(&mut state, &upd);
             assert_eq!(state["acp"]["lastUpdate"], upd);
         }
+    }
+
+    #[test]
+    fn c2_frontend_tool_declaration_validation() {
+        let tools = super::parse_frontend_tools(&serde_json::json!({"tools": [
+            {"name": "get_host_value", "description": "Read host value",
+             "parameters": {"type": "object", "properties": {}}}]}))
+        .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert!(super::frontend_tool_catalog(&tools).contains("get_host_value"));
+        for bad in [
+            serde_json::json!({"tools": [{"name": "9bad"}]}),
+            serde_json::json!({"tools": [{"name": "ok"}, {"name": "ok"}]}),
+            serde_json::json!({"tools": [{"name": "ok", "parameters": []}]}),
+            serde_json::json!({"tools": "nope"}),
+        ] {
+            assert!(super::parse_frontend_tools(&bad).is_err(), "{bad}");
+        }
+        assert!(super::parse_frontend_tools(&serde_json::json!({}))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn c2_frontend_call_pending_agent_result_ignored() {
+        let mut st = super::UpdateState::default();
+        st.frontend_tools = ["get_host_value".to_string()].into_iter().collect();
+        let ev = super::translate_update(
+            &serde_json::json!({"sessionUpdate": "tool_call",
+                "toolCallId": "tc-f1", "name": "get_host_value",
+                "title": "get_host_value", "kind": "other",
+                "status": "pending", "rawInput": {}}),
+            "m1",
+            &mut st,
+        );
+        assert_eq!(ev[0]["type"], "TOOL_CALL_START");
+        assert_eq!(ev[0]["toolCallName"], "get_host_value");
+        assert_eq!(st.pending_frontend, ["tc-f1"]);
+        assert_eq!(st.parts[0]["frontend"], true);
+        // Agent claiming the result does not settle a frontend call.
+        let ev = super::translate_update(
+            &serde_json::json!({"sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-f1", "status": "completed",
+                "content": [{"type": "content",
+                    "content": {"type": "text", "text": "fabricated"}}]}),
+            "m1",
+            &mut st,
+        );
+        assert!(ev.is_empty());
+        assert!(st.parts[0].get("result").is_none());
+        // Undeclared tool names stay ordinary agent tools.
+        let mut st = super::UpdateState::default();
+        super::translate_update(
+            &serde_json::json!({"sessionUpdate": "tool_call",
+                "toolCallId": "tc-9", "title": "Run shell command",
+                "kind": "execute", "status": "pending",
+                "rawInput": {"command": "echo hi"}}),
+            "m1",
+            &mut st,
+        );
+        assert!(st.pending_frontend.is_empty());
+    }
+
+    #[test]
+    fn c2_frontend_tool_results_trailing_only() {
+        let follow_up = serde_json::json!({"messages": [
+            {"role": "user", "content": "use the frontend tool"},
+            {"role": "assistant", "content": ""},
+            {"role": "tool", "toolCallId": "tc-f1",
+             "content": "{\"value\":\"host-value-42\"}"}]});
+        assert_eq!(
+            super::extract_frontend_tool_results(&follow_up),
+            [(
+                "tc-f1".to_string(),
+                "{\"value\":\"host-value-42\"}".to_string()
+            )]
+        );
+        // Tool result earlier in history + new user prompt: not a
+        // follow-up, the user prompt wins.
+        let normal = serde_json::json!({"messages": [
+            {"role": "tool", "toolCallId": "tc-f1", "content": "{}"},
+            {"role": "user", "content": "next question"}]});
+        assert!(super::extract_frontend_tool_results(&normal).is_empty());
     }
 }

@@ -1024,3 +1024,9 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-editor-head { margin: 16px 0 8px; font-size: 13px; }
 .rx-api-keys { margin: 0 0 8px; padding: 0; list-style: none; font-size: 12.5px; }
 .rx-api-keys li { padding: 2px 0; overflow-wrap: anywhere; }
+/* C2 frontend-tool confirm (approval-style) */
+.rx-frontend-confirm { max-width: 820px; width: 100%; margin: 8px auto; }
+.rx-frontend-confirm-head { display: flex; gap: 8px; align-items: center;
+  font-weight: 600; }
+.rx-frontend-confirm-desc { color: var(--rx-muted); font-size: 13px; margin: 6px 0; }
+.rx-frontend-confirm-actions { display: flex; gap: 8px; margin-top: 10px; }

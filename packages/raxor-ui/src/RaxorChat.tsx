@@ -63,6 +63,10 @@ import {
 } from "./prompts.js";
 import { ProfilePolicyPanel } from "./profile.js";
 import { SourcesView } from "./dataparts.js";
+import {
+  FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
+} from "./frontendTools.js";
+export type { RaxorFrontendTool } from "./frontendTools.js";
 export type { RaxorDialogId } from "./dialogs.js";
 
 /**
@@ -88,6 +92,11 @@ export interface RaxorChatProps {
   /** @deprecated No sidebar anymore; false suppresses the default
    *  connection dialog. Use defaultOpenDialogs. */
   defaultPanelOpen?: boolean;
+  /** C2 host-registered frontend tools: declared to the agent per
+   *  run, executed client-side in the host handler; mutating tools
+   *  require an approval-style confirm; results recorded as
+   *  tool-call parts. No silent shared-state writes. */
+  frontendTools?: RaxorFrontendTool[];
 }
 const DEFAULT_SERVER = "http://127.0.0.1:8787";
 
@@ -411,6 +420,8 @@ interface ChatContext {
   onRegisterDecider: (decide: ((id: string, d: string) => Promise<void>) | null) => void;
   /** B7: mounted composer's text setter, for prompt-library insert. */
   onRegisterComposer: (setText: ((text: string) => void) | null) => void;
+  /** C2 host frontend tools. */
+  frontendTools?: RaxorFrontendTool[];
 }
 
 /** Inside the runtime provider: lift AG-UI state (/acp) to Chat for the
@@ -496,6 +507,7 @@ class ArtifactAttachmentAdapter {
 
 function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const liveAcp = ctx.liveAcp;
+  const { requestConfirm, confirmCard } = useFrontendToolConfirms();
   const composerRef = useRef<((text: string) => void) | null>(null);
   const registerComposer = ctx.onRegisterComposer;
   useEffect(() => {
@@ -785,6 +797,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
         onSessionInfo={ctx.onSessionInfo}
         composerRef={composerRef} />
       <DraftRestore conversationId={ctx.conversationId} />
+      <FrontendTools tools={ctx.frontendTools}
+        requestConfirm={requestConfirm} />
       <ApprovalDecisionProvider agent={agent}
         onRegister={ctx.onRegisterDecider}>
       <ThreadPrimitive.Root className="rx-thread">
@@ -815,6 +829,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             !i.metadata?.subagentSessionId
             || !knownSubagents.has(i.metadata.subagentSessionId)} />
           <ElicitationCards agent={agent} />
+          {confirmCard}
           <RecommendationCards />
           <ThreadPrimitive.ScrollToBottom className="rx-scroll-bottom" aria-label="Scroll to bottom">
             <ArrowDown size={16} />
@@ -1803,6 +1818,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
                 setLiveAcp((prev: any) => mergeAcpState(prev ?? {}, next ?? {})),
               onRegisterDecider: registerDecider,
               onRegisterComposer: registerComposer,
+              frontendTools: props.frontendTools,
             }} />
           ) : (
             <div className="welcome">

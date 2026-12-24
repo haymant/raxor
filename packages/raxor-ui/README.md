@@ -17,10 +17,34 @@ Props: `agentId`/`profileId` (initial profile), `serverUrl`
 (default `http://127.0.0.1:8787`, remembered), `apiKey`, `className`,
 `theme`/`defaultTheme`/`onThemeChange` (`"dark" | "light"`),
 `defaultOpenDialogs` (popup card dialogs open initially; default
-`["connection"]`, auto-closes on connect). There is no sidebar: ACP
+`["connection"]`, auto-closes on connect), `frontendTools`
+(host-registered client tools, below). There is no sidebar: ACP
 service, conversations, workspace, agent, grants, runs, workflow,
 artifacts and session activity are draggable/resizable popup dialogs
 invoked from header icons.
+
+Frontend tools: register host-page tools the agent can call; they
+execute client-side in your handler, mutating tools ask the user to
+confirm first, and results are recorded as tool-call parts and
+returned to the agent. There are no client-originated shared-state
+writes — the result is the only channel back.
+
+```tsx
+<RaxorChat frontendTools={[
+  { name: "get_host_value", description: "Read the host value",
+    parameters: { type: "object", properties: {} },
+    handler: () => ({ value: hostValue }) },
+  { name: "set_host_value", description: "Set the host value",
+    parameters: { type: "object",
+      properties: { value: { type: "string" } }, required: ["value"] },
+    mutating: true,
+    handler: ({ value }) => { setHostValue(value); return { value }; } },
+]} />
+```
+
+Citations: agents/tools may attach a `raxor.sources` data part
+(producer-sent, server-validated); the UI renders a Sources list
+with inline `[n]` citation chips. RAXOR never fabricates citations.
 
 For a headless integration (own UI, RAXOR transport/store only), use
 `@raxor.ai/react` instead. Panels/elements are also exported individually

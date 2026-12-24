@@ -1,0 +1,202 @@
+//! Group 3 (LI accepted WAVES defaults 2026-12-24): B8 citations,
+//! C2 frontend tools, C3 generative UI producer contract.
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+};
+use raxor_server::{build_state, config::Config, router, AppState};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+fn fake_bin() -> String {
+    if let Ok(p) = std::env::var("RAXOR_FAKE_AGENT_BIN") {
+        return p;
+    }
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/debug/raxor-fake-agent");
+    p.to_string_lossy().to_string()
+}
+
+async fn setup() -> (AppState, axum::Router, String, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("raxor-g3-{}", raxor_core::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config {
+        database_url: format!("sqlite://{}", dir.join("raxor.db").display()),
+        lake_dir: dir.join("lake"),
+        admin_api_key: None,
+        bootstrap_keys_env: None,
+        public_origin: None,
+        bind: "127.0.0.1:0".into(),
+        fake_agent_bin: fake_bin(),
+        acp_tunnel_token: None,
+        remote_acp_url: None,
+        max_artifact_bytes: 1024 * 1024,
+    };
+    let state = build_state(cfg).await.unwrap();
+    let token = std::fs::read_to_string(dir.join("lake/bootstrap-api-key.txt"))
+        .unwrap()
+        .trim()
+        .to_string();
+    (state.clone(), router(state), token, dir)
+}
+
+async fn req(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, String) {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    let body = match body {
+        Some(v) => {
+            b = b.header("content-type", "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let res = app.clone().oneshot(b.body(body).unwrap()).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 24)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).to_string())
+}
+
+async fn run_ag_ui(app: &axum::Router, token: &str, input: Value) -> String {
+    let (s, b) = req(app, "POST", "/ag-ui", token, Some(input)).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(b.contains("RUN_FINISHED"), "{b}");
+    b
+}
+
+async fn messages(app: &axum::Router, token: &str, conv: &str) -> Vec<Value> {
+    let (s, b) = req(
+        app,
+        "GET",
+        &format!("/api/v1/messages?conversation_id={conv}"),
+        token,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    v["items"].as_array().cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+async fn b8_fake_sources_part_persisted_malformed_state_only() {
+    let (_state, app, token, _dir) = setup().await;
+    let conv = "conv-b8";
+    let body = run_ag_ui(
+        &app,
+        &token,
+        json!({"threadId": conv, "runId": "run-b8-1",
+            "messages": [{"id": "m1", "role": "user",
+                          "content": "sources sample please"}],
+            "tools": [], "context": [], "forwardedProps": {}}),
+    )
+    .await;
+    assert!(body.contains("raxor.sources"), "{body}");
+    let rows = messages(&app, &token, conv).await;
+    let part = rows
+        .iter()
+        .flat_map(|r| r["parts_json"].as_array().cloned().unwrap_or_default())
+        .find(|p| p["name"] == "raxor.sources")
+        .expect("persisted sources part");
+    assert_eq!(part["data"]["sources"][0]["title"], "RAXOR protocol spec");
+    // Malformed: no CUSTOM sources event, nothing persisted.
+    let body = run_ag_ui(
+        &app,
+        &token,
+        json!({"threadId": conv, "runId": "run-b8-2",
+            "messages": [{"id": "m2", "role": "user",
+                          "content": "malformed sources please"}],
+            "tools": [], "context": [], "forwardedProps": {}}),
+    )
+    .await;
+    assert!(
+        !body.contains("\"type\":\"CUSTOM\",\"name\":\"raxor.sources\""),
+        "{body}"
+    );
+    assert!(body.contains("STATE_DELTA"), "{body}");
+    let rows = messages(&app, &token, conv).await;
+    let count = rows
+        .iter()
+        .flat_map(|r| r["parts_json"].as_array().cloned().unwrap_or_default())
+        .filter(|p| p["name"] == "raxor.sources")
+        .count();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn c2_frontend_tool_loop_pending_result_recorded() {
+    let (_state, app, token, _dir) = setup().await;
+    let conv = "conv-c2";
+    let tools = json!([
+        {"name": "get_host_value", "description": "Read host value",
+         "parameters": {"type": "object", "properties": {}}},
+        {"name": "set_host_value", "description": "Set host value",
+         "parameters": {"type": "object",
+             "properties": {"value": {"type": "string"}},
+             "required": ["value"]}}]);
+    // Agent calls the declared frontend tool; run finishes pending.
+    let body = run_ag_ui(
+        &app,
+        &token,
+        json!({"threadId": conv, "runId": "run-c2-1",
+            "messages": [{"id": "m1", "role": "user",
+                          "content": "please use the frontend get value"}],
+            "tools": tools, "context": [], "forwardedProps": {}}),
+    )
+    .await;
+    assert!(body.contains("pendingToolCallIds"), "{body}");
+    assert!(body.contains("tc-frontend-1"), "{body}");
+    // Client executes and returns the result on the follow-up run.
+    let body = run_ag_ui(
+        &app,
+        &token,
+        json!({"threadId": conv, "runId": "run-c2-2",
+            "messages": [
+                {"id": "m1", "role": "user",
+                 "content": "please use the frontend get value"},
+                {"id": "a1", "role": "assistant", "content": "",
+                 "toolCalls": [{"id": "tc-frontend-1", "type": "function",
+                     "function": {"name": "get_host_value",
+                                  "arguments": "{}"}}]},
+                {"id": "t1", "role": "tool", "toolCallId": "tc-frontend-1",
+                 "content": "{\"value\":\"host-value-42\"}"}],
+            "tools": tools, "context": [], "forwardedProps": {}}),
+    )
+    .await;
+    assert!(body.contains("Frontend tool result received"), "{body}");
+    assert!(body.contains("host-value-42"), "{body}");
+    // Result recorded on the original persisted tool-call part; no
+    // synthetic user message for the follow-up.
+    let rows = messages(&app, &token, conv).await;
+    let part = rows
+        .iter()
+        .flat_map(|r| r["parts_json"].as_array().cloned().unwrap_or_default())
+        .find(|p| p["toolName"] == "get_host_value")
+        .expect("persisted frontend tool part");
+    assert_eq!(part["frontend"], true);
+    assert!(part["result"].as_str().unwrap().contains("host-value-42"));
+    let user_rows = rows.iter().filter(|r| r["role"] == "user").count();
+    assert_eq!(user_rows, 1);
+    // Malformed tool declaration is a 400, never silently dropped.
+    let (s, b) = req(
+        &app,
+        "POST",
+        "/ag-ui",
+        &token,
+        Some(json!({"threadId": conv, "runId": "run-c2-3",
+            "messages": [{"id": "m3", "role": "user", "content": "hi"}],
+            "tools": [{"name": "9bad"}], "context": [],
+            "forwardedProps": {}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{b}");
+}
