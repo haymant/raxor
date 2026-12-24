@@ -27,7 +27,7 @@ import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
   Activity, Archive, ArrowDown, ArrowUp, Bot, Check, ChevronLeft,
   ChevronRight, Copy, Download, Ellipsis, FolderGit2, History,
-  MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
+  Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
   Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2,
   Workflow as WorkflowIcon, X,
 } from "lucide-react";
@@ -40,7 +40,9 @@ import {
   RunsPanel, SessionStatusStrip, SubagentList,
 } from "./elements.js";
 import {
-  ApprovalCard, ArtifactCard, ElicitationCards, RecommendationCards,
+  ApprovalDecisionProvider, ApprovalInterruptCards, ApprovalsQueue,
+  ArtifactCard, ElicitationCards, RecommendationCards,
+  SubagentApprovalCards,
 } from "./agents.js";
 import {
   WorkflowPanel, WorkflowTitleControls, type WorkflowViewState,
@@ -290,71 +292,6 @@ async function previewArtifact(agent: RaxorHttpAgent, id: string, _name: string)
   window.open(url, "_blank", "noopener");
 }
 
-function ApprovalCards({ agent }: { agent: RaxorHttpAgent }) {
-  const interrupts = useAgUiInterrupts()
-    .filter((i: any) => i.reason !== "elicitation" && !i.metadata?.elicitationId);
-  const submit = useAgUiSubmitInterruptResponses();
-  const [decisions, setDecisions] = useState<Record<string, string>>({});
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-
-  if (!interrupts.length) return null;
-
-  const decide = async (approvalId: string, decision: string) => {
-    setBusy(true);
-    setError("");
-    try {
-      // REST decision is authoritative and must land BEFORE the AG-UI
-      // resume; the server validates the resume against this record.
-      const res = await agent.rest(`/approvals/${approvalId}/decision`, {
-        method: "POST",
-        body: JSON.stringify({ decision }),
-      });
-      if (!res.ok) throw new Error(`decision failed (${res.status})`);
-      const next = { ...decisions, [approvalId]: decision };
-      setDecisions(next);
-      // Resume must answer every open interrupt.
-      if (interrupts.every((i) => next[i.id])) {
-        await submit(interrupts.map((i) => ({
-          interruptId: i.id,
-          status: "resolved" as const,
-          payload: { approvalId: i.id, decision: next[i.id] },
-        })));
-        setDecisions({});
-      }
-    } catch (e: any) {
-      setError(e?.message ?? String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="rx-approvals">
-      {interrupts.map((i) => {
-        const meta = (i as any).metadata ?? {};
-        const capability = meta.capability as string | undefined;
-        return (
-          <ApprovalCard key={i.id}
-            title="Approval required"
-            subtitle={meta.toolCall?.title ?? i.message
-              ?? "The agent is requesting permission to continue."}
-            capability={capability}
-            targetPath={meta.targetPath
-              ?? meta.toolCall?.locations?.[0]?.path
-              ?? meta.toolCall?.rawInput?.path}
-            rawInput={meta.toolCall?.rawInput}
-            destructive={capability === "shell.exec" || capability === "fs.write"}
-            decided={decisions[i.id]}
-            busy={busy}
-            onDecide={(d) => void decide(i.id, d)} />
-        );
-      })}
-      {error ? <div className="rx-error" role="alert">{humanizeError(error)}</div> : null}
-    </div>
-  );
-}
-
 function humanizeError(raw: string): string {
   let msg = raw;
   for (let i = 0; i < 3; i++) {
@@ -388,6 +325,8 @@ interface ChatContext {
   onTheme: (t: Theme) => void;
   liveAcp?: any;
   onLiveAcp: (acp: any) => void;
+  /** A6: mounted runtime's approval decider, for the queue dialog. */
+  onRegisterDecider: (decide: ((id: string, d: string) => Promise<void>) | null) => void;
 }
 
 /** Inside the runtime provider: lift AG-UI state (/acp) to Chat for the
@@ -475,6 +414,12 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const liveAcp = ctx.liveAcp;
   const composerRef = useRef<((text: string) => void) | null>(null);
   const acp = mergeAcpState(ctx.acpSeed?.acp ?? ctx.acpSeed ?? {}, liveAcp ?? {});
+  // A7: approvals from a known subagent render in its task card only.
+  const knownSubagents = new Set<string>([
+    ...Object.keys((acp as any)?.subagents ?? {}),
+    ...((acp as any)?.subagentUpdate?.sessionId
+      ? [(acp as any).subagentUpdate.sessionId] : []),
+  ]);
   // available_commands_update -> SlashCommands: agent commands merged
   // with local ones; selecting inserts "/name " (hint shown in palette),
   // sending passes the text through to the agent as the prompt.
@@ -597,6 +542,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
         onSessionInfo={ctx.onSessionInfo}
         composerRef={composerRef} />
       <DraftRestore conversationId={ctx.conversationId} />
+      <ApprovalDecisionProvider agent={agent}
+        onRegister={ctx.onRegisterDecider}>
       <ThreadPrimitive.Root className="rx-thread">
         <ThreadPrimitive.Viewport className="rx-viewport">
           <ThreadPrimitive.Empty>
@@ -616,10 +563,14 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             <ThreadPrimitive.Messages components={{ Message: MessageView }} />
           </MessageCtx.Provider>
           <PlanList />
-          <SubagentList />
+          <SubagentList renderApproval={(sessionId) => (
+            <SubagentApprovalCards sessionId={sessionId} />
+          )} />
           <AgentStatusPill />
           <QuoteToolbar />
-          <ApprovalCards agent={agent} />
+          <ApprovalInterruptCards filter={(i) =>
+            !i.metadata?.subagentSessionId
+            || !knownSubagents.has(i.metadata.subagentSessionId)} />
           <ElicitationCards agent={agent} />
           <RecommendationCards />
           <ThreadPrimitive.ScrollToBottom className="rx-scroll-bottom" aria-label="Scroll to bottom">
@@ -706,6 +657,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
         </ComposerPrimitive.TriggerPopoverRoot>
         <NoticeToasts />
       </ThreadPrimitive.Root>
+      </ApprovalDecisionProvider>
       </AcpSeedContext.Provider>
     </AssistantRuntimeProvider>
   );
@@ -808,6 +760,13 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   }, [openDialogs, renaming, closeDialog]);
   const tokenRef = useRef(token);
   tokenRef.current = token;
+  // A6 queue: pending count badge + mounted runtime's decider.
+  const [pendingApprovals, setPendingApprovals] = useState(0);
+  const deciderRef = useRef<((id: string, d: string) => Promise<void>) | null>(null);
+  const registerDecider = useCallback(
+    (decide: ((id: string, d: string) => Promise<void>) | null) => {
+      deciderRef.current = decide;
+    }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -917,6 +876,25 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     const t = setInterval(() => void refreshThreads(), 10_000);
     return () => clearInterval(t);
   }, [status, refreshThreads]);
+
+  useEffect(() => {
+    if (status !== "connected") { setPendingApprovals(0); return; }
+    let live = true;
+    const poll = async () => {
+      try {
+        const [a, e] = await Promise.all([
+          rest("/approvals?status=pending"),
+          rest("/elicitations?status=pending"),
+        ]);
+        const n = (a.ok ? items(await a.json()).length : 0)
+          + (e.ok ? items(await e.json()).length : 0);
+        if (live) setPendingApprovals(n);
+      } catch { /* badge stays */ }
+    };
+    void poll();
+    const t = setInterval(() => void poll(), 5000);
+    return () => { live = false; clearInterval(t); };
+  }, [status, rest]);
 
   const disconnect = () => {
     setStatus("disconnected");
@@ -1060,6 +1038,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "workflow", title: "Workflow", icon: <WorkflowIcon size={15} />, w: 780, h: 600 },
     { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
+    { id: "approvals", title: "Approvals queue",
+      icon: (<span className="rx-badge-wrap"><Inbox size={15} />
+        {pendingApprovals ? (
+          <span className="rx-badge" aria-label={`${pendingApprovals} pending`}>
+            {pendingApprovals}</span>
+        ) : null}</span>), w: 440, h: 480 },
   ];
   const geometryFor = (id: RaxorDialogId): DialogGeometry => {
     const def = dialogDefs.find((d) => d.id === id)!;
@@ -1276,6 +1260,16 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     artifacts: status === "connected"
       ? <ArtifactsPanel rest={rest} conversationId={conversationId} bare />
       : notConnected,
+    approvals: status === "connected" && agent ? (
+      <ApprovalsQueue agent={agent} rest={rest}
+        conversationId={conversationId} threads={threads}
+        onDecideCurrent={deciderRef.current}
+        onClose={() => closeDialog("approvals")}
+        onOpenConversation={(id) => {
+          selectConversation(id);
+          closeDialog("approvals");
+        }} />
+    ) : notConnected,
     activity: activityLog.length
       ? <SessionActivityView log={activityLog} />
       : <p className="hint">No session updates yet — title, commands,
@@ -1422,6 +1416,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
               liveAcp,
               onLiveAcp: (next: any) =>
                 setLiveAcp((prev: any) => mergeAcpState(prev ?? {}, next ?? {})),
+              onRegisterDecider: registerDecider,
             }} />
           ) : (
             <div className="welcome">

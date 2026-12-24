@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useContext, useEffect, useRef, useState } from "react";
 import {
   ArrowRight, Check, ChevronLeft, Download, Eye, FileText, Lightbulb,
   ShieldAlert, X,
@@ -461,6 +461,337 @@ export function ArtifactCard({ data, onDownload, onPreview }: {
           <Download size={14} aria-hidden /> Download
         </button>
       ) : null}
+    </div>
+  );
+}
+
+// ---------- A6/A7 shared approval decision + queue ----------
+
+/** One decision state for every approval surface (main thread,
+ *  subagent task card A7, cross-conversation queue A6): REST decision
+ *  is authoritative and lands before the AG-UI resume, which must
+ *  answer every open approval interrupt. */
+interface ApprovalDecisionState {
+  interrupts: any[];
+  decisions: Record<string, string>;
+  busy: boolean;
+  error: string;
+  decide: (approvalId: string, decision: string) => Promise<void>;
+}
+const ApprovalDecisionCtx = React.createContext<ApprovalDecisionState | null>(null);
+
+export function ApprovalDecisionProvider({ agent, onRegister, children }: {
+  agent: any;
+  onRegister?: (decide: ((id: string, d: string) => Promise<void>) | null) => void;
+  children: React.ReactNode;
+}) {
+  const interrupts = useAgUiInterrupts()
+    .filter((i: any) => i.reason !== "elicitation" && !i.metadata?.elicitationId);
+  const submit = useAgUiSubmitInterruptResponses();
+  const [decisions, setDecisions] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const interruptsRef = useRef(interrupts);
+  interruptsRef.current = interrupts;
+  const decisionsRef = useRef(decisions);
+  decisionsRef.current = decisions;
+
+  const decide = useCallback(async (approvalId: string, decision: string) => {
+    setBusy(true);
+    setError("");
+    try {
+      const res = await agent.rest(`/approvals/${approvalId}/decision`, {
+        method: "POST",
+        body: JSON.stringify({ decision }),
+      });
+      if (!res.ok) throw new Error(`decision failed (${res.status})`);
+      const next = { ...decisionsRef.current, [approvalId]: decision };
+      setDecisions(next);
+      const open = interruptsRef.current;
+      if (open.length && open.every((i: any) => next[i.id])) {
+        await submit(open.map((i: any) => ({
+          interruptId: i.id,
+          status: "resolved" as const,
+          payload: { approvalId: i.id, decision: next[i.id] },
+        })));
+        setDecisions({});
+      }
+    } catch (e: any) {
+      setError(e?.message ?? String(e));
+      throw e;
+    } finally {
+      setBusy(false);
+    }
+  }, [agent, submit]);
+
+  useEffect(() => {
+    onRegister?.(decide);
+    return () => onRegister?.(null);
+  }, [decide, onRegister]);
+
+  return (
+    <ApprovalDecisionCtx.Provider
+      value={{ interrupts, decisions, busy, error, decide }}>
+      {children}
+    </ApprovalDecisionCtx.Provider>
+  );
+}
+
+/** Approval cards for the interrupts matching `filter` (main thread
+ *  excludes known-subagent ones; task cards include only theirs). */
+export function ApprovalInterruptCards({ filter }: {
+  filter: (interrupt: any) => boolean;
+}) {
+  const ctx = useContext(ApprovalDecisionCtx);
+  if (!ctx) return null;
+  const shown = ctx.interrupts.filter(filter);
+  if (!shown.length) return null;
+  return (
+    <div className="rx-approvals">
+      {shown.map((i: any) => {
+        const meta = i.metadata ?? {};
+        const capability = meta.capability as string | undefined;
+        return (
+          <ApprovalCard key={i.id}
+            title="Approval required"
+            subtitle={meta.toolCall?.title ?? i.message
+              ?? "The agent is requesting permission to continue."}
+            capability={capability}
+            targetPath={meta.targetPath
+              ?? meta.toolCall?.locations?.[0]?.path
+              ?? meta.toolCall?.rawInput?.path}
+            rawInput={meta.toolCall?.rawInput}
+            destructive={capability === "shell.exec" || capability === "fs.write"}
+            decided={ctx.decisions[i.id]}
+            busy={ctx.busy}
+            onDecide={(d) => void ctx.decide(i.id, d).catch(() => undefined)} />
+        );
+      })}
+      {ctx.error ? <div className="rx-error" role="alert">{ctx.error}</div> : null}
+    </div>
+  );
+}
+
+/** A7: answer a subagent's approval inside its task card. */
+export function SubagentApprovalCards({ sessionId }: { sessionId: string }) {
+  const ctx = useContext(ApprovalDecisionCtx);
+  const mine = ctx?.interrupts.filter(
+    (i: any) => i.metadata?.subagentSessionId === sessionId) ?? [];
+  if (!mine.length) return null;
+  return (
+    <div className="rx-subagent-approval" data-slot="subagent-approval">
+      <ApprovalInterruptCards
+        filter={(i) => i.metadata?.subagentSessionId === sessionId} />
+    </div>
+  );
+}
+
+const queueItems = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
+
+/** A6: pending approvals + elicitations across all conversations.
+ *  Current-conversation approvals decide through the mounted runtime
+ *  (same durable gate + resume); other conversations decide via REST
+ *  + a drained resume stream (agent.resumeGate), so only that run
+ *  resumes. Current-conversation elicitations answer in-thread. */
+export function ApprovalsQueue({ agent, rest, conversationId, threads,
+  onDecideCurrent, onClose, onOpenConversation }: {
+  agent: any;
+  rest: (path: string, init?: RequestInit) => Promise<Response>;
+  conversationId: string;
+  threads: { id: string; title?: string }[];
+  onDecideCurrent?: ((id: string, d: string) => Promise<void>) | null;
+  onClose: () => void;
+  onOpenConversation: (id: string) => void;
+}) {
+  const [approvals, setApprovals] = useState<any[]>([]);
+  const [elicitations, setElicitations] = useState<any[]>([]);
+  const [busyId, setBusyId] = useState("");
+  const [error, setError] = useState("");
+  const [choices, setChoices] = useState<Record<string, string>>({});
+
+  const refresh = useCallback(async () => {
+    try {
+      const [a, e] = await Promise.all([
+        rest("/approvals?status=pending"),
+        rest("/elicitations?status=pending"),
+      ]);
+      if (a.ok) setApprovals(queueItems(await a.json()));
+      if (e.ok) setElicitations(queueItems(await e.json()));
+    } catch { /* keep last list */ }
+  }, [rest]);
+
+  useEffect(() => {
+    void refresh();
+    const t = setInterval(() => void refresh(), 3000);
+    return () => clearInterval(t);
+  }, [refresh]);
+
+  const titleOf = (convId?: string) =>
+    threads.find((t) => t.id === convId)?.title
+    ?? (convId ? convId.slice(0, 8) : "—");
+
+  const decideApproval = async (row: any, decision: string) => {
+    setBusyId(row.id);
+    setError("");
+    try {
+      if (row.conversation_id === conversationId && onDecideCurrent) {
+        await onDecideCurrent(row.id, decision);
+      } else {
+        const res = await agent.rest(`/approvals/${row.id}/decision`, {
+          method: "POST",
+          body: JSON.stringify({ decision }),
+        });
+        if (!res.ok) throw new Error(`decision failed (${res.status})`);
+        await agent.resumeGate(row.conversation_id, [{
+          interruptId: row.id, status: "resolved",
+          payload: { approvalId: row.id, decision },
+        }]);
+      }
+      await refresh();
+    } catch (e: any) {
+      setError(e?.message ?? String(e));
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  const answerElicitation = async (row: any, action: string, content?: any) => {
+    setBusyId(row.id);
+    setError("");
+    try {
+      const res = await agent.rest(`/elicitations/${row.id}/answer`, {
+        method: "POST",
+        body: JSON.stringify({ action, content: content ?? {} }),
+      });
+      if (!res.ok) throw new Error(`answer failed (${res.status})`);
+      await agent.resumeGate(row.conversation_id, [{
+        interruptId: row.id, status: "resolved",
+        payload: { elicitationId: row.id, action, content: content ?? {} },
+      }]);
+      await refresh();
+    } catch (e: any) {
+      setError(e?.message ?? String(e));
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  if (!approvals.length && !elicitations.length) {
+    return (
+      <div className="rx-dialog-content" aria-label="Approvals queue">
+        <p className="hint">No pending approvals or questions across
+          your conversations.</p>
+        {error ? <div className="rx-error" role="alert">{error}</div> : null}
+      </div>
+    );
+  }
+  return (
+    <div className="rx-dialog-content rx-approvals-queue"
+      aria-label="Approvals queue">
+      {approvals.map((row) => {
+        const target = row.target_json ?? {};
+        const current = row.conversation_id === conversationId;
+        return (
+          <div key={row.id} className="rx-queue-row" data-slot="queue-approval">
+            <div className="rx-queue-head">
+              <ShieldAlert size={14} aria-hidden />
+              <span className="rx-queue-title">
+                {target.toolCall?.title ?? row.capability}
+              </span>
+              {target.subagentSessionId
+                ? <span className="rx-tool-chip">subagent</span> : null}
+              <span className="muted">{titleOf(row.conversation_id)}</span>
+            </div>
+            <div className="rx-queue-meta muted">
+              <code>{row.capability}</code>
+              {target.path ? <> · <code>{target.path}</code></> : null}
+              {current ? " · this conversation" : ""}
+            </div>
+            <div className="rx-approval-actions">
+              <button disabled={busyId === row.id}
+                onClick={() => void decideApproval(row, "allow_once")}>
+                Allow Once</button>
+              <button disabled={busyId === row.id}
+                onClick={() => void decideApproval(row, "always_allow")}>
+                Always Allow</button>
+              <button className="rx-danger" disabled={busyId === row.id}
+                onClick={() => void decideApproval(row, "deny")}>Deny</button>
+              {!current ? (
+                <button className="ghost-btn"
+                  onClick={() => onOpenConversation(row.conversation_id)}>
+                  Open</button>
+              ) : null}
+            </div>
+          </div>
+        );
+      })}
+      {elicitations.map((row) => {
+        const current = row.conversation_id === conversationId;
+        const schema = typeof row.schema_json === "string"
+          ? (() => { try { return JSON.parse(row.schema_json); }
+                     catch { return null; } })()
+          : row.schema_json;
+        const steps = schemaToSteps(schema);
+        return (
+          <div key={row.id} className="rx-queue-row" data-slot="queue-elicitation">
+            <div className="rx-queue-head">
+              <Lightbulb size={14} aria-hidden />
+              <span className="rx-queue-title">{row.message}</span>
+              <span className="muted">{titleOf(row.conversation_id)}</span>
+            </div>
+            {current ? (
+              <div className="rx-approval-actions">
+                <button onClick={onClose}>Answer in thread</button>
+              </div>
+            ) : steps ? (
+              <>
+                {steps.map((step) => (
+                  <label key={step.id} className="field">
+                    <span>{step.question}</span>
+                    <select aria-label={step.question}
+                      value={choices[`${row.id}:${step.id}`]
+                        ?? step.options[0]?.id ?? ""}
+                      onChange={(e) => setChoices({
+                        ...choices,
+                        [`${row.id}:${step.id}`]: e.target.value,
+                      })}>
+                      {step.options.map((o) => (
+                        <option key={o.id} value={o.id}>{o.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                ))}
+                <div className="rx-approval-actions">
+                  <button disabled={busyId === row.id}
+                    onClick={() => void answerElicitation(row, "accept",
+                      Object.fromEntries(steps.map((step) => [
+                        step.id,
+                        step.selectionMode === "multiple"
+                          ? [choices[`${row.id}:${step.id}`]
+                              ?? step.options[0]?.id]
+                          : choices[`${row.id}:${step.id}`]
+                            ?? step.options[0]?.id,
+                      ])))}>
+                    Submit answer</button>
+                  <button className="rx-danger" disabled={busyId === row.id}
+                    onClick={() => void answerElicitation(row, "decline")}>
+                    Decline</button>
+                  <button className="ghost-btn"
+                    onClick={() => onOpenConversation(row.conversation_id)}>
+                    Open</button>
+                </div>
+              </>
+            ) : (
+              <div className="rx-approval-actions">
+                <button className="ghost-btn"
+                  onClick={() => onOpenConversation(row.conversation_id)}>
+                  Open to answer</button>
+              </div>
+            )}
+          </div>
+        );
+      })}
+      {error ? <div className="rx-error" role="alert">{error}</div> : null}
     </div>
   );
 }

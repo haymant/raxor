@@ -321,6 +321,28 @@ fn main() {
                         &format!("Thanks — proceeding with {answer}."),
                     );
                 }
+                // A7: "subagent permission" — the child session, not
+                // the main one, raises the permission request.
+                let subagent_perm = text.contains("subagent");
+                if subagent_perm {
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"subagent_update",
+                        "sessionId":"fake-child-1","title":"Research helper",
+                        "description":"Reads files in parallel",
+                        "state":{"status":"working"}}),
+                    );
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"session_message",
+                        "messageId":"child-msg-1",
+                        "senderSessionId":"fake-child-1",
+                        "content":[{"type":"text",
+                            "text":"Child: need permission to run a command."}]}),
+                    );
+                }
                 let outside = text.contains("outside");
                 if outside {
                     // Copilot-like: reading outside trusted directories
@@ -355,7 +377,7 @@ fn main() {
                         &mut out,
                         &json!({"jsonrpc":"2.0","id":"perm-1",
                         "method":"session/request_permission",
-                        "params":{"sessionId":session,
+                        "params":{"sessionId": if subagent_perm { "fake-child-1".to_string() } else { session.clone() },
                             "toolCall": if outside {
                                 json!({"toolCallId":"tc-1",
                                     "title":"Access paths outside trusted directories",

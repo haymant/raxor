@@ -720,7 +720,10 @@ export function PlanListView({ plan }: { plan: any[] }) {
 
 /** 58 Subagent list + 59 Task card: worker cards with status/model,
  *  expandable to the child transcript (session_message) when present. */
-export function SubagentList() {
+export function SubagentList({ renderApproval }: {
+  /** A7: approval card rendered inside the matching task card. */
+  renderApproval?: (sessionId: string) => React.ReactNode;
+} = {}) {
   const acp = useAcpState();
   const map: Record<string, any> = { ...(acp?.subagents ?? {}) };
   const latest = acp?.subagentUpdate;
@@ -739,9 +742,12 @@ export function SubagentList() {
         transcript: [...tr, { role: msg.message?.role ?? "assistant", text }] };
     }
   }
-  return <SubagentListView subs={Object.values(map)} />;
+  return <SubagentListView subs={Object.values(map)} renderApproval={renderApproval} />;
 }
-export function SubagentListView({ subs }: { subs: any[] }) {
+export function SubagentListView({ subs, renderApproval }: {
+  subs: any[];
+  renderApproval?: (sessionId: string) => React.ReactNode;
+}) {
   const [openId, setOpenId] = useState<string>("");
   if (!subs.length) return null;
   const doneCount = subs.filter((x: any) =>
@@ -780,6 +786,7 @@ export function SubagentListView({ subs }: { subs: any[] }) {
                 ? <ChevronDown size={14} aria-hidden
                     className={open ? "rx-chevron-open" : undefined} /> : null}
             </button>
+            {renderApproval ? renderApproval(sub.sessionId) : null}
             {open && transcript.length ? (
               <div className="rx-task-transcript" aria-label="Subagent transcript">
                 {transcript.map((t: any, i: number) => (

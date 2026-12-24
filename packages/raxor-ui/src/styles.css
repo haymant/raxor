@@ -813,3 +813,19 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-workflow-flow .react-flow__controls-button.rx-wf-auto-layout:hover {
   background: var(--rx-surface);
 }
+
+/* Wave A6/A7: approvals queue + subagent approval + header badge */
+.rx-badge-wrap { position: relative; display: inline-flex; }
+.rx-badge {
+  position: absolute; top: -6px; right: -8px; min-width: 15px; height: 15px;
+  padding: 0 4px; border-radius: 8px; font-size: 10px; line-height: 15px;
+  text-align: center; background: var(--rx-accent); color: var(--rx-on-accent);
+}
+.rx-queue-row {
+  border: 1px solid var(--rx-border, rgba(128,128,128,.35));
+  border-radius: 10px; padding: 10px 12px; margin-bottom: 10px;
+}
+.rx-queue-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rx-queue-title { font-weight: 600; }
+.rx-queue-meta { margin: 4px 0 8px; font-size: 12px; }
+.rx-subagent-approval { margin: 8px 0 4px; }

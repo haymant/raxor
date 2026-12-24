@@ -78,6 +78,50 @@ export class RaxorHttpAgent extends HttpAgent {
     await this.rest(`/runs/${runId}/cancel`, { method: "POST", body: "{}" }).catch(() => undefined);
   }
 
+  /**
+   * A6 cross-conversation approvals queue: resume a durable gate
+   * (approval/elicitation) for a conversation whose runtime is not
+   * mounted here. REST decision/answer must land first; this drains
+   * the continuation stream so the run completes and persists
+   * server-side, ready to hydrate when that conversation opens.
+   */
+  async resumeGate(
+    conversationId: string,
+    resume: { interruptId: string; status: "resolved" | "cancelled";
+              payload?: unknown }[],
+  ): Promise<void> {
+    const token = await this.cfg.getAccessToken();
+    const res = await fetch(this.cfg.url, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        accept: "text/event-stream",
+      },
+      body: JSON.stringify({
+        threadId: conversationId,
+        runId: crypto.randomUUID(),
+        messages: [],
+        tools: [],
+        context: [],
+        state: {},
+        forwardedProps: this.forwardedProps({
+          conversationId,
+          eventCursor: undefined,
+        }),
+        resume,
+      }),
+    });
+    if (!res.ok) throw new Error(`resume failed (${res.status})`);
+    if (res.body) {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done } = await reader.read();
+        if (done) break;
+      }
+    }
+  }
+
   forwardedProps(extra: Record<string, unknown> = {}): Record<string, unknown> {
     return {
       conversationId: this.cfg.conversationId,

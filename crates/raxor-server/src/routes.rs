@@ -211,6 +211,21 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "expires_at",
             ],
         },
+        "elicitations" => Entity {
+            table: "elicitations",
+            required: &["message"],
+            columns: &[
+                "id",
+                "conversation_id",
+                "session_id",
+                "run_id",
+                "message",
+                "mode",
+                "schema_json",
+                "status",
+                "action",
+            ],
+        },
         "capability-grants" => Entity {
             table: "capability_grants",
             required: &["capability"],

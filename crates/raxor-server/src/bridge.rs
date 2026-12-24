@@ -1258,6 +1258,7 @@ pub fn fold_session_update(state: &mut Value, upd: &Value) {
             // session_message carries sessionId + message/content.
             let id = upd["sessionId"]
                 .as_str()
+                .or(upd["senderSessionId"].as_str())
                 .or(upd["message"]["sessionId"].as_str())
                 .unwrap_or("");
             let text = content_text(&upd["content"])
@@ -1677,6 +1678,14 @@ async fn handle_permission_request(
 ) -> bool {
     let run_id = emitter.run_id.clone();
     let params = &msg["params"];
+    // A7 nested subagent approval: a permission whose sessionId is not
+    // the main ACP session was raised inside a subagent transcript;
+    // tag it so the UI answers in the task card, not the main thread.
+    let main_session = handle.acp_session_id.lock().await.clone();
+    let subagent_session_id = params["sessionId"]
+        .as_str()
+        .filter(|sid| Some(*sid) != main_session.as_deref())
+        .map(|sid| sid.to_string());
     let capability = capability_for_tool(params);
     let target_path = extract_target_path(&params["toolCall"]);
     let conv = fetch_one(
@@ -1727,7 +1736,8 @@ async fn handle_permission_request(
           json!(run_id), json!(params["toolCall"]["toolCallId"].as_str().unwrap_or("")),
           json!(capability),
           json!(json!({"toolCall": params["toolCall"], "options": params["options"],
-                       "path": target_path}).to_string()),
+                       "path": target_path,
+                       "subagentSessionId": subagent_session_id}).to_string()),
           conv.as_ref().map(|c| c["primary_workspace_id"].clone()).unwrap_or(Value::Null),
           conv.as_ref().map(|c| c["primary_worktree_id"].clone()).unwrap_or(Value::Null),
           json!(now_rfc3339())]).await;
@@ -1755,12 +1765,14 @@ async fn handle_permission_request(
     upd_state.push_data_part(
         "raxor.approval.requested",
         json!({"approvalId":approval_id,"capability":capability,
-               "toolTitle":params["toolCall"]["title"],"targetPath":target_path}),
+               "toolTitle":params["toolCall"]["title"],"targetPath":target_path,
+               "subagentSessionId":subagent_session_id}),
     );
     emitter
         .emit(json!({"type":"CUSTOM","name":"raxor.approval.requested",
             "value":{"approvalId":approval_id,"capability":capability,
                      "targetPath":target_path,
+                     "subagentSessionId":subagent_session_id,
                      "toolCall":params["toolCall"],"options":params["options"]}}))
         .await;
     emitter
@@ -1770,6 +1782,7 @@ async fn handle_permission_request(
                 {"id":approval_id,"reason":"approval","message":"Approval required",
                  "toolCallId":params["toolCall"]["toolCallId"],
                  "metadata":{"capability":capability,"targetPath":target_path,
+                             "subagentSessionId":subagent_session_id,
                              "toolCall":params["toolCall"],
                              "options":params["options"]}}]}}),
         )

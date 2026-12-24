@@ -337,3 +337,146 @@ fn attachment_blocks_capability_gated() {
     assert_eq!(p.blocks[0]["type"], "resource");
     assert_eq!(p.blocks[0]["resource"]["mimeType"], "image/png");
 }
+
+// ---------- A7: nested subagent approval ----------
+
+#[tokio::test]
+async fn subagent_permission_tagged_and_resumes() {
+    let (app, token, dir) = setup().await;
+    let (s, body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({"threadId": "conv-sub-1", "runId": "run-sub-1",
+               "messages": [{"id": "m1", "role": "user",
+                             "content": "subagent permission please"}],
+               "forwardedProps": {}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let ev = events(&body);
+    let interrupt = ev.iter().find(|e| e["type"] == "RUN_FINISHED").unwrap();
+    assert_eq!(interrupt["outcome"]["type"], "interrupt", "{ev:?}");
+    let intr = &interrupt["outcome"]["interrupts"][0];
+    assert_eq!(intr["metadata"]["subagentSessionId"], "fake-child-1", "{intr}");
+    let approval_id = intr["id"].as_str().unwrap().to_string();
+    // Durable row carries the tag too (queue badge / reload).
+    let pending = get_json(&app, "/api/v1/approvals?status=pending", &token).await;
+    let row = pending["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == approval_id)
+        .unwrap()
+        .clone();
+    assert_eq!(row["target_json"]["subagentSessionId"], "fake-child-1");
+    // Decide + resume: prompt continues to completion.
+    let (s, _) = post(
+        &app,
+        &format!("/api/v1/approvals/{approval_id}/decision"),
+        &token,
+        json!({"decision": "allow_once"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({"threadId": "conv-sub-1", "runId": "run-sub-2", "messages": [],
+               "forwardedProps": {"conversationId": "conv-sub-1"},
+               "resume": [{"interruptId": approval_id, "status": "resolved",
+                           "payload": {"approvalId": approval_id,
+                                       "decision": "allow_once"}}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(text_of(&events(&body)).contains("Permission granted"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---------- A6: cross-conversation approvals queue (server leg) ----------
+
+#[tokio::test]
+async fn queue_lists_all_conversations_and_resumes_only_decided() {
+    let (app, token, dir) = setup().await;
+    let mut approval_ids = Vec::new();
+    for conv in ["conv-q-1", "conv-q-2"] {
+        let (s, body) = post(
+            &app,
+            "/ag-ui",
+            &token,
+            json!({"threadId": conv, "runId": format!("run-{conv}"),
+                   "messages": [{"id": "m1", "role": "user",
+                                 "content": "permission please"}],
+                   "forwardedProps": {}}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        let ev = events(&body);
+        let intr = ev
+            .iter()
+            .find(|e| e["type"] == "RUN_FINISHED")
+            .unwrap()["outcome"]["interrupts"][0]
+            .clone();
+        approval_ids.push(intr["id"].as_str().unwrap().to_string());
+    }
+    // Queue source: both pending, across conversations.
+    let pending = get_json(&app, "/api/v1/approvals?status=pending", &token).await;
+    let convs: Vec<&str> = pending["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["conversation_id"].as_str())
+        .collect();
+    assert!(convs.contains(&"conv-q-1") && convs.contains(&"conv-q-2"), "{convs:?}");
+
+    // Decide conv-q-1 from the queue (resumeGate shape: fresh runId,
+    // forwarded conversationId of the *other* conversation).
+    let (s, _) = post(
+        &app,
+        &format!("/api/v1/approvals/{}/decision", approval_ids[0]),
+        &token,
+        json!({"decision": "allow_once"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({"threadId": "conv-q-1", "runId": "run-q-resume", "messages": [],
+               "forwardedProps": {"conversationId": "conv-q-1"},
+               "resume": [{"interruptId": approval_ids[0], "status": "resolved",
+                           "payload": {"approvalId": approval_ids[0],
+                                       "decision": "allow_once"}}]}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(text_of(&events(&body)).contains("Permission granted"));
+    // The other conversation is untouched: still pending.
+    let pending = get_json(&app, "/api/v1/approvals?status=pending", &token).await;
+    let ids: Vec<&str> = pending["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(ids, [approval_ids[1].as_str()], "{ids:?}");
+
+    // Elicitations are queue-listable too.
+    let (s, body) = post(
+        &app,
+        "/ag-ui",
+        &token,
+        json!({"threadId": "conv-q-3", "runId": "run-q-3",
+               "messages": [{"id": "m1", "role": "user", "content": "question please"}],
+               "forwardedProps": {}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let pending = get_json(&app, "/api/v1/elicitations?status=pending", &token).await;
+    assert_eq!(pending["items"].as_array().unwrap().len(), 1, "{pending}");
+    assert_eq!(pending["items"][0]["conversation_id"], "conv-q-3");
+    std::fs::remove_dir_all(&dir).ok();
+}
