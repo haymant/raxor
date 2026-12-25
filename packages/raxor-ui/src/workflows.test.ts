@@ -8,6 +8,10 @@ import {
   admissionSummary, fmtBytes, fmtMs, fmtUnknown,
   latestPromptMessage, paramDefaultValues, requiredParamSpecs,
   workflowRunOutput, workflowRunResultText,
+  editorAddPlace, editorAddTransition, editorConnect,
+  editorDeleteSelection, editorRenameNode, editorRenameColorSet,
+  colorSetsOf, colorSetHue, workflowVariables, handlerIconKind,
+  splitHandlerKey, emptyDefinition,
 } from "./workflows.js";
 
 describe("executable workflow UI helpers", () => {
@@ -284,5 +288,101 @@ describe("telemetry formatting (R3-R5)", () => {
     })).toBe("map: require_user_decision (unknown_telemetry) · override: known host");
     expect(admissionSummary({ outcome: "admit", reasons_json: [] }))
       .toBe("preflight: admit");
+  });
+});
+
+describe("diagram-centric editor helpers", () => {
+  it("adds uniquely-keyed places/transitions without mutating", () => {
+    const def = emptyDefinition();
+    const a = editorAddPlace(def);
+    const b = editorAddPlace(a.def);
+    expect(a.key).toBe("place");
+    expect(b.key).toBe("place_2");
+    expect(def.places).toHaveLength(2);
+    const t = editorAddTransition(def);
+    expect(t.key).toBe("transition");
+    expect(t.def.transitions.at(-1).handler_key).toBe("builtin.map");
+  });
+
+  it("connects only bipartite, non-duplicate arcs", () => {
+    const def = emptyDefinition();
+    expect(editorConnect(def, "start", "done").ok).toBe(false);
+    expect(editorConnect(def, "start", "step").ok).toBe(false);
+    const added = editorAddPlace(def);
+    const ok = editorConnect(added.def, "step", added.key);
+    expect(ok.ok).toBe(true);
+    if (ok.ok) expect(ok.def.arcs).toHaveLength(3);
+  });
+
+  it("deletes nodes with their arcs, and single arcs", () => {
+    const def = emptyDefinition();
+    const noStep = editorDeleteSelection(def,
+      { kind: "transition", key: "step" });
+    expect(noStep.transitions).toHaveLength(0);
+    expect(noStep.arcs).toHaveLength(0);
+    const noArc = editorDeleteSelection(def,
+      { kind: "arc", from: "start", to: "step" });
+    expect(noArc.arcs).toHaveLength(1);
+    expect(editorDeleteSelection(def, null)).toBe(def);
+  });
+
+  it("renames nodes rewriting arcs; rejects taken keys", () => {
+    const def = emptyDefinition();
+    const ok = editorRenameNode(def, "place", "done", "finished");
+    expect(ok.ok).toBe(true);
+    if (ok.ok) {
+      expect(ok.def.arcs).toContainEqual({ from: "step", to: "finished" });
+    }
+    expect(editorRenameNode(def, "place", "done", "step").ok).toBe(false);
+    expect(editorRenameNode(def, "place", "done", "  ").ok).toBe(false);
+  });
+
+  it("derives + renames color sets from places", () => {
+    const def = {
+      places: [
+        { key: "a", color_set: "order" },
+        { key: "b", color_set: "order" },
+        { key: "c", color_set: "invoice" },
+        { key: "d" },
+      ],
+    };
+    expect(colorSetsOf(def, ["draft"])).toEqual([
+      { name: "draft", places: [] },
+      { name: "invoice", places: ["c"] },
+      { name: "order", places: ["a", "b"] },
+    ]);
+    const renamed = editorRenameColorSet(def, "order", "purchase");
+    expect(renamed.places.map((p: any) => p.color_set))
+      .toEqual(["purchase", "purchase", "invoice", undefined]);
+    expect(colorSetHue("order")).toBe(colorSetHue("order"));
+    expect(colorSetHue("order")).not.toBe(colorSetHue("invoice"));
+  });
+
+  it("derives variables from params, args, guards, mappings", () => {
+    const vars = workflowVariables(SAMPLE_TEMPLATE);
+    const pointers = vars.map((v) => v.pointer);
+    expect(pointers).toContain("/params/name");
+    expect(pointers).toContain("/greeting");
+    expect(pointers).toContain("/kind");
+    expect(vars.find((v) => v.pointer === "/params/name")?.origin)
+      .toBe("parameter");
+    const guarded = workflowVariables({
+      params: [],
+      transitions: [{
+        key: "t", handler_key: "builtin.map",
+        guard: { op: "gt", path: "/total", value: 3 },
+      }],
+    });
+    expect(guarded).toEqual([{ pointer: "/total", origin: "t guard" }]);
+  });
+
+  it("classifies handler icons; splits script handler keys", () => {
+    expect(handlerIconKind("builtin.map")).toBe("builtin");
+    expect(handlerIconKind("raxor.agent_task")).toBe("agent");
+    expect(handlerIconKind("demo.echo")).toBe("script");
+    expect(splitHandlerKey("com.example.text.word_count")).toEqual({
+      namespace: "com.example.text", name: "word_count",
+    });
+    expect(splitHandlerKey("nodot")).toBeNull();
   });
 });

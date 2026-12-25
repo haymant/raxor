@@ -29,7 +29,7 @@ import {
   Activity, Archive, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
   ChevronRight, Copy, Download, Ellipsis, FolderGit2, History, ListPlus,
   BookMarked, BrainCircuit, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
-  PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
+  PanelTopClose, PanelTopOpen, PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
   Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
@@ -1390,14 +1390,18 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   // otherwise revert the name on the next state update).
   const titleOverrides = useRef<Record<string, string>>({});
   const headerRef = useRef<HTMLElement | null>(null);
-  const [headerWidth, setHeaderWidth] = useState(1280);
-  const [overflowOpen, setOverflowOpen] = useState(false);
-  useEffect(() => {
-    const el = headerRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(([e]) => setHeaderWidth(e.contentRect.width));
-    ro.observe(el);
-    return () => ro.disconnect();
+  // Excel-like ribbon (LI 2026-12-25): grouped action blocks below
+  // a slim header; open state persists across sessions.
+  const [ribbonOpen, setRibbonOpen] = useState<boolean>(() => {
+    try { return localStorage.getItem("raxor-ribbon-open") !== "0"; }
+    catch { return true; }
+  });
+  const toggleRibbon = useCallback(() => {
+    setRibbonOpen((open) => {
+      try { localStorage.setItem("raxor-ribbon-open", open ? "0" : "1"); }
+      catch { /* private mode */ }
+      return !open;
+    });
   }, []);
   // Esc closes the topmost popup dialog (rename editing cancels first).
   useEffect(() => {
@@ -1953,9 +1957,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "workflow", title: "Workflow", icon: <WorkflowIcon size={15} />, w: 780, h: 600 },
     ...(workflowsEnabled
       ? [{ id: "workflows" as RaxorDialogId, title: "Run workflow",
-           icon: <FilePlay size={15} />, w: 720, h: 680 },
+           icon: <FilePlay size={15} />, w: 980, h: 720 },
          { id: "handlers" as RaxorDialogId, title: "Handlers",
-           icon: <Blocks size={15} />, w: 780, h: 680 }]
+           icon: <Blocks size={15} />, w: 880, h: 700 }]
       : []),
     { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
@@ -2343,37 +2347,73 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       <header className="topbar" ref={headerRef as any}>
         {(() => {
           const convTitle = threads.find((t) => t.id === conversationId)?.title ?? "";
-          const actions = [
-            ...dialogDefs.flatMap((d) => [
-              {
-                id: `dlg-${d.id}`, label: d.title, icon: d.icon,
-                run: () => toggleDialog(d.id),
-                expanded: openDialogs.includes(d.id) as boolean | undefined,
-              },
-              // One-click quick convert (WandSparkles, distinct from
-              // Workflow projection / FilePlay run): auto-proposes
-              // from the latest prompt. Only with workflows on.
-              ...(d.id === "workflows" && status === "connected" ? [{
+          const dialogAction = (id: RaxorDialogId) => {
+            const def = dialogDefs.find((d) => d.id === id);
+            return def ? {
+              id: `dlg-${id}`, label: def.title, icon: def.icon,
+              run: () => toggleDialog(id),
+              expanded: openDialogs.includes(id) as boolean | undefined,
+            } : null;
+          };
+          // Ribbon groups (Excel-style blocks). Session actions
+          // (connection/profile) and New stay in the slim header;
+          // everything else lives in a classified group so the
+          // header never grows with new features.
+          const groups: { label: string; actions: NonNullable<
+            ReturnType<typeof dialogAction>>[] }[] = [
+            { label: "Chat", actions: [
+              dialogAction("conversations"), dialogAction("workspace"),
+            ].filter(Boolean) as any },
+            { label: "Workflow", actions: [
+              dialogAction("workflow"), dialogAction("workflows"),
+              ...(workflowsEnabled && status === "connected" ? [{
                 id: "quick-convert", label: "Convert to workflow",
-                icon: <WandSparkles size={15} />,
-                run: openQuickConvert,
+                icon: <WandSparkles size={15} />, run: openQuickConvert,
                 expanded: undefined as boolean | undefined,
               }] : []),
-            ]),
-            { id: "new", label: "New conversation", icon: <Plus size={15} />,
-              run: newConversation, expanded: undefined as boolean | undefined },
-            { id: "theme", label: "Toggle theme",
+              dialogAction("handlers"),
+            ].filter(Boolean) as any },
+            { label: "Agents", actions: [
+              dialogAction("grants"), dialogAction("approvals"),
+              dialogAction("activity"),
+            ].filter(Boolean) as any },
+            { label: "Ops", actions: [
+              dialogAction("runs"), dialogAction("ops"),
+            ].filter(Boolean) as any },
+            { label: "Library", actions: [
+              dialogAction("prompts"), dialogAction("artifacts"),
+            ].filter(Boolean) as any },
+            { label: "View", actions: [{
+              id: "theme", label: "Toggle theme",
               icon: theme === "dark" ? <Sun size={15} /> : <Moon size={15} />,
               run: () => setTheme(theme === "dark" ? "light" : "dark"),
-              expanded: undefined as boolean | undefined },
+              expanded: undefined as boolean | undefined,
+            }] },
           ];
-          // Icon buttons take at most half the header width (36px each
-          // incl. gap); the rest collapse into the overflow menu.
-          const budget = Math.min(headerWidth * 0.5, Math.max(36, headerWidth - 230));
-          const maxButtons = Math.max(1, Math.floor(budget / 36));
-          const visible = actions.slice(0, maxButtons);
-          const overflow = actions.slice(maxButtons);
+          const sessionActions = [
+            dialogAction("connection"), dialogAction("agent"),
+          ].filter(Boolean) as NonNullable<ReturnType<typeof dialogAction>>[];
+          const headerBtn = (a: NonNullable<ReturnType<typeof dialogAction>>) => (
+            <button key={a.id} className="rx-icon-btn rx-header-btn"
+              aria-label={a.label} title={a.label} data-tooltip={a.label}
+              aria-expanded={a.expanded} aria-pressed={a.expanded}
+              onClick={a.run}>{a.icon}</button>
+          );
           return (<>
+            <button className="rx-icon-btn rx-header-btn"
+              aria-label={ribbonOpen ? "Collapse ribbon" : "Expand ribbon"}
+              title={ribbonOpen ? "Collapse ribbon" : "Expand ribbon"}
+              data-tooltip={ribbonOpen ? "Collapse ribbon" : "Expand ribbon"}
+              aria-expanded={ribbonOpen} aria-pressed={ribbonOpen}
+              data-slot="ribbon-toggle" onClick={toggleRibbon}>
+              {ribbonOpen ? <PanelTopClose size={15} />
+                : <PanelTopOpen size={15} />}
+            </button>
+            <button className="rx-icon-btn rx-header-btn"
+              aria-label="New conversation" title="New conversation"
+              data-tooltip="New conversation" onClick={newConversation}>
+              <Plus size={15} />
+            </button>
             <div className="brand">RAXOR</div>
             {renaming?.id === conversationId && renaming.source === "header" ? (
               <input className="rx-rename-input rx-conv-name-input" aria-label="Conversation name" autoFocus
@@ -2397,36 +2437,47 @@ export function RaxorChat(props: RaxorChatProps = {}) {
                 {status === "connected" ? `Connected · ${profileId}` : status}
               </span>
               <span className="rx-header-actions">
-                {visible.map((a) => (
-                  <button key={a.id} className="rx-icon-btn rx-header-btn"
-                    aria-label={a.label} title={a.label} data-tooltip={a.label}
-                    aria-expanded={(a as any).expanded}
-                    aria-pressed={(a as any).expanded}
-                    onClick={a.run}>{a.icon}</button>
-                ))}
-                {overflow.length ? (
-                  <span className="rx-overflow">
-                    <button className="rx-icon-btn rx-header-btn"
-                      aria-label="More header actions" title="More actions"
-                      data-tooltip="More actions" aria-expanded={overflowOpen}
-                      onClick={() => setOverflowOpen(!overflowOpen)}>
-                      <Ellipsis size={15} />
-                    </button>
-                    {overflowOpen ? (
-                      <span className="rx-overflow-menu" role="menu">
-                        {overflow.map((a) => (
-                          <button key={a.id} className="rx-overflow-item" role="menuitem"
-                            aria-label={a.label} title={a.label}
-                            onClick={() => { setOverflowOpen(false); a.run(); }}>
-                            {a.icon} {a.label}
-                          </button>
-                        ))}
-                      </span>
-                    ) : null}
-                  </span>
-                ) : null}
+                {sessionActions.map(headerBtn)}
               </span>
             </div>
+            {ribbonOpen ? (
+              <div className="rx-ribbon" role="toolbar"
+                aria-label="Ribbon" data-slot="ribbon">
+                {groups.filter((g) => g.actions.length).map((group) => (
+                  <div key={group.label} className="rx-ribbon-group"
+                    role="group" aria-label={`${group.label} group`}
+                    data-slot={`ribbon-group-${group.label.toLowerCase()}`}>
+                    <div className="rx-ribbon-group-actions">
+                      {group.actions.map((a) => (
+                        <button key={a.id} className="rx-ribbon-btn"
+                          aria-label={a.label} title={a.label}
+                          data-tooltip={a.label}
+                          aria-expanded={a.expanded}
+                          aria-pressed={a.expanded}
+                          onClick={a.run}>
+                          {a.icon}
+                          <span className="rx-ribbon-btn-label">
+                            {({
+                              "Run workflow": "Run",
+                              "Convert to workflow": "Convert",
+                              "Capability grants": "Grants",
+                              "Approvals queue": "Approvals",
+                              "Session activity": "Activity",
+                              "Effects & leases": "Effects",
+                              "Prompt library": "Prompts",
+                              "Toggle theme": "Theme",
+                            } as Record<string, string>)[a.label] ?? a.label}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="rx-ribbon-group-label" aria-hidden>
+                      {group.label}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : null}
           </>);
         })()}
       </header>

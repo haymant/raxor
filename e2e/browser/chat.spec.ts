@@ -55,7 +55,7 @@ async function login(page: import("@playwright/test").Page) {
 }
 
 
-/** Open a popup card dialog from its header icon (or overflow menu). */
+/** Open a popup card dialog from the header/ribbon icon. */
 async function openDialog(page: import("@playwright/test").Page, name: string) {
   const dlg = page.getByRole("dialog", { name, exact: true });
   if (await dlg.isVisible().catch(() => false)) return dlg;
@@ -63,8 +63,9 @@ async function openDialog(page: import("@playwright/test").Page, name: string) {
   if (await btn.isVisible().catch(() => false)) {
     await btn.click();
   } else {
-    await page.getByRole("button", { name: "More header actions" }).click();
-    await page.getByRole("menuitem", { name, exact: true }).click();
+    // Ribbon collapsed (persisted): expand it, then click.
+    await page.getByRole("button", { name: "Expand ribbon" }).click();
+    await btn.click();
   }
   await expect(dlg).toBeVisible();
   return dlg;
@@ -1032,7 +1033,7 @@ test("shell: tiny header, popup dialogs drag/resize/persist, dblclick rename", a
   await expect(conv3).toBeVisible();
 });
 
-test("responsive header: title truncates, buttons <=50%, overflow menu works", async ({ page }) => {
+test("responsive header + ribbon: slim header, grouped ribbon, collapse persists", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto("/?theme=dark");
   // Connection dialog open by default; connect closes it.
@@ -1045,15 +1046,24 @@ test("responsive header: title truncates, buttons <=50%, overflow menu works", a
   const headerBox = (await header.boundingBox())!;
   const actionsBox = (await page.locator(".rx-header-actions").boundingBox())!;
   expect(actionsBox.width).toBeLessThanOrEqual(headerBox.width * 0.5 + 1);
-  // Overflow exists at this width and its actions work (theme flips).
-  const more = page.getByRole("button", { name: "More header actions" });
-  await expect(more).toBeVisible();
-  await more.click();
-  const themeItem = page.getByRole("menuitem", { name: "Toggle theme" });
-  await expect(themeItem).toBeVisible();
-  await themeItem.click();
+  // Slim header: only ribbon toggle + New + session (ACP/Agent).
+  await expect(page.locator('[data-slot="ribbon-toggle"]')).toBeVisible();
+  await expect(page.getByRole("button", { name: "New conversation" }))
+    .toBeVisible();
+  // Ribbon groups exist and overflow horizontally at this width.
+  const ribbon = page.locator('[data-slot="ribbon"]');
+  await expect(ribbon).toBeVisible();
+  for (const group of ["chat", "workflow", "agents", "ops", "library", "view"]) {
+    await expect(page.locator(`[data-slot="ribbon-group-${group}"]`))
+      .toBeAttached();
+  }
+  const ribbonOverflow = await ribbon.evaluate(
+    (el) => el.scrollWidth > el.clientWidth);
+  expect(ribbonOverflow).toBe(true);
+  // Ribbon actions work (theme flips from the View group).
+  await ribbon.getByRole("button", { name: "Toggle theme" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
-  // Overflow menu opens card dialogs too.
+  // Ribbon opens card dialogs too.
   const wf = await openDialog(page, "Workflow");
   await expect(wf).toBeVisible();
   await page.keyboard.press("Escape");
@@ -1073,6 +1083,18 @@ test("responsive header: title truncates, buttons <=50%, overflow menu works", a
   const actionsBox2 = (await page.locator(".rx-header-actions").boundingBox())!;
   expect(titleBox.x + titleBox.width).toBeLessThanOrEqual(actionsBox2.x + 1);
   await page.screenshot({ path: "../../your_files/raxor-dialogs-header-narrow-2026-12-24.png" });
+  // Collapse the ribbon: grouped actions hide, slim header remains,
+  // and the choice persists across reload.
+  await page.getByRole("button", { name: "Collapse ribbon" }).click();
+  await expect(page.locator('[data-slot="ribbon"]')).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Expand ribbon" }))
+    .toBeVisible();
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Expand ribbon" }))
+    .toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-slot="ribbon"]')).toHaveCount(0);
+  await page.getByRole("button", { name: "Expand ribbon" }).click();
+  await expect(page.locator('[data-slot="ribbon"]')).toBeVisible();
 });
 
 test("workflow nodes draggable, positions persist, reset restores", async ({ page }) => {

@@ -102,7 +102,7 @@ test.afterAll(async () => {
   await new Promise<void>((resolve) => provider?.close(() => resolve()));
 });
 
-/** Open a popup card dialog from its header icon (or overflow menu). */
+/** Open a popup card dialog from the header/ribbon icon. */
 async function openDialog(page: import("@playwright/test").Page, name: string) {
   const dlg = page.getByRole("dialog", { name, exact: true });
   if (await dlg.isVisible().catch(() => false)) return dlg;
@@ -110,8 +110,9 @@ async function openDialog(page: import("@playwright/test").Page, name: string) {
   if (await btn.isVisible().catch(() => false)) {
     await btn.click();
   } else {
-    await page.getByRole("button", { name: "More header actions" }).click();
-    await page.getByRole("menuitem", { name, exact: true }).click();
+    // Ribbon collapsed (persisted): expand it, then click.
+    await page.getByRole("button", { name: "Expand ribbon" }).click();
+    await btn.click();
   }
   await expect(dlg).toBeVisible();
   return dlg;

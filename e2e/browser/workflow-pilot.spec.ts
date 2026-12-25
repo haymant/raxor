@@ -61,6 +61,10 @@ async function importTemplate(page: any, name: string, definition: any) {
   await page.getByRole("button", { name: "Create workflow…", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Run workflow", exact: true });
   await expect(dialog).toBeVisible();
+  // Diagram-centric editor: import is a tiny toolbar icon opening an overlay.
+  await expect(dialog.locator('[data-slot="workflow-editor"]')).toBeVisible();
+  await expect(dialog.locator('[data-slot="workflow-inspector"]')).toBeVisible();
+  await dialog.getByRole("button", { name: "Import workflow JSON" }).click();
   await dialog.getByLabel("Template name").fill(name);
   await dialog.getByLabel("Template JSON").fill(JSON.stringify(definition, null, 2));
   await dialog.getByRole("button", { name: "Import and publish" }).click();

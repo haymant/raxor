@@ -37,6 +37,10 @@ export { EffectsLeasesPanel, RunInspector, TraceWaterfall, buildTraceSpans, repl
 export {
   WorkflowLaunchPanel, ExecutableWorkflowView, buildExecutableNet,
   coerceParams, parseTemplateImport, SAMPLE_TEMPLATE,
+  editorAddPlace, editorAddTransition, editorConnect,
+  editorDeleteSelection, editorRenameNode, editorRenameColorSet,
+  colorSetsOf, colorSetHue, workflowVariables, handlerIconKind,
+  splitHandlerKey, emptyDefinition, type EditorSelection,
   type WorkflowTemplate, type WorkflowParamSpec,
 } from "./workflows.js";
 export {

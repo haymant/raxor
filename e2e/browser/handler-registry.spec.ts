@@ -203,6 +203,7 @@ test("handler registry: add repo, review, confirm, browse, run", async ({ page }
   await page.getByRole("button", { name: "Create workflow…", exact: true })
     .click();
   const wf = page.getByRole("dialog", { name: "Run workflow", exact: true });
+  await wf.getByRole("button", { name: "Import workflow JSON" }).click();
   await expect(wf).toBeVisible();
   await wf.getByLabel("Template name").fill("Handler echo demo");
   await wf.getByLabel("Template JSON").fill(JSON.stringify({
@@ -233,6 +234,20 @@ test("handler registry: add repo, review, confirm, browse, run", async ({ page }
   await expect(wf.locator('[data-slot="workflow-run-result"]'))
     .toContainText("hello raxor", { timeout: 10_000 });
 
+  // Diagram-centric editor: the transition box shows only key +
+  // handler key; the script itself is edited in the inspector.
+  await wf.getByRole("button", { name: "Close Launch run" }).click();
+  await wf.locator(".react-flow__node", { hasText: "demo.echo" }).click();
+  const scriptEditor = wf.locator('[data-slot="workflow-script-editor"]');
+  await expect(scriptEditor).toBeVisible({ timeout: 10_000 });
+  await expect(wf.getByLabel("Script source for demo.echo"))
+    .toHaveValue(/hello|echo/i);
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await page.waitForTimeout(500);
+  await page.screenshot({
+    path: "../../your_files/raxor-workflow-editor-2026-12-25.png",
+  });
+
   // Screenshot-ready end state: Handlers dialog open on the browser,
   // search applied, spec selected.
   await wf.getByRole("button", { name: "Close Run workflow" }).click();
@@ -248,5 +263,17 @@ test("handler registry: add repo, review, confirm, browse, run", async ({ page }
   await page.waitForTimeout(500);
   await page.screenshot({
     path: "../../your_files/raxor-handler-registry-2026-12-25.png",
+  });
+
+  // Ribbon: grouped blocks open, then collapsed to the slim header.
+  await dialog.getByRole("button", { name: "Close Handlers" }).click();
+  await expect(page.locator('[data-slot="ribbon"]')).toBeVisible();
+  await page.screenshot({
+    path: "../../your_files/raxor-ribbon-2026-12-25.png",
+  });
+  await page.getByRole("button", { name: "Collapse ribbon" }).click();
+  await expect(page.locator('[data-slot="ribbon"]')).toHaveCount(0);
+  await page.screenshot({
+    path: "../../your_files/raxor-ribbon-closed-2026-12-25.png",
   });
 });

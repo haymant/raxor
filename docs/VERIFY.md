@@ -27,8 +27,12 @@ default: Server URL `http://127.0.0.1:8787`, API key from
 **Connect**. The seeded **Default (fake agent)** profile is selected
 unless you changed it — all prompts below assume the fake profile
 and a fresh conversation (header **New conversation** icon) unless
-stated. Dialogs open from the tiny header icons (hover for tooltips;
-narrow windows put them under the **⋯** overflow menu).
+stated. The slim header holds only the ribbon toggle, **New
+conversation**, the title, and the session buttons (ACP service /
+Agent). Dialogs open from the Excel-like ribbon below it — grouped
+blocks (Chat / Workflow / Agents / Ops / Library / View), hover for
+tooltips, horizontally scrollable when narrow; collapse it with the
+header toggle (persisted).
 
 Automated equivalent for everything below:
 
@@ -275,10 +279,16 @@ fake-only); no change needed. Fake equivalent: send
 Workflows are on by default; `RAXOR_WORKFLOWS=0` disables
 (endpoints 404, palette hides Run/Create workflow).
 
-1. Palette → **Create workflow…** → Import and publish the sample
+1. Palette → **Create workflow…** opens the diagram-centric
+   editor: the net fills the dialog, tiny icon toolbar on top,
+   collapsible inspector on the right (selection, script source for
+   registered handlers, parameters, variables, color sets;
+   transition boxes show only key + handler icon/key). Toolbar
+   **Import workflow JSON** → Import and publish the sample
    (or paste a `raxor.workflow-template-export/v1` /
-   `raxor.workflow-run-export/v1` export to import it).
-2. **Run workflow** tab → Start run. The readonly executable net,
+   `raxor.workflow-run-export/v1` export to import it), or edit the
+   net and **Publish workflow** (rocket).
+2. **Run workflow** (play) overlay → Start run. The executable net,
    agent-task panel and the **Usage · timing · resources ·
    admission** panel update from the server snapshot. Unknown
    measurements read "unknown", never zero; GPU/VRAM is unknown

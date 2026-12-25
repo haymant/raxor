@@ -1,11 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Background, Controls, MarkerType, ReactFlow,
+  Background, Controls, MarkerType, Position, ReactFlow,
   type Edge, type Node,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { type RestFn } from "./elements.js";
-import { handlerPinLabel, isScriptHandlerKey } from "./handlers.js";
+import {
+  Bot, CirclePlus, CodeXml, Import, Palette, PanelRight,
+  PanelRightClose, Play, Rocket, SlidersHorizontal, SquarePlus, Trash2,
+  Variable, WandSparkles, Wrench, X,
+} from "lucide-react";
+import {
+  buildDraftPayload, handlerPinLabel, isScriptHandlerKey,
+  type DraftForm, type EffectClass, type HandlerLanguage,
+  type HandlerSummary, type WorkspacePermission,
+} from "./handlers.js";
 
 /**
  * Executable workflows (WORKFLOW-ADR Slice 1 + Pilot agent tasks). This is
@@ -1521,18 +1530,284 @@ export function WorkflowTelemetryPanel({ rest, run, onChanged }: {
   );
 }
 
+/**
+ * Diagram-centric workflow editor (redesign 2026-12-25, after
+ * tracodict/goflow-style Petri tooling): the net fills the dialog,
+ * actions are tiny icon buttons with tooltips, and everything
+ * textual — handler args, guard, script source, parameters,
+ * variables, color sets — lives in a collapsible inspector side
+ * panel. A transition box shows only its key, an icon, and the
+ * handler key; never script/args. Run / publish / import / convert
+ * are small overlay dialogs over the canvas.
+ *
+ * The draft is a plain template definition (server re-validates on
+ * publish). Color sets are the distinct `color_set` values on
+ * places (the schema has no top-level color_sets list; renaming a
+ * set rewrites its places). Variables are derived: declared params
+ * plus every JSON Pointer referenced by args/guard/mappings.
+ */
+
+export type EditorSelection =
+  | { kind: "place"; key: string }
+  | { kind: "transition"; key: string }
+  | { kind: "arc"; from: string; to: string }
+  | null;
+
+const cloneDef = (def: any): any => JSON.parse(JSON.stringify(def ?? {}));
+
+export function emptyDefinition(): any {
+  return {
+    schema_version: "raxor.workflow-template.v1",
+    params: [],
+    places: [{ key: "start", is_start: true }, { key: "done", is_end: true }],
+    transitions: [{ key: "step", handler_key: "builtin.map", args: {} }],
+    arcs: [
+      { from: "start", to: "step" },
+      { from: "step", to: "done" },
+    ],
+  };
+}
+
+const uniqueKey = (def: any, base: string): string => {
+  const taken = new Set([
+    ...(def.places ?? []).map((p: any) => p.key),
+    ...(def.transitions ?? []).map((t: any) => t.key),
+  ]);
+  if (!taken.has(base)) return base;
+  for (let i = 2; ; i++) if (!taken.has(`${base}_${i}`)) return `${base}_${i}`;
+};
+
+export function editorAddPlace(def: any): { def: any; key: string } {
+  const next = cloneDef(def);
+  const key = uniqueKey(next, "place");
+  next.places = [...(next.places ?? []), { key }];
+  return { def: next, key };
+}
+
+export function editorAddTransition(def: any): { def: any; key: string } {
+  const next = cloneDef(def);
+  const key = uniqueKey(next, "transition");
+  next.transitions = [...(next.transitions ?? []),
+    { key, handler_key: "builtin.map", args: {} }];
+  return { def: next, key };
+}
+
+/** Arcs are bipartite: place<->transition only, no duplicates. */
+export function editorConnect(
+  def: any, from: string, to: string,
+): { ok: true; def: any } | { ok: false; error: string } {
+  const places = new Set((def.places ?? []).map((p: any) => p.key));
+  const transitions = new Set((def.transitions ?? []).map((t: any) => t.key));
+  const bipartite = (places.has(from) && transitions.has(to))
+    || (transitions.has(from) && places.has(to));
+  if (!bipartite) {
+    return { ok: false, error: "Arcs connect a place to a transition" };
+  }
+  if ((def.arcs ?? []).some((a: any) => a.from === from && a.to === to)) {
+    return { ok: false, error: `Arc ${from} → ${to} already exists` };
+  }
+  const next = cloneDef(def);
+  next.arcs = [...(next.arcs ?? []), { from, to }];
+  return { ok: true, def: next };
+}
+
+export function editorDeleteSelection(def: any, sel: EditorSelection): any {
+  if (!sel) return def;
+  const next = cloneDef(def);
+  if (sel.kind === "arc") {
+    next.arcs = (next.arcs ?? []).filter(
+      (a: any) => !(a.from === sel.from && a.to === sel.to));
+    return next;
+  }
+  if (sel.kind === "place") {
+    next.places = (next.places ?? []).filter((p: any) => p.key !== sel.key);
+  } else {
+    next.transitions = (next.transitions ?? [])
+      .filter((t: any) => t.key !== sel.key);
+  }
+  next.arcs = (next.arcs ?? []).filter(
+    (a: any) => a.from !== sel.key && a.to !== sel.key);
+  return next;
+}
+
+/** Rename a place/transition key, rewriting arcs + error_place. */
+export function editorRenameNode(
+  def: any, kind: "place" | "transition", from: string, to: string,
+): { ok: true; def: any } | { ok: false; error: string } {
+  const key = to.trim();
+  if (!key) return { ok: false, error: "Key must not be empty" };
+  if (key === from) return { ok: true, def };
+  const taken = new Set([
+    ...(def.places ?? []).map((p: any) => p.key),
+    ...(def.transitions ?? []).map((t: any) => t.key),
+  ]);
+  if (taken.has(key)) return { ok: false, error: `Key ${key} is taken` };
+  const next = cloneDef(def);
+  const list = kind === "place" ? next.places : next.transitions;
+  for (const item of list ?? []) if (item.key === from) item.key = key;
+  for (const arc of next.arcs ?? []) {
+    if (arc.from === from) arc.from = key;
+    if (arc.to === from) arc.to = key;
+  }
+  for (const t of next.transitions ?? []) {
+    if (t.error_place === from) t.error_place = key;
+  }
+  return { ok: true, def: next };
+}
+
+export interface ColorSetInfo { name: string; places: string[] }
+
+export function colorSetsOf(def: any, extra: string[] = []): ColorSetInfo[] {
+  const byName = new Map<string, string[]>();
+  for (const name of extra) if (name) byName.set(name, []);
+  for (const place of def?.places ?? []) {
+    if (!place.color_set) continue;
+    byName.set(place.color_set,
+      [...(byName.get(place.color_set) ?? []), place.key]);
+  }
+  return [...byName.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, places]) => ({ name, places }));
+}
+
+export function editorRenameColorSet(def: any, from: string, to: string): any {
+  const name = to.trim();
+  if (!name || name === from) return def;
+  const next = cloneDef(def);
+  for (const place of next.places ?? []) {
+    if (place.color_set === from) place.color_set = name;
+  }
+  return next;
+}
+
+/** Stable hue per color set so colored tokens read at a glance. */
+export function colorSetHue(name: string): number {
+  let hash = 0;
+  for (const ch of name) hash = (hash * 31 + ch.charCodeAt(0)) % 360;
+  return hash;
+}
+
+export interface WorkflowVariable { pointer: string; origin: string }
+
+/** Declared params + JSON Pointers referenced by args/guard/mappings. */
+export function workflowVariables(def: any): WorkflowVariable[] {
+  const seen = new Map<string, string>();
+  const add = (pointer: string, origin: string) => {
+    if (pointer && !seen.has(pointer)) seen.set(pointer, origin);
+  };
+  for (const param of def?.params ?? []) {
+    add(`/params/${param.name}`, "parameter");
+  }
+  const walk = (value: any, origin: string) => {
+    if (typeof value === "string") {
+      if (value.startsWith("/") && value.length > 1) add(value, origin);
+    } else if (Array.isArray(value)) {
+      value.forEach((v) => walk(v, origin));
+    } else if (value && typeof value === "object") {
+      if (typeof value.path === "string") add(value.path, origin);
+      Object.values(value).forEach((v) => walk(v, origin));
+    }
+  };
+  for (const t of def?.transitions ?? []) {
+    walk(t.args, `${t.key} args`);
+    walk(t.guard, `${t.key} guard`);
+    for (const m of t.output_mappings ?? []) {
+      if (m.from) add(m.from, `${t.key} mapping`);
+      if (m.to) add(m.to, `${t.key} output`);
+    }
+  }
+  return [...seen.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([pointer, origin]) => ({ pointer, origin }));
+}
+
+export type HandlerIconKind = "script" | "agent" | "builtin";
+
+export function handlerIconKind(handlerKey: unknown): HandlerIconKind {
+  if (typeof handlerKey === "string"
+      && (handlerKey === "raxor.agent_task"
+        || handlerKey === "raxor.subagent_dispatch")) return "agent";
+  return isScriptHandlerKey(handlerKey) ? "script" : "builtin";
+}
+
+/** Split a script handler key into registry namespace + name
+ *  (last segment is the name; the rest is the namespace). */
+export function splitHandlerKey(
+  key: string,
+): { namespace: string; name: string } | null {
+  const dot = key.lastIndexOf(".");
+  if (dot <= 0 || dot === key.length - 1) return null;
+  return { namespace: key.slice(0, dot), name: key.slice(dot + 1) };
+}
+
+function IconBtn({ label, onClick, disabled, pressed, children }: {
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  pressed?: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <button type="button" className="rx-wf-icon-btn" title={label}
+      aria-label={label} aria-pressed={pressed} disabled={disabled}
+      onClick={onClick}>
+      {children}
+    </button>
+  );
+}
+
+function JsonField({ label, value, rows = 4, onApply }: {
+  label: string;
+  value: unknown;
+  rows?: number;
+  onApply: (value: any) => void;
+}) {
+  const [text, setText] = useState(() => JSON.stringify(value ?? {}, null, 2));
+  const [error, setError] = useState("");
+  return (
+    <label className="field">
+      <span>{label}</span>
+      <textarea className="rx-wf-code" rows={rows} value={text}
+        aria-label={label} spellCheck={false}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={() => {
+          try {
+            onApply(JSON.parse(text || "{}"));
+            setError("");
+          } catch (e: any) {
+            setError(`Invalid JSON: ${e?.message ?? e}`);
+          }
+        }} />
+      {error ? <span className="rx-error" role="alert">{error}</span> : null}
+    </label>
+  );
+}
+
+type EditorOverlay = "run" | "publish" | "import" | "convert" | null;
+
 export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   initialTab = "run", quickConvert = false }: {
   rest: RestFn;
   conversationId: string;
   workspaceId?: string;
   initialTab?: "run" | "create" | "convert";
-  /** Open the convert tab in one-click quick mode (latest prompt). */
+  /** Open the convert overlay in one-click quick mode. */
   quickConvert?: boolean;
 }) {
-  const [tab, setTab] = useState<"run" | "create" | "convert">(initialTab);
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
   const [selectedId, setSelectedId] = useState("");
+  const [draft, setDraft] = useState<any>(() => cloneDef(SAMPLE_TEMPLATE));
+  const [draftName, setDraftName] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const [selection, setSelection] = useState<EditorSelection>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [overlay, setOverlay] = useState<EditorOverlay>(
+    initialTab === "convert" ? "convert" : null);
+  const [positions, setPositions] =
+    useState<Record<string, { x: number; y: number }>>({});
+  const [loadNonce, setLoadNonce] = useState(0);
+  const [extraColorSets, setExtraColorSets] = useState<string[]>([]);
+  const [handlers, setHandlers] = useState<HandlerSummary[]>([]);
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
   const [importName, setImportName] = useState("");
   const [importText, setImportText] = useState(
@@ -1543,13 +1818,28 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const watchRef = useRef(0);
+  const initialLoadRef = useRef(false);
 
   const selected = templates.find((t) => t.id === selectedId)
     ?? templates.find((t) => t.latest_published_revision)
     ?? templates[0];
   const published = selected?.latest_published_revision ?? null;
-  const definition = published?.definition_json ?? null;
-  const paramSpecs: WorkflowParamSpec[] = definition?.params ?? [];
+  const publishedDef = published?.definition_json ?? null;
+  const paramSpecs: WorkflowParamSpec[] = publishedDef?.params ?? [];
+
+  const loadDefinition = useCallback((def: any, name: string) => {
+    setDraft(cloneDef(def));
+    setDraftName(name);
+    setDirty(false);
+    setSelection(null);
+    setPositions({});
+    setLoadNonce((n) => n + 1);
+  }, []);
+
+  const editDraft = useCallback((next: any) => {
+    setDraft(next);
+    setDirty(true);
+  }, []);
 
   const refreshTemplates = useCallback(async () => {
     try {
@@ -1565,25 +1855,43 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       setSelectedId((current) =>
         items.some((t) => t.id === current)
           ? current
-          : (items.find((t) => t.latest_published_revision)?.id ?? items[0]?.id ?? ""));
+          : (items.find((t) => t.latest_published_revision)?.id
+            ?? items[0]?.id ?? ""));
     } catch (e: any) {
       setError(`Template list failed: ${e?.message ?? e}`);
     }
   }, [rest]);
 
-  useEffect(() => {
-    void refreshTemplates();
-  }, [refreshTemplates]);
+  useEffect(() => { void refreshTemplates(); }, [refreshTemplates]);
+  useEffect(() => () => { watchRef.current += 1; }, []);
 
-  useEffect(() => () => {
-    watchRef.current += 1;
-  }, []);
+  // Handler catalogue for the inspector's handler picker + script
+  // source lookup. Failure just leaves the picker to free text.
+  useEffect(() => {
+    let live = true;
+    void (async () => {
+      try {
+        const res = await rest("/workflow-handlers");
+        if (!res.ok || !live) return;
+        const body = await res.json().catch(() => null);
+        if (live) setHandlers(body?.items ?? []);
+      } catch { /* picker falls back to free text */ }
+    })();
+    return () => { live = false; };
+  }, [rest]);
+
+  // Run launch: open on the first published template's net.
+  useEffect(() => {
+    if (initialLoadRef.current || initialTab !== "run") return;
+    const first = templates.find((t) => t.latest_published_revision);
+    if (!first?.latest_published_revision?.definition_json) return;
+    initialLoadRef.current = true;
+    loadDefinition(first.latest_published_revision.definition_json, first.name);
+  }, [templates, initialTab, loadDefinition]);
 
   const watchRun = useCallback(async (runId: string) => {
     const generation = ++watchRef.current;
     setEvents([]);
-    // SSE event cursor for the live event log; polling the snapshot
-    // remains the status source of truth if SSE drops.
     void (async () => {
       try {
         const res = await rest(`/workflow-runs/${runId}/events?after=0`);
@@ -1617,8 +1925,6 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       if (watchRef.current !== generation) return;
       setRun(snapshot);
       if (TERMINAL.includes(snapshot.status)) return;
-      // Parked for explicit reconciliation; the resolve command
-      // restarts watching. Waiting gates keep polling.
       if (snapshot.status === "needs_reconciliation") return;
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
@@ -1630,10 +1936,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       return;
     }
     const coerced = coerceParams(paramSpecs, paramValues);
-    if (!coerced.ok) {
-      setError(coerced.error);
-      return;
-    }
+    if (!coerced.ok) { setError(coerced.error); return; }
     setBusy(true);
     setError("");
     setNotice("");
@@ -1650,24 +1953,26 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       });
       const body = await res.json().catch(() => null);
       if (!res.ok) {
-        setError(formatWorkflowError(body, `Workflow launch failed (${res.status})`));
+        setError(formatWorkflowError(body,
+          `Workflow launch failed (${res.status})`));
         return;
       }
       setNotice(`Workflow run ${body.workflow_run_id} ${body.status} `
-        + `(revision ${body.template_revision}, hash ${String(body.template_hash).slice(0, 12)}…)`);
+        + `(revision ${body.template_revision}, hash `
+        + `${String(body.template_hash).slice(0, 12)}…)`);
       await watchRun(body.workflow_run_id);
     } catch (e: any) {
       setError(`Workflow launch failed: ${e?.message ?? e}`);
     } finally {
       setBusy(false);
     }
-  }, [selected, published, paramSpecs, paramValues, rest, conversationId, workspaceId, watchRun]);
+  }, [selected, published, paramSpecs, paramValues, rest, conversationId,
+    workspaceId, watchRun]);
 
   const cancelRun = useCallback(async () => {
     if (!run?.workflow_run_id) return;
     const res = await rest(`/workflow-runs/${run.workflow_run_id}/cancel`, {
-      method: "POST",
-      body: "{}",
+      method: "POST", body: "{}",
     });
     if (!res.ok) {
       setError(formatWorkflowError(await res.json().catch(() => null),
@@ -1677,12 +1982,40 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
     void watchRun(run.workflow_run_id);
   }, [rest, run, watchRun]);
 
+  const publishDraft = useCallback(async () => {
+    if (!draftName.trim()) { setError("Template name is required"); return; }
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const res = await rest("/workflow-templates", {
+        method: "POST",
+        body: JSON.stringify({
+          name: draftName.trim(), definition: draft, publish: true,
+        }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError(formatWorkflowError(body, `Publish failed (${res.status})`));
+        return;
+      }
+      setNotice(`Published ${body.name} revision ${body.revision?.revision} `
+        + `(hash ${String(body.revision?.content_hash ?? "").slice(0, 12)}…)`);
+      setDirty(false);
+      setSelectedId(body.id);
+      setParamValues(paramDefaultValues(draft.params ?? []));
+      await refreshTemplates();
+      setOverlay("run");
+    } catch (e: any) {
+      setError(`Publish failed: ${e?.message ?? e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [draft, draftName, rest, refreshTemplates]);
+
   const importAndPublish = useCallback(async () => {
     const parsed = parseTemplateImport(importText);
-    if (!parsed.ok) {
-      setError(parsed.error);
-      return;
-    }
+    if (!parsed.ok) { setError(parsed.error); return; }
     const exportSchema = typeof parsed.value.schema === "string"
       ? parsed.value.schema : "";
     if (!importName.trim() && !exportSchema.startsWith("raxor.workflow-")) {
@@ -1697,8 +2030,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
         ? await rest("/workflow-runs/import", {
             method: "POST",
             body: JSON.stringify({
-              export: parsed.value,
-              conversation_id: conversationId,
+              export: parsed.value, conversation_id: conversationId,
             }),
           })
         : exportSchema === "raxor.workflow-template-export/v1"
@@ -1723,153 +2055,847 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
         setNotice(`Imported run ${body.workflow_run_id} (${body.status}, `
           + `${body.import_outcome ?? "imported"}) as read-only history`);
         setRun(body);
+        if (body.definition) loadDefinition(body.definition, importName);
       } else {
         setNotice(`Published ${body.name} revision ${body.revision?.revision} `
           + `(hash ${String(body.revision?.content_hash ?? "").slice(0, 12)}…)`);
         setSelectedId(body.id);
+        if (!exportSchema) loadDefinition(parsed.value, importName.trim());
       }
       await refreshTemplates();
-      setTab("run");
+      setOverlay("run");
     } catch (e: any) {
       setError(`Publish failed: ${e?.message ?? e}`);
     } finally {
       setBusy(false);
     }
-  }, [importText, importName, rest, refreshTemplates, conversationId]);
+  }, [importText, importName, rest, refreshTemplates, conversationId,
+    loadDefinition]);
+
+  // ---- canvas graph: key + handler icon/key only on transitions ----
+  const { nodes, edges } = useMemo(() => {
+    const base = buildExecutableNet(draft, run?.tokens ?? [],
+      run?.transition_executions ?? []);
+    const basePos = new Map(base.nodes.map((n) => [n.id, n.position]));
+    const tokenCount = (key: string) => (run?.tokens ?? [])
+      .filter((t: any) => t.place_key === key && t.state === "active").length;
+    const execStatus = (key: string) => [...(run?.transition_executions ?? [])]
+      .reverse().find((e: any) => e.transition_key === key)?.status;
+    const editorNodes: Node[] = [
+      ...(draft.places ?? []).map((place: any) => {
+        const tokens = tokenCount(place.key);
+        const hue = place.color_set ? colorSetHue(place.color_set) : null;
+        return {
+          id: place.key,
+          position: positions[place.key] ?? basePos.get(place.key)
+            ?? { x: 0, y: 0 },
+          selected: selection?.kind === "place" && selection.key === place.key,
+          sourcePosition: Position.Right, targetPosition: Position.Left,
+          data: {
+            label: (
+              <span className="rx-wf-place-label"
+                title={place.color_set
+                  ? `${place.key} · color set ${place.color_set}` : place.key}>
+                {hue !== null ? (
+                  <span className="rx-wf-token-dot" aria-hidden
+                    style={{ background: `hsl(${hue} 70% 55%)` }} />
+                ) : null}
+                {place.label ?? place.key}
+                {tokens ? ` ●${tokens}` : ""}
+              </span>
+            ),
+          },
+          style: {
+            borderRadius: 999, width: 96, padding: "10px 8px",
+            border: `2px ${place.is_end ? "double" : "solid"} `
+              + `${tokens ? "#2e7d32" : hue !== null
+                ? `hsl(${hue} 55% 50%)` : "var(--rx-muted, #888)"}`,
+            background: tokens ? "rgba(46,125,50,0.15)" : "transparent",
+            fontSize: 12, textAlign: "center" as const,
+          },
+        } satisfies Node;
+      }),
+      ...(draft.transitions ?? []).map((transition: any) => {
+        const kind = handlerIconKind(transition.handler_key);
+        const status = execStatus(transition.key);
+        const color = status === "completed" ? "#2e7d32"
+          : status === "failed" ? "#c0392b"
+          : status === "claimed" || status === "waiting_gate" ? "#b8860b"
+          : "var(--rx-muted, #888)";
+        return {
+          id: transition.key,
+          position: positions[transition.key] ?? basePos.get(transition.key)
+            ?? { x: 0, y: 0 },
+          selected: selection?.kind === "transition"
+            && selection.key === transition.key,
+          sourcePosition: Position.Right, targetPosition: Position.Left,
+          data: {
+            label: (
+              <span className="rx-wf-transition-label"
+                title={`${transition.key} · ${transition.handler_key}`}>
+                <span className="rx-wf-transition-key">
+                  {kind === "script" ? <CodeXml size={13} />
+                    : kind === "agent" ? <Bot size={13} />
+                    : <Wrench size={13} />}
+                  {transition.label ?? transition.key}
+                </span>
+                <span className="rx-wf-transition-handler">
+                  {transition.handler_key}
+                </span>
+              </span>
+            ),
+          },
+          style: {
+            borderRadius: 8, width: 168, padding: "7px 10px",
+            border: `2px solid ${color}`,
+            background: status === "completed"
+              ? "rgba(46,125,50,0.12)"
+              : status === "failed" ? "rgba(192,57,43,0.12)" : "transparent",
+            fontSize: 12, textAlign: "center" as const,
+          },
+        } satisfies Node;
+      }),
+    ];
+    const editorEdges: Edge[] = (draft.arcs ?? []).map((arc: any, i: number) => ({
+      id: `arc-${i}-${arc.from}-${arc.to}`,
+      source: arc.from,
+      target: arc.to,
+      label: arc.read ? "read" : undefined,
+      selected: selection?.kind === "arc"
+        && selection.from === arc.from && selection.to === arc.to,
+      style: arc.read ? { strokeDasharray: "4 4" } : undefined,
+      markerEnd: { type: MarkerType.ArrowClosed },
+    }));
+    return { nodes: editorNodes, edges: editorEdges };
+  }, [draft, positions, selection, run]);
+
+  const selectedPlace = selection?.kind === "place"
+    ? (draft.places ?? []).find((p: any) => p.key === selection.key) : null;
+  const selectedTransition = selection?.kind === "transition"
+    ? (draft.transitions ?? []).find((t: any) => t.key === selection.key)
+    : null;
+  const selectedArc = selection?.kind === "arc"
+    ? (draft.arcs ?? []).find(
+      (a: any) => a.from === selection.from && a.to === selection.to) : null;
+  const colorSets = useMemo(
+    () => colorSetsOf(draft, extraColorSets), [draft, extraColorSets]);
+  const variables = useMemo(() => workflowVariables(draft), [draft]);
+
+  const patchPlace = (key: string, patch: any) => {
+    const next = cloneDef(draft);
+    const place = next.places.find((p: any) => p.key === key);
+    if (place) Object.assign(place, patch);
+    if (patch.color_set === "") delete place.color_set;
+    editDraft(next);
+  };
+  const patchTransition = (key: string, patch: any) => {
+    const next = cloneDef(draft);
+    const transition = next.transitions.find((t: any) => t.key === key);
+    if (transition) Object.assign(transition, patch);
+    editDraft(next);
+  };
+  const renameNode = (kind: "place" | "transition", from: string, to: string) => {
+    const result = editorRenameNode(draft, kind, from, to);
+    if (!result.ok) { setError(result.error); return; }
+    setError("");
+    editDraft(result.def);
+    setSelection({ kind, key: to.trim() });
+  };
+
+  const overlayCard = (label: string, children: React.ReactNode,
+    wide = false) => (
+    <div className={`rx-wf-overlay${wide ? " rx-wf-overlay-wide" : ""}`}
+      role="dialog" aria-label={label} data-slot="workflow-overlay">
+      <div className="rx-wf-overlay-head">
+        <strong>{label}</strong>
+        <IconBtn label={`Close ${label}`} onClick={() => setOverlay(null)}>
+          <X size={14} />
+        </IconBtn>
+      </div>
+      <div className="rx-wf-overlay-body">{children}</div>
+    </div>
+  );
 
   return (
-    <div className="rx-dialog-content" aria-label="Run workflow">
-      <div className="rx-seg" role="group" aria-label="Workflow mode">
-        <button type="button" aria-pressed={tab === "run"}
-          onClick={() => setTab("run")}>Run workflow</button>
-        <button type="button" aria-pressed={tab === "create"}
-          onClick={() => setTab("create")}>Create workflow</button>
-        <button type="button" aria-pressed={tab === "convert"}
-          onClick={() => setTab("convert")}>From conversation</button>
-      </div>
-      {tab === "convert" ? (
-        <WorkflowConvertPanel rest={rest} conversationId={conversationId}
-          workspaceId={workspaceId} quick={quickConvert}
-          onPublished={() => void refreshTemplates()} />
-      ) : tab === "create" ? (
-        <>
-          <label className="field">
-            <span>Template name</span>
-            <input value={importName} aria-label="Template name"
-              onChange={(e) => setImportName(e.target.value)}
-              placeholder="My workflow" />
-          </label>
-          <label className="field">
-            <span>Template JSON or workflow export (validated + published as an immutable revision; run exports import as read-only history)</span>
-            <textarea value={importText} aria-label="Template JSON" rows={16}
-              onChange={(e) => setImportText(e.target.value)}
-              style={{ fontFamily: "monospace", fontSize: 12 }} />
-          </label>
-          <button type="button" className="btn btn-primary" disabled={busy}
-            onClick={() => void importAndPublish()}>
-            Import and publish
-          </button>
-        </>
-      ) : (
-        <>
-          <label className="field">
-            <span>Published template</span>
-            <select value={selected?.id ?? ""} aria-label="Workflow template"
-              onChange={(e) => {
-                setSelectedId(e.target.value);
-                setParamValues({});
-              }}>
-              {templates.map((t) => (
-                <option key={t.id} value={t.id}>
-                  {t.name}
-                  {t.latest_published_revision
-                    ? ` · rev ${t.latest_published_revision.revision}`
-                    : " · no published revision"}
-                </option>
-              ))}
-            </select>
-          </label>
-          {!templates.length ? (
-            <p className="hint">No workflow templates yet — create one from JSON.</p>
-          ) : null}
-          {paramSpecs.map((spec) => (
-            <label className="field" key={spec.name}>
-              <span>
-                {spec.name} ({spec.type}{spec.required ? ", required" : ""})
-                {spec.description ? ` — ${spec.description}` : ""}
-              </span>
-              <input
-                value={paramValues[spec.name] ?? ""}
-                aria-label={`Parameter ${spec.name}`}
-                placeholder={spec.type === "secret_ref"
-                  ? "secret reference (never plaintext)"
-                  : spec.default !== undefined
-                    ? `default: ${JSON.stringify(spec.default)}`
-                    : ""}
-                onChange={(e) => setParamValues((prev) => ({
-                  ...prev,
-                  [spec.name]: e.target.value,
-                }))}
-              />
-            </label>
+    <div className="rx-wf-editor" aria-label="Run workflow"
+      data-slot="workflow-editor">
+      <div className="rx-wf-toolbar" role="toolbar"
+        aria-label="Workflow editor toolbar">
+        <select className="rx-wf-template-select" value={selected?.id ?? ""}
+          aria-label="Workflow template" title="Published template"
+          onChange={(e) => {
+            const template = templates.find((t) => t.id === e.target.value);
+            setSelectedId(e.target.value);
+            setParamValues({});
+            setRun(null);
+            const def = template?.latest_published_revision?.definition_json;
+            if (template && def) loadDefinition(def, template.name);
+          }}>
+          {templates.map((t) => (
+            <option key={t.id} value={t.id}>
+              {t.name}
+              {t.latest_published_revision
+                ? ` · rev ${t.latest_published_revision.revision}`
+                : " · no published revision"}
+            </option>
           ))}
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="btn btn-primary"
-              disabled={busy || !published}
-              onClick={() => void startRun()}>
-              Start run
-            </button>
-            {run && !TERMINAL.includes(run.status) ? (
-              <button type="button" className="btn btn-ghost"
-                onClick={() => void cancelRun()}>
-                Cancel run
-              </button>
+        </select>
+        <span className="rx-wf-draft-name" title={draftName || "Untitled draft"}>
+          {draftName || "Untitled"}{dirty ? " ●" : ""}
+        </span>
+        <span className="rx-wf-toolbar-sep" aria-hidden />
+        <IconBtn label="Add place" onClick={() => {
+          const added = editorAddPlace(draft);
+          editDraft(added.def);
+          setSelection({ kind: "place", key: added.key });
+          setInspectorOpen(true);
+        }}><CirclePlus size={15} /></IconBtn>
+        <IconBtn label="Add transition" onClick={() => {
+          const added = editorAddTransition(draft);
+          editDraft(added.def);
+          setSelection({ kind: "transition", key: added.key });
+          setInspectorOpen(true);
+        }}><SquarePlus size={15} /></IconBtn>
+        <IconBtn label="Delete selected" disabled={!selection}
+          onClick={() => {
+            editDraft(editorDeleteSelection(draft, selection));
+            setSelection(null);
+          }}><Trash2 size={15} /></IconBtn>
+        <span className="rx-wf-toolbar-sep" aria-hidden />
+        <IconBtn label="Parameters and variables"
+          onClick={() => setInspectorOpen(true)}>
+          <SlidersHorizontal size={15} /></IconBtn>
+        <IconBtn label="Color sets" onClick={() => setInspectorOpen(true)}>
+          <Palette size={15} /></IconBtn>
+        <IconBtn label={inspectorOpen ? "Collapse inspector" : "Expand inspector"}
+          pressed={inspectorOpen}
+          onClick={() => setInspectorOpen((open) => !open)}>
+          {inspectorOpen ? <PanelRightClose size={15} />
+            : <PanelRight size={15} />}</IconBtn>
+        <span className="rx-wf-toolbar-spacer" />
+        <IconBtn label="Create from conversation"
+          onClick={() => setOverlay("convert")}>
+          <WandSparkles size={15} /></IconBtn>
+        <IconBtn label="Import workflow JSON"
+          onClick={() => setOverlay("import")}>
+          <Import size={15} /></IconBtn>
+        <IconBtn label="Publish workflow"
+          onClick={() => setOverlay("publish")}>
+          <Rocket size={15} /></IconBtn>
+        <IconBtn label="Run workflow" onClick={() => setOverlay("run")}>
+          <Play size={15} /></IconBtn>
+      </div>
+
+      <div className="rx-wf-editor-main">
+        <div className="rx-wf-canvas" aria-label="Executable workflow diagram"
+          data-slot="workflow-editor-canvas">
+          <ReactFlow
+            key={loadNonce}
+            nodes={nodes}
+            edges={edges}
+            fitView
+            deleteKeyCode={null}
+            proOptions={{ hideAttribution: true }}
+            onNodeClick={(_, node) => {
+              const isPlace = (draft.places ?? [])
+                .some((p: any) => p.key === node.id);
+              setSelection({
+                kind: isPlace ? "place" : "transition", key: node.id,
+              });
+              setInspectorOpen(true);
+            }}
+            onEdgeClick={(_, edge) => {
+              setSelection({ kind: "arc", from: edge.source, to: edge.target });
+              setInspectorOpen(true);
+            }}
+            onPaneClick={() => setSelection(null)}
+            onNodeDragStop={(_, node) => setPositions((prev) => ({
+              ...prev, [node.id]: node.position,
+            }))}
+            onConnect={(connection) => {
+              if (!connection.source || !connection.target) return;
+              const result = editorConnect(
+                draft, connection.source, connection.target);
+              if (!result.ok) { setError(result.error); return; }
+              setError("");
+              editDraft(result.def);
+            }}
+          >
+            <Background />
+            <Controls showInteractive={false} />
+          </ReactFlow>
+          {!templates.length ? (
+            <p className="hint rx-wf-canvas-hint">
+              No published templates yet — edit the net, then publish
+              (rocket) or import JSON.
+            </p>
+          ) : null}
+          {run ? (
+            <p className="hint rx-wf-canvas-hint" role="status">
+              Run {run.status} · revision {run.template_revision}
+            </p>
+          ) : null}
+
+          {overlay === "run" ? overlayCard("Launch run", (<>
+            {dirty ? (
+              <p className="hint" role="note">
+                Unpublished edits are not included — publish first to
+                run the edited net.
+              </p>
             ) : null}
-          </div>
-          {definition ? (
-            <ExecutableWorkflowView
-              definition={run?.definition ?? definition}
-              tokens={run?.tokens}
-              executions={run?.transition_executions}
-              status={run?.status}
-            />
-          ) : null}
-          {run ? (
-            <AgentTaskPanel
-              rest={rest}
-              run={run}
-              onChanged={() => void watchRun(run.workflow_run_id)}
-            />
-          ) : null}
-          {run ? (
-            <WorkflowTelemetryPanel rest={rest} run={run}
-              onChanged={() => void watchRun(run.workflow_run_id)} />
-          ) : null}
-          {run ? (
-            <p className="hint" role="status" data-slot="workflow-run-status">
-              Run {run.workflow_run_id} · {run.status} · revision{" "}
-              {run.template_revision} · hash {String(run.template_hash).slice(0, 12)}…
-              {cancelState(run) !== "none"
-                ? ` · cancellation ${cancelState(run)}`
-                : ""}
-              {run.failure ? ` · failure ${JSON.stringify(run.failure)}` : ""}
+            {paramSpecs.map((spec) => (
+              <label className="field" key={spec.name}>
+                <span>
+                  {spec.name} ({spec.type}{spec.required ? ", required" : ""})
+                  {spec.description ? ` — ${spec.description}` : ""}
+                </span>
+                <input
+                  value={paramValues[spec.name] ?? ""}
+                  aria-label={`Parameter ${spec.name}`}
+                  placeholder={spec.type === "secret_ref"
+                    ? "secret reference (never plaintext)"
+                    : spec.default !== undefined
+                      ? `default: ${JSON.stringify(spec.default)}` : ""}
+                  onChange={(e) => setParamValues((prev) => ({
+                    ...prev, [spec.name]: e.target.value,
+                  }))}
+                />
+              </label>
+            ))}
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className="btn btn-primary"
+                disabled={busy || !published}
+                onClick={() => void startRun()}>
+                Start run
+              </button>
+              {run && !TERMINAL.includes(run.status) ? (
+                <button type="button" className="btn btn-ghost"
+                  onClick={() => void cancelRun()}>
+                  Cancel run
+                </button>
+              ) : null}
+            </div>
+            {run ? (
+              <AgentTaskPanel rest={rest} run={run}
+                onChanged={() => void watchRun(run.workflow_run_id)} />
+            ) : null}
+            {run ? (
+              <WorkflowTelemetryPanel rest={rest} run={run}
+                onChanged={() => void watchRun(run.workflow_run_id)} />
+            ) : null}
+            {run ? (
+              <p className="hint" role="status" data-slot="workflow-run-status">
+                Run {run.workflow_run_id} · {run.status} · revision{" "}
+                {run.template_revision} · hash{" "}
+                {String(run.template_hash).slice(0, 12)}…
+                {cancelState(run) !== "none"
+                  ? ` · cancellation ${cancelState(run)}` : ""}
+                {run.failure ? ` · failure ${JSON.stringify(run.failure)}` : ""}
+              </p>
+            ) : null}
+            {run && workflowRunResultText(run) ? (
+              <pre className="rx-workflow-result" role="status"
+                data-slot="workflow-run-result">
+                {workflowRunResultText(run)}
+              </pre>
+            ) : null}
+            {events.length ? (
+              <p className="hint" data-slot="workflow-run-events">
+                Events: {events.join(" → ")}
+              </p>
+            ) : null}
+          </>), true) : null}
+
+          {overlay === "publish" ? overlayCard("Publish workflow", (<>
+            <label className="field">
+              <span>Template name</span>
+              <input value={draftName} aria-label="Template name"
+                onChange={(e) => { setDraftName(e.target.value); setDirty(true); }}
+                placeholder="My workflow" />
+            </label>
+            <p className="hint">
+              {(draft.places ?? []).length} places ·{" "}
+              {(draft.transitions ?? []).length} transitions ·{" "}
+              {(draft.arcs ?? []).length} arcs ·{" "}
+              {(draft.params ?? []).length} parameters. Publishing
+              creates an immutable revision; the server validates the
+              net (bipartite arcs, registered handlers, bounds).
             </p>
-          ) : null}
-          {run && workflowRunResultText(run) ? (
-            <pre className="rx-workflow-result" role="status"
-              data-slot="workflow-run-result">
-              {workflowRunResultText(run)}
-            </pre>
-          ) : null}
-          {events.length ? (
-            <p className="hint" data-slot="workflow-run-events">
-              Events: {events.join(" → ")}
-            </p>
-          ) : null}
-        </>
-      )}
-      {notice ? <p className="hint" role="status">{notice}</p> : null}
-      {error ? <p className="rx-error" role="alert">{error}</p> : null}
+            <button type="button" className="btn btn-primary" disabled={busy}
+              onClick={() => void publishDraft()}>
+              Publish
+            </button>
+          </>)) : null}
+
+          {overlay === "import" ? overlayCard("Import workflow", (<>
+            <label className="field">
+              <span>Template name</span>
+              <input value={importName} aria-label="Template name"
+                onChange={(e) => setImportName(e.target.value)}
+                placeholder="My workflow" />
+            </label>
+            <label className="field">
+              <span>Template JSON or workflow export (validated +
+                published as an immutable revision; run exports import
+                as read-only history)</span>
+              <textarea className="rx-wf-code" value={importText}
+                aria-label="Template JSON" rows={14} spellCheck={false}
+                onChange={(e) => setImportText(e.target.value)} />
+            </label>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-primary" disabled={busy}
+                onClick={() => void importAndPublish()}>
+                Import and publish
+              </button>
+              <button type="button" className="btn btn-ghost"
+                onClick={() => {
+                  const parsed = parseTemplateImport(importText);
+                  if (!parsed.ok) { setError(parsed.error); return; }
+                  loadDefinition(parsed.value, importName.trim());
+                  setDirty(true);
+                  setOverlay(null);
+                  setNotice("Loaded into the editor — publish when ready.");
+                }}>
+                Load into editor
+              </button>
+            </div>
+          </>), true) : null}
+
+          {overlay === "convert" ? overlayCard("From conversation", (
+            <WorkflowConvertPanel rest={rest} conversationId={conversationId}
+              workspaceId={workspaceId} quick={quickConvert}
+              onPublished={() => void refreshTemplates()} />
+          ), true) : null}
+        </div>
+
+        {inspectorOpen ? (
+          <aside className="rx-wf-inspector" aria-label="Workflow inspector"
+            data-slot="workflow-inspector">
+            <details open className="rx-wf-inspector-section">
+              <summary>Selection</summary>
+              {!selection ? (
+                <p className="hint">
+                  Click a place, transition, or arc. Drag from a node
+                  handle to connect place ↔ transition.
+                </p>
+              ) : null}
+              {selectedPlace ? (<>
+                <label className="field"><span>Place key</span>
+                  <input key={selectedPlace.key} defaultValue={selectedPlace.key}
+                    aria-label="Place key"
+                    onBlur={(e) => renameNode("place", selectedPlace.key,
+                      e.target.value)} />
+                </label>
+                <label className="field"><span>Label</span>
+                  <input value={selectedPlace.label ?? ""}
+                    aria-label="Place label"
+                    onChange={(e) => patchPlace(selectedPlace.key,
+                      { label: e.target.value || undefined })} />
+                </label>
+                <label className="hint">
+                  <input type="checkbox" aria-label="Start place"
+                    checked={!!selectedPlace.is_start}
+                    onChange={(e) => patchPlace(selectedPlace.key,
+                      { is_start: e.target.checked })} /> start place
+                </label>
+                <label className="hint">
+                  <input type="checkbox" aria-label="End place"
+                    checked={!!selectedPlace.is_end}
+                    onChange={(e) => patchPlace(selectedPlace.key,
+                      { is_end: e.target.checked })} /> end place
+                </label>
+                <label className="field"><span>Color set (token type)</span>
+                  <select value={selectedPlace.color_set ?? ""}
+                    aria-label="Place color set"
+                    onChange={(e) => patchPlace(selectedPlace.key,
+                      { color_set: e.target.value })}>
+                    <option value="">(untyped)</option>
+                    {colorSets.map((set) => (
+                      <option key={set.name} value={set.name}>{set.name}</option>
+                    ))}
+                  </select>
+                </label>
+              </>) : null}
+              {selectedTransition ? (<>
+                <label className="field"><span>Transition key</span>
+                  <input key={selectedTransition.key}
+                    defaultValue={selectedTransition.key}
+                    aria-label="Transition key"
+                    onBlur={(e) => renameNode("transition",
+                      selectedTransition.key, e.target.value)} />
+                </label>
+                <label className="field"><span>Label</span>
+                  <input value={selectedTransition.label ?? ""}
+                    aria-label="Transition label"
+                    onChange={(e) => patchTransition(selectedTransition.key,
+                      { label: e.target.value || undefined })} />
+                </label>
+                <label className="field"><span>Handler</span>
+                  <input value={selectedTransition.handler_key ?? ""}
+                    aria-label="Transition handler"
+                    list="rx-wf-handler-keys" spellCheck={false}
+                    onChange={(e) => patchTransition(selectedTransition.key,
+                      { handler_key: e.target.value })} />
+                  <datalist id="rx-wf-handler-keys">
+                    {handlers.map((h) => (
+                      <option key={`${h.repo_id ?? "builtin"}:${h.handler_key}`}
+                        value={h.handler_key} />
+                    ))}
+                  </datalist>
+                </label>
+                {handlerIconKind(selectedTransition.handler_key) === "script" ? (
+                  <ScriptEditor rest={rest}
+                    handlerKey={selectedTransition.handler_key}
+                    handlers={handlers}
+                    onNotice={setNotice} onError={setError} />
+                ) : (
+                  <p className="hint">
+                    {handlerIconKind(selectedTransition.handler_key) === "agent"
+                      ? "Agent transition — configure it via args below."
+                      : "Builtin handler — no script; configure via args."}
+                  </p>
+                )}
+                <JsonField key={`${selectedTransition.key}-args`}
+                  label="Args JSON" value={selectedTransition.args ?? {}}
+                  onApply={(value) => patchTransition(
+                    selectedTransition.key, { args: value })} />
+                <JsonField key={`${selectedTransition.key}-guard`}
+                  label="Guard JSON" rows={3}
+                  value={selectedTransition.guard ?? { op: "always" }}
+                  onApply={(value) => patchTransition(
+                    selectedTransition.key, { guard: value })} />
+                <JsonField key={`${selectedTransition.key}-mappings`}
+                  label="Output mappings JSON" rows={3}
+                  value={selectedTransition.output_mappings ?? []}
+                  onApply={(value) => patchTransition(
+                    selectedTransition.key, { output_mappings: value })} />
+                <label className="field"><span>Max attempts</span>
+                  <input type="number" min={1} max={5}
+                    aria-label="Transition max attempts"
+                    value={selectedTransition.retry?.max_attempts ?? 1}
+                    onChange={(e) => patchTransition(selectedTransition.key, {
+                      retry: {
+                        ...(selectedTransition.retry ?? {}),
+                        max_attempts: Number(e.target.value) || 1,
+                      },
+                    })} />
+                </label>
+                <label className="field"><span>Error place</span>
+                  <select value={selectedTransition.error_place ?? ""}
+                    aria-label="Transition error place"
+                    onChange={(e) => patchTransition(selectedTransition.key, {
+                      error_place: e.target.value || undefined,
+                    })}>
+                    <option value="">(fail run)</option>
+                    {(draft.places ?? []).map((p: any) => (
+                      <option key={p.key} value={p.key}>{p.key}</option>
+                    ))}
+                  </select>
+                </label>
+              </>) : null}
+              {selectedArc ? (<>
+                <p className="hint">
+                  Arc <code>{selectedArc.from} → {selectedArc.to}</code>
+                </p>
+                <label className="hint">
+                  <input type="checkbox" aria-label="Read arc"
+                    checked={!!selectedArc.read}
+                    onChange={(e) => {
+                      const next = cloneDef(draft);
+                      const arc = next.arcs.find((a: any) =>
+                        a.from === selectedArc.from && a.to === selectedArc.to);
+                      if (arc) arc.read = e.target.checked;
+                      editDraft(next);
+                    }} /> read arc (inspect, don't consume)
+                </label>
+              </>) : null}
+              {selection ? (
+                <button type="button" className="btn btn-ghost"
+                  onClick={() => {
+                    editDraft(editorDeleteSelection(draft, selection));
+                    setSelection(null);
+                  }}>
+                  Delete selected
+                </button>
+              ) : null}
+            </details>
+
+            <details open className="rx-wf-inspector-section">
+              <summary>
+                <SlidersHorizontal size={12} /> Parameters
+              </summary>
+              {(draft.params ?? []).map((param: any, index: number) => (
+                <div key={index} className="rx-wf-param-row">
+                  <input value={param.name} aria-label={`Param ${index} name`}
+                    placeholder="name" spellCheck={false}
+                    onChange={(e) => {
+                      const next = cloneDef(draft);
+                      next.params[index].name = e.target.value;
+                      editDraft(next);
+                    }} />
+                  <select value={param.type}
+                    aria-label={`Param ${index} type`}
+                    onChange={(e) => {
+                      const next = cloneDef(draft);
+                      next.params[index].type = e.target.value;
+                      editDraft(next);
+                    }}>
+                    {["string", "number", "integer", "boolean", "object",
+                      "array", "secret_ref"].map((type) => (
+                      <option key={type} value={type}>{type}</option>
+                    ))}
+                  </select>
+                  <label className="hint" title="Required">
+                    <input type="checkbox"
+                      aria-label={`Param ${index} required`}
+                      checked={!!param.required}
+                      onChange={(e) => {
+                        const next = cloneDef(draft);
+                        next.params[index].required = e.target.checked;
+                        editDraft(next);
+                      }} /> req
+                  </label>
+                  <IconBtn label={`Remove param ${param.name || index}`}
+                    onClick={() => {
+                      const next = cloneDef(draft);
+                      next.params.splice(index, 1);
+                      editDraft(next);
+                    }}><Trash2 size={13} /></IconBtn>
+                  <input className="rx-wf-param-default"
+                    aria-label={`Param ${index} default`}
+                    placeholder="default (JSON or text)"
+                    defaultValue={param.default === undefined ? ""
+                      : typeof param.default === "string" ? param.default
+                      : JSON.stringify(param.default)}
+                    key={`${index}-${JSON.stringify(param.default ?? null)}`}
+                    onBlur={(e) => {
+                      const next = cloneDef(draft);
+                      const raw = e.target.value.trim();
+                      if (!raw) delete next.params[index].default;
+                      else {
+                        try { next.params[index].default = JSON.parse(raw); }
+                        catch { next.params[index].default = raw; }
+                      }
+                      editDraft(next);
+                    }} />
+                </div>
+              ))}
+              <button type="button" className="btn btn-ghost"
+                onClick={() => {
+                  const next = cloneDef(draft);
+                  next.params = [...(next.params ?? []),
+                    { name: `param${(next.params?.length ?? 0) + 1}`,
+                      type: "string" }];
+                  editDraft(next);
+                }}>
+                Add parameter
+              </button>
+            </details>
+
+            <details className="rx-wf-inspector-section">
+              <summary><Variable size={12} /> Variables</summary>
+              {variables.length ? (
+                <ul className="rx-wf-variable-list">
+                  {variables.map((variable) => (
+                    <li key={variable.pointer}>
+                      <code>{variable.pointer}</code>
+                      <span className="hint"> {variable.origin}</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : <p className="hint">No variables referenced yet.</p>}
+            </details>
+
+            <details className="rx-wf-inspector-section">
+              <summary><Palette size={12} /> Color sets</summary>
+              {colorSets.map((set) => (
+                <div key={set.name} className="rx-wf-colorset-row">
+                  <span className="rx-wf-token-dot" aria-hidden
+                    style={{ background: `hsl(${colorSetHue(set.name)} 70% 55%)` }} />
+                  <input defaultValue={set.name} key={set.name}
+                    aria-label={`Color set ${set.name}`}
+                    onBlur={(e) => {
+                      const renamed = e.target.value.trim();
+                      if (!renamed || renamed === set.name) return;
+                      editDraft(editorRenameColorSet(draft, set.name, renamed));
+                      setExtraColorSets((prev) => prev.map(
+                        (name) => name === set.name ? renamed : name));
+                    }} />
+                  <span className="hint">
+                    {set.places.length
+                      ? set.places.join(", ") : "unused"}
+                  </span>
+                </div>
+              ))}
+              <NewColorSet onAdd={(name) => {
+                setExtraColorSets((prev) =>
+                  prev.includes(name) ? prev : [...prev, name]);
+                if (selectedPlace) {
+                  patchPlace(selectedPlace.key, { color_set: name });
+                }
+              }} />
+              <p className="hint">
+                A color set types the tokens a place holds; assign it
+                from the place's Selection section.
+              </p>
+            </details>
+          </aside>
+        ) : null}
+      </div>
+
+      {notice ? <p className="hint rx-wf-status" role="status">{notice}</p> : null}
+      {error ? <p className="rx-error rx-wf-status" role="alert">{error}</p> : null}
+    </div>
+  );
+}
+
+function NewColorSet({ onAdd }: { onAdd: (name: string) => void }) {
+  const [name, setName] = useState("");
+  return (
+    <div className="rx-wf-colorset-row">
+      <input value={name} aria-label="New color set" placeholder="new color set"
+        onChange={(e) => setName(e.target.value)} />
+      <button type="button" className="btn btn-ghost"
+        disabled={!name.trim()}
+        onClick={() => { onAdd(name.trim()); setName(""); }}>
+        Add
+      </button>
+    </div>
+  );
+}
+
+/**
+ * Script source for a registered (script) handler, editable in the
+ * inspector — never inside the transition box. Saving writes a
+ * draft revision into the handler's registry repo (branch, no
+ * commit/push); the published workflow keeps its pinned handler
+ * until the draft is committed/merged in the Handlers dialog.
+ */
+function ScriptEditor({ rest, handlerKey, handlers, onNotice, onError }: {
+  rest: RestFn;
+  handlerKey: string;
+  handlers: HandlerSummary[];
+  onNotice: (text: string) => void;
+  onError: (text: string) => void;
+}) {
+  const summary = handlers.find((h) => h.handler_key === handlerKey && h.repo_id);
+  const [detail, setDetail] = useState<HandlerSummary | null>(null);
+  const [source, setSource] = useState("");
+  const [loadedKey, setLoadedKey] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let live = true;
+    setDetail(null);
+    setLoadedKey("");
+    if (!summary?.repo_id) return;
+    void (async () => {
+      try {
+        const res = await rest(
+          `/handler-repos/${encodeURIComponent(summary.repo_id!)}`
+          + `/handlers/${encodeURIComponent(handlerKey)}`);
+        if (!live) return;
+        if (!res.ok) {
+          onError(formatWorkflowError(await res.json().catch(() => null),
+            `Handler detail failed (${res.status})`));
+          return;
+        }
+        const body = await res.json().catch(() => null);
+        const found = (body?.item ?? body) as HandlerSummary;
+        if (!live || !found?.handler_key) return;
+        setDetail({ ...summary, ...found });
+        setSource(found.source ?? "");
+        setLoadedKey(handlerKey);
+      } catch (e: any) {
+        if (live) onError(`Handler detail failed: ${e?.message ?? e}`);
+      }
+    })();
+    return () => { live = false; };
+    // summary identity changes with the catalogue; key+repo drive it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rest, handlerKey, summary?.repo_id]);
+
+  if (!summary?.repo_id) {
+    return (
+      <p className="hint" data-slot="workflow-script-editor">
+        Script handler <code>{handlerKey}</code> is not in a registered
+        repository yet — register it in the Handlers dialog to edit
+        its source here.
+      </p>
+    );
+  }
+  if (loadedKey !== handlerKey || !detail) {
+    return <p className="hint" role="status">Loading script…</p>;
+  }
+  const dirty = source !== (detail.source ?? "");
+  const save = async () => {
+    const split = splitHandlerKey(handlerKey);
+    if (!split) { onError(`Cannot split handler key ${handlerKey}`); return; }
+    const permissions = (detail.permissions
+      && !Array.isArray(detail.permissions)) ? detail.permissions : {};
+    const form: DraftForm = {
+      repoId: summary.repo_id!,
+      namespace: split.namespace,
+      name: split.name,
+      language: (["python", "typescript", "bash"].includes(
+        detail.language ?? "") ? detail.language : "python") as HandlerLanguage,
+      version: detail.version ?? "",
+      description: detail.description ?? "",
+      effectClass: (["pure", "local_idempotent",
+        "external_non_idempotent"].includes(detail.effect_class ?? "")
+        ? detail.effect_class : "pure") as EffectClass,
+      mutating: !!detail.mutating,
+      network: !!permissions.network,
+      workspace: (["none", "read", "write"].includes(
+        String(permissions.workspace ?? "none"))
+        ? permissions.workspace : "none") as WorkspacePermission,
+      env: Array.isArray(permissions.env) ? permissions.env.join(", ") : "",
+      source,
+      inputSchema: JSON.stringify(detail.input_schema
+        ?? { type: "object", properties: {} }),
+      outputSchema: JSON.stringify(detail.output_schema
+        ?? { type: "object", properties: {} }),
+      tags: (detail.tags ?? []).join(", "),
+    };
+    setBusy(true);
+    onError("");
+    try {
+      const res = await rest(
+        `/handler-repos/${encodeURIComponent(summary.repo_id!)}/drafts`,
+        { method: "POST", body: JSON.stringify(buildDraftPayload(form)) });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        onError(formatWorkflowError(body,
+          `Script draft save failed (${res.status})`));
+        return;
+      }
+      setDetail({ ...detail, source });
+      onNotice(`Script draft saved for ${handlerKey}`
+        + `${body?.branch ? ` on branch ${body.branch}` : ""}`
+        + " — commit/merge it in the Handlers dialog to activate; "
+        + "published workflows keep their pinned handler.");
+    } catch (e: any) {
+      onError(`Script draft save failed: ${e?.message ?? e}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div data-slot="workflow-script-editor">
+      <label className="field">
+        <span>
+          Script · {detail.language ?? "python"}
+          {detail.version ? ` · v${detail.version}` : ""}
+          {dirty ? " · edited" : ""}
+        </span>
+        <textarea className="rx-wf-code" rows={12} value={source}
+          aria-label={`Script source for ${handlerKey}`} spellCheck={false}
+          onChange={(e) => setSource(e.target.value)} />
+      </label>
+      <button type="button" className="btn btn-ghost"
+        disabled={busy || !dirty} onClick={() => void save()}>
+        Save script as draft revision
+      </button>
     </div>
   );
 }
