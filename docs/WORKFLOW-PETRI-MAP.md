@@ -533,6 +533,15 @@ positions with human-readable errors; the imported snapshot is
 read-only (banner + Exit import returns to the live net) and node
 clicks list the embedded history items instead of scrolling chat.
 
+This projection export is distinct from the executable-workflow
+export (`raxor.workflow-run-export/v1` /
+`raxor.workflow-template-export/v1`, Wave R6): that one carries the
+pinned template definition and the run's tokens/executions/tasks/
+events/usage/timing/resources/admission records, imports as a
+read-only historical run (no effect replayed), and is documented
+in `docs/MIGRATION.md`. The projection remains observability-only;
+the executable viewer is the launch panel's readonly xyflow net.
+
 ## Discussion items for LI
 
 1. Projection granularity: run-level + tool-level both shipped; project

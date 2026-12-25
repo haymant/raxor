@@ -24,6 +24,9 @@ test.beforeAll(async () => {
       RAXOR_LAKE_DIR: lake,
       RAXOR_BIND: "127.0.0.1:18788",
       RAXOR_FAKE_AGENT_BIN: fakeBin,
+      // Workflows are on by default since Wave R6; this spec pins
+      // the flag off to keep testing flag-off behavior (§14.5).
+      RAXOR_WORKFLOWS: "0",
     },
   });
   for (let i = 0; i < 100; i++) {
@@ -2501,7 +2504,7 @@ test("real-agent shapes: mermaid + GFM/inline tables render, effort fallback pil
 });
 
 test("workflow flag off: palette hides Run/Create workflow", async ({ page }) => {
-  // This spec's server runs without RAXOR_WORKFLOWS (§14.5).
+  // This spec's server runs with RAXOR_WORKFLOWS=0 (§14.5).
   await login(page);
   await page.keyboard.press("Control+k");
   await expect(page.getByLabel("Command search")).toBeVisible();

@@ -9,12 +9,14 @@ dynamic expansion overlays) and conversation conversion (§15.13:
 explicit source scope + hash, deterministic compiler and untrusted
 LLM-draft validation, per-transition side-effect classification,
 review UI, explicit publish to an immutable revision, proposal
-never executable) are implemented behind the opt-in
-`RAXOR_WORKFLOWS=1` flag. Wave R0 (RIGA inventory in
-`docs/RIGA-INVENTORY.md` + `crates/raxor-execution` contracts with
-fake-executor lifecycle tests, no RIGA code moved) is done.
-Waves R1–R6 and R2/R4/R5 criteria (§15.14–20) remain future work
-and must not be claimed yet.
+never executable) are implemented. Waves R0–R6 are done: R0 RIGA
+inventory + execution contracts; R1 deterministic parity; R2
+tool/subagent parity; R3 usage accounting; R4 monotonic timing,
+resource telemetry and local-model preflight; R5 resource-aware
+admission; R6 migration guidance (`docs/MIGRATION.md`), parity,
+export/import for executable runs, and the flag default decision
+below. Criteria §15.14–20 are covered by the R2/R4/R5/R6 tests
+named in each wave status.
 
 **LI decisions recorded at acceptance (2026-12-25):**
 
@@ -26,9 +28,11 @@ and must not be claimed yet.
   plaintext in templates, runs, or events.
 - Launch stays a separate palette action (`Run workflow…` /
   `Create workflow…`); profiles do not dispatch workflows.
-- `RAXOR_WORKFLOWS=1` opt-in: flag off, template/run endpoints
-  return 404 and the UI hides Run/Create workflow; the projection
-  remains available.
+- `RAXOR_WORKFLOWS` opt-in at acceptance; **Wave R6 decision:
+  workflows on by default** (Pilot passed), flag kept as kill
+  switch — explicit `0/false/no/off` makes template/run endpoints
+  return 404 and hides Run/Create workflow; the projection
+  remains available either way.
 - Registered handlers: `builtin.validate`, `builtin.map`,
   `builtin.join`, `builtin.copy_artifact`, and `raxor.agent_task`
   (Pilot execution implemented; see status above).
@@ -422,6 +426,17 @@ VRAM requests require a user decision by default.)
 **Exit criteria:** tests cover under-capacity queue/reject, stale telemetry, unknown telemetry, estimate confidence, user hard limits, and replay determinism. Admission decisions are explainable from persisted inputs.
 
 #### Wave R6 — Remove duplicate execution paths and publish migration guidance
+
+**Status: implemented** (`docs/MIGRATION.md` parity/migration
+guidance; workflows on by default with `RAXOR_WORKFLOWS=0` kill
+switch still 404 + UI hidden; template/run export-import
+`raxor.workflow-{template,run}-export/v1` with redaction,
+content-hash verification, idempotent read-only historical run
+import, no effect replay; UI telemetry panel for usage/timing/
+resources/admission with audited override + export download.
+Deterministic handlers run without RIGA/external agent; ACP
+executor path is exercised with the fake ACP agent — a live
+third-party agent smoke remains an operator check, not claimed.)
 
 - Compare Raxor adapter behavior with the source RIGA implementation and close parity gaps through tests, not by keeping two authoritative histories.
 - Deprecate only RIGA features that have Raxor-owned equivalents and a documented data migration or compatibility path.

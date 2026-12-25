@@ -1278,7 +1278,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   // setter registered by the mounted Chat.
   const [savedPrompts, setSavedPrompts] = useState<SavedPrompt[]>([]);
   // WORKFLOW-ADR Slice 1: executable workflows are server-flagged
-  // (RAXOR_WORKFLOWS=1, reported by /health). Off: palette and
+  // (on by default; RAXOR_WORKFLOWS=0 disables, reported by /health). Off: palette and
   // header hide Run/Create workflow entirely.
   const [workflowsEnabled, setWorkflowsEnabled] = useState(false);
   const [workflowTab, setWorkflowTab] = useState<"run" | "create" | "convert">("run");

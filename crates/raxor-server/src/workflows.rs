@@ -5,7 +5,7 @@
 //! / tool calls / gates / artifacts. Unknown external effects are
 //! reconciled (§12), never blindly replayed.
 //!
-//! Flag-gated (`RAXOR_WORKFLOWS=1`): with the flag off every handler
+//! Flag-gated (on by default, `RAXOR_WORKFLOWS=0` disables): with the flag off every handler
 //! here answers 404 and the projection path is untouched. Templates
 //! are per-owner (no sharing); secrets are references only (enforced
 //! in `raxor-workflow` validation). A deterministic-only run creates
@@ -304,9 +304,12 @@ fn spawn_resource_sampler(
     execution_id: String,
     task_id: String,
     agent_handler: bool,
-) -> tokio::sync::oneshot::Sender<()> {
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let interval = Duration::from_millis(st.cfg.resource_sample_interval_ms.max(50));
         loop {
             let mut scopes = vec![
@@ -353,7 +356,7 @@ fn spawn_resource_sampler(
                     .await;
         }
     });
-    stop_tx
+    (stop_tx, handle)
 }
 
 fn gate(st: &AppState) -> Result<(), ApiError> {
@@ -2225,7 +2228,7 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                         continue;
                     }
                 }
-                let sampler_stop = spawn_resource_sampler(
+                let (sampler_stop, sampler_handle) = spawn_resource_sampler(
                     st.clone(),
                     run_id.to_string(),
                     claim.execution_id.clone(),
@@ -2237,8 +2240,10 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                 );
                 let outcome = execute_handler(st, run_id, &claim, &ctx).await;
                 let _ = sampler_stop.send(());
-                // Let the sampler write its final sample.
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                // Await the sampler's final sample so a completed
+                // run's snapshot/export already carries telemetry
+                // (bounded: a stuck sampler must not hang the run).
+                let _ = tokio::time::timeout(Duration::from_secs(5), sampler_handle).await;
                 st.workflow_live_claims
                     .lock()
                     .unwrap()
@@ -7953,6 +7958,816 @@ pub async fn publish_proposal(
         Ok(None) => {
             rollback(&mut conn).await;
             Err(not_found("workflow proposal"))
+        }
+        Err(e) => {
+            rollback(&mut conn).await;
+            Err(e.into())
+        }
+    }
+}
+
+// ---------- Wave R6: export / import (templates + executable runs) ----------
+
+pub const TEMPLATE_EXPORT_SCHEMA: &str = "raxor.workflow-template-export/v1";
+pub const RUN_EXPORT_SCHEMA: &str = "raxor.workflow-run-export/v1";
+
+/// Redact credential-shaped fields recursively. `secret_ref`
+/// references are kept (they are references, not secrets);
+/// token-count fields (`input_tokens`, `token_key`, …) are kept.
+pub fn redact_export(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (key, val) in map {
+                let lower = key.to_ascii_lowercase();
+                let credential = lower != "secret_ref"
+                    && (lower.contains("password")
+                        || lower.contains("passwd")
+                        || lower.contains("api_key")
+                        || lower.contains("apikey")
+                        || lower.contains("credential")
+                        || lower.contains("private_key")
+                        || lower.contains("authorization")
+                        || lower.contains("bearer")
+                        || (lower.contains("secret") && !lower.ends_with("_ref"))
+                        || lower == "token"
+                        || lower.ends_with("_token") && !lower.ends_with("_tokens"));
+                out.insert(
+                    key.clone(),
+                    if credential {
+                        json!("[redacted]")
+                    } else {
+                        redact_export(val)
+                    },
+                );
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(redact_export).collect()),
+        other => other.clone(),
+    }
+}
+
+/// GET /api/v1/workflow-templates/{id}/export
+pub async fn export_template(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let template = owned_template(&st, &owner_id, &id).await?;
+    let view = template_view(&st, template).await?;
+    let revision = view["latest_published_revision"].clone();
+    if revision.is_null() {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "template has no published revision to export",
+        ));
+    }
+    Ok(Json(redact_export(&json!({
+        "schema": TEMPLATE_EXPORT_SCHEMA,
+        "exported_at": now_rfc3339(),
+        "template": {
+            "id": view["id"],
+            "name": view["name"],
+            "description": view["description"],
+        },
+        "revision": {
+            "id": revision["id"],
+            "revision": revision["revision"],
+            "content_hash": revision["content_hash"],
+            "definition": revision["definition_json"],
+        },
+    })))
+    .into_response())
+}
+
+/// POST /api/v1/workflow-templates/import — accepts a template
+/// export (or a run export, importing its template) and publishes
+/// it as a new template owned by the caller.
+pub async fn import_template(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    gate(&st)?;
+    let export = body.get("export").cloned().unwrap_or_else(|| body.clone());
+    let (name, definition) = parse_export_template(&export)?;
+    create_template(
+        State(st),
+        identity,
+        Json(json!({
+            "name": name,
+            "definition": definition,
+            "publish": true,
+            "provenance": {"source": "workflow_export_import"},
+        })),
+    )
+    .await
+}
+
+fn parse_export_template(export: &Value) -> Result<(String, Value), ApiError> {
+    let schema = export["schema"].as_str().unwrap_or("");
+    if schema != TEMPLATE_EXPORT_SCHEMA && schema != RUN_EXPORT_SCHEMA {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported export schema {schema:?}"),
+        ));
+    }
+    let name = export["template"]["name"]
+        .as_str()
+        .unwrap_or("Imported workflow")
+        .to_string();
+    let definition = export["revision"]["definition"].clone();
+    if definition.is_null() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "export carries no template definition",
+        ));
+    }
+    // Validate before any row is created.
+    let def = parse_template(&definition).map_err(typed_errors)?;
+    if let Some(hash) = export["revision"]["content_hash"].as_str() {
+        if template_content_hash(&def) != hash {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                "export definition does not match its content hash",
+            ));
+        }
+    }
+    Ok((name, definition))
+}
+
+/// GET /api/v1/workflow-runs/{id}/export — self-contained JSON:
+/// pinned template definition + run snapshot (tokens, executions,
+/// tasks, events, usage, timing, resources, admission, anchors),
+/// credential-shaped fields redacted.
+pub async fn export_run(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let run = owned_run(&st, &owner_id, &id).await?;
+    let snapshot = run_snapshot(&st, &run).await?;
+    let template = owned_template(
+        &st,
+        &owner_id,
+        run["workflow_template_id"].as_str().unwrap_or(""),
+    )
+    .await?;
+    let events = fetch_all(
+        &st.pool,
+        "SELECT * FROM workflow_events WHERE workflow_run_id = ? \
+         ORDER BY sequence",
+        &[json!(id)],
+    )
+    .await?;
+    let mut snapshot = snapshot;
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("events".into(), json!(events));
+    }
+    Ok(Json(redact_export(&json!({
+        "schema": RUN_EXPORT_SCHEMA,
+        "exported_at": now_rfc3339(),
+        "template": {
+            "id": template["id"],
+            "name": template["name"],
+            "description": template["description"],
+        },
+        "revision": {
+            "id": run["workflow_template_revision_id"],
+            "revision": run["template_revision"],
+            "content_hash": run["template_hash"],
+            "definition": snapshot["pinned_definition"],
+        },
+        "run": snapshot,
+        "provenance": {
+            "source_run_id": id,
+            "source_conversation_id": run["conversation_id"],
+            "note": "import creates a read-only historical run record; \
+                     no effect is replayed",
+        },
+    })))
+    .into_response())
+}
+
+async fn insert_row_conn(
+    st: &AppState,
+    conn: &mut AnyConnection,
+    table: &str,
+    columns: &[&str],
+    row: &Value,
+    overrides: &Map<String, Value>,
+) -> anyhow::Result<()> {
+    let placeholders = vec!["?"; columns.len()].join(",");
+    let sql = format!(
+        "INSERT INTO {table} ({}) VALUES ({placeholders})",
+        columns.join(",")
+    );
+    let binds: Vec<Value> = columns
+        .iter()
+        .map(|col| {
+            overrides
+                .get(*col)
+                .cloned()
+                .unwrap_or_else(|| row[*col].clone())
+        })
+        .collect();
+    exec_conn(st, conn, &sql, &binds).await?;
+    Ok(())
+}
+
+const TIMING_COLUMNS: [&str; 12] = [
+    "queued_at",
+    "queue_wait_ms",
+    "execution_elapsed_ms",
+    "active_execution_ms",
+    "approval_wait_ms",
+    "retry_delay_ms",
+    "total_elapsed_ms",
+    "process_epoch",
+    "monotonic_start_nanos",
+    "monotonic_end_nanos",
+    "timing_provenance",
+    "timing_quality",
+];
+
+/// POST /api/v1/workflow-runs/import {export, conversation_id,
+/// mode?: "run_record"|"template_only"} — import an exported
+/// executable run as a read-only historical record (new ids,
+/// remapped cross-links, no effect replayed) plus its template.
+/// Idempotent per export hash + owner.
+pub async fn import_run(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let export = body.get("export").cloned().unwrap_or(Value::Null);
+    if export["schema"].as_str() != Some(RUN_EXPORT_SCHEMA) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "export must be a raxor.workflow-run-export/v1 document",
+        ));
+    }
+    let mode = body["mode"].as_str().unwrap_or("run_record");
+    if mode == "template_only" {
+        return import_template(
+            State(st),
+            Some(Extension(AuthIdentity {
+                key_id: owner_id,
+                scopes: vec![],
+            })),
+            Json(json!({"export": export})),
+        )
+        .await;
+    }
+    if mode != "run_record" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "mode must be run_record or template_only",
+        ));
+    }
+    let conversation_id = body["conversation_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "conversation_id is required"))?
+        .to_string();
+    let conversation = fetch_one(
+        &st.pool,
+        "SELECT * FROM conversations WHERE id = ?",
+        &[json!(conversation_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("conversation"))?;
+    if let Some(creator) = conversation["created_by_key_id"].as_str() {
+        if creator != owner_id {
+            return Err(not_found("conversation"));
+        }
+    }
+    let (name, definition) = parse_export_template(&export)?;
+    let def = parse_template(&definition).map_err(typed_errors)?;
+    let export_hash = sha256_hex(canonical_json(&export).as_bytes());
+    // Idempotent import: same export + owner returns the same run.
+    if let Some(existing) = fetch_one(
+        &st.pool,
+        "SELECT workflow_run_id FROM command_idempotency \
+         WHERE actor_id = ? AND command_kind = 'workflow_run_import' \
+           AND idempotency_key = ?",
+        &[json!(owner_id), json!(export_hash)],
+    )
+    .await?
+    {
+        let run_id = existing["workflow_run_id"].as_str().unwrap_or_default();
+        let run = owned_run(&st, &owner_id, run_id).await?;
+        let mut snapshot = run_snapshot(&st, &run).await?;
+        if let Some(obj) = snapshot.as_object_mut() {
+            obj.insert("import_outcome".into(), json!("duplicate"));
+        }
+        return Ok(Json(snapshot).into_response());
+    }
+
+    let source_run = &export["run"];
+    let template_id = new_id();
+    let revision_id = new_id();
+    let run_id = new_id();
+    let now = now_rfc3339();
+    let source_status = source_run["status"].as_str().unwrap_or("cancelled");
+    let status = match source_status {
+        "completed" | "failed" | "cancelled" => source_status,
+        // A non-terminal export imports as cancelled history; it
+        // is never resumed or replayed.
+        _ => "cancelled",
+    };
+    let mut conn = begin_txn(&st).await?;
+    let result = async {
+        exec_conn(
+            &st,
+            &mut conn,
+            "INSERT INTO workflow_templates (id, owner_id, name, \
+             description, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+            &[
+                json!(template_id),
+                json!(owner_id),
+                json!(name),
+                export["template"]["description"].clone(),
+                json!(now.clone()),
+                json!(now.clone()),
+            ],
+        )
+        .await?;
+        exec_conn(
+            &st,
+            &mut conn,
+            "INSERT INTO workflow_template_revisions (id, \
+             workflow_template_id, revision, schema_version, \
+             definition_json, content_hash, status, provenance_json, \
+             created_by, created_at, published_at) \
+             VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            &[
+                json!(revision_id),
+                json!(template_id),
+                json!(1),
+                json!(def.schema_version),
+                json!(serde_json::to_string(&def).unwrap_or_default()),
+                json!(template_content_hash(&def)),
+                json!("published"),
+                json!(json!({
+                    "source": "workflow_run_export_import",
+                    "export_hash": export_hash,
+                    "source_run_id": export["provenance"]["source_run_id"],
+                })
+                .to_string()),
+                json!(owner_id),
+                json!(now.clone()),
+                json!(now.clone()),
+            ],
+        )
+        .await?;
+        let event_sequence = source_run["events"]
+            .as_array()
+            .map(|events| {
+                events
+                    .iter()
+                    .filter_map(|e| e["sequence"].as_i64())
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        exec_conn(
+            &st,
+            &mut conn,
+            "INSERT INTO workflow_runs (id, owner_id, conversation_id, \
+             workflow_template_id, workflow_template_revision_id, \
+             template_revision, template_hash, status, params_json, \
+             event_sequence, failure_json, created_by, created_at, \
+             started_at, completed_at, queue_wait_ms, \
+             execution_elapsed_ms, approval_wait_ms, retry_delay_ms, \
+             total_elapsed_ms, process_epoch, timing_provenance, \
+             timing_quality) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            &[
+                json!(run_id),
+                json!(owner_id),
+                json!(conversation_id),
+                json!(template_id),
+                json!(revision_id),
+                json!(1),
+                json!(template_content_hash(&def)),
+                json!(status),
+                json!(source_run["params"].to_string()),
+                json!(event_sequence),
+                if source_run["failure"].is_null() && status != source_status {
+                    json!(json!({
+                        "reason": "imported_non_terminal",
+                        "source_status": source_status,
+                    })
+                    .to_string())
+                } else if source_run["failure"].is_null() {
+                    Value::Null
+                } else {
+                    json!(source_run["failure"].to_string())
+                },
+                json!(owner_id),
+                json!(source_run["created_at"].as_str().unwrap_or(&now)),
+                source_run["started_at"].clone(),
+                source_run["completed_at"].clone(),
+                source_run["timing"]["queue_wait_ms"].clone(),
+                source_run["timing"]["execution_elapsed_ms"].clone(),
+                source_run["timing"]["approval_wait_ms"].clone(),
+                source_run["timing"]["retry_delay_ms"].clone(),
+                source_run["timing"]["total_elapsed_ms"].clone(),
+                source_run["timing"]["process_epoch"].clone(),
+                source_run["timing"]["provenance"].clone(),
+                json!("imported"),
+            ],
+        )
+        .await?;
+
+        // Tokens (keys preserved; ids new).
+        if let Some(tokens) = source_run["tokens"].as_array() {
+            for token in tokens {
+                let mut overrides = Map::new();
+                overrides.insert("id".into(), json!(new_id()));
+                overrides.insert("workflow_run_id".into(), json!(run_id));
+                insert_row_conn(
+                    &st,
+                    &mut conn,
+                    "workflow_tokens",
+                    &[
+                        "id",
+                        "workflow_run_id",
+                        "token_key",
+                        "parent_token_key",
+                        "place_key",
+                        "state",
+                        "payload_json",
+                        "provenance_json",
+                        "created_at",
+                        "updated_at",
+                    ],
+                    token,
+                    &overrides,
+                )
+                .await?;
+            }
+        }
+        // Executions + tasks with remapped ids.
+        let mut execution_map: HashMap<String, String> = HashMap::new();
+        if let Some(executions) = source_run["transition_executions"].as_array() {
+            for execution in executions {
+                let new_execution_id = new_id();
+                if let Some(old) = execution["id"].as_str() {
+                    execution_map.insert(old.to_string(), new_execution_id.clone());
+                }
+                let mut overrides = Map::new();
+                overrides.insert("id".into(), json!(new_execution_id));
+                overrides.insert("workflow_run_id".into(), json!(run_id));
+                let mut columns = vec![
+                    "id",
+                    "workflow_run_id",
+                    "transition_key",
+                    "token_binding_key",
+                    "attempt",
+                    "status",
+                    "handler_key",
+                    "handler_schema_version",
+                    "error_class",
+                    "error_json",
+                    "output_json",
+                    "claim_epoch",
+                    "effect_status",
+                    "prompt_dispatched_at",
+                    "reconciliation_json",
+                    "depth",
+                    "created_at",
+                    "started_at",
+                    "completed_at",
+                ];
+                columns.extend(TIMING_COLUMNS);
+                insert_row_conn(
+                    &st,
+                    &mut conn,
+                    "transition_executions",
+                    &columns,
+                    execution,
+                    &overrides,
+                )
+                .await?;
+            }
+        }
+        let mut task_map: HashMap<String, String> = HashMap::new();
+        if let Some(tasks) = source_run["tasks"].as_array() {
+            for task in tasks {
+                if let Some(old) = task["id"].as_str() {
+                    task_map.insert(old.to_string(), new_id());
+                }
+            }
+            for task in tasks {
+                let mut overrides = Map::new();
+                overrides.insert(
+                    "id".into(),
+                    json!(task_map
+                        .get(task["id"].as_str().unwrap_or(""))
+                        .cloned()
+                        .unwrap_or_else(new_id)),
+                );
+                overrides.insert("workflow_run_id".into(), json!(run_id));
+                overrides.insert(
+                    "transition_execution_id".into(),
+                    task["transition_execution_id"]
+                        .as_str()
+                        .and_then(|old| execution_map.get(old))
+                        .map(|id| json!(id))
+                        .unwrap_or(Value::Null),
+                );
+                overrides.insert(
+                    "parent_task_id".into(),
+                    task["parent_task_id"]
+                        .as_str()
+                        .and_then(|old| task_map.get(old))
+                        .map(|id| json!(id))
+                        .unwrap_or(Value::Null),
+                );
+                // Provider run/session are not imported.
+                overrides.insert("run_id".into(), Value::Null);
+                overrides.insert("session_record_id".into(), Value::Null);
+                let mut columns = vec![
+                    "id",
+                    "workflow_run_id",
+                    "transition_execution_id",
+                    "parent_task_id",
+                    "kind",
+                    "status",
+                    "executor_key",
+                    "input_json",
+                    "output_json",
+                    "error_json",
+                    "run_id",
+                    "profile_id",
+                    "profile_revision",
+                    "agent_id",
+                    "session_record_id",
+                    "context_policy_json",
+                    "context_package_json",
+                    "context_package_hash",
+                    "created_at",
+                    "started_at",
+                    "completed_at",
+                ];
+                columns.extend(TIMING_COLUMNS);
+                insert_row_conn(&st, &mut conn, "tasks", &columns, task, &overrides).await?;
+            }
+        }
+        // Events (sequence preserved).
+        if let Some(events) = source_run["events"].as_array() {
+            for event in events {
+                let mut overrides = Map::new();
+                overrides.insert("event_id".into(), json!(new_id()));
+                overrides.insert("workflow_run_id".into(), json!(run_id));
+                overrides.insert("conversation_id".into(), json!(conversation_id));
+                overrides.insert("actor_id".into(), Value::Null);
+                overrides.insert(
+                    "transition_execution_id".into(),
+                    event["transition_execution_id"]
+                        .as_str()
+                        .and_then(|old| execution_map.get(old))
+                        .map(|id| json!(id))
+                        .unwrap_or(Value::Null),
+                );
+                overrides.insert(
+                    "task_id".into(),
+                    event["task_id"]
+                        .as_str()
+                        .and_then(|old| task_map.get(old))
+                        .map(|id| json!(id))
+                        .unwrap_or(Value::Null),
+                );
+                insert_row_conn(
+                    &st,
+                    &mut conn,
+                    "workflow_events",
+                    &[
+                        "event_id",
+                        "workflow_run_id",
+                        "sequence",
+                        "kind",
+                        "schema_version",
+                        "payload_json",
+                        "source",
+                        "actor_id",
+                        "correlation_id",
+                        "causation_id",
+                        "conversation_id",
+                        "transition_execution_id",
+                        "task_id",
+                        "process_epoch",
+                        "monotonic_nanos",
+                        "created_at",
+                    ],
+                    event,
+                    &overrides,
+                )
+                .await?;
+            }
+        }
+        // Usage records (idempotent ids derived from export hash).
+        if let Some(records) = source_run["usage_records"].as_array() {
+            for record in records {
+                let mut imported: raxor_execution::UsageRecord =
+                    serde_json::from_value(record.clone())
+                        .unwrap_or_else(|_| raxor_execution::UsageRecord::new(new_id()));
+                imported.usage_id = format!("import:{}:{}", &export_hash[..16], imported.usage_id);
+                imported.task_id = imported
+                    .task_id
+                    .as_ref()
+                    .and_then(|old| task_map.get(old).cloned());
+                imported.run_id = None;
+                imported.workflow_run_id = Some(run_id.clone());
+                imported.workflow_template_id = Some(template_id.clone());
+                imported.conversation_id = Some(conversation_id.clone());
+                let row = serde_json::to_value(&imported).unwrap_or(json!({}));
+                let mut overrides = Map::new();
+                overrides.insert("id".into(), json!(imported.usage_id));
+                overrides.insert("owner_id".into(), json!(owner_id));
+                overrides.insert("created_at".into(), json!(now.clone()));
+                insert_row_conn(
+                    &st,
+                    &mut conn,
+                    "usage_records",
+                    &[
+                        "id",
+                        "owner_id",
+                        "task_id",
+                        "run_id",
+                        "workflow_run_id",
+                        "workflow_template_id",
+                        "conversation_id",
+                        "request_order",
+                        "timestamp_ms",
+                        "provider_id",
+                        "model",
+                        "api",
+                        "input_tokens",
+                        "output_tokens",
+                        "cached_tokens",
+                        "context_used_tokens",
+                        "context_size_tokens",
+                        "cost_amount",
+                        "cost_currency",
+                        "input_budget",
+                        "output_budget",
+                        "semantics",
+                        "accounting_source",
+                        "completeness",
+                        "created_at",
+                    ],
+                    &row,
+                    &overrides,
+                )
+                .await?;
+            }
+        }
+        // Admission decisions + resource samples/rollups.
+        if let Some(decisions) = source_run["admission_decisions"].as_array() {
+            for decision in decisions {
+                let mut overrides = Map::new();
+                overrides.insert("id".into(), json!(new_id()));
+                overrides.insert("owner_id".into(), json!(owner_id));
+                overrides.insert("workflow_run_id".into(), json!(run_id));
+                overrides.insert("workflow_template_id".into(), json!(template_id));
+                overrides.insert(
+                    "transition_execution_id".into(),
+                    decision["transition_execution_id"]
+                        .as_str()
+                        .and_then(|old| execution_map.get(old))
+                        .map(|id| json!(id))
+                        .unwrap_or(Value::Null),
+                );
+                overrides.insert(
+                    "task_id".into(),
+                    decision["task_id"]
+                        .as_str()
+                        .and_then(|old| task_map.get(old))
+                        .map(|id| json!(id))
+                        .unwrap_or(Value::Null),
+                );
+                insert_row_conn(
+                    &st,
+                    &mut conn,
+                    "admission_decisions",
+                    &[
+                        "id",
+                        "owner_id",
+                        "workflow_run_id",
+                        "workflow_template_id",
+                        "transition_key",
+                        "transition_execution_id",
+                        "task_id",
+                        "attempt",
+                        "outcome",
+                        "reasons_json",
+                        "decision_json",
+                        "estimator_version",
+                        "estimator_sample_count",
+                        "estimator_confidence",
+                        "overridable",
+                        "override_by",
+                        "override_at",
+                        "override_reason",
+                        "created_at",
+                    ],
+                    decision,
+                    &overrides,
+                )
+                .await?;
+            }
+        }
+        if let Some(samples) = source_run["resource_samples"].as_array() {
+            for sample in samples {
+                let mut overrides = Map::new();
+                overrides.insert("id".into(), json!(new_id()));
+                overrides.insert("workflow_run_id".into(), json!(run_id));
+                overrides.insert(
+                    "task_id".into(),
+                    sample["task_id"]
+                        .as_str()
+                        .and_then(|old| task_map.get(old))
+                        .map(|id| json!(id))
+                        .unwrap_or(Value::Null),
+                );
+                overrides.insert(
+                    "transition_execution_id".into(),
+                    sample["transition_execution_id"]
+                        .as_str()
+                        .and_then(|old| execution_map.get(old))
+                        .map(|id| json!(id))
+                        .unwrap_or(Value::Null),
+                );
+                insert_row_conn(
+                    &st,
+                    &mut conn,
+                    "resource_samples",
+                    &[
+                        "id",
+                        "task_id",
+                        "workflow_run_id",
+                        "transition_execution_id",
+                        "process_scope",
+                        "root_pid",
+                        "sampled_at",
+                        "sampled_at_ms",
+                        "source",
+                        "validity",
+                        "partial_coverage",
+                        "cpu_time_ms",
+                        "cpu_percent",
+                        "rss_bytes",
+                        "peak_rss_bytes",
+                        "system_available_memory_bytes",
+                        "gpu_util_percent",
+                        "vram_used_bytes",
+                        "vram_available_bytes",
+                        "model_load_state",
+                        "created_at",
+                    ],
+                    sample,
+                    &overrides,
+                )
+                .await?;
+            }
+        }
+        exec_conn(
+            &st,
+            &mut conn,
+            "INSERT INTO command_idempotency (actor_id, command_kind, \
+             idempotency_key, request_hash, workflow_run_id, created_at) \
+             VALUES (?, 'workflow_run_import', ?, ?, ?, ?)",
+            &[
+                json!(owner_id),
+                json!(export_hash),
+                json!(export_hash),
+                json!(run_id),
+                json!(now.clone()),
+            ],
+        )
+        .await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            commit(&mut conn).await?;
+            let run = owned_run(&st, &owner_id, &run_id).await?;
+            let mut snapshot = run_snapshot(&st, &run).await?;
+            if let Some(obj) = snapshot.as_object_mut() {
+                obj.insert("import_outcome".into(), json!("imported"));
+                obj.insert("imported_template_id".into(), json!(template_id));
+            }
+            Ok((StatusCode::CREATED, Json(snapshot)).into_response())
         }
         Err(e) => {
             rollback(&mut conn).await;

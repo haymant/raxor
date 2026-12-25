@@ -2,7 +2,7 @@
 //! the typed executable template schema in `template` (WORKFLOW-ADR
 //! Slice 1, LI reversal of E7 projection-only 2026-12-25). The
 //! projection remains observability-only for ACP runs; executable
-//! templates are a separate, flag-gated (`RAXOR_WORKFLOWS=1`),
+//! templates are a separate, flag-gated (on by default; `RAXOR_WORKFLOWS=0` disables),
 //! deterministic path driven by the server worker. Semantic
 //! execution stays in ACP agents (Pilot); no hosted stateless world
 //! or external durable queue (E6 still deferred).

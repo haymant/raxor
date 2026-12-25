@@ -156,7 +156,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/health", get(routes::health))
         // WORKFLOW-ADR Slice 1: executable templates/runs (404 when
-        // RAXOR_WORKFLOWS is off). Registered before the generic
+        // RAXOR_WORKFLOWS=0). Registered before the generic
         // {entity} routes so static segments win.
         .route("/api/v1/workflow-handlers", get(workflows::list_handlers))
         .route(
@@ -166,6 +166,14 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/workflow-templates/{id}",
             get(workflows::get_template),
+        )
+        .route(
+            "/api/v1/workflow-templates/{id}/export",
+            get(workflows::export_template),
+        )
+        .route(
+            "/api/v1/workflow-templates/import",
+            post(workflows::import_template),
         )
         .route(
             "/api/v1/workflow-templates/{id}/revisions",
@@ -196,6 +204,11 @@ pub fn router(state: AppState) -> Router {
             get(workflows::list_runs).post(workflows::create_run),
         )
         .route("/api/v1/workflow-runs/{id}", get(workflows::get_run))
+        .route(
+            "/api/v1/workflow-runs/{id}/export",
+            get(workflows::export_run),
+        )
+        .route("/api/v1/workflow-runs/import", post(workflows::import_run))
         .route(
             "/api/v1/workflow-runs/{id}/events",
             get(workflows::run_events_sse),

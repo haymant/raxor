@@ -1079,6 +1079,158 @@ export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
 
 const TERMINAL = ["completed", "failed", "cancelled"];
 
+
+/** Unknown measurements render as "unknown", never zero (R3-R5). */
+export function fmtUnknown(value: unknown, suffix = ""): string {
+  return value === null || value === undefined ? "unknown" : `${value}${suffix}`;
+}
+
+export function fmtBytes(value: unknown): string {
+  if (typeof value !== "number") return "unknown";
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(2)} GiB`;
+  if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MiB`;
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} KiB`;
+  return `${value} B`;
+}
+
+export function fmtMs(value: unknown): string {
+  if (typeof value !== "number") return "unknown";
+  return value >= 1000 ? `${(value / 1000).toFixed(2)} s` : `${value} ms`;
+}
+
+/** One-line admission summary for a persisted decision row. */
+export function admissionSummary(decision: any): string {
+  const reasons = (decision?.reasons_json ?? [])
+    .map((r: any) => r.code)
+    .join(", ");
+  const override = decision?.override_reason
+    ? ` · override: ${decision.override_reason}`
+    : "";
+  return `${decision?.transition_key ?? "preflight"}: ${decision?.outcome}`
+    + (reasons ? ` (${reasons})` : "") + override;
+}
+
+/**
+ * Usage / timing / resource / admission telemetry for one run
+ * (Waves R3-R5). Snapshot records are shown as latest occupancy,
+ * never summed; unknown values stay "unknown".
+ */
+export function WorkflowTelemetryPanel({ rest, run, onChanged }: {
+  rest: RestFn;
+  run: any;
+  onChanged?: () => void;
+}) {
+  const [error, setError] = useState("");
+  const usage = run?.usage?.stats ?? run?.usage ?? {};
+  const snapshot = usage.latest_snapshot ?? null;
+  const timing = run?.timing ?? {};
+  const resources = run?.resources ?? {};
+  const scope = (name: string) =>
+    (resources.scopes ?? []).find((entry: any) => entry.scope === name);
+  const decisions: any[] = run?.admission_decisions ?? [];
+
+  const override = async (decision: any) => {
+    const reason = window.prompt(
+      "Override reason (recorded in the audit trail):", "");
+    if (!reason?.trim()) return;
+    const res = await rest(
+      `/workflow-runs/${run.workflow_run_id}/admission/${decision.id}/override`,
+      { method: "POST", body: JSON.stringify({ reason: reason.trim() }) });
+    if (!res.ok) {
+      setError(formatWorkflowError(await res.json().catch(() => null),
+        `Override failed (${res.status})`));
+      return;
+    }
+    onChanged?.();
+  };
+
+  const exportRun = async () => {
+    const res = await rest(`/workflow-runs/${run.workflow_run_id}/export`);
+    if (!res.ok) {
+      setError(formatWorkflowError(await res.json().catch(() => null),
+        `Export failed (${res.status})`));
+      return;
+    }
+    const blob = new Blob([JSON.stringify(await res.json(), null, 2)],
+      { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `raxor-workflow-run-${run.workflow_run_id}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <section aria-label="Workflow telemetry" data-slot="workflow-telemetry"
+      style={{ display: "grid", gap: 6, fontSize: 13 }}>
+      <h4 style={{ margin: 0 }}>Usage · timing · resources · admission</h4>
+      <p className="hint" data-slot="workflow-usage" style={{ margin: 0 }}>
+        Usage: input {fmtUnknown(usage.input_tokens)} · output{" "}
+        {fmtUnknown(usage.output_tokens)} · cached{" "}
+        {fmtUnknown(usage.cached_tokens)} · delta records{" "}
+        {fmtUnknown(usage.delta_request_count)} · snapshots{" "}
+        {fmtUnknown(usage.snapshot_count)} · completeness{" "}
+        {usage.completeness ?? "unknown"}
+        {snapshot
+          ? ` · latest context ${fmtUnknown(snapshot.context_used_tokens)}`
+            + `/${fmtUnknown(snapshot.context_size_tokens)}`
+            + ` (${snapshot.provider_id ?? "unknown provider"}`
+            + `/${snapshot.model ?? "unknown model"})`
+          : " · no context snapshot"}
+      </p>
+      <p className="hint" data-slot="workflow-timing" style={{ margin: 0 }}>
+        Timing: queue {fmtMs(timing.queue_wait_ms)} · approval{" "}
+        {fmtMs(timing.approval_wait_ms)} · retry{" "}
+        {fmtMs(timing.retry_delay_ms)} · wall {fmtMs(timing.wall_ms)}
+        {" "}· active (overlap-aware) {fmtMs(timing.active_execution_ms)}
+        {" "}· total work {fmtMs(timing.total_work_ms)}
+        {" "}· critical path {fmtMs(timing.critical_path_ms)}
+        {timing.critical_path_estimated ? " (estimated)" : ""}
+        {" "}· {timing.provenance ?? "unknown provenance"}
+        {timing.quality ? ` · ${timing.quality}` : ""}
+      </p>
+      <p className="hint" data-slot="workflow-resources" style={{ margin: 0 }}>
+        Resources: child task peak RSS{" "}
+        {fmtBytes(scope("child_pid_tree")?.peak_rss_bytes)}
+        {" "}· server peak RSS {fmtBytes(scope("server_process")?.peak_rss_bytes)}
+        {" "}· host available{" "}
+        {fmtBytes(scope("host_system")?.latest_system_available_memory_bytes)}
+        {" "}· GPU/VRAM unknown · samples {fmtUnknown(resources.raw_samples)}
+      </p>
+      {decisions.length ? (
+        <ul data-slot="workflow-admission"
+          style={{ margin: 0, paddingLeft: 18 }}>
+          {decisions.map((decision) => (
+            <li key={decision.id}>
+              Admission {admissionSummary(decision)}
+              {decision.outcome === "require_user_decision"
+                && decision.overridable && !decision.override_reason ? (
+                  <button type="button" className="btn btn-ghost"
+                    style={{ marginLeft: 8 }}
+                    onClick={() => void override(decision)}>
+                    Override…
+                  </button>
+                ) : null}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="hint" style={{ margin: 0 }}>
+          Admission: no resource declarations on this template.
+        </p>
+      )}
+      <div>
+        <button type="button" className="btn btn-ghost"
+          onClick={() => void exportRun()}>
+          Export run JSON
+        </button>
+      </div>
+      {error ? <p className="rx-error" role="alert">{error}</p> : null}
+    </section>
+  );
+}
+
 export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initialTab = "run" }: {
   rest: RestFn;
   conversationId: string;
@@ -1238,7 +1390,9 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initial
       setError(parsed.error);
       return;
     }
-    if (!importName.trim()) {
+    const exportSchema = typeof parsed.value.schema === "string"
+      ? parsed.value.schema : "";
+    if (!importName.trim() && !exportSchema.startsWith("raxor.workflow-")) {
       setError("Template name is required");
       return;
     }
@@ -1246,30 +1400,49 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initial
     setError("");
     setNotice("");
     try {
-      const res = await rest("/workflow-templates", {
-        method: "POST",
-        body: JSON.stringify({
-          name: importName.trim(),
-          definition: parsed.value,
-          publish: true,
-        }),
-      });
+      const res = exportSchema === "raxor.workflow-run-export/v1"
+        ? await rest("/workflow-runs/import", {
+            method: "POST",
+            body: JSON.stringify({
+              export: parsed.value,
+              conversation_id: conversationId,
+            }),
+          })
+        : exportSchema === "raxor.workflow-template-export/v1"
+          ? await rest("/workflow-templates/import", {
+              method: "POST",
+              body: JSON.stringify({ export: parsed.value }),
+            })
+          : await rest("/workflow-templates", {
+              method: "POST",
+              body: JSON.stringify({
+                name: importName.trim(),
+                definition: parsed.value,
+                publish: true,
+              }),
+            });
       const body = await res.json().catch(() => null);
       if (!res.ok) {
         setError(formatWorkflowError(body, `Publish failed (${res.status})`));
         return;
       }
-      setNotice(`Published ${body.name} revision ${body.revision?.revision} `
-        + `(hash ${String(body.revision?.content_hash ?? "").slice(0, 12)}…)`);
+      if (exportSchema === "raxor.workflow-run-export/v1") {
+        setNotice(`Imported run ${body.workflow_run_id} (${body.status}, `
+          + `${body.import_outcome ?? "imported"}) as read-only history`);
+        setRun(body);
+      } else {
+        setNotice(`Published ${body.name} revision ${body.revision?.revision} `
+          + `(hash ${String(body.revision?.content_hash ?? "").slice(0, 12)}…)`);
+        setSelectedId(body.id);
+      }
       await refreshTemplates();
-      setSelectedId(body.id);
       setTab("run");
     } catch (e: any) {
       setError(`Publish failed: ${e?.message ?? e}`);
     } finally {
       setBusy(false);
     }
-  }, [importText, importName, rest, refreshTemplates]);
+  }, [importText, importName, rest, refreshTemplates, conversationId]);
 
   return (
     <div className="rx-dialog-content" aria-label="Run workflow">
@@ -1293,7 +1466,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initial
               placeholder="My workflow" />
           </label>
           <label className="field">
-            <span>Template JSON (validated + published as an immutable revision)</span>
+            <span>Template JSON or workflow export (validated + published as an immutable revision; run exports import as read-only history)</span>
             <textarea value={importText} aria-label="Template JSON" rows={16}
               onChange={(e) => setImportText(e.target.value)}
               style={{ fontFamily: "monospace", fontSize: 12 }} />
@@ -1373,6 +1546,10 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initial
               run={run}
               onChanged={() => void watchRun(run.workflow_run_id)}
             />
+          ) : null}
+          {run ? (
+            <WorkflowTelemetryPanel rest={rest} run={run}
+              onChanged={() => void watchRun(run.workflow_run_id)} />
           ) : null}
           {run ? (
             <p className="hint" role="status" data-slot="workflow-run-status">

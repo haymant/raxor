@@ -12,8 +12,9 @@ pub struct Config {
     pub acp_tunnel_token: Option<String>,
     pub remote_acp_url: Option<String>,
     pub max_artifact_bytes: usize,
-    /// WORKFLOW-ADR Slice 1: executable workflows are opt-in
-    /// (`RAXOR_WORKFLOWS=1`). Off: template/run endpoints 404 and
+    /// WORKFLOW-ADR Wave R6: executable workflows are on by
+    /// default (Pilot passed); the flag remains as a kill switch
+    /// (`RAXOR_WORKFLOWS=0`). Off: template/run endpoints 404 and
     /// the UI hides Run/Create workflow; projection stays.
     pub workflows_enabled: bool,
     /// Wave R4 (§11.2): resource sampling interval, clamped to
@@ -61,9 +62,9 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(100 * 1024 * 1024),
-            workflows_enabled: std::env::var("RAXOR_WORKFLOWS")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+            workflows_enabled: parse_workflows_env(
+                std::env::var("RAXOR_WORKFLOWS").ok().as_deref(),
+            ),
             resource_sample_interval_ms: raxor_execution::resource::SamplingConfig::clamped(
                 std::env::var("RAXOR_RESOURCE_SAMPLE_INTERVAL_MS")
                     .ok()
@@ -101,5 +102,34 @@ impl Config {
     pub fn is_postgres(&self) -> bool {
         self.database_url.starts_with("postgres://")
             || self.database_url.starts_with("postgresql://")
+    }
+}
+
+/// `RAXOR_WORKFLOWS` parsing (Wave R6): on by default; only an
+/// explicit off value (`0`/`false`/`no`/`off`) disables.
+pub fn parse_workflows_env(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None | Some("") => true,
+        Some(v) => !matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_workflows_env;
+
+    #[test]
+    fn workflows_on_by_default_off_only_explicitly() {
+        assert!(parse_workflows_env(None));
+        assert!(parse_workflows_env(Some("")));
+        assert!(parse_workflows_env(Some("1")));
+        assert!(parse_workflows_env(Some("true")));
+        assert!(!parse_workflows_env(Some("0")));
+        assert!(!parse_workflows_env(Some("false")));
+        assert!(!parse_workflows_env(Some("OFF")));
+        assert!(!parse_workflows_env(Some(" no ")));
     }
 }

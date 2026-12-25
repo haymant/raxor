@@ -270,6 +270,34 @@ real-agent confirmation of the elicitation gate (previously
 fake-only); no change needed. Fake equivalent: send
 `question flow please`.
 
+## 12. Executable workflows + telemetry (Waves R3–R6)
+
+Workflows are on by default; `RAXOR_WORKFLOWS=0` disables
+(endpoints 404, palette hides Run/Create workflow).
+
+1. Palette → **Create workflow…** → Import and publish the sample
+   (or paste a `raxor.workflow-template-export/v1` /
+   `raxor.workflow-run-export/v1` export to import it).
+2. **Run workflow** tab → Start run. The readonly executable net,
+   agent-task panel and the **Usage · timing · resources ·
+   admission** panel update from the server snapshot. Unknown
+   measurements read "unknown", never zero; GPU/VRAM is unknown
+   (no sensor).
+3. **Export run JSON** downloads `raxor.workflow-run-export/v1`
+   (credential-shaped fields redacted, `secret_ref` kept).
+   Re-importing it creates a read-only historical run; importing
+   twice returns the same run (`duplicate`).
+4. Admission: declare `resources`/`resource_policy` in the
+   template JSON. A `require_user_decision` decision shows an
+   **Override…** button; the reason is audit-recorded. Hard-limit
+   and allowlist rejects cannot be overridden.
+
+Automated: `cargo test -p raxor-server --test workflow_usage
+--test workflow_timing --test workflow_admission
+--test workflow_export` and the Playwright workflow specs
+(`e2e/browser/workflow-*.spec.ts`). Real-agent workflow smoke is
+an operator check; tests exercise the fake ACP agent.
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |

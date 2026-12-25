@@ -4,8 +4,11 @@
 remaining (E1–E5, LI action each below). Nothing else is open.**
 **Update 2026-12-25: E7 reversed by LI (docs/WORKFLOW-ADR.md
 accepted); deterministic workflow Slice 1 and the Pilot agent-task
-wave (§15.8-12) implemented behind `RAXOR_WORKFLOWS=1`.
-Conversion (§15.13) implemented flag-gated; E6 remains deferred.**
+wave (§15.8-12) implemented behind `RAXOR_WORKFLOWS` (on by default since R6).
+Conversion (§15.13) implemented flag-gated; E6 remains deferred.
+Waves R0–R6 (WORKFLOW-ADR §10) implemented 2026-12-25: usage,
+timing/telemetry, admission, migration guidance + export/import;
+workflows on by default, `RAXOR_WORKFLOWS=0` disables.**
 LI accepted all WAVES defaults 2026-12-24. By wave: A 7/7 done ·
 S1 done · B 10/10 done · C 5 done + C4/C7 closed · D 6/6 done ·
 E: E8/E9 done, E6/E7 closed, E1–E5 external. Every B/C/D item is

@@ -1,5 +1,14 @@
 # Decisions log
 
+- 2026-12-25 Waves R3–R6 implemented (WORKFLOW-ADR §10): R3 usage
+  accounting (delta/snapshot, reconcile, idempotent), R4 monotonic
+  timing + resource telemetry + local-model preflight, R5
+  resource-aware admission with persisted explainable decisions and
+  audited overrides, R6 migration guidance (`docs/MIGRATION.md`),
+  executable-run export/import, and **workflows on by default**
+  (Pilot passed; `RAXOR_WORKFLOWS=0` remains the kill switch —
+  endpoints 404, UI hides Run/Create, projection intact).
+
 - 2026-12-25 WORKFLOW-ADR accepted (LI) — E7 REVERSED: Petri/workflow
   is no longer projection-only permanently. Deterministic executable
   workflows land as Slice 1 (docs/WORKFLOW-ADR.md §15.1-7) behind

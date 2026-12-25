@@ -70,7 +70,7 @@ Vercel) remain, each gated on LI auth/Mac/accounts — see
   but do not drive run execution. Revisit only on explicit LI
   reversal. **[REVERSED — LI, 2026-12-25: `docs/WORKFLOW-ADR.md`
   accepted; deterministic executable workflows (Slice 1) ship
-  behind opt-in `RAXOR_WORKFLOWS=1`, separate from the ACP-run
+  behind `RAXOR_WORKFLOWS` (opt-in at acceptance; on by default since Wave R6, `=0` disables), separate from the ACP-run
   projection, which remains observability-only.]**
 
 

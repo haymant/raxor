@@ -267,3 +267,11 @@ remains read-only and unmodified.
 |---|---|---|
 | `crates/raxor-execution/src/local_model.rs` (R4) | `crates/riga-server/src/local_model.rs` (`FIT_MARGIN_BYTES`, `requested_context`, `resolve_context`, fit-or-CPU-fallback) | Adapted as pure preflight over measured inputs: 1.5 GiB default margin (configurable), context clamps, partial-layer offload estimate, CPU fallback, unknown-sensor refusal. No llama.cpp FFI/download/engine copied; preflight claims no per-task GPU use. |
 | `crates/raxor-execution/src/timing.rs` (R4) | — (RIGA `elapsed_ms: 0` explicitly not ported) | New: monotonic+epoch, segments, overlap rollups, critical path. |
+
+## 11. R5/R6 record
+
+R5 admission (`crates/raxor-execution/src/admission.rs`) and R6
+export/import + flag default are new RAXOR logic; no RIGA code was
+copied for them. Final parity/migration guidance:
+`docs/MIGRATION.md`. RIGA tree remains read-only and unmodified;
+no RIGA crate is a RAXOR dependency.

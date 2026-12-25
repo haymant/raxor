@@ -5,6 +5,7 @@ import {
   childTasks, parseTemplateImport, pendingGates, proposalReviewFlags,
   workflowAnchorId, workflowAnchors,
   proposalScopeSummary, unknownExecutions,
+  admissionSummary, fmtBytes, fmtMs, fmtUnknown,
 } from "./workflows.js";
 
 describe("executable workflow UI helpers", () => {
@@ -201,4 +202,27 @@ describe("executable workflow UI helpers", () => {
     expect(proposalScopeSummary(proposal)).toContain("abcdef012345");
   });
 
+});
+
+describe("telemetry formatting (R3-R5)", () => {
+  it("unknown stays unknown, never zero", () => {
+    expect(fmtUnknown(null)).toBe("unknown");
+    expect(fmtUnknown(undefined)).toBe("unknown");
+    expect(fmtUnknown(0)).toBe("0");
+    expect(fmtBytes(null)).toBe("unknown");
+    expect(fmtBytes(1536 * 1024)).toBe("1.5 MiB");
+    expect(fmtMs(null)).toBe("unknown");
+    expect(fmtMs(2500)).toBe("2.50 s");
+  });
+
+  it("admission summary carries outcome, reasons, override", () => {
+    expect(admissionSummary({
+      transition_key: "map",
+      outcome: "require_user_decision",
+      reasons_json: [{ code: "unknown_telemetry" }],
+      override_reason: "known host",
+    })).toBe("map: require_user_decision (unknown_telemetry) · override: known host");
+    expect(admissionSummary({ outcome: "admit", reasons_json: [] }))
+      .toBe("preflight: admit");
+  });
 });

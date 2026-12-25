@@ -7,40 +7,6 @@ use raxor_server::{build_state, config::Config, router, AppState};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-async fn setup(enabled: bool) -> (axum::Router, String, AppState) {
-    let dir = std::env::temp_dir().join(format!("raxor-wf1-{}", raxor_core::new_id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let cfg = Config {
-        database_url: format!("sqlite://{}/raxor.db", dir.display()),
-        lake_dir: dir.join("lake"),
-        admin_api_key: None,
-        bootstrap_keys_env: None,
-        public_origin: None,
-        bind: "127.0.0.1:0".into(),
-        fake_agent_bin: std::env::var("RAXOR_FAKE_AGENT_BIN").unwrap_or_else(|_| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../target/debug/raxor-fake-agent")
-                .to_string_lossy()
-                .to_string()
-        }),
-        acp_tunnel_token: None,
-        remote_acp_url: None,
-        max_artifact_bytes: 1024 * 1024,
-        workflows_enabled: enabled,
-        resource_sample_interval_ms: 2000,
-        admission_memory_bytes: None,
-        admission_vram_bytes: None,
-        admission_allow_unknown: false,
-        local_model_margin_bytes: 1536 * 1024 * 1024,
-    };
-    let state = build_state(cfg).await.unwrap();
-    let token = std::fs::read_to_string(dir.join("lake/bootstrap-api-key.txt"))
-        .unwrap()
-        .trim()
-        .to_string();
-    (router(state.clone()), token, state)
-}
-
 async fn call(
     app: &axum::Router,
     method: &str,
@@ -81,33 +47,6 @@ async fn call_headers(
     let v: Value =
         serde_json::from_slice(&bytes).unwrap_or(json!({"raw": String::from_utf8_lossy(&bytes)}));
     (status, v)
-}
-
-fn linear_def() -> Value {
-    json!({
-        "schema_version": "raxor.workflow-template.v1",
-        "params": [{"name": "name", "type": "string", "required": true}],
-        "places": [
-            {"key": "start", "is_start": true},
-            {"key": "checked"},
-            {"key": "done", "is_end": true}
-        ],
-        "transitions": [
-            {"key": "validate", "handler_key": "builtin.validate",
-             "args": {"required_pointers": ["/params/name"]}},
-            {"key": "map", "handler_key": "builtin.map",
-             "output_mappings": [
-                {"to": "/greeting", "from": "/params/name"},
-                {"to": "/kind", "literal": "demo"}
-             ]}
-        ],
-        "arcs": [
-            {"from": "start", "to": "validate"},
-            {"from": "validate", "to": "checked"},
-            {"from": "checked", "to": "map"},
-            {"from": "map", "to": "done"}
-        ]
-    })
 }
 
 async fn conversation(app: &axum::Router, token: &str) -> String {
@@ -668,11 +607,12 @@ async fn estimator_fills_missing_request_only_with_enough_samples() {
         .iter()
         .filter(|d| d["estimator_sample_count"] == json!(25))
         .collect();
-    assert!(!with_estimate.is_empty(), "{:?}", done["admission_decisions"]);
-    assert_eq!(
-        with_estimate[0]["estimator_version"],
-        json!("estimator.v1")
+    assert!(
+        !with_estimate.is_empty(),
+        "{:?}",
+        done["admission_decisions"]
     );
+    assert_eq!(with_estimate[0]["estimator_version"], json!("estimator.v1"));
     assert!(
         with_estimate[0]["decision_json"]["effective_memory_request_bytes"]
             .as_u64()
