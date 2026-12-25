@@ -297,6 +297,10 @@ pub struct AcpHandle {
     /// actually taken). Mirrored into folded state `acp.negotiation`
     /// so it persists in acp_sessions.state_json across restarts.
     pub negotiation: Mutex<Value>,
+    /// Local ACP subprocess pid for stdio agents (Wave R4
+    /// child_pid_tree sampling); `None` for remote agents, whose
+    /// process metrics stay unknown.
+    pub child_pid: Mutex<Option<u32>>,
 }
 
 impl AcpHandle {
@@ -313,6 +317,7 @@ impl AcpHandle {
             persist: Mutex::new(None),
             cwd: Mutex::new(None),
             negotiation: Mutex::new(json!({})),
+            child_pid: Mutex::new(None),
         })
     }
     pub async fn bind_persistence(
@@ -503,10 +508,12 @@ pub async fn spawn_stdio(
             };
             anyhow::anyhow!("failed to spawn ACP agent '{command}': {e}{hint}")
         })?;
+    let child_pid = child.id();
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (tx, mut rx) = mpsc::channel::<String>(256);
     let handle = AcpHandle::new(tx);
+    *handle.child_pid.lock().await = child_pid;
     tokio::spawn(async move {
         while let Some(line) = rx.recv().await {
             if stdin.write_all(line.as_bytes()).await.is_err()

@@ -62,6 +62,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0014_usage_records",
         include_str!("../../../migrations/sqlite/0014_usage_records.sql"),
     ),
+    (
+        "0015_timing_resources",
+        include_str!("../../../migrations/sqlite/0015_timing_resources.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -119,6 +123,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0014_usage_records",
         include_str!("../../../migrations/postgres/0014_usage_records.sql"),
+    ),
+    (
+        "0015_timing_resources",
+        include_str!("../../../migrations/postgres/0015_timing_resources.sql"),
     ),
 ];
 

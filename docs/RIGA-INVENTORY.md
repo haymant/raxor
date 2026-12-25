@@ -260,3 +260,10 @@ remains read-only and unmodified.
 | RAXOR module | RIGA source | Treatment |
 |---|---|---|
 | `crates/raxor-execution/src/usage.rs` (R3) | `crates/riga-server/src/usage.rs` | Adapted: per-request record fields, accounting source, per-field completeness, null-not-zero, stable `(timestamp_ms, id)` cursor pagination clamped to 25, idempotent append by id. Changes: RAXOR dimension ids (task/provider-run/workflow-run/template/conversation) instead of RIGA session/scenario; explicit delta-vs-snapshot semantics (snapshots never summed); completeness re-derived server-side; provider/model breakdown + cross-dimension reconciliation. RIGA secure-store persistence not copied — RAXOR `usage_records` table (migration 0014). |
+
+## 10. R4 provenance record
+
+| RAXOR module | RIGA source | Treatment |
+|---|---|---|
+| `crates/raxor-execution/src/local_model.rs` (R4) | `crates/riga-server/src/local_model.rs` (`FIT_MARGIN_BYTES`, `requested_context`, `resolve_context`, fit-or-CPU-fallback) | Adapted as pure preflight over measured inputs: 1.5 GiB default margin (configurable), context clamps, partial-layer offload estimate, CPU fallback, unknown-sensor refusal. No llama.cpp FFI/download/engine copied; preflight claims no per-task GPU use. |
+| `crates/raxor-execution/src/timing.rs` (R4) | — (RIGA `elapsed_ms: 0` explicitly not ported) | New: monotonic+epoch, segments, overlap rollups, critical path. |

@@ -28,6 +28,9 @@
 //! the crate adds no dependency beyond serde/tokio.
 
 pub mod fake;
+pub mod local_model;
+pub mod resource;
+pub mod timing;
 pub mod usage;
 
 use serde::{Deserialize, Serialize};
@@ -475,7 +478,9 @@ pub enum ResourceScope {
     Task {
         task_id: String,
     },
-    System,
+    /// Host-wide environment sample; never task-attributable.
+    #[serde(alias = "system")]
+    HostSystem,
     Gpu {
         device_index: u32,
     },
@@ -495,8 +500,14 @@ pub enum SampleValidity {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceSample {
     pub scope: ResourceScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
     /// RFC 3339 wall-clock audit timestamp.
     pub sampled_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_at_ms: Option<u64>,
     pub source: String,
     pub validity: SampleValidity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -517,13 +528,20 @@ pub struct ResourceSample {
     pub vram_available_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_load_state: Option<String>,
+    /// Child-pid-tree samples: true when the tree could not be
+    /// fully identified/sampled (§11.2 partial coverage).
+    #[serde(default)]
+    pub partial_coverage: bool,
 }
 
 impl ResourceSample {
     pub fn unknown(scope: ResourceScope, sampled_at: impl Into<String>, source: &str) -> Self {
         Self {
             scope,
+            task_id: None,
+            workflow_run_id: None,
             sampled_at: sampled_at.into(),
+            sampled_at_ms: None,
             source: source.into(),
             validity: SampleValidity::Unknown,
             cpu_time_ms: None,
@@ -535,6 +553,7 @@ impl ResourceSample {
             vram_used_bytes: None,
             vram_available_bytes: None,
             model_load_state: None,
+            partial_coverage: false,
         }
     }
 }

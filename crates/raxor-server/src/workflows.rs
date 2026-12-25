@@ -52,6 +52,310 @@ fn monotonic_nanos() -> String {
         .to_string()
 }
 
+fn monotonic_ms_now() -> u64 {
+    monotonic_nanos().parse::<u128>().unwrap_or(0) as u64 / 1_000_000
+}
+
+/// Wave R4 timing finalize for one execution + its task, inside
+/// the caller's transaction. Elapsed is same-epoch monotonic only:
+/// a claim left by a previous process epoch finalizes with
+/// `execution_elapsed_ms = NULL` and quality
+/// `unknown_cross_epoch` — never a subtracted guess.
+async fn finalize_timing_conn(
+    st: &AppState,
+    conn: &mut AnyConnection,
+    execution_id: &str,
+    task_id: &str,
+    retry_delay_ms: Option<i64>,
+) -> anyhow::Result<()> {
+    let row = fetch_one_conn(
+        st,
+        conn,
+        "SELECT process_epoch, monotonic_start_nanos, queue_wait_ms, \
+         approval_wait_ms FROM transition_executions WHERE id = ?",
+        &[json!(execution_id)],
+    )
+    .await?;
+    let Some(row) = row else { return Ok(()) };
+    let end_nanos = monotonic_nanos();
+    let same_epoch = row["process_epoch"].as_str() == Some(process_epoch());
+    let elapsed_ms: Option<i64> = if same_epoch {
+        let start: u128 = row["monotonic_start_nanos"]
+            .as_str()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let end: u128 = end_nanos.parse().unwrap_or(0);
+        end.checked_sub(start).map(|ns| (ns / 1_000_000) as i64)
+    } else {
+        None
+    };
+    let approval_ms = row["approval_wait_ms"].as_i64().unwrap_or(0);
+    let active_ms = elapsed_ms.map(|e| (e - approval_ms).max(0));
+    let queue_ms = row["queue_wait_ms"].as_i64();
+    let total_ms = match (queue_ms, elapsed_ms) {
+        (Some(q), Some(e)) => Some(q + e),
+        _ => None,
+    };
+    let quality = if !same_epoch {
+        "unknown_cross_epoch"
+    } else if queue_ms.is_none() {
+        "partial_queue_unknown"
+    } else {
+        "measured"
+    };
+    for (table, id) in [("transition_executions", execution_id), ("tasks", task_id)] {
+        exec_conn(
+            st,
+            conn,
+            &format!(
+                "UPDATE {table} SET execution_elapsed_ms = ?, \
+                 active_execution_ms = ?, approval_wait_ms = ?, \
+                 retry_delay_ms = COALESCE(?, retry_delay_ms, 0), \
+                 total_elapsed_ms = ?, monotonic_end_nanos = ?, \
+                 timing_provenance = 'server_measured', \
+                 timing_quality = ? WHERE id = ?"
+            ),
+            &[
+                elapsed_ms.map(|v| json!(v)).unwrap_or(Value::Null),
+                active_ms.map(|v| json!(v)).unwrap_or(Value::Null),
+                json!(approval_ms),
+                retry_delay_ms.map(|v| json!(v)).unwrap_or(Value::Null),
+                total_ms.map(|v| json!(v)).unwrap_or(Value::Null),
+                json!(end_nanos.clone()),
+                json!(quality),
+                json!(id),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Finalize timing for a child task row only (subagent children
+/// share the parent transition execution).
+async fn finalize_task_timing(st: &AppState, task_id: &str) {
+    let Ok(Some(row)) = fetch_one(
+        &st.pool,
+        "SELECT process_epoch, monotonic_start_nanos, approval_wait_ms \
+         FROM tasks WHERE id = ?",
+        &[json!(task_id)],
+    )
+    .await
+    else {
+        return;
+    };
+    let end_nanos = monotonic_nanos();
+    let same_epoch = row["process_epoch"].as_str() == Some(process_epoch());
+    let elapsed_ms: Option<i64> = if same_epoch {
+        let start: u128 = row["monotonic_start_nanos"]
+            .as_str()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let end: u128 = end_nanos.parse().unwrap_or(0);
+        end.checked_sub(start).map(|ns| (ns / 1_000_000) as i64)
+    } else {
+        None
+    };
+    let approval_ms = row["approval_wait_ms"].as_i64().unwrap_or(0);
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE tasks SET execution_elapsed_ms = ?, \
+         active_execution_ms = ?, approval_wait_ms = ?, \
+         retry_delay_ms = COALESCE(retry_delay_ms, 0), \
+         total_elapsed_ms = ?, monotonic_end_nanos = ?, \
+         timing_provenance = 'server_measured', timing_quality = ? \
+         WHERE id = ?",
+        &[
+            elapsed_ms.map(|v| json!(v)).unwrap_or(Value::Null),
+            elapsed_ms
+                .map(|e| json!((e - approval_ms).max(0)))
+                .unwrap_or(Value::Null),
+            json!(approval_ms),
+            elapsed_ms.map(|v| json!(v)).unwrap_or(Value::Null),
+            json!(end_nanos),
+            json!(if same_epoch {
+                "partial_queue_unknown"
+            } else {
+                "unknown_cross_epoch"
+            }),
+            json!(task_id),
+        ],
+    )
+    .await;
+}
+
+/// Finalize run-level timing at a terminal transition. Queue is
+/// create->first-claim, execution is first-claim->terminal, total
+/// is create->terminal, all same-epoch monotonic or NULL.
+async fn finalize_run_timing_conn(
+    st: &AppState,
+    conn: &mut AnyConnection,
+    run_id: &str,
+) -> anyhow::Result<()> {
+    let row = fetch_one_conn(
+        st,
+        conn,
+        "SELECT process_epoch, monotonic_start_nanos, \
+         monotonic_started_nanos FROM workflow_runs WHERE id = ?",
+        &[json!(run_id)],
+    )
+    .await?;
+    let Some(row) = row else { return Ok(()) };
+    let end_nanos = monotonic_nanos();
+    let same_epoch = row["process_epoch"].as_str() == Some(process_epoch());
+    let parse = |v: &Value| -> Option<u128> { v.as_str().and_then(|s| s.parse().ok()) };
+    let (queue_ms, execution_ms, total_ms) = if same_epoch {
+        let start = parse(&row["monotonic_start_nanos"]);
+        let started = parse(&row["monotonic_started_nanos"]);
+        let end: u128 = end_nanos.parse().unwrap_or(0);
+        let total = start
+            .and_then(|s| end.checked_sub(s))
+            .map(|ns| (ns / 1_000_000) as i64);
+        let queue = match (start, started) {
+            (Some(s), Some(t)) => t.checked_sub(s).map(|ns| (ns / 1_000_000) as i64),
+            _ => None,
+        };
+        let execution = match (total, queue) {
+            (Some(t), Some(q)) => Some((t - q).max(0)),
+            _ => None,
+        };
+        (queue, execution, total)
+    } else {
+        (None, None, None)
+    };
+    // Approval/retry aggregates over executions: sum of known
+    // values, NULL when any execution is unmeasured.
+    let agg = fetch_conn(
+        st,
+        conn,
+        "SELECT approval_wait_ms, retry_delay_ms FROM transition_executions \
+         WHERE workflow_run_id = ?",
+        &[json!(run_id)],
+    )
+    .await?;
+    let sum_known = |key: &str| -> Option<i64> {
+        if agg.is_empty() || agg.iter().any(|r| r[key].is_null()) {
+            if agg.is_empty() {
+                return Some(0);
+            }
+            return None;
+        }
+        Some(agg.iter().filter_map(|r| r[key].as_i64()).sum())
+    };
+    exec_conn(
+        st,
+        conn,
+        "UPDATE workflow_runs SET queue_wait_ms = ?, \
+         execution_elapsed_ms = ?, approval_wait_ms = ?, \
+         retry_delay_ms = ?, total_elapsed_ms = ?, \
+         monotonic_end_nanos = ?, \
+         timing_provenance = 'server_measured', timing_quality = ? \
+         WHERE id = ?",
+        &[
+            queue_ms.map(|v| json!(v)).unwrap_or(Value::Null),
+            execution_ms.map(|v| json!(v)).unwrap_or(Value::Null),
+            sum_known("approval_wait_ms")
+                .map(|v| json!(v))
+                .unwrap_or(Value::Null),
+            sum_known("retry_delay_ms")
+                .map(|v| json!(v))
+                .unwrap_or(Value::Null),
+            total_ms.map(|v| json!(v)).unwrap_or(Value::Null),
+            json!(end_nanos),
+            json!(if same_epoch {
+                "measured"
+            } else {
+                "unknown_cross_epoch"
+            }),
+            json!(run_id),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Resolve the local ACP child pid for a task, when its session is
+/// a local stdio subprocess. Remote agents: `None` (unknown).
+async fn task_child_pid(st: &AppState, task_id: &str) -> Option<u32> {
+    let row = fetch_one(
+        &st.pool,
+        "SELECT session_record_id FROM tasks WHERE id = ?",
+        &[json!(task_id)],
+    )
+    .await
+    .ok()
+    .flatten()?;
+    let session_id = row["session_record_id"].as_str()?;
+    let handle = {
+        let registry = st.acp.lock().await;
+        registry.sessions.get(session_id).cloned()?
+    };
+    let pid = *handle.child_pid.lock().await;
+    pid
+}
+
+/// Wave R4 sampler: server_process + host_system environment
+/// samples plus child_pid_tree when the agent subprocess is
+/// identifiable, at claim start, every configured interval, and
+/// at handler end. Short tasks get start/end samples only.
+fn spawn_resource_sampler(
+    st: AppState,
+    run_id: String,
+    execution_id: String,
+    task_id: String,
+    agent_handler: bool,
+) -> tokio::sync::oneshot::Sender<()> {
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let interval = Duration::from_millis(st.cfg.resource_sample_interval_ms.max(50));
+        loop {
+            let mut scopes = vec![
+                raxor_execution::ResourceScope::ServerProcess,
+                raxor_execution::ResourceScope::HostSystem,
+            ];
+            if agent_handler {
+                if let Some(pid) = task_child_pid(&st, &task_id).await {
+                    scopes.push(raxor_execution::ResourceScope::ChildPidTree { root_pid: pid });
+                }
+            }
+            for scope in scopes {
+                let mut sample = st.resource_monitor.sample_scope(scope);
+                sample.task_id = Some(task_id.clone());
+                sample.workflow_run_id = Some(run_id.clone());
+                let _ = crate::telemetry::record_resource_sample(
+                    &st.pool,
+                    &sample,
+                    Some(&execution_id),
+                )
+                .await;
+            }
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                _ = tokio::time::sleep(interval) => {}
+            }
+        }
+        // Final sample at handler end.
+        let mut scopes = vec![
+            raxor_execution::ResourceScope::ServerProcess,
+            raxor_execution::ResourceScope::HostSystem,
+        ];
+        if agent_handler {
+            if let Some(pid) = task_child_pid(&st, &task_id).await {
+                scopes.push(raxor_execution::ResourceScope::ChildPidTree { root_pid: pid });
+            }
+        }
+        for scope in scopes {
+            let mut sample = st.resource_monitor.sample_scope(scope);
+            sample.task_id = Some(task_id.clone());
+            sample.workflow_run_id = Some(run_id.clone());
+            let _ =
+                crate::telemetry::record_resource_sample(&st.pool, &sample, Some(&execution_id))
+                    .await;
+        }
+    });
+    stop_tx
+}
+
 fn gate(st: &AppState) -> Result<(), ApiError> {
     if st.cfg.workflows_enabled {
         Ok(())
@@ -615,6 +919,16 @@ fn run_response(run: &Value) -> Value {
         "created_at": run["created_at"],
         "started_at": run["started_at"],
         "completed_at": run["completed_at"],
+        "timing": {
+            "queue_wait_ms": run["queue_wait_ms"],
+            "execution_elapsed_ms": run["execution_elapsed_ms"],
+            "approval_wait_ms": run["approval_wait_ms"],
+            "retry_delay_ms": run["retry_delay_ms"],
+            "total_elapsed_ms": run["total_elapsed_ms"],
+            "process_epoch": run["process_epoch"],
+            "provenance": run["timing_provenance"],
+            "quality": run["timing_quality"],
+        },
     })
 }
 
@@ -821,8 +1135,10 @@ pub async fn create_run(
             "INSERT INTO workflow_runs (id, owner_id, conversation_id, \
              workflow_template_id, workflow_template_revision_id, \
              template_revision, template_hash, status, params_json, \
-             workspace_id, worktree_id, event_sequence, created_by, created_at) \
-             VALUES (?,?,?,?,?,?,?,'queued',?,?,?,0,?,?)",
+             workspace_id, worktree_id, event_sequence, created_by, created_at, \
+             process_epoch, monotonic_start_nanos, timing_provenance, \
+             timing_quality) \
+             VALUES (?,?,?,?,?,?,?,'queued',?,?,?,0,?,?,?,?,?,?)",
             &[
                 json!(run_id),
                 json!(owner_id),
@@ -839,6 +1155,10 @@ pub async fn create_run(
                 worktree_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
                 json!(owner_id),
                 json!(now),
+                json!(process_epoch()),
+                json!(monotonic_nanos()),
+                json!("server_measured"),
+                json!("measured"),
             ],
         )
         .await?;
@@ -880,7 +1200,12 @@ pub async fn create_run(
                     json!(format!("initial:{}", place.key)),
                     json!(place.key),
                     json!(normalized_params.to_string()),
-                    json!(json!({"event_sequence": sequence}).to_string()),
+                    json!(json!({
+                        "event_sequence": sequence,
+                        "process_epoch": process_epoch(),
+                        "monotonic_nanos": monotonic_nanos(),
+                    })
+                    .to_string()),
                     json!(now_rfc3339()),
                     json!(now_rfc3339()),
                 ],
@@ -967,6 +1292,118 @@ pub async fn list_runs(
     };
     let items: Vec<Value> = rows.iter().map(run_response).collect();
     Ok(Json(json!({ "items": items })).into_response())
+}
+
+/// Wave R4 snapshot timing: overlap-aware rollup over execution
+/// intervals (monotonic offsets, same epoch only) with critical
+/// path dependencies inferred from the template graph — labelled
+/// estimated, per §11.1. Queue/approval/retry are run aggregates.
+fn timing_summary_json(run: &Value, executions: &[Value], definition: &Value) -> Value {
+    use raxor_execution::timing::{rollup, IntervalKind, TimingInterval};
+    let epoch = run["process_epoch"].as_str();
+    let starts: Vec<Option<u64>> = executions
+        .iter()
+        .map(|e| {
+            if e["process_epoch"].as_str() == epoch && epoch.is_some() {
+                e["monotonic_start_nanos"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u128>().ok())
+                    .map(|ns| (ns / 1_000_000) as u64)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let origin = starts.iter().filter_map(|s| *s).min().unwrap_or(0);
+    // transition_key -> producing transition keys (via places)
+    let mut producers: HashMap<String, Vec<String>> = HashMap::new();
+    if let (Some(arcs), Some(transitions)) = (
+        definition["arcs"].as_array(),
+        definition["transitions"].as_array(),
+    ) {
+        let transition_keys: HashSet<&str> = transitions
+            .iter()
+            .filter_map(|t| t["key"].as_str())
+            .collect();
+        for arc in arcs {
+            let (from, to) = (
+                arc["from"].as_str().unwrap_or(""),
+                arc["to"].as_str().unwrap_or(""),
+            );
+            if transition_keys.contains(from) {
+                // transition -> place: record place producer
+                producers
+                    .entry(format!("place:{to}"))
+                    .or_default()
+                    .push(from.to_string());
+            } else if transition_keys.contains(to) {
+                producers
+                    .entry(to.to_string())
+                    .or_default()
+                    .push(format!("place:{from}"));
+            }
+        }
+    }
+    let mut intervals: Vec<TimingInterval> = Vec::new();
+    for (execution, start) in executions.iter().zip(starts.iter()) {
+        let id = execution["id"].as_str().unwrap_or("").to_string();
+        let elapsed = execution["execution_elapsed_ms"].as_i64();
+        let mut interval = match (start, elapsed) {
+            (Some(start), Some(elapsed)) if elapsed >= 0 => TimingInterval::new(
+                id.clone(),
+                IntervalKind::Execution,
+                start.saturating_sub(origin),
+                start.saturating_sub(origin) + elapsed as u64,
+            ),
+            _ => TimingInterval::unknown(id.clone(), IntervalKind::Execution),
+        };
+        // Dependencies: executions of transitions producing this
+        // transition's input places, completed before it started.
+        let transition_key = execution["transition_key"].as_str().unwrap_or("");
+        let mut deps = Vec::new();
+        if let Some(places) = producers.get(transition_key) {
+            for place in places {
+                if let Some(producer_keys) = producers.get(place) {
+                    for producer_key in producer_keys {
+                        for other in executions {
+                            if other["transition_key"].as_str() == Some(producer_key.as_str())
+                                && other["id"].as_str() != Some(id.as_str())
+                                && other["status"] == "completed"
+                            {
+                                if let Some(other_id) = other["id"].as_str() {
+                                    if !deps.contains(&other_id.to_string()) {
+                                        deps.push(other_id.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        interval.depends_on = deps;
+        intervals.push(interval);
+    }
+    let wall = run["total_elapsed_ms"]
+        .as_i64()
+        .filter(|v| *v >= 0)
+        .map(|v| v as u64);
+    let rolled = rollup(&intervals, wall, false);
+    json!({
+        "wall_ms": rolled.wall_ms,
+        "active_execution_ms": rolled.active_execution_ms,
+        "total_work_ms": rolled.total_work_ms,
+        "queue_wait_ms": run["queue_wait_ms"],
+        "approval_wait_ms": run["approval_wait_ms"],
+        "retry_delay_ms": run["retry_delay_ms"],
+        "critical_path_ms": rolled.critical_path_ms,
+        "critical_path_ids": rolled.critical_path_ids,
+        "critical_path_estimated": rolled.critical_path_estimated,
+        "unknown_intervals": rolled.unknown_intervals,
+        "provenance": run["timing_provenance"],
+        "quality": run["timing_quality"],
+        "process_epoch": run["process_epoch"],
+    })
 }
 
 async fn run_snapshot(st: &AppState, run: &Value) -> Result<Value, ApiError> {
@@ -1096,6 +1533,23 @@ async fn run_snapshot_txn(
         .iter()
         .map(crate::telemetry::row_to_usage_record)
         .collect();
+    // Wave R4: resource samples/rollups for this run.
+    let resource_samples = fetch_conn(
+        st,
+        conn,
+        "SELECT * FROM resource_samples WHERE workflow_run_id = ? \
+         ORDER BY sampled_at_ms, id",
+        std::slice::from_ref(&run_id),
+    )
+    .await?;
+    let resource_rollups = fetch_conn(
+        st,
+        conn,
+        "SELECT * FROM resource_rollups WHERE workflow_run_id = ? \
+         ORDER BY bucket_start_ms, metric",
+        std::slice::from_ref(&run_id),
+    )
+    .await?;
     // Definition shown is pinned revision ∪ accepted overlays (§7.2);
     // the pinned revision itself is returned separately, unmutated.
     let pinned = revision
@@ -1133,7 +1587,7 @@ async fn run_snapshot_txn(
         .collect();
     let mut out = run_response(run);
     if let Some(obj) = out.as_object_mut() {
-        obj.insert("definition".into(), union);
+        obj.insert("definition".into(), union.clone());
         obj.insert("pinned_definition".into(), pinned);
         obj.insert("tokens".into(), json!(tokens));
         obj.insert("transition_executions".into(), json!(executions));
@@ -1153,6 +1607,16 @@ async fn run_snapshot_txn(
             "usage_records".into(),
             serde_json::to_value(&usage_records).unwrap_or(json!([])),
         );
+        obj.insert(
+            "timing".into(),
+            timing_summary_json(run, &executions, &union),
+        );
+        obj.insert(
+            "resources".into(),
+            crate::telemetry::resource_summary_json(&resource_samples, &resource_rollups),
+        );
+        obj.insert("resource_samples".into(), json!(resource_samples));
+        obj.insert("resource_rollups".into(), json!(resource_rollups));
     }
     // R2 (§15.15): navigation anchors projected from the
     // normalized records above — task/tool/transition/gate/
@@ -1493,6 +1957,9 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                     .insert(claim.execution_id.clone());
                 if let Some(delay) = claim.transition.delay_ms {
                     // Bounded deterministic delay; poll for cancel.
+                    // Measured monotonic delay counts as queue wait
+                    // (scheduled wait before handler start, R4).
+                    let delay_start = Instant::now();
                     let mut waited = 0u64;
                     while waited < delay {
                         let slice = (delay - waited).min(25);
@@ -1501,6 +1968,29 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                         if is_cancel_requested(st, run_id).await {
                             break;
                         }
+                    }
+                    let measured_delay_ms = delay_start.elapsed().as_millis() as i64;
+                    for (table, id) in [
+                        ("transition_executions", claim.execution_id.clone()),
+                        ("tasks", claim.task_id.clone()),
+                    ] {
+                        let _ = crate::db::execute(
+                            &st.pool,
+                            &format!(
+                                "UPDATE {table} SET started_at = ?, \
+                                 monotonic_start_nanos = ?, \
+                                 queue_wait_ms = CASE WHEN queue_wait_ms IS NULL \
+                                   THEN NULL ELSE queue_wait_ms + ? END \
+                                 WHERE id = ?"
+                            ),
+                            &[
+                                json!(now_rfc3339()),
+                                json!(monotonic_nanos()),
+                                json!(measured_delay_ms),
+                                json!(id),
+                            ],
+                        )
+                        .await;
                     }
                 }
                 if is_cancel_requested(st, run_id).await {
@@ -1527,7 +2017,20 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                     params: &params,
                     tokens: &token_map,
                 };
+                let sampler_stop = spawn_resource_sampler(
+                    st.clone(),
+                    run_id.to_string(),
+                    claim.execution_id.clone(),
+                    claim.task_id.clone(),
+                    matches!(
+                        claim.transition.handler_key.as_str(),
+                        "raxor.agent_task" | "raxor.subagent_dispatch"
+                    ),
+                );
                 let outcome = execute_handler(st, run_id, &claim, &ctx).await;
+                let _ = sampler_stop.send(());
+                // Let the sampler write its final sample.
+                tokio::time::sleep(Duration::from_millis(10)).await;
                 st.workflow_live_claims
                     .lock()
                     .unwrap()
@@ -1547,7 +2050,25 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                     Err(failure) => {
                         if let Some(backoff) = fail_claim(st, run_id, &claim, &failure).await? {
                             if backoff > 0 {
+                                let retry_start = Instant::now();
                                 tokio::time::sleep(Duration::from_millis(backoff)).await;
+                                // Measured retry delay (R4), replacing
+                                // the declared backoff recorded at
+                                // fail time.
+                                let measured = retry_start.elapsed().as_millis() as i64;
+                                for (table, id) in [
+                                    ("transition_executions", claim.execution_id.clone()),
+                                    ("tasks", claim.task_id.clone()),
+                                ] {
+                                    let _ = crate::db::execute(
+                                        &st.pool,
+                                        &format!(
+                                            "UPDATE {table} SET retry_delay_ms = ? WHERE id = ?"
+                                        ),
+                                        &[json!(measured), json!(id)],
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }
@@ -1803,6 +2324,50 @@ enum GateWait {
 /// deadline interrupt the wait.
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_gate(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    provider_run_id: &str,
+    kind: &str,
+    gate_id: &str,
+    deadline: Instant,
+    driver: Option<&crate::acp_executor::DriverContext>,
+) -> GateWait {
+    // Wave R4: approval/elicitation wait measured monotonic and
+    // accumulated on the execution + task (separate from active
+    // execution time).
+    let gate_start = Instant::now();
+    let outcome = wait_for_gate_inner(
+        st,
+        run_id,
+        claim,
+        provider_run_id,
+        kind,
+        gate_id,
+        deadline,
+        driver,
+    )
+    .await;
+    let waited_ms = gate_start.elapsed().as_millis() as i64;
+    for (table, id) in [
+        ("transition_executions", claim.execution_id.clone()),
+        ("tasks", claim.task_id.clone()),
+    ] {
+        let _ = crate::db::execute(
+            &st.pool,
+            &format!(
+                "UPDATE {table} SET approval_wait_ms = \
+                 COALESCE(approval_wait_ms, 0) + ? WHERE id = ?"
+            ),
+            &[json!(waited_ms), json!(id)],
+        )
+        .await;
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_gate_inner(
     st: &AppState,
     run_id: &str,
     claim: &Claim,
@@ -2303,8 +2868,9 @@ async fn execute_subagent_dispatch(
             &st.pool,
             "INSERT INTO tasks (id, workflow_run_id, transition_execution_id, \
              parent_task_id, kind, status, executor_key, input_json, \
-             created_at, started_at) \
-             VALUES (?,?,?,?,'agent_task','running',?,?,?,?)",
+             created_at, started_at, queued_at, process_epoch, \
+             monotonic_start_nanos, timing_provenance, timing_quality) \
+             VALUES (?,?,?,?,'agent_task','running',?,?,?,?,?,?,?,?,?)",
             &[
                 json!(child_task_id),
                 json!(run_id),
@@ -2321,6 +2887,11 @@ async fn execute_subagent_dispatch(
                 .to_string()),
                 json!(now.clone()),
                 json!(now.clone()),
+                json!(now.clone()),
+                json!(process_epoch()),
+                json!(monotonic_nanos()),
+                json!("server_measured"),
+                json!("partial_queue_unknown"),
             ],
         )
         .await
@@ -2457,6 +3028,7 @@ async fn execute_subagent_dispatch(
             ],
         )
         .await;
+        finalize_task_timing(st, &child.task_id).await;
     }
     let mut output = outcome.to_json();
     output["child_task_ids"] = json!(outcome
@@ -4760,8 +5332,15 @@ async fn claim_next_txn(
                         st,
                         conn,
                         "UPDATE workflow_runs SET status = 'running', \
-                         started_at = COALESCE(started_at, ?) WHERE id = ?",
-                        &[json!(now_rfc3339()), json!(run_id)],
+                         started_at = COALESCE(started_at, ?), \
+                         monotonic_started_nanos = \
+                           COALESCE(monotonic_started_nanos, ?) \
+                         WHERE id = ?",
+                        &[
+                            json!(now_rfc3339()),
+                            json!(monotonic_nanos()),
+                            json!(run_id),
+                        ],
                     )
                     .await?;
                     append_event(
@@ -4799,6 +5378,38 @@ async fn claim_next_txn(
                     vec![]
                 };
                 let depth = transition.args["_depth"].as_u64().unwrap_or(0);
+                // Wave R4 queue wait: claim monotonic minus the
+                // last-arriving input token's monotonic stamp,
+                // same epoch only; otherwise NULL (unknown).
+                let claim_mono_ms = monotonic_ms_now();
+                let token_monos: Vec<Option<u64>> = consumed
+                    .iter()
+                    .map(|(_, token)| {
+                        let prov = &token["provenance_json"];
+                        if prov["process_epoch"].as_str() == Some(process_epoch()) {
+                            prov["monotonic_nanos"]
+                                .as_str()
+                                .and_then(|v| v.parse::<u128>().ok())
+                                .map(|ns| (ns / 1_000_000) as u64)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let queue_wait_ms: Option<i64> =
+                    if !token_monos.is_empty() && token_monos.iter().all(|m| m.is_some()) {
+                        let last = token_monos.iter().filter_map(|m| *m).max().unwrap_or(0);
+                        Some(claim_mono_ms.saturating_sub(last) as i64)
+                    } else if consumed.is_empty() {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                let queued_at = consumed
+                    .iter()
+                    .filter_map(|(_, t)| t["created_at"].as_str())
+                    .max()
+                    .map(str::to_string);
                 exec_conn(
                     st,
                     conn,
@@ -4806,8 +5417,10 @@ async fn claim_next_txn(
                      transition_key, token_binding_key, attempt, status, \
                      handler_key, handler_schema_version, output_json, \
                      claim_epoch, effect_status, depth, \
-                     created_at, started_at) \
-                     VALUES (?,?,?,?,?,'claimed',?,?,?,?,'intent',?,?,?)",
+                     created_at, started_at, queued_at, queue_wait_ms, \
+                     process_epoch, monotonic_start_nanos, \
+                     timing_provenance, timing_quality) \
+                     VALUES (?,?,?,?,?,'claimed',?,?,?,?,'intent',?,?,?,?,?,?,?,?,?)",
                     &[
                         json!(execution_id),
                         json!(run_id),
@@ -4821,6 +5434,16 @@ async fn claim_next_txn(
                         json!(depth),
                         json!(now.clone()),
                         json!(now.clone()),
+                        queued_at.clone().map(|v| json!(v)).unwrap_or(Value::Null),
+                        queue_wait_ms.map(|v| json!(v)).unwrap_or(Value::Null),
+                        json!(process_epoch()),
+                        json!(monotonic_nanos()),
+                        json!("server_measured"),
+                        json!(if queue_wait_ms.is_some() {
+                            "measured"
+                        } else {
+                            "partial_queue_unknown"
+                        }),
                     ],
                 )
                 .await?;
@@ -4857,8 +5480,10 @@ async fn claim_next_txn(
                     conn,
                     "INSERT INTO tasks (id, workflow_run_id, \
                      transition_execution_id, kind, status, executor_key, \
-                     input_json, created_at, started_at) \
-                     VALUES (?,?,?,?, 'running',?,?,?,?)",
+                     input_json, created_at, started_at, queued_at, \
+                     queue_wait_ms, process_epoch, monotonic_start_nanos, \
+                     timing_provenance, timing_quality) \
+                     VALUES (?,?,?,?, 'running',?,?,?,?,?,?,?,?,?,?)",
                     &[
                         json!(task_id),
                         json!(run_id),
@@ -4874,6 +5499,16 @@ async fn claim_next_txn(
                         .to_string()),
                         json!(now.clone()),
                         json!(now),
+                        queued_at.map(|v| json!(v)).unwrap_or(Value::Null),
+                        queue_wait_ms.map(|v| json!(v)).unwrap_or(Value::Null),
+                        json!(process_epoch()),
+                        json!(monotonic_nanos()),
+                        json!("server_measured"),
+                        json!(if queue_wait_ms.is_some() {
+                            "measured"
+                        } else {
+                            "partial_queue_unknown"
+                        }),
                     ],
                 )
                 .await?;
@@ -4950,6 +5585,7 @@ async fn claim_next_txn(
             &[json!(now_rfc3339()), json!(run_id)],
         )
         .await?;
+        finalize_run_timing_conn(st, conn, run_id).await?;
         append_event(
             st,
             conn,
@@ -5213,7 +5849,12 @@ async fn insert_token(
             json!(place_key),
             json!(state),
             json!(payload.to_string()),
-            json!(json!({"event_sequence": event_sequence}).to_string()),
+            json!(json!({
+                "event_sequence": event_sequence,
+                "process_epoch": process_epoch(),
+                "monotonic_nanos": monotonic_nanos(),
+            })
+            .to_string()),
             json!(now_rfc3339()),
             json!(now_rfc3339()),
         ],
@@ -5241,6 +5882,9 @@ async fn fail_run_txn(
         ],
     )
     .await?;
+    if let Some(run_id) = run["id"].as_str() {
+        finalize_run_timing_conn(st, conn, run_id).await?;
+    }
     append_event(
         st,
         conn,
@@ -5299,6 +5943,7 @@ async fn complete_claim(
             }
         }
         let now = now_rfc3339();
+        finalize_timing_conn(st, &mut conn, &claim.execution_id, &claim.task_id, None).await?;
         exec_conn(
             st,
             &mut conn,
@@ -5605,6 +6250,14 @@ async fn fail_claim(
             let backoff = (claim.transition.retry.backoff_ms
                 << (claim.attempt - 1).clamp(0, 4) as u32)
                 .min(30_000);
+            finalize_timing_conn(
+                st,
+                &mut conn,
+                &claim.execution_id,
+                &claim.task_id,
+                Some(backoff as i64),
+            )
+            .await?;
             append_event(
                 st,
                 &mut conn,
@@ -5633,6 +6286,7 @@ async fn fail_claim(
             )
             .await?;
         }
+        finalize_timing_conn(st, &mut conn, &claim.execution_id, &claim.task_id, None).await?;
         route_failure(
             st,
             &mut conn,
@@ -5706,6 +6360,25 @@ async fn finalize_cancel_txn(
     .iter()
     .map(|e| e["id"].clone())
     .collect::<Vec<_>>();
+    // R4: finalize timing for in-flight executions before the
+    // bulk cancel updates below.
+    let inflight = fetch_conn(
+        st,
+        conn,
+        "SELECT e.id AS execution_id, t.id AS task_id \
+         FROM transition_executions e \
+         LEFT JOIN tasks t ON t.transition_execution_id = e.id \
+           AND t.parent_task_id IS NULL \
+         WHERE e.workflow_run_id = ? \
+           AND e.status IN ('claimed', 'waiting_gate')",
+        &[run["id"].clone()],
+    )
+    .await?;
+    for row in &inflight {
+        if let (Some(eid), Some(tid)) = (row["execution_id"].as_str(), row["task_id"].as_str()) {
+            finalize_timing_conn(st, conn, eid, tid, None).await?;
+        }
+    }
     exec_conn(
         st,
         conn,
@@ -5775,6 +6448,9 @@ async fn finalize_cancel_txn(
         &[json!(now.clone()), json!(now), run["id"].clone()],
     )
     .await?;
+    if let Some(run_id) = run["id"].as_str() {
+        finalize_run_timing_conn(st, conn, run_id).await?;
+    }
     append_event(
         st,
         conn,

@@ -21,6 +21,8 @@ pub fn document() -> Value {
         "/api/v1/runs/{id}/events",
         "/api/v1/usage-events",
         "/api/v1/usage-records",
+        "/api/v1/resource-monitor",
+        "/api/v1/local-model/preflight",
         "/api/v1/conversations/{id}/usage",
         "/api/v1/runs/{id}/usage",
         "/api/v1/saved-prompts",

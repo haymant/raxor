@@ -32,6 +32,11 @@ fn cfg(dir: &std::path::Path) -> Config {
         remote_acp_url: None,
         max_artifact_bytes: 1024 * 1024,
         workflows_enabled: false,
+        resource_sample_interval_ms: 2000,
+        admission_memory_bytes: None,
+        admission_vram_bytes: None,
+        admission_allow_unknown: false,
+        local_model_margin_bytes: 1536 * 1024 * 1024,
     }
 }
 

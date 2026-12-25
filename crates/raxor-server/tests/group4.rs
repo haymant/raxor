@@ -33,6 +33,11 @@ async fn setup() -> (AppState, axum::Router, String, std::path::PathBuf) {
         remote_acp_url: None,
         max_artifact_bytes: 1024 * 1024,
         workflows_enabled: false,
+        resource_sample_interval_ms: 2000,
+        admission_memory_bytes: None,
+        admission_vram_bytes: None,
+        admission_allow_unknown: false,
+        local_model_margin_bytes: 1536 * 1024 * 1024,
     };
     let state = build_state(cfg).await.unwrap();
     let token = std::fs::read_to_string(dir.join("lake/bootstrap-api-key.txt"))

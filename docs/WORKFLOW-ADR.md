@@ -381,6 +381,18 @@ session history is not imported; only explicit export/import
 
 #### Wave R4 — Correct task timing and telemetry
 
+**Status: implemented** (`crates/raxor-execution/src/timing.rs`
+monotonic+`processEpoch`, overlap-preserving rollups, critical
+path; `resource.rs` §11.2 caps/rollups/compaction;
+`local_model.rs` GGUF fit adapted from RIGA with provenance;
+server `OsResourceMonitor` macOS `ps`/`vm_stat` + Linux procfs,
+scopes `server_process`/`child_pid_tree`/`host_system`, unknown =
+`None` never zero; migration `0015`; sampler at handler
+start/interval/end; snapshot `timing` + `resources`. GPU/VRAM
+sensors are unsupported on this backend and report unknown.
+macOS sampling code is parser-tested but not run on macOS in
+this wave.)
+
 - Measure task and transition start/end with monotonic clocks in the process executing the work. Persist wall-clock timestamps for audit and monotonic elapsed duration for measurement.
 - Record queue wait, execution time, approval wait, retry delay, and end-to-end critical path separately. Do not report parent elapsed as the sum of overlapping child elapsed times.
 - Add an optional `ResourceMonitor` that samples process CPU time/utilization, RSS/peak RSS, available system memory, GPU/VRAM utilization/availability when supported, and model load state. Record sampling source, timestamp, units, process scope, and validity. For ACP subprocesses, attribute metrics to `child_pid_tree` only when Raxor can safely identify and sample the process tree. Remote ACP/provider process metrics remain unknown unless the provider reports them. Never label the Raxor server's process RSS as the agent task's RSS.

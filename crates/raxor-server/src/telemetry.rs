@@ -304,3 +304,857 @@ pub async fn list_usage_records(
     }))
     .into_response())
 }
+
+// ---------- Wave R4: OS resource monitor ----------
+
+use raxor_core::new_id;
+use raxor_execution::resource::{
+    metric_points, scope_key, BucketKind, HOURLY_RETENTION_MS, HOUR_BUCKET_MS,
+    MAX_RAW_SAMPLES_PER_TASK, MINUTE_BUCKET_MS, MINUTE_RETENTION_MS,
+};
+use raxor_execution::{
+    BoxFuture, ExecutorResult, ResourceMonitor, ResourceSample, ResourceScope, SampleValidity,
+};
+use std::sync::Mutex;
+use std::time::Instant;
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Parsed `/proc/<pid>/stat` fields we use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcStat {
+    pub pid: u32,
+    pub ppid: u32,
+    pub cpu_ticks: u64,
+    pub rss_pages: i64,
+}
+
+/// Parse Linux `/proc/<pid>/stat`. `comm` may contain spaces and
+/// parentheses, so fields are taken after the last `)`.
+pub fn parse_proc_stat(text: &str) -> Option<ProcStat> {
+    let open = text.find('(')?;
+    let pid: u32 = text[..open].trim().parse().ok()?;
+    let close = text.rfind(')')?;
+    let fields: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    // fields[0]=state(3) [1]=ppid(4) [11]=utime(14) [12]=stime(15)
+    // [21]=rss pages(24)
+    if fields.len() < 22 {
+        return None;
+    }
+    Some(ProcStat {
+        pid,
+        ppid: fields[1].parse().ok()?,
+        cpu_ticks: fields[11].parse::<u64>().ok()? + fields[12].parse::<u64>().ok()?,
+        rss_pages: fields[21].parse().ok()?,
+    })
+}
+
+/// Parse `VmRSS:`/`VmHWM:` (kB) from `/proc/<pid>/status`.
+pub fn parse_proc_status_kb(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix(key)?.strip_prefix(':')?;
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })
+}
+
+/// Parse `MemAvailable:` (kB) from `/proc/meminfo`.
+pub fn parse_meminfo_available_kb(text: &str) -> Option<u64> {
+    parse_proc_status_kb(text, "MemAvailable")
+}
+
+/// Root pid + all descendants from a (pid, ppid) table.
+pub fn pid_tree(root: u32, table: &[(u32, u32)]) -> Vec<u32> {
+    let mut out = vec![root];
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for (pid, ppid) in table {
+            if *ppid == parent && !out.contains(pid) {
+                out.push(*pid);
+                frontier.push(*pid);
+            }
+        }
+    }
+    out
+}
+
+/// Parse one `ps -axo pid=,ppid=,rss=,time=` line (macOS):
+/// rss is KiB, time is `[[dd-]hh:]mm:ss[.ff]`.
+pub fn parse_ps_line(line: &str) -> Option<(u32, u32, u64, u64)> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let pid: u32 = parts[0].parse().ok()?;
+    let ppid: u32 = parts[1].parse().ok()?;
+    let rss_kb: u64 = parts[2].parse().ok()?;
+    let cpu_ms = parse_ps_time_ms(parts[3])?;
+    Some((pid, ppid, rss_kb, cpu_ms))
+}
+
+pub fn parse_ps_time_ms(text: &str) -> Option<u64> {
+    let (days, rest) = match text.split_once('-') {
+        Some((d, rest)) => (d.parse::<u64>().ok()?, rest),
+        None => (0, text),
+    };
+    let parts: Vec<&str> = rest.split(':').collect();
+    let (hours, minutes, seconds) = match parts.len() {
+        3 => (
+            parts[0].parse::<u64>().ok()?,
+            parts[1].parse::<u64>().ok()?,
+            parts[2],
+        ),
+        2 => (0, parts[0].parse::<u64>().ok()?, parts[1]),
+        _ => return None,
+    };
+    let (secs, frac_ms) = match seconds.split_once('.') {
+        Some((s, f)) => {
+            let mut frac = f.to_string();
+            frac.truncate(3);
+            while frac.len() < 3 {
+                frac.push('0');
+            }
+            (s.parse::<u64>().ok()?, frac.parse::<u64>().ok()?)
+        }
+        None => (seconds.parse::<u64>().ok()?, 0),
+    };
+    Some((((days * 24 + hours) * 60 + minutes) * 60 + secs) * 1000 + frac_ms)
+}
+
+/// Parse macOS `vm_stat`: page size + free/inactive/speculative
+/// pages -> approximate available bytes. Labelled approximate by
+/// the caller; never presented as exact.
+pub fn parse_vm_stat_available(text: &str) -> Option<u64> {
+    let page_size: u64 = text
+        .lines()
+        .next()?
+        .split("page size of")
+        .nth(1)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let pages = |key: &str| -> u64 {
+        text.lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix(key)?.strip_prefix(':')?;
+                rest.trim().trim_end_matches('.').parse::<u64>().ok()
+            })
+            .unwrap_or(0)
+    };
+    let total_pages = pages("Pages free") + pages("Pages inactive") + pages("Pages speculative");
+    (total_pages > 0).then(|| total_pages * page_size)
+}
+
+fn clk_tck() -> u64 {
+    static TICKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *TICKS.get_or_init(|| {
+        std::process::Command::new("getconf")
+            .arg("CLK_TCK")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+            .filter(|n: &u64| *n > 0)
+            .unwrap_or(100)
+    })
+}
+
+fn page_size_bytes() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::process::Command::new("getconf")
+            .arg("PAGESIZE")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+            .filter(|n: &u64| *n > 0)
+            .unwrap_or(4096)
+    })
+}
+
+struct ProcReading {
+    cpu_time_ms: u64,
+    rss_bytes: u64,
+    peak_rss_bytes: Option<u64>,
+    partial: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_tree(root_pid: u32) -> Option<ProcReading> {
+    let mut table: Vec<(u32, u32)> = Vec::new();
+    let mut stats: HashMap<u32, ProcStat> = HashMap::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(stat) = parse_proc_stat(&text) {
+                table.push((stat.pid, stat.ppid));
+                stats.insert(stat.pid, stat);
+            }
+        }
+    }
+    if !stats.contains_key(&root_pid) {
+        return None; // root gone: unknown, never zero
+    }
+    let tree = pid_tree(root_pid, &table);
+    let ticks = clk_tck();
+    let page = page_size_bytes();
+    let mut cpu_time_ms = 0u64;
+    let mut rss_bytes = 0u64;
+    let mut peak: Option<u64> = None;
+    let mut partial = false;
+    for pid in &tree {
+        match stats.get(pid) {
+            Some(stat) => {
+                cpu_time_ms += stat.cpu_ticks * 1000 / ticks;
+                if stat.rss_pages > 0 {
+                    rss_bytes += stat.rss_pages as u64 * page;
+                }
+                if let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) {
+                    if let Some(hwm_kb) = parse_proc_status_kb(&status, "VmHWM") {
+                        peak = Some(peak.unwrap_or(0) + hwm_kb * 1024);
+                    } else {
+                        partial = true;
+                    }
+                } else {
+                    partial = true;
+                }
+            }
+            None => partial = true,
+        }
+    }
+    Some(ProcReading {
+        cpu_time_ms,
+        rss_bytes,
+        peak_rss_bytes: peak,
+        partial,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn read_process_tree(root_pid: u32) -> Option<ProcReading> {
+    let output = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid=,rss=,time="])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut table = Vec::new();
+    let mut rows: HashMap<u32, (u64, u64)> = HashMap::new();
+    for line in text.lines() {
+        if let Some((pid, ppid, rss_kb, cpu_ms)) = parse_ps_line(line) {
+            table.push((pid, ppid));
+            rows.insert(pid, (rss_kb, cpu_ms));
+        }
+    }
+    if !rows.contains_key(&root_pid) {
+        return None;
+    }
+    let tree = pid_tree(root_pid, &table);
+    let mut cpu_time_ms = 0u64;
+    let mut rss_bytes = 0u64;
+    let mut partial = false;
+    for pid in &tree {
+        match rows.get(pid) {
+            Some((rss_kb, cpu_ms)) => {
+                rss_bytes += rss_kb * 1024;
+                cpu_time_ms += cpu_ms;
+            }
+            None => partial = true,
+        }
+    }
+    Some(ProcReading {
+        cpu_time_ms,
+        rss_bytes,
+        peak_rss_bytes: None, // ps has no peak RSS: unknown
+        partial,
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_process_tree(_root_pid: u32) -> Option<ProcReading> {
+    None
+}
+
+fn read_host_available_memory() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        parse_meminfo_available_kb(&text).map(|kb| kb * 1024)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("vm_stat").output().ok()?;
+        parse_vm_stat_available(&String::from_utf8_lossy(&output.stdout))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+fn platform_source() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "procfs"
+    } else if cfg!(target_os = "macos") {
+        "ps+vm_stat"
+    } else {
+        "unsupported_platform"
+    }
+}
+
+/// OS-backed `ResourceMonitor` (macOS + Linux). CPU percent is a
+/// delta between successive samples of the same scope, so the
+/// first sample honestly reports `cpu_percent: None`. GPU/VRAM
+/// sensors are unsupported here and stay `None`/unknown.
+#[derive(Default)]
+pub struct OsResourceMonitor {
+    last_cpu: Mutex<HashMap<String, (u64, Instant)>>,
+}
+
+impl OsResourceMonitor {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sample_scope(&self, scope: ResourceScope) -> ResourceSample {
+        let sampled_at = now_rfc3339();
+        let mut sample = ResourceSample::unknown(scope.clone(), sampled_at, platform_source());
+        sample.sampled_at_ms = Some(now_ms());
+        match &scope {
+            ResourceScope::ServerProcess => {
+                self.fill_process(&mut sample, std::process::id());
+            }
+            ResourceScope::ChildPidTree { root_pid } => {
+                self.fill_process(&mut sample, *root_pid);
+            }
+            ResourceScope::HostSystem => {
+                sample.system_available_memory_bytes = read_host_available_memory();
+                if sample.system_available_memory_bytes.is_some() {
+                    sample.validity = SampleValidity::Valid;
+                }
+            }
+            ResourceScope::Task { .. } | ResourceScope::Gpu { .. } => {
+                // No direct sensor: unknown, never fabricated.
+            }
+        }
+        sample
+    }
+
+    fn fill_process(&self, sample: &mut ResourceSample, root_pid: u32) {
+        let Some(reading) = read_process_tree(root_pid) else {
+            return; // unknown validity, all fields None
+        };
+        sample.cpu_time_ms = Some(reading.cpu_time_ms);
+        sample.rss_bytes = Some(reading.rss_bytes);
+        sample.peak_rss_bytes = reading.peak_rss_bytes;
+        sample.partial_coverage = reading.partial;
+        sample.validity = SampleValidity::Valid;
+        let key = scope_key(&sample.scope);
+        let now = Instant::now();
+        let mut last = self.last_cpu.lock().unwrap();
+        if let Some((prev_cpu_ms, prev_at)) = last.get(&key) {
+            let wall_ms = now.duration_since(*prev_at).as_millis() as f64;
+            if wall_ms > 0.0 && reading.cpu_time_ms >= *prev_cpu_ms {
+                sample.cpu_percent =
+                    Some((reading.cpu_time_ms - prev_cpu_ms) as f64 / wall_ms * 100.0);
+            }
+        }
+        last.insert(key, (reading.cpu_time_ms, now));
+    }
+}
+
+impl ResourceMonitor for OsResourceMonitor {
+    fn sample<'a>(&'a self, scope: ResourceScope) -> BoxFuture<'a, ExecutorResult<ResourceSample>> {
+        Box::pin(async move { Ok(self.sample_scope(scope)) })
+    }
+}
+
+/// Persist one sample under the §11.2 caps: raw rows up to 300 per
+/// task, then one-minute rollup buckets. Returns "raw" or
+/// "rollup".
+pub async fn record_resource_sample(
+    pool: &Db,
+    sample: &ResourceSample,
+    transition_execution_id: Option<&str>,
+) -> anyhow::Result<&'static str> {
+    if let Some(task_id) = &sample.task_id {
+        let count = fetch_one(
+            pool,
+            "SELECT COUNT(*) AS n FROM resource_samples WHERE task_id = ?",
+            &[json!(task_id)],
+        )
+        .await?
+        .and_then(|r| r["n"].as_i64())
+        .unwrap_or(0);
+        if count as usize >= MAX_RAW_SAMPLES_PER_TASK {
+            for point in metric_points(sample) {
+                upsert_rollup(pool, BucketKind::Minute, &point).await?;
+            }
+            return Ok("rollup");
+        }
+    }
+    let root_pid = match &sample.scope {
+        ResourceScope::ChildPidTree { root_pid } => Some(*root_pid as i64),
+        ResourceScope::ServerProcess => Some(std::process::id() as i64),
+        _ => None,
+    };
+    execute(
+        pool,
+        "INSERT INTO resource_samples (id, task_id, workflow_run_id, \
+         transition_execution_id, process_scope, root_pid, sampled_at, \
+         sampled_at_ms, source, validity, partial_coverage, cpu_time_ms, \
+         cpu_percent, rss_bytes, peak_rss_bytes, \
+         system_available_memory_bytes, gpu_util_percent, \
+         vram_used_bytes, vram_available_bytes, model_load_state, \
+         created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        &[
+            json!(new_id()),
+            opt_str(&sample.task_id),
+            opt_str(&sample.workflow_run_id),
+            opt_str(&transition_execution_id.map(str::to_string)),
+            json!(scope_key(&sample.scope).split(':').next().unwrap_or("")),
+            root_pid.map(|p| json!(p)).unwrap_or(Value::Null),
+            json!(sample.sampled_at),
+            json!(sample.sampled_at_ms.unwrap_or_else(now_ms) as i64),
+            json!(sample.source),
+            json!(match sample.validity {
+                SampleValidity::Valid => "valid",
+                SampleValidity::Unknown => "unknown",
+                SampleValidity::Stale => "stale",
+            }),
+            json!(if sample.partial_coverage { 1 } else { 0 }),
+            opt_i64(sample.cpu_time_ms),
+            sample.cpu_percent.map(|v| json!(v)).unwrap_or(Value::Null),
+            opt_i64(sample.rss_bytes),
+            opt_i64(sample.peak_rss_bytes),
+            opt_i64(sample.system_available_memory_bytes),
+            sample
+                .gpu_util_percent
+                .map(|v| json!(v))
+                .unwrap_or(Value::Null),
+            opt_i64(sample.vram_used_bytes),
+            opt_i64(sample.vram_available_bytes),
+            opt_str(&sample.model_load_state),
+            json!(now_rfc3339()),
+        ],
+    )
+    .await?;
+    Ok("raw")
+}
+
+async fn upsert_rollup(
+    pool: &Db,
+    kind: BucketKind,
+    point: &raxor_execution::resource::MetricPoint,
+) -> anyhow::Result<()> {
+    let bucket_start_ms = match kind {
+        BucketKind::Minute => point.sampled_at_ms / MINUTE_BUCKET_MS * MINUTE_BUCKET_MS,
+        BucketKind::Hour => point.sampled_at_ms / HOUR_BUCKET_MS * HOUR_BUCKET_MS,
+        BucketKind::Final => 0,
+    };
+    let kind_str = match kind {
+        BucketKind::Minute => "minute",
+        BucketKind::Hour => "hour",
+        BucketKind::Final => "final",
+    };
+    merge_rollup_row(
+        pool,
+        kind_str,
+        bucket_start_ms,
+        point.task_id.as_deref(),
+        point.workflow_run_id.as_deref(),
+        &point.scope_key,
+        &point.metric,
+        &point.unit,
+        1,
+        point.sampled_at_ms,
+        point.sampled_at_ms,
+        point.value,
+        point.value,
+        point.value,
+        point.partial_coverage,
+        u64::from(point.validity == SampleValidity::Stale),
+        u64::from(point.validity == SampleValidity::Unknown),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn merge_rollup_row(
+    pool: &Db,
+    kind: &str,
+    bucket_start_ms: u64,
+    task_id: Option<&str>,
+    workflow_run_id: Option<&str>,
+    scope: &str,
+    metric: &str,
+    unit: &str,
+    count: u64,
+    first_at_ms: u64,
+    last_at_ms: u64,
+    min_value: f64,
+    max_value: f64,
+    sum_value: f64,
+    partial: bool,
+    stale_count: u64,
+    unknown_count: u64,
+) -> anyhow::Result<()> {
+    let existing = fetch_one(
+        pool,
+        "SELECT * FROM resource_rollups WHERE bucket_kind = ? \
+         AND bucket_start_ms = ? AND task_id = ? AND process_scope = ? \
+         AND metric = ?",
+        &[
+            json!(kind),
+            json!(bucket_start_ms as i64),
+            opt_str(&task_id.map(str::to_string)),
+            json!(scope),
+            json!(metric),
+        ],
+    )
+    .await?;
+    let now = now_rfc3339();
+    match existing {
+        Some(row) => {
+            execute(
+                pool,
+                "UPDATE resource_rollups SET sample_count = ?, \
+                 first_at_ms = ?, last_at_ms = ?, min_value = ?, \
+                 max_value = ?, sum_value = ?, partial_coverage = ?, \
+                 stale_count = ?, unknown_count = ?, updated_at = ? \
+                 WHERE id = ?",
+                &[
+                    json!(row["sample_count"].as_i64().unwrap_or(0) + count as i64),
+                    json!(row["first_at_ms"]
+                        .as_i64()
+                        .unwrap_or(first_at_ms as i64)
+                        .min(first_at_ms as i64)),
+                    json!(row["last_at_ms"]
+                        .as_i64()
+                        .unwrap_or(0)
+                        .max(last_at_ms as i64)),
+                    json!(row["min_value"]
+                        .as_f64()
+                        .unwrap_or(min_value)
+                        .min(min_value)),
+                    json!(row["max_value"]
+                        .as_f64()
+                        .unwrap_or(max_value)
+                        .max(max_value)),
+                    json!(row["sum_value"].as_f64().unwrap_or(0.0) + sum_value),
+                    json!(if partial || row["partial_coverage"].as_i64() == Some(1) {
+                        1
+                    } else {
+                        0
+                    }),
+                    json!(row["stale_count"].as_i64().unwrap_or(0) + stale_count as i64),
+                    json!(row["unknown_count"].as_i64().unwrap_or(0) + unknown_count as i64),
+                    json!(now),
+                    row["id"].clone(),
+                ],
+            )
+            .await?;
+        }
+        None => {
+            execute(
+                pool,
+                "INSERT INTO resource_rollups (id, bucket_kind, \
+                 bucket_start_ms, task_id, workflow_run_id, \
+                 process_scope, metric, unit, sample_count, \
+                 first_at_ms, last_at_ms, min_value, max_value, \
+                 sum_value, partial_coverage, stale_count, \
+                 unknown_count, created_at, updated_at) \
+                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                &[
+                    json!(new_id()),
+                    json!(kind),
+                    json!(bucket_start_ms as i64),
+                    opt_str(&task_id.map(str::to_string)),
+                    opt_str(&workflow_run_id.map(str::to_string)),
+                    json!(scope),
+                    json!(metric),
+                    json!(unit),
+                    json!(count as i64),
+                    json!(first_at_ms as i64),
+                    json!(last_at_ms as i64),
+                    json!(min_value),
+                    json!(max_value),
+                    json!(sum_value),
+                    json!(if partial { 1 } else { 0 }),
+                    json!(stale_count as i64),
+                    json!(unknown_count as i64),
+                    json!(now.clone()),
+                    json!(now),
+                ],
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Compact rollups per §11.2 retention: minute >24h -> hourly,
+/// hourly >30d -> final. Returns buckets compacted.
+pub async fn compact_resource_rollups(pool: &Db, now: u64) -> anyhow::Result<u64> {
+    let mut compacted = 0u64;
+    for (from_kind, to_kind, retention, bucket_ms) in [
+        ("minute", "hour", MINUTE_RETENTION_MS, HOUR_BUCKET_MS),
+        ("hour", "final", HOURLY_RETENTION_MS, 0),
+    ] {
+        let rows = fetch_all(
+            pool,
+            "SELECT * FROM resource_rollups WHERE bucket_kind = ? \
+             AND bucket_start_ms < ?",
+            &[
+                json!(from_kind),
+                json!(now.saturating_sub(retention) as i64),
+            ],
+        )
+        .await?;
+        for row in rows {
+            let start = row["bucket_start_ms"].as_i64().unwrap_or(0).max(0) as u64;
+            let target_start = if bucket_ms == 0 {
+                0
+            } else {
+                start / bucket_ms * bucket_ms
+            };
+            merge_rollup_row(
+                pool,
+                to_kind,
+                target_start,
+                row["task_id"].as_str(),
+                row["workflow_run_id"].as_str(),
+                row["process_scope"].as_str().unwrap_or(""),
+                row["metric"].as_str().unwrap_or(""),
+                row["unit"].as_str().unwrap_or(""),
+                row["sample_count"].as_i64().unwrap_or(0).max(0) as u64,
+                row["first_at_ms"].as_i64().unwrap_or(0).max(0) as u64,
+                row["last_at_ms"].as_i64().unwrap_or(0).max(0) as u64,
+                row["min_value"].as_f64().unwrap_or(0.0),
+                row["max_value"].as_f64().unwrap_or(0.0),
+                row["sum_value"].as_f64().unwrap_or(0.0),
+                row["partial_coverage"].as_i64() == Some(1),
+                row["stale_count"].as_i64().unwrap_or(0).max(0) as u64,
+                row["unknown_count"].as_i64().unwrap_or(0).max(0) as u64,
+            )
+            .await?;
+            execute(
+                pool,
+                "DELETE FROM resource_rollups WHERE id = ?",
+                &[row["id"].clone()],
+            )
+            .await?;
+            compacted += 1;
+        }
+    }
+    Ok(compacted)
+}
+
+/// Resource summary for a workflow-run snapshot: per-scope peaks
+/// and latest values, with unknown sensors named explicitly.
+/// Server/host scopes are environment, not task consumption.
+pub fn resource_summary_json(samples: &[Value], rollups: &[Value]) -> Value {
+    let mut scopes: HashMap<String, Value> = HashMap::new();
+    for sample in samples {
+        let scope = sample["process_scope"].as_str().unwrap_or("").to_string();
+        let entry = scopes.entry(scope.clone()).or_insert_with(|| {
+            json!({
+                "scope": scope,
+                "task_attributable": scope == "child_pid_tree" || scope == "task",
+                "samples": 0,
+                "peak_rss_bytes": Value::Null,
+                "latest_rss_bytes": Value::Null,
+                "latest_cpu_percent": Value::Null,
+                "latest_system_available_memory_bytes": Value::Null,
+                "partial_coverage": false,
+                "validity": "unknown",
+            })
+        });
+        entry["samples"] = json!(entry["samples"].as_i64().unwrap_or(0) + 1);
+        if let Some(rss) = sample["rss_bytes"].as_i64() {
+            entry["latest_rss_bytes"] = json!(rss);
+            let peak = entry["peak_rss_bytes"].as_i64().unwrap_or(0).max(rss);
+            entry["peak_rss_bytes"] = json!(peak);
+        }
+        if let Some(peak) = sample["peak_rss_bytes"].as_i64() {
+            let current = entry["peak_rss_bytes"].as_i64().unwrap_or(0).max(peak);
+            entry["peak_rss_bytes"] = json!(current);
+        }
+        if sample["cpu_percent"].is_number() {
+            entry["latest_cpu_percent"] = sample["cpu_percent"].clone();
+        }
+        if sample["system_available_memory_bytes"].is_number() {
+            entry["latest_system_available_memory_bytes"] =
+                sample["system_available_memory_bytes"].clone();
+        }
+        if sample["partial_coverage"].as_i64() == Some(1) {
+            entry["partial_coverage"] = json!(true);
+        }
+        entry["validity"] = sample["validity"].clone();
+    }
+    // Rollup peaks can exceed raw peaks after the raw cap.
+    for rollup in rollups {
+        if rollup["metric"] != "rss_bytes" && rollup["metric"] != "peak_rss_bytes" {
+            continue;
+        }
+        let scope = rollup["process_scope"]
+            .as_str()
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        if let Some(entry) = scopes.get_mut(&scope) {
+            if let Some(max) = rollup["max_value"].as_f64() {
+                let current = entry["peak_rss_bytes"].as_i64().unwrap_or(0);
+                entry["peak_rss_bytes"] = json!(current.max(max as i64));
+            }
+        }
+    }
+    let mut scope_list: Vec<Value> = scopes.into_values().collect();
+    scope_list.sort_by(|a, b| a["scope"].as_str().cmp(&b["scope"].as_str()));
+    json!({
+        "scopes": scope_list,
+        "raw_samples": samples.len(),
+        "rollup_buckets": rollups.len(),
+        "gpu": {"validity": "unknown", "gpu_util_percent": Value::Null,
+                "vram_used_bytes": Value::Null,
+                "note": "no GPU sensor on this host/backend; unknown, not zero"},
+    })
+}
+
+/// GET /api/v1/resource-monitor?scope=server_process|host_system|
+/// child_pid_tree:<pid> — one live sample, scopes explicit.
+pub async fn resource_monitor_sample(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let _ = owner_of(&identity)?;
+    let scope = match q.get("scope").map(String::as_str) {
+        Some("host_system") => ResourceScope::HostSystem,
+        Some(raw) if raw.starts_with("child_pid_tree:") => {
+            let pid: u32 = raw["child_pid_tree:".len()..]
+                .parse()
+                .map_err(|_| err(StatusCode::BAD_REQUEST, "invalid child pid"))?;
+            ResourceScope::ChildPidTree { root_pid: pid }
+        }
+        _ => ResourceScope::ServerProcess,
+    };
+    let monitor = OsResourceMonitor::new();
+    let sample = monitor.sample_scope(scope);
+    let _ = st;
+    Ok(Json(serde_json::to_value(sample).unwrap_or(json!({}))).into_response())
+}
+
+/// POST /api/v1/local-model/preflight — GGUF fit decision over
+/// measured inputs (RIGA fit adapted; see `local_model` module).
+/// Free RAM is measured when not supplied; free VRAM stays unknown
+/// unless the caller measured it — no fit is claimed on unknowns.
+pub async fn local_model_preflight(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(mut body): Json<Value>,
+) -> ApiResult {
+    let _ = owner_of(&identity)?;
+    if body.get("safety_margin_bytes").is_none() {
+        body["safety_margin_bytes"] = json!(st.cfg.local_model_margin_bytes);
+    }
+    if body.get("free_ram_bytes").is_none() || body["free_ram_bytes"].is_null() {
+        if let Some(available) = read_host_available_memory() {
+            body["free_ram_bytes"] = json!(available);
+        }
+    }
+    let request: raxor_execution::local_model::LocalModelPreflightRequest =
+        serde_json::from_value(body).map_err(|e| {
+            err(
+                StatusCode::BAD_REQUEST,
+                format!("invalid preflight request: {e}"),
+            )
+        })?;
+    let result = raxor_execution::local_model::preflight(&request);
+    Ok(Json(serde_json::to_value(result).unwrap_or(json!({}))).into_response())
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+
+    #[test]
+    fn proc_stat_with_spaces_and_parens_in_comm() {
+        let text = "1234 (my (agent) proc) S 1000 1234 1234 0 -1 4194304 \
+                    100 0 0 0 50 30 0 0 20 0 4 0 999 1000000 250";
+        let stat = parse_proc_stat(text).unwrap();
+        assert_eq!(stat.pid, 1234);
+        assert_eq!(stat.ppid, 1000);
+        assert_eq!(stat.cpu_ticks, 80);
+        assert_eq!(stat.rss_pages, 250);
+    }
+
+    #[test]
+    fn proc_status_and_meminfo_parse() {
+        let status = "Name:\tagent\nVmRSS:\t  12345 kB\nVmHWM:\t  23456 kB\n";
+        assert_eq!(parse_proc_status_kb(status, "VmRSS"), Some(12345));
+        assert_eq!(parse_proc_status_kb(status, "VmHWM"), Some(23456));
+        assert_eq!(parse_proc_status_kb(status, "VmSwap"), None);
+        assert_eq!(
+            parse_meminfo_available_kb("MemTotal: 100 kB\nMemAvailable: 42 kB\n"),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn pid_tree_collects_descendants_only() {
+        let table = vec![(1, 0), (10, 1), (11, 10), (12, 11), (20, 1)];
+        let mut tree = pid_tree(10, &table);
+        tree.sort_unstable();
+        assert_eq!(tree, vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn ps_and_vm_stat_parse() {
+        let (pid, ppid, rss_kb, cpu_ms) =
+            parse_ps_line("  4321     1  123456   1:02:03.50").unwrap();
+        assert_eq!((pid, ppid, rss_kb), (4321, 1, 123456));
+        assert_eq!(cpu_ms, 3_723_500);
+        assert_eq!(parse_ps_time_ms("02:03"), Some(123_000));
+        assert_eq!(parse_ps_time_ms("1-00:00:01"), Some(86_401_000));
+        let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+                  Pages free:                               1000.\n\
+                  Pages inactive:                           2000.\n\
+                  Pages speculative:                         500.\n";
+        assert_eq!(parse_vm_stat_available(vm), Some(3500 * 16384));
+    }
+
+    #[test]
+    fn server_scope_sample_is_real_and_gpu_unknown() {
+        let monitor = OsResourceMonitor::new();
+        let sample = monitor.sample_scope(ResourceScope::ServerProcess);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert_eq!(sample.validity, SampleValidity::Valid);
+            assert!(sample.rss_bytes.unwrap_or(0) > 0);
+            assert!(sample.cpu_time_ms.is_some());
+            // First sample: no delta yet, percent unknown not zero.
+            assert_eq!(sample.cpu_percent, None);
+        }
+        assert_eq!(sample.gpu_util_percent, None);
+        assert_eq!(sample.vram_used_bytes, None);
+        let host = monitor.sample_scope(ResourceScope::HostSystem);
+        assert_eq!(host.rss_bytes, None);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(host.system_available_memory_bytes.unwrap_or(0) > 0);
+        }
+        // Dead pid: unknown, never zero RSS.
+        let dead = monitor.sample_scope(ResourceScope::ChildPidTree {
+            root_pid: u32::MAX - 1,
+        });
+        assert_eq!(dead.validity, SampleValidity::Unknown);
+        assert_eq!(dead.rss_bytes, None);
+    }
+}

@@ -114,6 +114,9 @@ pub struct AppState {
     /// gate wake-ups, cancellation) shared by the workflow worker
     /// and the gate-decision/cancel routes.
     pub acp_executor: acp_executor::AcpTaskExecutor,
+    /// Wave R4: shared OS resource monitor (CPU-percent deltas are
+    /// computed across successive samples of the same scope).
+    pub resource_monitor: std::sync::Arc<telemetry::OsResourceMonitor>,
 }
 
 pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
@@ -130,6 +133,7 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         workflow_workers: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         workflow_live_claims: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         acp_executor: acp_executor::AcpTaskExecutor::new(),
+        resource_monitor: std::sync::Arc::new(telemetry::OsResourceMonitor::new()),
     })
 }
 
@@ -241,6 +245,14 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/runs/{id}/events", get(routes::run_events))
         .route("/api/v1/usage-events", get(routes::list_usage_events))
+        .route(
+            "/api/v1/resource-monitor",
+            get(telemetry::resource_monitor_sample),
+        )
+        .route(
+            "/api/v1/local-model/preflight",
+            post(telemetry::local_model_preflight),
+        )
         .route(
             "/api/v1/usage-records",
             get(telemetry::list_usage_records).post(telemetry::post_usage_record),

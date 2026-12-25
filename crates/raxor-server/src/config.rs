@@ -16,6 +16,19 @@ pub struct Config {
     /// (`RAXOR_WORKFLOWS=1`). Off: template/run endpoints 404 and
     /// the UI hides Run/Create workflow; projection stays.
     pub workflows_enabled: bool,
+    /// Wave R4 (§11.2): resource sampling interval, clamped to
+    /// 1–5s (`RAXOR_RESOURCE_SAMPLE_INTERVAL_MS`, default 2000).
+    pub resource_sample_interval_ms: u64,
+    /// Wave R5: operator-declared admission capacity overrides.
+    /// `None` = measure host telemetry; unknown stays unknown.
+    pub admission_memory_bytes: Option<u64>,
+    pub admission_vram_bytes: Option<u64>,
+    /// Wave R5: admit declared-resource work when telemetry is
+    /// unknown/stale instead of requiring a user decision.
+    pub admission_allow_unknown: bool,
+    /// Wave R4: local-model preflight safety margin
+    /// (`RAXOR_LOCAL_MODEL_MARGIN_BYTES`, default RIGA 1.5 GiB).
+    pub local_model_margin_bytes: u64,
 }
 
 impl Config {
@@ -51,6 +64,27 @@ impl Config {
             workflows_enabled: std::env::var("RAXOR_WORKFLOWS")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
+            resource_sample_interval_ms: raxor_execution::resource::SamplingConfig::clamped(
+                std::env::var("RAXOR_RESOURCE_SAMPLE_INTERVAL_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(raxor_execution::resource::DEFAULT_SAMPLE_INTERVAL_MS),
+                raxor_execution::resource::MAX_RAW_SAMPLES_PER_TASK,
+            )
+            .interval_ms,
+            admission_memory_bytes: std::env::var("RAXOR_ADMISSION_MEMORY_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            admission_vram_bytes: std::env::var("RAXOR_ADMISSION_VRAM_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok()),
+            admission_allow_unknown: std::env::var("RAXOR_ADMISSION_ALLOW_UNKNOWN")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+            local_model_margin_bytes: std::env::var("RAXOR_LOCAL_MODEL_MARGIN_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(raxor_execution::local_model::DEFAULT_FIT_MARGIN_BYTES),
         }
     }
     /// ACP requires absolute cwd; never hand an agent a relative path.
