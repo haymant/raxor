@@ -170,7 +170,8 @@ pub async fn record_usage_event(
         "used": upd["used"], "size": upd["size"], "cost": upd["cost"],
     });
     let dedupe_key = raxor_core::sha256_hex(reported.to_string().as_bytes());
-    execute(
+    let event_id = new_id();
+    let inserted = execute(
         pool,
         "INSERT INTO usage_events (id,seq,run_id,conversation_id,session_id,\
          used,size,cost_amount,cost_currency,reported_json,dedupe_key,created_at) \
@@ -180,14 +181,17 @@ pub async fn record_usage_event(
            AND dedupe_key=? \
            AND seq=(SELECT MAX(seq) FROM usage_events WHERE run_id=?))",
         &[
-            json!(new_id()),
+            json!(event_id.clone()),
             json!(run_id),
             json!(conversation_id),
             json!(session_record_id),
             used.map(|v| json!(v)).unwrap_or(Value::Null),
             size.map(|v| json!(v)).unwrap_or(Value::Null),
             cost_amount.map(|v| json!(v)).unwrap_or(Value::Null),
-            cost_currency.map(|v| json!(v)).unwrap_or(Value::Null),
+            cost_currency
+                .clone()
+                .map(|v| json!(v))
+                .unwrap_or(Value::Null),
             json!(reported.to_string()),
             json!(dedupe_key.clone()),
             json!(now_rfc3339()),
@@ -197,7 +201,65 @@ pub async fn record_usage_event(
         ],
     )
     .await
-    .unwrap_or(0)
+    .unwrap_or(0);
+    if inserted > 0 {
+        // Wave R3: normalized snapshot record linked to the task /
+        // workflow run / template behind this provider run. ACP
+        // usage_update is context occupancy + cumulative cost — a
+        // snapshot, never summed as a per-request delta, and input/
+        // output counts stay unknown (None), not invented.
+        let links = fetch_one(
+            pool,
+            "SELECT r.task_id, r.workflow_run_id, wr.workflow_template_id, \
+             COALESCE(c.created_by_key_id, c.owner_id) AS owner_id, \
+             p.agent_id, p.model_id \
+             FROM runs r \
+             LEFT JOIN workflow_runs wr ON wr.id = r.workflow_run_id \
+             LEFT JOIN conversations c ON c.id = r.conversation_id \
+             LEFT JOIN profiles p ON p.id = r.profile_id \
+               AND p.revision = r.profile_revision \
+             WHERE r.id = ?",
+            &[json!(run_id)],
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| json!({}));
+        let seq = fetch_one(
+            pool,
+            "SELECT seq FROM usage_events WHERE id = ?",
+            &[json!(event_id.clone())],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r["seq"].as_i64())
+        .unwrap_or(0);
+        let record = raxor_execution::UsageRecord {
+            task_id: links["task_id"].as_str().map(str::to_string),
+            run_id: Some(run_id.to_string()),
+            workflow_run_id: links["workflow_run_id"].as_str().map(str::to_string),
+            workflow_template_id: links["workflow_template_id"].as_str().map(str::to_string),
+            conversation_id: Some(conversation_id.to_string()),
+            request_order: seq.max(0) as u64,
+            timestamp_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            provider_id: links["agent_id"].as_str().map(str::to_string),
+            model: links["model_id"].as_str().map(str::to_string),
+            api: Some("acp".into()),
+            context_used_tokens: used.filter(|n| *n >= 0).map(|n| n as u64),
+            context_size_tokens: size.filter(|n| *n >= 0).map(|n| n as u64),
+            cost_amount,
+            cost_currency: cost_currency.clone(),
+            semantics: raxor_execution::UsageSemantics::Snapshot,
+            accounting_source: raxor_execution::AccountingSource::ProviderReported,
+            ..raxor_execution::UsageRecord::new(format!("acp-snapshot:{event_id}"))
+        };
+        let _ = crate::telemetry::record_usage(pool, links["owner_id"].as_str(), record).await;
+    }
+    inserted
 }
 
 pub fn make_cursor(sequence: i64) -> String {

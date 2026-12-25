@@ -28,6 +28,7 @@
 //! the crate adds no dependency beyond serde/tokio.
 
 pub mod fake;
+pub mod usage;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -562,20 +563,43 @@ pub enum UsageCompleteness {
     Unknown,
 }
 
+/// Whether a record is one request's delta or a cumulative /
+/// occupancy snapshot. Snapshots are never summed as deltas
+/// (§10 R3): aggregation reports the latest snapshot separately.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSemantics {
+    #[default]
+    Delta,
+    Snapshot,
+}
+
 /// One provider/model request's usage, keyed to RAXOR task/run.
 /// `usage_id` is the idempotency key: recording the same record
 /// twice is a no-op duplicate. Missing counts stay `None` and
-/// completeness says so.
+/// completeness says so. Field semantics adapted from RIGA
+/// `usage.rs` (see `usage` module provenance); identity is
+/// RAXOR-owned (task / provider run / workflow run / template /
+/// conversation), never a RIGA session id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageRecord {
     pub usage_id: String,
-    pub task_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    /// Provider (ACP) run id, when the request ran under one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_template_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     /// Monotonic request order within the task/run.
     pub request_order: u64,
+    /// Wall-clock audit timestamp (unix ms); 0 = not recorded.
+    #[serde(default)]
+    pub timestamp_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -588,8 +612,58 @@ pub struct UsageRecord {
     pub output_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_tokens: Option<u64>,
+    /// Snapshot semantics only: context occupancy as reported
+    /// (ACP `usage_update` used/size). Never an input-token delta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_size_tokens: Option<u64>,
+    /// As reported only; RAXOR has no pricing table and never
+    /// derives cost. On snapshot records this is cumulative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_amount: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_budget: Option<u32>,
+    #[serde(default)]
+    pub semantics: UsageSemantics,
     pub accounting_source: AccountingSource,
     pub completeness: UsageCompleteness,
+}
+
+impl UsageRecord {
+    /// A delta record with unknown counts; fill in what the
+    /// provider actually reported, then `usage::normalize`.
+    pub fn new(usage_id: impl Into<String>) -> Self {
+        Self {
+            usage_id: usage_id.into(),
+            task_id: None,
+            run_id: None,
+            workflow_run_id: None,
+            workflow_template_id: None,
+            conversation_id: None,
+            request_order: 0,
+            timestamp_ms: 0,
+            provider_id: None,
+            model: None,
+            api: None,
+            input_tokens: None,
+            output_tokens: None,
+            cached_tokens: None,
+            context_used_tokens: None,
+            context_size_tokens: None,
+            cost_amount: None,
+            cost_currency: None,
+            input_budget: None,
+            output_budget: None,
+            semantics: UsageSemantics::Delta,
+            accounting_source: AccountingSource::Estimated,
+            completeness: UsageCompleteness::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

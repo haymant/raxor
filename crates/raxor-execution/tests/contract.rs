@@ -412,8 +412,7 @@ async fn deterministic_handler_and_resource_unknown() {
 async fn usage_recorder_idempotent_and_unknown_preserved() {
     let recorder = InMemoryUsageRecorder::new();
     let record = UsageRecord {
-        usage_id: "u1".into(),
-        task_id: "t1".into(),
+        task_id: Some("t1".into()),
         workflow_run_id: Some("wr1".into()),
         conversation_id: Some("conv-1".into()),
         request_order: 1,
@@ -421,10 +420,9 @@ async fn usage_recorder_idempotent_and_unknown_preserved() {
         model: Some("model".into()),
         api: Some("responses".into()),
         input_tokens: Some(120),
-        output_tokens: None,
-        cached_tokens: None,
         accounting_source: AccountingSource::ProviderReported,
         completeness: UsageCompleteness::Partial,
+        ..UsageRecord::new("u1")
     };
     assert_eq!(
         recorder.record(record.clone()).await.unwrap(),

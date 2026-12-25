@@ -1082,6 +1082,20 @@ async fn run_snapshot_txn(
         std::slice::from_ref(&run_id),
     )
     .await?;
+    // Wave R3: normalized usage for this run (delta sums + latest
+    // snapshot, never snapshot-summed) with per-task reconciliation.
+    let usage_rows = fetch_conn(
+        st,
+        conn,
+        "SELECT * FROM usage_records WHERE workflow_run_id = ? \
+         ORDER BY timestamp_ms, request_order, id",
+        std::slice::from_ref(&run_id),
+    )
+    .await?;
+    let usage_records: Vec<raxor_execution::UsageRecord> = usage_rows
+        .iter()
+        .map(crate::telemetry::row_to_usage_record)
+        .collect();
     // Definition shown is pinned revision ∪ accepted overlays (§7.2);
     // the pinned revision itself is returned separately, unmutated.
     let pinned = revision
@@ -1131,6 +1145,14 @@ async fn run_snapshot_txn(
         obj.insert("artifacts".into(), json!(artifacts));
         obj.insert("provider_runs".into(), json!(provider_runs));
         obj.insert("pending_gates".into(), json!(pending_gates));
+        obj.insert(
+            "usage".into(),
+            crate::telemetry::usage_summary_json(&usage_records),
+        );
+        obj.insert(
+            "usage_records".into(),
+            serde_json::to_value(&usage_records).unwrap_or(json!([])),
+        );
     }
     // R2 (§15.15): navigation anchors projected from the
     // normalized records above — task/tool/transition/gate/

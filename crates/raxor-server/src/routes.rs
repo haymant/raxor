@@ -1928,6 +1928,20 @@ pub async fn conversation_usage(
     let events = usage_events_for(&st, &conv_id).await?;
     let mut totals = usage_totals(&events);
     totals["conversation_id"] = json!(conv_id);
+    // Wave R3: normalized request-level records for the same
+    // conversation (delta sums; ACP snapshots latest-only).
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT * FROM usage_records WHERE conversation_id = ? \
+         ORDER BY timestamp_ms, request_order, id",
+        &[json!(conv_id)],
+    )
+    .await?;
+    let records: Vec<raxor_execution::UsageRecord> = rows
+        .iter()
+        .map(crate::telemetry::row_to_usage_record)
+        .collect();
+    totals["request_usage"] = crate::telemetry::usage_summary_json(&records);
     Ok(Json(totals).into_response())
 }
 

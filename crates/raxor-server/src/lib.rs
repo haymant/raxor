@@ -10,6 +10,7 @@ pub mod openapi;
 pub use raxor_protocol as protocol;
 pub mod remote;
 pub mod routes;
+pub mod telemetry;
 pub mod workflows;
 
 use axum::http::{header, HeaderValue, Method};
@@ -240,6 +241,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/runs/{id}/events", get(routes::run_events))
         .route("/api/v1/usage-events", get(routes::list_usage_events))
+        .route(
+            "/api/v1/usage-records",
+            get(telemetry::list_usage_records).post(telemetry::post_usage_record),
+        )
         .route(
             "/api/v1/conversations/{id}/usage",
             get(routes::conversation_usage),

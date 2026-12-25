@@ -363,6 +363,15 @@ real-agent smoke still owed).
 
 #### Wave R3 — Usage accounting and run history bridge
 
+**Status: implemented** (`crates/raxor-execution/src/usage.rs`
+adapted from RIGA `usage.rs` with provenance; migration `0014`
+`usage_records` + ACP-snapshot backfill; `POST/GET
+/api/v1/usage-records`; run snapshot + conversation usage embed
+stats/reconciliation. Delta records sum, snapshot records
+(ACP `usage_update`) never sum — latest snapshot only. RIGA
+session history is not imported; only explicit export/import
+(R6) moves history.)
+
 - Reuse the RIGA usage model's request order, provider/model/API identity, input/output/cached token values, budgets, and accounting source (`provider_reported`, `tokenizer_counted`, `estimated`).
 - Persist usage in Raxor tables/events keyed to task and run. Preserve request-level records and completeness flags; do not sum provider snapshots as deltas unless the adapter contract defines delta semantics.
 - Link imported/adapted RIGA session history only through explicit import/migration tooling. A normal ACP profile switch does not silently import another provider's private session history.

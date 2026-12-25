@@ -251,6 +251,12 @@ headers (MIT, Copyright (c) 2026 Haymant, baseline `7f0bc6e`).
 | `crates/raxor-agent/src/dispatch.rs` (R2) | `crates/riga-server/src/ws.rs` (sibling concurrent dispatch, `dispatch_subagent` depth bound, shared cancellation, child-failure preservation) | Semantics adapted over `raxor_execution::TaskExecutor`; explicit join policies (all_or_nothing/collect_all/first_success), bounded concurrency semaphore, executor-cancel propagation. Provider loop/tool execution not copied (ACP provides it). |
 | `crates/raxor-agent/src/lib.rs` anchors/records (R2) | — | New RAXOR code over normalized task/tool records. |
 
-Not copied: RIGA provider/tool loop, local-model GGUF, usage
-store (R3), session/secure stores, UI/CLI/Tauri, zero elapsed
-times. RIGA tree remains read-only and unmodified.
+Not copied: RIGA provider/tool loop, local-model GGUF, session/
+secure stores, UI/CLI/Tauri, zero elapsed times. RIGA tree
+remains read-only and unmodified.
+
+## 9. R3 provenance record
+
+| RAXOR module | RIGA source | Treatment |
+|---|---|---|
+| `crates/raxor-execution/src/usage.rs` (R3) | `crates/riga-server/src/usage.rs` | Adapted: per-request record fields, accounting source, per-field completeness, null-not-zero, stable `(timestamp_ms, id)` cursor pagination clamped to 25, idempotent append by id. Changes: RAXOR dimension ids (task/provider-run/workflow-run/template/conversation) instead of RIGA session/scenario; explicit delta-vs-snapshot semantics (snapshots never summed); completeness re-derived server-side; provider/model breakdown + cross-dimension reconciliation. RIGA secure-store persistence not copied — RAXOR `usage_records` table (migration 0014). |
