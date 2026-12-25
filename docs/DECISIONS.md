@@ -34,8 +34,14 @@
   classification with retry/idempotency policy or review flag,
   readonly review UI, explicit publish to an immutable revision,
   proposal never executable, definition lifecycle events
-  Proposed/Validated/Rejected/Published/Revised. RIGA waves
-  R2/R4/R5 are not claimed.
+  Proposed/Validated/Rejected/Published/Revised. RIGA Wave R0
+  done: inventory + reuse/wrap/adapt/rewrite decisions in
+  docs/RIGA-INVENTORY.md (RIGA 7f0bc6e, MIT Haymant, read-only,
+  no bulk copy), contracts frozen in crates/raxor-execution
+  (TaskExecutor/ToolExecutor/DeterministicHandler/
+  ResourceMonitor/UsageRecorder, serializable, fake lifecycle
+  contract tests). RIGA waves R1-R6 / criteria R2/R4/R5 are not
+  claimed.
 
 - 2026-12-24 Workspace model: reusable registered workspaces (host-scoped
   canonical root, UNIQUE(host_id, root_path)); conversations.primary_workspace_id

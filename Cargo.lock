@@ -1785,6 +1785,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "raxor-execution"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "raxor-fake-agent"
 version = "0.1.0"
 dependencies = [

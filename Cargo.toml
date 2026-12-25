@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/raxor-core", "crates/raxor-protocol", "crates/raxor-workflow", "crates/raxor-server", "crates/raxor-fake-agent"]
+members = ["crates/raxor-core", "crates/raxor-protocol", "crates/raxor-workflow", "crates/raxor-execution", "crates/raxor-server", "crates/raxor-fake-agent"]
 exclude = ["apps/raxor-desktop/src-tauri"]
 
 [workspace.package]

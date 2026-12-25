@@ -10,8 +10,11 @@ explicit source scope + hash, deterministic compiler and untrusted
 LLM-draft validation, per-transition side-effect classification,
 review UI, explicit publish to an immutable revision, proposal
 never executable) are implemented behind the opt-in
-`RAXOR_WORKFLOWS=1` flag. Wave R2/R4/R5 criteria (§15.14–20)
-remain future work and must not be claimed yet.
+`RAXOR_WORKFLOWS=1` flag. Wave R0 (RIGA inventory in
+`docs/RIGA-INVENTORY.md` + `crates/raxor-execution` contracts with
+fake-executor lifecycle tests, no RIGA code moved) is done.
+Waves R1–R6 and R2/R4/R5 criteria (§15.14–20) remain future work
+and must not be claimed yet.
 
 **LI decisions recorded at acceptance (2026-12-25):**
 
