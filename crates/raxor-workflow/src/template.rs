@@ -234,6 +234,75 @@ impl Default for RetrySpec {
     }
 }
 
+/// Declared resource request/limits for one transition
+/// (WORKFLOW-ADR §10 R5). Requests are what admission checks
+/// against live capacity; limits and the template hard limits
+/// bound them. All fields optional: undeclared transitions keep
+/// existing behavior.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResourceSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_request_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_vram_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency_limit: Option<u32>,
+    #[serde(default)]
+    pub priority: i32,
+    /// queue | reject | require_user_decision when capacity or
+    /// concurrency is insufficient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_policy: Option<String>,
+}
+
+/// Template-level admission policy + hard limits (§11.3). Hard
+/// limits are never overridden by estimates or manual override.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcePolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_memory_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_vram_limit_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<u32>,
+    #[serde(default = "default_true")]
+    pub allow_queue: bool,
+    #[serde(default = "default_true")]
+    pub require_known_telemetry: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_providers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_models: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ResourcePolicy {
+    fn default() -> Self {
+        Self {
+            hard_memory_limit_bytes: None,
+            hard_vram_limit_bytes: None,
+            max_concurrency: None,
+            allow_queue: true,
+            require_known_telemetry: true,
+            allowed_providers: Vec::new(),
+            allowed_models: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TemplateTransition {
     pub key: String,
@@ -259,6 +328,9 @@ pub struct TemplateTransition {
     pub delay_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    /// Declared resources for admission (R5); absent = undeclared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ResourceSpec>,
 }
 
 /// Bipartite arc: place -> transition (consume) or transition -> place
@@ -303,6 +375,9 @@ pub struct TemplateDefinition {
     pub arcs: Vec<TemplateArc>,
     #[serde(default)]
     pub bounds: TemplateBounds,
+    /// Template admission policy + hard limits (R5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_policy: Option<ResourcePolicy>,
 }
 
 impl TemplateDefinition {
@@ -2502,6 +2577,204 @@ pub fn validate_template(def: &TemplateDefinition) -> Result<(), Vec<TemplateErr
                 ));
             }
         }
+        if let Some(r) = &t.resources {
+            let rpath = format!("{path}/resources");
+            for (label, req, limit) in [
+                ("memory", r.memory_request_bytes, r.memory_limit_bytes),
+                ("gpu_vram", r.gpu_vram_request_bytes, r.gpu_vram_limit_bytes),
+            ] {
+                if req == Some(0) || limit == Some(0) {
+                    errors.push(TemplateError::new(
+                        "invalid_resources",
+                        &rpath,
+                        format!("{label} request/limit must be positive when declared"),
+                    ));
+                }
+                if let (Some(req), Some(limit)) = (req, limit) {
+                    if req > limit {
+                        errors.push(TemplateError::new(
+                            "invalid_resources",
+                            &rpath,
+                            format!("{label} request exceeds its limit"),
+                        ));
+                    }
+                }
+            }
+            if let Some(c) = r.concurrency_limit {
+                if c == 0 || c > 64 {
+                    errors.push(TemplateError::new(
+                        "invalid_resources",
+                        &rpath,
+                        "concurrency_limit must be 1..=64",
+                    ));
+                }
+            }
+            if !(-100..=100).contains(&r.priority) {
+                errors.push(TemplateError::new(
+                    "invalid_resources",
+                    &rpath,
+                    "priority must be -100..=100",
+                ));
+            }
+            if let Some(qp) = &r.queue_policy {
+                if !matches!(qp.as_str(), "queue" | "reject" | "require_user_decision") {
+                    errors.push(TemplateError::new(
+                        "invalid_resources",
+                        &rpath,
+                        "queue_policy must be queue|reject|require_user_decision",
+                    ));
+                }
+            }
+            for (label, value) in [
+                ("cpu_class", &r.cpu_class),
+                ("provider_id", &r.provider_id),
+                ("model", &r.model),
+            ] {
+                if let Some(v) = value {
+                    if v.is_empty() || v.len() > 128 {
+                        errors.push(TemplateError::new(
+                            "invalid_resources",
+                            &rpath,
+                            format!("{label} must be 1..=128 chars"),
+                        ));
+                    }
+                }
+            }
+            // Declared request/limit must respect template hard limits.
+            if let Some(policy) = &def.resource_policy {
+                for (label, value, hard) in [
+                    (
+                        "memory_request_bytes",
+                        r.memory_request_bytes,
+                        policy.hard_memory_limit_bytes,
+                    ),
+                    (
+                        "memory_limit_bytes",
+                        r.memory_limit_bytes,
+                        policy.hard_memory_limit_bytes,
+                    ),
+                    (
+                        "gpu_vram_request_bytes",
+                        r.gpu_vram_request_bytes,
+                        policy.hard_vram_limit_bytes,
+                    ),
+                    (
+                        "gpu_vram_limit_bytes",
+                        r.gpu_vram_limit_bytes,
+                        policy.hard_vram_limit_bytes,
+                    ),
+                ] {
+                    if let (Some(value), Some(hard)) = (value, hard) {
+                        if value > hard {
+                            errors.push(TemplateError::new(
+                                "invalid_resources",
+                                &rpath,
+                                format!("{label} exceeds template hard limit"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(r) = &t.resources {
+            let rpath = format!("{path}/resources");
+            for (label, req, limit) in [
+                ("memory", r.memory_request_bytes, r.memory_limit_bytes),
+                ("gpu_vram", r.gpu_vram_request_bytes, r.gpu_vram_limit_bytes),
+            ] {
+                if req == Some(0) || limit == Some(0) {
+                    errors.push(TemplateError::new(
+                        "invalid_resources",
+                        &rpath,
+                        format!("{label} request/limit must be positive when declared"),
+                    ));
+                }
+                if let (Some(req), Some(limit)) = (req, limit) {
+                    if req > limit {
+                        errors.push(TemplateError::new(
+                            "invalid_resources",
+                            &rpath,
+                            format!("{label} request exceeds its limit"),
+                        ));
+                    }
+                }
+            }
+            if let Some(c) = r.concurrency_limit {
+                if c == 0 || c > 64 {
+                    errors.push(TemplateError::new(
+                        "invalid_resources",
+                        &rpath,
+                        "concurrency_limit must be 1..=64",
+                    ));
+                }
+            }
+            if !(-100..=100).contains(&r.priority) {
+                errors.push(TemplateError::new(
+                    "invalid_resources",
+                    &rpath,
+                    "priority must be -100..=100",
+                ));
+            }
+            if let Some(qp) = &r.queue_policy {
+                if !matches!(qp.as_str(), "queue" | "reject" | "require_user_decision") {
+                    errors.push(TemplateError::new(
+                        "invalid_resources",
+                        &rpath,
+                        "queue_policy must be queue|reject|require_user_decision",
+                    ));
+                }
+            }
+            for (label, value) in [
+                ("cpu_class", &r.cpu_class),
+                ("provider_id", &r.provider_id),
+                ("model", &r.model),
+            ] {
+                if let Some(v) = value {
+                    if v.is_empty() || v.len() > 128 {
+                        errors.push(TemplateError::new(
+                            "invalid_resources",
+                            &rpath,
+                            format!("{label} must be 1..=128 chars"),
+                        ));
+                    }
+                }
+            }
+            // Declared request/limit must respect template hard limits.
+            if let Some(policy) = &def.resource_policy {
+                for (label, value, hard) in [
+                    (
+                        "memory_request_bytes",
+                        r.memory_request_bytes,
+                        policy.hard_memory_limit_bytes,
+                    ),
+                    (
+                        "memory_limit_bytes",
+                        r.memory_limit_bytes,
+                        policy.hard_memory_limit_bytes,
+                    ),
+                    (
+                        "gpu_vram_request_bytes",
+                        r.gpu_vram_request_bytes,
+                        policy.hard_vram_limit_bytes,
+                    ),
+                    (
+                        "gpu_vram_limit_bytes",
+                        r.gpu_vram_limit_bytes,
+                        policy.hard_vram_limit_bytes,
+                    ),
+                ] {
+                    if let (Some(value), Some(hard)) = (value, hard) {
+                        if value > hard {
+                            errors.push(TemplateError::new(
+                                "invalid_resources",
+                                &rpath,
+                                format!("{label} exceeds template hard limit"),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         if let Some(ep) = &t.error_place {
             if !place_keys.contains(ep.as_str()) {
                 errors.push(TemplateError::new(
@@ -2510,6 +2783,32 @@ pub fn validate_template(def: &TemplateDefinition) -> Result<(), Vec<TemplateErr
                     format!("error_place {ep} is not a place"),
                 ));
             }
+        }
+    }
+
+    if let Some(policy) = &def.resource_policy {
+        if policy.hard_memory_limit_bytes == Some(0) || policy.hard_vram_limit_bytes == Some(0) {
+            errors.push(TemplateError::new(
+                "invalid_resources",
+                "/resource_policy",
+                "hard limits must be positive when declared",
+            ));
+        }
+        if let Some(c) = policy.max_concurrency {
+            if c == 0 || c > 64 {
+                errors.push(TemplateError::new(
+                    "invalid_resources",
+                    "/resource_policy/max_concurrency",
+                    "max_concurrency must be 1..=64",
+                ));
+            }
+        }
+        if policy.allowed_providers.len() > 32 || policy.allowed_models.len() > 32 {
+            errors.push(TemplateError::new(
+                "invalid_resources",
+                "/resource_policy",
+                "allowed_providers/allowed_models at most 32 entries",
+            ));
         }
     }
 

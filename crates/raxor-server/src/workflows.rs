@@ -1005,6 +1005,12 @@ pub async fn create_run(
         .get("worktree_id")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let admission_override_reason = obj
+        .get("admission_override_reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|r| !r.is_empty() && r.len() <= 1024)
+        .map(str::to_string);
     // Canonical hash preserves omission of template_revision_id and
     // never includes a resolved "latest" revision.
     let mut canonical = Map::new();
@@ -1022,6 +1028,9 @@ pub async fn create_run(
     }
     if let Some(w) = &worktree_id {
         canonical.insert("worktree_id".into(), json!(w));
+    }
+    if let Some(r) = &admission_override_reason {
+        canonical.insert("admission_override_reason".into(), json!(r));
     }
     let request_hash = sha256_hex(canonical_json(&Value::Object(canonical)).as_bytes());
 
@@ -1105,6 +1114,122 @@ pub async fn create_run(
     };
     let def = parse_template(&revision["definition_json"]).map_err(typed_errors)?;
     let normalized_params = validate_params(&def, &params).map_err(typed_errors)?;
+
+    // Wave R5 run-level admission preflight: aggregate declared
+    // resources (max request across transitions) against live
+    // capacity/policy before creating anything. Reject and
+    // require-user-decision (without an audited override reason)
+    // return 409 with the persisted decision; queue/admit proceed
+    // and the per-transition gate re-evaluates at execution.
+    let mut preflight_decision_id: Option<String> = None;
+    let mut preflight_override_applies = false;
+    {
+        let policy = crate::telemetry::admission_policy_for(&def, st.cfg.admission_allow_unknown);
+        let mut aggregate = raxor_execution::admission::AdmissionRequest {
+            task_class: format!("workflow:{template_id}"),
+            ..Default::default()
+        };
+        for transition in &def.transitions {
+            let req = crate::telemetry::admission_request_for(transition);
+            aggregate.memory_request_bytes =
+                [aggregate.memory_request_bytes, req.memory_request_bytes]
+                    .into_iter()
+                    .flatten()
+                    .max();
+            aggregate.memory_limit_bytes = [aggregate.memory_limit_bytes, req.memory_limit_bytes]
+                .into_iter()
+                .flatten()
+                .max();
+            aggregate.gpu_vram_request_bytes =
+                [aggregate.gpu_vram_request_bytes, req.gpu_vram_request_bytes]
+                    .into_iter()
+                    .flatten()
+                    .max();
+            aggregate.gpu_vram_limit_bytes =
+                [aggregate.gpu_vram_limit_bytes, req.gpu_vram_limit_bytes]
+                    .into_iter()
+                    .flatten()
+                    .max();
+            aggregate.concurrency_limit = [aggregate.concurrency_limit, req.concurrency_limit]
+                .into_iter()
+                .flatten()
+                .min();
+            aggregate.priority = aggregate.priority.max(req.priority);
+            if aggregate.provider_id.is_none() {
+                aggregate.provider_id = req.provider_id.clone();
+            }
+            if aggregate.model.is_none() {
+                aggregate.model = req.model.clone();
+            }
+            if aggregate.cpu_class.is_none() {
+                aggregate.cpu_class = req.cpu_class.clone();
+            }
+            // Most restrictive queue policy wins at run level.
+            use raxor_execution::admission::QueuePolicy;
+            aggregate.queue_policy = match (aggregate.queue_policy, req.queue_policy) {
+                (QueuePolicy::Reject, _) | (_, QueuePolicy::Reject) => QueuePolicy::Reject,
+                (QueuePolicy::RequireUserDecision, _) | (_, QueuePolicy::RequireUserDecision) => {
+                    QueuePolicy::RequireUserDecision
+                }
+                _ => QueuePolicy::Queue,
+            };
+        }
+        if aggregate.is_declared() || policy.is_declared() {
+            let (decision_id, decision) = crate::telemetry::evaluate_admission(
+                &st,
+                Some(&owner_id),
+                None,
+                Some(&template_id),
+                None,
+                None,
+                None,
+                None,
+                &aggregate,
+                &policy,
+            )
+            .await?;
+            use raxor_execution::admission::AdmissionOutcome;
+            match decision.outcome {
+                AdmissionOutcome::Reject => {
+                    return Ok((
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "admission rejected",
+                            "admission": {
+                                "decision_id": decision_id,
+                                "outcome": "reject",
+                                "reasons": decision.reasons,
+                                "overridable": decision.overridable,
+                            },
+                        })),
+                    )
+                        .into_response());
+                }
+                AdmissionOutcome::RequireUserDecision if admission_override_reason.is_none() => {
+                    return Ok((
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "admission requires a user decision;                                       resubmit with admission_override_reason to override",
+                            "admission": {
+                                "decision_id": decision_id,
+                                "outcome": "require_user_decision",
+                                "reasons": decision.reasons,
+                                "overridable": decision.overridable,
+                            },
+                        })),
+                    )
+                        .into_response());
+                }
+                outcome => {
+                    preflight_override_applies = matches!(
+                        outcome,
+                        AdmissionOutcome::RequireUserDecision | AdmissionOutcome::Queue
+                    );
+                    preflight_decision_id = Some(decision_id);
+                }
+            }
+        }
+    }
 
     // Creation transaction: run row + initial tokens + created event
     // + idempotency record, atomically. Re-check idempotency inside
@@ -1234,6 +1359,42 @@ pub async fn create_run(
     match created {
         Ok(None) => {
             commit(&mut conn).await?;
+            if let Some(decision_id) = &preflight_decision_id {
+                let override_reason = if preflight_override_applies {
+                    admission_override_reason.clone()
+                } else {
+                    None
+                };
+                let _ = crate::db::execute(
+                    &st.pool,
+                    "UPDATE admission_decisions SET workflow_run_id = ?, \
+                     override_by = CASE WHEN ? IS NOT NULL THEN ? \
+                       ELSE override_by END, \
+                     override_at = CASE WHEN ? IS NOT NULL THEN ? \
+                       ELSE override_at END, \
+                     override_reason = COALESCE(?, override_reason) \
+                     WHERE id = ?",
+                    &[
+                        json!(run_id),
+                        override_reason
+                            .clone()
+                            .map(|r| json!(r))
+                            .unwrap_or(Value::Null),
+                        json!(owner_id),
+                        override_reason
+                            .clone()
+                            .map(|r| json!(r))
+                            .unwrap_or(Value::Null),
+                        json!(now_rfc3339()),
+                        override_reason
+                            .clone()
+                            .map(|r| json!(r))
+                            .unwrap_or(Value::Null),
+                        json!(decision_id),
+                    ],
+                )
+                .await;
+            }
             let run = owned_run(&st, &owner_id, &run_id).await?;
             spawn_workflow_worker(st.clone(), run_id);
             Ok((StatusCode::CREATED, Json(run_response(&run))).into_response())
@@ -1550,6 +1711,15 @@ async fn run_snapshot_txn(
         std::slice::from_ref(&run_id),
     )
     .await?;
+    // Wave R5: admission decisions with persisted inputs + audit.
+    let admission_decisions = fetch_conn(
+        st,
+        conn,
+        "SELECT * FROM admission_decisions WHERE workflow_run_id = ? \
+         ORDER BY created_at, id",
+        std::slice::from_ref(&run_id),
+    )
+    .await?;
     // Definition shown is pinned revision ∪ accepted overlays (§7.2);
     // the pinned revision itself is returned separately, unmutated.
     let pinned = revision
@@ -1585,6 +1755,20 @@ async fn run_snapshot_txn(
                 }),
         )
         .collect();
+    let mut pending_gates = pending_gates;
+    for decision in &admission_decisions {
+        if decision["outcome"] == "require_user_decision" && decision["override_by"].is_null() {
+            pending_gates.push(json!({
+                "kind": "admission",
+                "id": decision["id"],
+                "task_id": decision["task_id"],
+                "transition_execution_id": decision["transition_execution_id"],
+                "transition_key": decision["transition_key"],
+                "reasons": decision["reasons_json"],
+                "overridable": decision["overridable"],
+            }));
+        }
+    }
     let mut out = run_response(run);
     if let Some(obj) = out.as_object_mut() {
         obj.insert("definition".into(), union.clone());
@@ -1617,6 +1801,7 @@ async fn run_snapshot_txn(
         );
         obj.insert("resource_samples".into(), json!(resource_samples));
         obj.insert("resource_rollups".into(), json!(resource_rollups));
+        obj.insert("admission_decisions".into(), json!(admission_decisions));
     }
     // R2 (§15.15): navigation anchors projected from the
     // normalized records above — task/tool/transition/gate/
@@ -2017,6 +2202,29 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                     params: &params,
                     tokens: &token_map,
                 };
+                match admission_gate(st, run_id, &claim).await {
+                    AdmissionGate::Proceed => {}
+                    AdmissionGate::Cancelled => {
+                        st.workflow_live_claims
+                            .lock()
+                            .unwrap()
+                            .remove(&claim.execution_id);
+                        finalize_cancel(st, run_id).await?;
+                        return Ok(());
+                    }
+                    AdmissionGate::Rejected(failure) => {
+                        st.workflow_live_claims
+                            .lock()
+                            .unwrap()
+                            .remove(&claim.execution_id);
+                        if let Some(backoff) = fail_claim(st, run_id, &claim, &failure).await? {
+                            if backoff > 0 {
+                                tokio::time::sleep(Duration::from_millis(backoff)).await;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let sampler_stop = spawn_resource_sampler(
                     st.clone(),
                     run_id.to_string(),
@@ -2090,6 +2298,320 @@ async fn is_cancel_requested(st: &AppState, run_id: &str) -> bool {
     .flatten()
     .map(|r| r["status"] == "cancel_requested")
     .unwrap_or(false)
+}
+
+enum AdmissionGate {
+    Proceed,
+    Cancelled,
+    Rejected(HandlerFailure),
+}
+
+/// Wave R5 admission gate before handler execution. Only declared
+/// resources/policy engage it; undeclared transitions proceed
+/// exactly as before. Queue polls capacity, require-user-decision
+/// parks like a gate until an audited override, reject fails the
+/// claim with a typed non-retryable error. Every decision is
+/// persisted with its inputs (§15.19).
+async fn admission_gate(st: &AppState, run_id: &str, claim: &Claim) -> AdmissionGate {
+    let request = crate::telemetry::admission_request_for(&claim.transition);
+    // Load template policy from the pinned revision (+ overlays).
+    let def = async {
+        let run = fetch_one(
+            &st.pool,
+            "SELECT * FROM workflow_runs WHERE id = ?",
+            &[json!(run_id)],
+        )
+        .await
+        .ok()
+        .flatten()?;
+        let revision = fetch_one(
+            &st.pool,
+            "SELECT * FROM workflow_template_revisions WHERE id = ?",
+            &[run["workflow_template_revision_id"].clone()],
+        )
+        .await
+        .ok()
+        .flatten()?;
+        let pinned: TemplateDefinition =
+            serde_json::from_value(revision["definition_json"].clone()).ok()?;
+        let overlays = fetch_all(
+            &st.pool,
+            "SELECT overlay_json FROM workflow_expansion_overlays \
+             WHERE workflow_run_id = ? ORDER BY event_sequence, created_at",
+            &[json!(run_id)],
+        )
+        .await
+        .unwrap_or_default();
+        let values: Vec<Value> = overlays.iter().map(|o| o["overlay_json"].clone()).collect();
+        Some((run, merge_definition(&pinned, &values)))
+    }
+    .await;
+    let Some((run, def)) = def else {
+        return AdmissionGate::Proceed;
+    };
+    let policy = crate::telemetry::admission_policy_for(&def, st.cfg.admission_allow_unknown);
+    if !request.is_declared() && !policy.is_declared() {
+        return AdmissionGate::Proceed;
+    }
+    let owner_id = run["owner_id"].as_str().map(str::to_string);
+    let template_id = run["workflow_template_id"].as_str().map(str::to_string);
+    let deadline = claim
+        .transition
+        .timeout_ms
+        .map(|ms| Instant::now() + Duration::from_millis(ms));
+    let mut last_event_decision: Option<String> = None;
+    let mut parked = false;
+    loop {
+        if is_cancel_requested(st, run_id).await {
+            return AdmissionGate::Cancelled;
+        }
+        // Audited manual override bypasses capacity/unknown
+        // outcomes (never hard limits: those decisions are
+        // non-overridable and the override endpoint refuses them).
+        let overridden = fetch_one(
+            &st.pool,
+            "SELECT id FROM admission_decisions \
+             WHERE (transition_execution_id = ? \
+                OR (workflow_run_id = ? \
+                    AND transition_execution_id IS NULL)) \
+               AND override_by IS NOT NULL \
+             ORDER BY created_at DESC LIMIT 1",
+            &[json!(claim.execution_id), json!(run_id)],
+        )
+        .await
+        .ok()
+        .flatten();
+        if overridden.is_some() {
+            if parked {
+                restore_admission_statuses(st, run_id, claim).await;
+            }
+            return AdmissionGate::Proceed;
+        }
+        let evaluated = crate::telemetry::evaluate_admission(
+            st,
+            owner_id.as_deref(),
+            Some(run_id),
+            template_id.as_deref(),
+            Some(&claim.transition.key),
+            Some(&claim.execution_id),
+            Some(&claim.task_id),
+            Some(claim.attempt),
+            &request,
+            &policy,
+        )
+        .await;
+        let (decision_id, decision) = match evaluated {
+            Ok(pair) => pair,
+            Err(e) => {
+                return AdmissionGate::Rejected(HandlerFailure {
+                    error_class: "admission_error".into(),
+                    message: e.to_string(),
+                    retryable: false,
+                });
+            }
+        };
+        if last_event_decision.as_deref() != Some(decision_id.as_str()) {
+            last_event_decision = Some(decision_id.clone());
+            let _ = append_event_standalone(
+                st,
+                run_id,
+                "AdmissionDecided",
+                json!({
+                    "decision_id": decision_id,
+                    "transition_key": claim.transition.key,
+                    "attempt": claim.attempt,
+                    "outcome": crate::telemetry::outcome_str(decision.outcome),
+                    "reasons": decision.reasons,
+                    "overridable": decision.overridable,
+                }),
+                Some(&claim.execution_id),
+                Some(&claim.task_id),
+            )
+            .await;
+        }
+        use raxor_execution::admission::AdmissionOutcome;
+        match decision.outcome {
+            AdmissionOutcome::Admit => {
+                if parked {
+                    restore_admission_statuses(st, run_id, claim).await;
+                }
+                return AdmissionGate::Proceed;
+            }
+            AdmissionOutcome::Reject => {
+                return AdmissionGate::Rejected(HandlerFailure {
+                    error_class: "admission_rejected".into(),
+                    message: format!(
+                        "admission rejected (decision {decision_id}): {}",
+                        decision
+                            .reasons
+                            .iter()
+                            .map(|r| format!("{}: {}", r.code, r.detail))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                    retryable: false,
+                });
+            }
+            AdmissionOutcome::Queue | AdmissionOutcome::RequireUserDecision => {
+                if decision.outcome == AdmissionOutcome::RequireUserDecision && !parked {
+                    parked = true;
+                    // Park visibly like a gate; the override
+                    // endpoint respawns/polls this same attempt.
+                    let _ = crate::db::execute(
+                        &st.pool,
+                        "UPDATE transition_executions SET status = 'waiting_gate' \
+                         WHERE id = ?",
+                        &[json!(claim.execution_id)],
+                    )
+                    .await;
+                    let _ = crate::db::execute(
+                        &st.pool,
+                        "UPDATE tasks SET status = 'waiting_gate' WHERE id = ?",
+                        &[json!(claim.task_id)],
+                    )
+                    .await;
+                    let _ = crate::db::execute(
+                        &st.pool,
+                        "UPDATE workflow_runs SET status = 'waiting_gate' \
+                         WHERE id = ? AND status NOT IN \
+                           ('cancel_requested', 'cancelled', 'completed', 'failed')",
+                        &[json!(run_id)],
+                    )
+                    .await;
+                }
+                if let Some(deadline) = deadline {
+                    if Instant::now() >= deadline {
+                        return AdmissionGate::Rejected(HandlerFailure {
+                            error_class: "admission_timeout".into(),
+                            message: format!(
+                                "admission {} exceeded transition timeout \
+                                 (decision {decision_id})",
+                                crate::telemetry::outcome_str(decision.outcome)
+                            ),
+                            retryable: false,
+                        });
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+async fn restore_admission_statuses(st: &AppState, run_id: &str, claim: &Claim) {
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE transition_executions SET status = 'claimed' WHERE id = ? \
+         AND status = 'waiting_gate'",
+        &[json!(claim.execution_id)],
+    )
+    .await;
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE tasks SET status = 'running' WHERE id = ? \
+         AND status = 'waiting_gate'",
+        &[json!(claim.task_id)],
+    )
+    .await;
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE workflow_runs SET status = 'running' WHERE id = ? \
+         AND status = 'waiting_gate'",
+        &[json!(run_id)],
+    )
+    .await;
+}
+
+/// POST /api/v1/workflow-runs/{id}/admission/{decision_id}/override
+/// — audited manual override (§15.20). Permission-gated by
+/// ownership; hard-limit/capability rejections refuse override.
+pub async fn override_admission(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Path((run_id, decision_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    owned_run(&st, &owner_id, &run_id).await?;
+    let reason = body["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|r| !r.is_empty() && r.len() <= 1024)
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                "override reason is required (max 1024 chars)",
+            )
+        })?
+        .to_string();
+    let decision = fetch_one(
+        &st.pool,
+        "SELECT * FROM admission_decisions WHERE id = ? \
+         AND workflow_run_id = ?",
+        &[json!(decision_id), json!(run_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("admission decision"))?;
+    if decision["overridable"].as_i64() != Some(1) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "this admission decision is not overridable (hard limit or capability policy)",
+        ));
+    }
+    if decision["outcome"] == "admit" {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "decision already admits; nothing to override",
+        ));
+    }
+    if !decision["override_by"].is_null() {
+        // Idempotent replay of the same override.
+        return Ok(Json(json!({
+            "decision_id": decision_id,
+            "outcome": decision["outcome"],
+            "override_by": decision["override_by"],
+            "override_at": decision["override_at"],
+            "override_reason": decision["override_reason"],
+        }))
+        .into_response());
+    }
+    let now = now_rfc3339();
+    crate::db::execute(
+        &st.pool,
+        "UPDATE admission_decisions SET override_by = ?, \
+         override_at = ?, override_reason = ? WHERE id = ?",
+        &[
+            json!(owner_id),
+            json!(now),
+            json!(reason),
+            json!(decision_id),
+        ],
+    )
+    .await?;
+    let _ = append_event_standalone(
+        &st,
+        &run_id,
+        "AdmissionOverridden",
+        json!({
+            "decision_id": decision_id,
+            "outcome": decision["outcome"],
+            "override_by": owner_id,
+            "reason": reason,
+        }),
+        decision["transition_execution_id"].as_str(),
+        decision["task_id"].as_str(),
+    )
+    .await;
+    spawn_workflow_worker(st.clone(), run_id.clone());
+    Ok(Json(json!({
+        "decision_id": decision_id,
+        "outcome": decision["outcome"],
+        "override_by": owner_id,
+        "override_at": now,
+        "override_reason": reason,
+    }))
+    .into_response())
 }
 
 async fn execute_handler(

@@ -205,6 +205,10 @@ pub fn router(state: AppState) -> Router {
             post(workflows::cancel_run),
         )
         .route(
+            "/api/v1/workflow-runs/{id}/admission/{decision_id}/override",
+            post(workflows::override_admission),
+        )
+        .route(
             "/api/v1/workflow-runs/{id}/executions/{execution_id}/resolve",
             post(workflows::resolve_execution),
         )

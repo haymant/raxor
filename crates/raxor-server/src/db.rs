@@ -66,6 +66,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0015_timing_resources",
         include_str!("../../../migrations/sqlite/0015_timing_resources.sql"),
     ),
+    (
+        "0016_admission",
+        include_str!("../../../migrations/sqlite/0016_admission.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -127,6 +131,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0015_timing_resources",
         include_str!("../../../migrations/postgres/0015_timing_resources.sql"),
+    ),
+    (
+        "0016_admission",
+        include_str!("../../../migrations/postgres/0016_admission.sql"),
     ),
 ];
 

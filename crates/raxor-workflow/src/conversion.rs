@@ -394,6 +394,7 @@ pub fn compile_deterministic(
             error_place: None,
             delay_ms: None,
             timeout_ms: None,
+            resources: None,
         }
     };
 
@@ -674,6 +675,7 @@ pub fn compile_deterministic(
                 error_place: None,
                 delay_ms: None,
                 timeout_ms: None,
+                resources: None,
             },
         });
     } else if !annotations.is_empty() {
@@ -754,6 +756,7 @@ pub fn compile_deterministic(
         transitions,
         arcs,
         bounds: TemplateBounds::default(),
+        resource_policy: None,
     };
     validate_template(&definition)?;
     Ok(CompiledProposal {
@@ -772,6 +775,7 @@ const DEFINITION_KEYS: &[&str] = &[
     "transitions",
     "arcs",
     "bounds",
+    "resource_policy",
 ];
 const PARAM_KEYS: &[&str] = &["name", "type", "required", "default", "description"];
 const PLACE_KEYS: &[&str] = &["key", "label", "is_start", "is_end", "color_set"];
@@ -788,6 +792,7 @@ const TRANSITION_KEYS: &[&str] = &[
     "error_place",
     "delay_ms",
     "timeout_ms",
+    "resources",
 ];
 const ARC_KEYS: &[&str] = &["from", "to", "read"];
 

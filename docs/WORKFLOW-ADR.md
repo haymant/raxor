@@ -403,6 +403,16 @@ this wave.)
 
 #### Wave R5 — Resource-aware admission and plan refinement
 
+**Status: implemented** (template `resources` per transition +
+`resource_policy` hard limits; `crates/raxor-execution/src/admission.rs`
+pure explainable evaluator; migration `0016` persisted decisions
+with inputs/estimator version; run-level preflight at create +
+per-transition gate queue/reject/require-user-decision; estimator
+>=20 samples, confidence-gated, never overrides hard limits;
+audited override endpoint + create-time override reason. VRAM
+capacity is unknown without an operator declaration, so declared
+VRAM requests require a user decision by default.)
+
 - Allow templates and transitions to declare resource requests/limits: CPU class, memory estimate, GPU/VRAM estimate, model/provider constraints, concurrency, timeout, and priority.
 - Preflight against live capacity and configured policy before launching expensive tasks. Outcomes are `admit`, `queue`, `reject`, or `require_user_decision`, each with a recorded reason.
 - Use historical measurements by executor/profile/model/task class to refine estimates only when sample count and confidence meet configured thresholds. Record which estimator revision informed a decision.

@@ -1158,3 +1158,268 @@ mod monitor_tests {
         assert_eq!(dead.rss_bytes, None);
     }
 }
+
+// ---------- Wave R5: admission persistence + capacity ----------
+
+use raxor_execution::admission::{
+    estimate_memory, evaluate, AdmissionDecision, AdmissionOutcome, AdmissionPolicy,
+    AdmissionRequest, Capacity, Estimate, QueuePolicy,
+};
+
+pub fn outcome_str(outcome: AdmissionOutcome) -> &'static str {
+    match outcome {
+        AdmissionOutcome::Admit => "admit",
+        AdmissionOutcome::Queue => "queue",
+        AdmissionOutcome::Reject => "reject",
+        AdmissionOutcome::RequireUserDecision => "require_user_decision",
+    }
+}
+
+/// Live capacity: operator override wins, else measured host
+/// available memory; VRAM has no sensor on this backend and stays
+/// unknown unless the operator declares it. Active concurrency
+/// counts claimed/waiting executions (excluding `exclude_execution`
+/// so a transition does not count itself). Memory leases from
+/// other admitted executions are subtracted.
+pub async fn capacity_snapshot(st: &AppState, exclude_execution: Option<&str>) -> Capacity {
+    let (available_memory, source) = match st.cfg.admission_memory_bytes {
+        Some(bytes) => (Some(bytes), "operator_override".to_string()),
+        None => {
+            let host = st.resource_monitor.sample_scope(ResourceScope::HostSystem);
+            (
+                host.system_available_memory_bytes,
+                format!("host_system:{}", host.source),
+            )
+        }
+    };
+    let active = fetch_one(
+        &st.pool,
+        "SELECT COUNT(*) AS n FROM transition_executions \
+         WHERE status IN ('claimed', 'waiting_gate') AND id <> ?",
+        &[json!(exclude_execution.unwrap_or(""))],
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|r| r["n"].as_i64())
+    .unwrap_or(0)
+    .max(0) as u32;
+    // Leases: latest admit/overridden decision per other claimed
+    // execution reserves its effective memory request.
+    let leases = fetch_all(
+        &st.pool,
+        "SELECT d.transition_execution_id, d.decision_json \
+         FROM admission_decisions d \
+         JOIN transition_executions e ON e.id = d.transition_execution_id \
+         WHERE e.status IN ('claimed', 'waiting_gate') \
+           AND e.id <> ? \
+           AND (d.outcome = 'admit' OR d.override_by IS NOT NULL)",
+        &[json!(exclude_execution.unwrap_or(""))],
+    )
+    .await
+    .unwrap_or_default();
+    let mut reserved: u64 = 0;
+    let mut seen_executions = std::collections::HashSet::new();
+    for row in leases.iter().rev() {
+        let decision = &row["decision_json"];
+        let execution_key = row["transition_execution_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if !seen_executions.insert(execution_key) {
+            continue;
+        }
+        if let Some(bytes) = decision["effective_memory_request_bytes"].as_u64() {
+            reserved = reserved.saturating_add(bytes);
+        }
+    }
+    Capacity {
+        available_memory_bytes: available_memory.map(|b| b.saturating_sub(reserved)),
+        available_vram_bytes: st.cfg.admission_vram_bytes,
+        active_concurrency: active,
+        sampled_at_ms: Some(now_ms()),
+        source,
+        stale_after_ms: 10_000,
+    }
+}
+
+/// Historical peak-RSS samples for a handler class (child pid tree
+/// preferred; server scope is environment and not used as task
+/// memory). Estimate only at >=20 samples (estimator.v1).
+pub async fn estimate_for_handler(st: &AppState, task_class: &str) -> Option<Estimate> {
+    let handler_key = task_class.split(':').next().unwrap_or(task_class);
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT s.task_id, MAX(s.rss_bytes) AS peak FROM resource_samples s \
+         JOIN tasks t ON t.id = s.task_id \
+         JOIN transition_executions e ON e.id = t.transition_execution_id \
+         WHERE e.handler_key = ? AND s.process_scope = 'child_pid_tree' \
+           AND s.rss_bytes IS NOT NULL \
+         GROUP BY s.task_id",
+        &[json!(handler_key)],
+    )
+    .await
+    .unwrap_or_default();
+    let samples: Vec<u64> = rows
+        .iter()
+        .filter_map(|r| r["peak"].as_i64())
+        .filter(|n| *n > 0)
+        .map(|n| n as u64)
+        .collect();
+    estimate_memory(task_class, &samples)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn persist_admission_decision(
+    pool: &Db,
+    owner_id: Option<&str>,
+    workflow_run_id: Option<&str>,
+    workflow_template_id: Option<&str>,
+    transition_key: Option<&str>,
+    transition_execution_id: Option<&str>,
+    task_id: Option<&str>,
+    attempt: Option<i64>,
+    decision: &AdmissionDecision,
+) -> anyhow::Result<String> {
+    // Dedupe queue polling: an identical latest outcome+reasons
+    // for the same execution is not re-persisted.
+    if let Some(execution_id) = transition_execution_id {
+        if let Some(latest) = fetch_one(
+            pool,
+            "SELECT id, outcome, reasons_json FROM admission_decisions \
+             WHERE transition_execution_id = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            &[json!(execution_id)],
+        )
+        .await?
+        {
+            let reasons = serde_json::to_value(&decision.reasons).unwrap_or(json!([]));
+            if latest["outcome"].as_str() == Some(outcome_str(decision.outcome))
+                && latest["reasons_json"] == reasons
+            {
+                return Ok(latest["id"].as_str().unwrap_or_default().to_string());
+            }
+        }
+    }
+    let id = new_id();
+    execute(
+        pool,
+        "INSERT INTO admission_decisions (id, owner_id, workflow_run_id, \
+         workflow_template_id, transition_key, transition_execution_id, \
+         task_id, attempt, outcome, reasons_json, decision_json, \
+         estimator_version, estimator_sample_count, \
+         estimator_confidence, overridable, created_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        &[
+            json!(id),
+            opt_str(&owner_id.map(str::to_string)),
+            opt_str(&workflow_run_id.map(str::to_string)),
+            opt_str(&workflow_template_id.map(str::to_string)),
+            opt_str(&transition_key.map(str::to_string)),
+            opt_str(&transition_execution_id.map(str::to_string)),
+            opt_str(&task_id.map(str::to_string)),
+            attempt.map(|a| json!(a)).unwrap_or(Value::Null),
+            json!(outcome_str(decision.outcome)),
+            json!(serde_json::to_string(&decision.reasons).unwrap_or_else(|_| "[]".into())),
+            json!(serde_json::to_string(decision).unwrap_or_else(|_| "{}".into())),
+            opt_str(
+                &decision
+                    .estimate
+                    .as_ref()
+                    .map(|e| e.estimator_version.clone()),
+            ),
+            decision
+                .estimate
+                .as_ref()
+                .map(|e| json!(e.sample_count as i64))
+                .unwrap_or(Value::Null),
+            decision
+                .estimate
+                .as_ref()
+                .map(|e| json!(e.confidence))
+                .unwrap_or(Value::Null),
+            json!(if decision.overridable { 1 } else { 0 }),
+            json!(now_rfc3339()),
+        ],
+    )
+    .await?;
+    Ok(id)
+}
+
+/// Evaluate + persist one admission decision with live capacity
+/// and the historical estimator.
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_admission(
+    st: &AppState,
+    owner_id: Option<&str>,
+    workflow_run_id: Option<&str>,
+    workflow_template_id: Option<&str>,
+    transition_key: Option<&str>,
+    transition_execution_id: Option<&str>,
+    task_id: Option<&str>,
+    attempt: Option<i64>,
+    request: &AdmissionRequest,
+    policy: &AdmissionPolicy,
+) -> anyhow::Result<(String, AdmissionDecision)> {
+    let capacity = capacity_snapshot(st, transition_execution_id).await;
+    let estimate = estimate_for_handler(st, &request.task_class).await;
+    let decision = evaluate(request, policy, &capacity, estimate.as_ref(), now_ms());
+    let id = persist_admission_decision(
+        &st.pool,
+        owner_id,
+        workflow_run_id,
+        workflow_template_id,
+        transition_key,
+        transition_execution_id,
+        task_id,
+        attempt,
+        &decision,
+    )
+    .await?;
+    Ok((id, decision))
+}
+
+/// Map template declarations to admission types.
+pub fn admission_request_for(
+    transition: &raxor_workflow::template::TemplateTransition,
+) -> AdmissionRequest {
+    let resources = transition.resources.clone().unwrap_or_default();
+    let profile = transition.args["profile_id"].as_str().unwrap_or("default");
+    AdmissionRequest {
+        task_class: format!("{}:{}", transition.handler_key, profile),
+        cpu_class: resources.cpu_class,
+        memory_request_bytes: resources.memory_request_bytes,
+        memory_limit_bytes: resources.memory_limit_bytes,
+        gpu_vram_request_bytes: resources.gpu_vram_request_bytes,
+        gpu_vram_limit_bytes: resources.gpu_vram_limit_bytes,
+        provider_id: resources
+            .provider_id
+            .or_else(|| transition.args["provider_id"].as_str().map(str::to_string)),
+        model: resources
+            .model
+            .or_else(|| transition.args["model"].as_str().map(str::to_string)),
+        concurrency_limit: resources.concurrency_limit,
+        timeout_ms: transition.timeout_ms,
+        priority: resources.priority,
+        queue_policy: match resources.queue_policy.as_deref() {
+            Some("reject") => QueuePolicy::Reject,
+            Some("require_user_decision") => QueuePolicy::RequireUserDecision,
+            _ => QueuePolicy::Queue,
+        },
+    }
+}
+
+pub fn admission_policy_for(
+    def: &raxor_workflow::template::TemplateDefinition,
+    allow_unknown_override: bool,
+) -> AdmissionPolicy {
+    let policy = def.resource_policy.clone().unwrap_or_default();
+    AdmissionPolicy {
+        hard_memory_limit_bytes: policy.hard_memory_limit_bytes,
+        hard_vram_limit_bytes: policy.hard_vram_limit_bytes,
+        max_concurrency: policy.max_concurrency,
+        allow_queue: policy.allow_queue,
+        require_known_telemetry: policy.require_known_telemetry && !allow_unknown_override,
+        allowed_providers: policy.allowed_providers,
+        allowed_models: policy.allowed_models,
+    }
+}

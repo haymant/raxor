@@ -27,6 +27,7 @@
 //! Traits return boxed futures instead of using `async-trait`, so
 //! the crate adds no dependency beyond serde/tokio.
 
+pub mod admission;
 pub mod fake;
 pub mod local_model;
 pub mod resource;

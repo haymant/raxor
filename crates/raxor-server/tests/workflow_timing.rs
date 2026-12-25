@@ -482,10 +482,7 @@ async fn approval_wait_measured_separately_from_active() {
     assert_eq!(s, StatusCode::OK, "{decision}");
     let done = wait_status(&app, &token, &run_id, &["completed"]).await;
     let exec = &done["transition_executions"][0];
-    assert!(
-        exec["approval_wait_ms"].as_i64().unwrap() >= 150,
-        "{exec}"
-    );
+    assert!(exec["approval_wait_ms"].as_i64().unwrap() >= 150, "{exec}");
     assert!(
         exec["active_execution_ms"].as_i64().unwrap()
             <= exec["execution_elapsed_ms"].as_i64().unwrap() - 100,
