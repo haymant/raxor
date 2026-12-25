@@ -481,6 +481,44 @@ pub fn handler_registry() -> Vec<HandlerSpec> {
             retryable_error_classes: vec!["artifact_not_found".into()],
         },
         HandlerSpec {
+            // Read-only workspace file discovery, dispatched by the
+            // server (needs the run's bound workspace/worktree root;
+            // that binding is the authorization grant — no separate
+            // capability grant is consulted). `directory` (relative
+            // subpath, default ".") and `recursive` (default false)
+            // come from transition args, else run params, else the
+            // input token. Latest = greatest mtime, ties broken by
+            // lexicographically smallest relative path. Escapes and
+            // symlink escapes outside the root are rejected.
+            handler_key: "builtin.latest_file".into(),
+            schema_version: 1,
+            input_schema: json!({"type":"object","properties":{
+                "directory":{"type":"string","default":"."},
+                "recursive":{"type":"boolean","default":false}}}),
+            output_schema: json!({"type":"object","required":
+                ["path","name","modified_at_ms","size"]}),
+            effect_class: EffectClass::LocalIdempotent,
+            supports_cancel: true,
+            retryable_error_classes: vec![],
+        },
+        HandlerSpec {
+            // Read-only first line of a workspace file, dispatched
+            // by the server under the same workspace-binding grant
+            // as builtin.latest_file. Path from args.path, else the
+            // input token's `path` (builtin.latest_file output),
+            // else params.path; must stay inside the root. The line
+            // is capped (see server MAX_FIRST_LINE_CHARS).
+            handler_key: "builtin.read_first_line".into(),
+            schema_version: 1,
+            input_schema: json!({"type":"object","properties":{
+                "path":{"type":"string"}}}),
+            output_schema: json!({"type":"object","required":
+                ["path","first_line"]}),
+            effect_class: EffectClass::LocalIdempotent,
+            supports_cancel: true,
+            retryable_error_classes: vec![],
+        },
+        HandlerSpec {
             // Pilot (§15.8-12): ACP agent task dispatched by the
             // server executor. Only failures the executor proves had
             // no external effect are retryable; unknown effects are
@@ -516,6 +554,113 @@ pub fn lookup_handler(key: &str, schema_version: u32) -> Option<HandlerSpec> {
     handler_registry()
         .into_iter()
         .find(|h| h.handler_key == key && h.schema_version == schema_version)
+}
+
+/// Seeded example template definition (`latest-file-first-row`):
+/// `builtin.latest_file` -> `builtin.read_first_line` over the run's
+/// bound workspace/worktree root. Also the shape the conversation
+/// conversion compiler emits for a "latest file, first row/line"
+/// prompt. `directory_default`/`recursive_default` become the param
+/// defaults; both params stay editable at run time.
+pub fn latest_file_first_row_definition(
+    directory_default: &str,
+    recursive_default: bool,
+) -> TemplateDefinition {
+    let transition = |key: &str, label: &str, handler_key: &str| TemplateTransition {
+        key: key.into(),
+        label: Some(label.into()),
+        handler_key: handler_key.into(),
+        handler_schema_version: 1,
+        args: json!({}),
+        guard: Guard::Always,
+        join: JoinPolicyV1::default(),
+        // Read-only + idempotent: a bounded retry is safe.
+        retry: RetrySpec {
+            max_attempts: 2,
+            backoff_ms: 0,
+        },
+        output_mappings: vec![],
+        error_place: None,
+        delay_ms: None,
+        timeout_ms: None,
+        resources: None,
+    };
+    TemplateDefinition {
+        schema_version: TEMPLATE_SCHEMA_VERSION.into(),
+        params: vec![
+            ParamSpec {
+                name: "directory".into(),
+                param_type: ParamType::String,
+                required: false,
+                default: Some(json!(directory_default)),
+                description: Some("Workspace-relative directory to search (default \".\")".into()),
+            },
+            ParamSpec {
+                name: "recursive".into(),
+                param_type: ParamType::Boolean,
+                required: false,
+                default: Some(json!(recursive_default)),
+                description: Some(
+                    "Descend into subdirectories (symlinked dirs are never followed)".into(),
+                ),
+            },
+        ],
+        places: vec![
+            TemplatePlace {
+                key: "start".into(),
+                label: Some("Start".into()),
+                is_start: true,
+                is_end: false,
+                color_set: None,
+            },
+            TemplatePlace {
+                key: "latest_found".into(),
+                label: Some("Latest file".into()),
+                is_start: false,
+                is_end: false,
+                color_set: None,
+            },
+            TemplatePlace {
+                key: "done".into(),
+                label: Some("Done".into()),
+                is_start: false,
+                is_end: true,
+                color_set: None,
+            },
+        ],
+        transitions: vec![
+            transition("latest_file", "Latest file", "builtin.latest_file"),
+            transition(
+                "read_first_line",
+                "Read first line",
+                "builtin.read_first_line",
+            ),
+        ],
+        arcs: vec![
+            TemplateArc {
+                from: "start".into(),
+                to: "latest_file".into(),
+                read: false,
+            },
+            TemplateArc {
+                from: "latest_file".into(),
+                to: "latest_found".into(),
+                read: false,
+            },
+            TemplateArc {
+                from: "latest_found".into(),
+                to: "read_first_line".into(),
+                read: false,
+            },
+            TemplateArc {
+                from: "read_first_line".into(),
+                to: "done".into(),
+                read: false,
+            },
+        ],
+        bounds: TemplateBounds::default(),
+        resource_policy: None,
+    }
 }
 
 // ---------- canonical JSON + content hash ----------
@@ -1012,6 +1157,14 @@ pub fn execute_builtin(
         "builtin.copy_artifact" => Err(HandlerFailure {
             error_class: "internal".into(),
             message: "builtin.copy_artifact is dispatched by the server".into(),
+            retryable: false,
+        }),
+        "builtin.latest_file" | "builtin.read_first_line" => Err(HandlerFailure {
+            error_class: "internal".into(),
+            message: format!(
+                "{handler_key} is dispatched by the server against the \
+                 run's bound workspace/worktree root"
+            ),
             retryable: false,
         }),
         "raxor.agent_task" => Err(HandlerFailure {
@@ -3223,9 +3376,31 @@ mod tests {
             "builtin.map",
             "builtin.join",
             "builtin.copy_artifact",
+            "builtin.latest_file",
+            "builtin.read_first_line",
         ] {
             assert!(lookup_handler(key, 1).is_some(), "{key}");
         }
+        // Workspace file handlers are read-only local-idempotent
+        // (retry-safe, no review) and server-dispatched: the pure
+        // builtin body refuses them typed, never guesses a root.
+        for key in ["builtin.latest_file", "builtin.read_first_line"] {
+            let spec = lookup_handler(key, 1).unwrap();
+            assert_eq!(spec.effect_class, EffectClass::LocalIdempotent, "{key}");
+            let err = execute_builtin(key, &json!({}), &inputs, &ctx).unwrap_err();
+            assert_eq!(err.error_class, "internal", "{key}");
+        }
+        // Seeded example definition validates and its params
+        // default directory="." / recursive=false.
+        let def = latest_file_first_row_definition(".", false);
+        validate_template(&def).unwrap();
+        let keys: Vec<&str> = def.transitions.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["latest_file", "read_first_line"]);
+        let params = validate_params(&def, &json!({})).unwrap();
+        assert_eq!(params, json!({"directory": ".", "recursive": false}));
+        let params =
+            validate_params(&def, &json!({"directory": "data", "recursive": true})).unwrap();
+        assert_eq!(params, json!({"directory": "data", "recursive": true}));
 
         // Mappings: copy + literal; missing source fails typed.
         let out = apply_mappings(

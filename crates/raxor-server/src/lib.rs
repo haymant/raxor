@@ -225,6 +225,10 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/workflow-runs/{id}/executions/{execution_id}/resolve",
             post(workflows::resolve_execution),
         )
+        .route(
+            "/api/v1/profiles/{id}/run-workflow",
+            post(workflows::run_profile_workflow),
+        )
         .route("/api/v1/readiness", get(routes::readiness))
         .route("/api/v1/openapi.json", get(routes::openapi))
         .route(

@@ -30,6 +30,7 @@ pub fn document() -> Value {
         "/api/v1/profiles",
         "/api/v1/profiles/{id}",
         "/api/v1/profiles/{id}/revisions",
+        "/api/v1/profiles/{id}/run-workflow",
         "/api/v1/approval-policies",
         "/api/v1/agents",
         "/api/v1/hosts",

@@ -508,6 +508,60 @@ Approvals and elicitations continue using Raxor's durable gate model. Persist th
 - Event logs redact credentials and avoid storing unnecessary prompt/source content. Large or sensitive data is stored as access-controlled artifacts with hashes and references.
 - Apply limits for template size, event rate, graph fan-out, child depth, execution time, memory, output size, and retries.
 
+### 13.1 Workspace file handlers and workflow profiles (implemented)
+
+- `builtin.latest_file` and `builtin.read_first_line` are read-only,
+  `local_idempotent` handlers dispatched by the server against the
+  workflow run's bound workspace/worktree root. **The workspace
+  binding is the authorization grant**: the user bound that workspace
+  to the conversation/run, and the handlers may only read inside its
+  canonical root — no separate capability grant or approval gate is
+  consulted, because nothing is mutated. `..` escapes and symlink
+  escapes are rejected, symlinked directories are never descended, a
+  missing binding is a typed `validation` failure (never a fallback
+  to the lake dir or process cwd), directory scans are entry-capped,
+  and the first line is capped at 8192 chars (`truncated` flags more).
+  `latest_file` takes `directory` (workspace-relative, default `"."`)
+  and `recursive` (default `false`) from args, else params, else the
+  input token, and outputs `{path, name, modified_at_ms, size}`
+  (latest mtime, ties by smallest relative path).
+  `read_first_line` takes `path` from args, else the input token,
+  else params, and outputs `{path, first_line, truncated}`.
+- Profiles carry `executor_kind` (`acp` default | `workflow`),
+  `workflow_revision_policy` (`latest` default | `pinned`), and
+  `workflow_template_revision_id` (migration 0017). `acp` requires
+  `agent_id`; `workflow` requires `workflow_template_id` (agent may
+  be `''`), and `pinned` requires the revision id. Legacy rows stay
+  `acp` — workflow execution is never inferred from
+  `workflow_template_id` alone (§14.8).
+- `POST /api/v1/profiles/{id}/run-workflow`
+  `{conversation_id, workspace_id?, worktree_id?, params?, prompt?}`
+  launches through the same §8.1 idempotent run creation as
+  `POST /workflow-runs` (`Idempotency-Key` passed through when sent,
+  generated when absent). Workspace/worktree default from the
+  conversation binding. Prompt text maps to `params.prompt` when the
+  template declares a string `prompt` param, otherwise it is stored
+  on the `WorkflowRunCreated` event. Missing required params fail
+  400 listing each `param_required` error. The response is the
+  workflow run plus `profile_id`, `profile_revision`,
+  `executor_kind`, `prompt`, and `prompt_mapped_to_param`.
+- Sending a chat prompt with a workflow profile (AG-UI
+  `forwardedProps.profileId`, optional `workflowParams`) launches
+  the workflow instead of an ACP session, waits bounded (120s), and
+  streams the result as assistant text (`CUSTOM raxor.workflow.run`
+  carries the workflow run id; user/assistant messages and the
+  provider-run row persist, `runs.workflow_run_id` links them).
+- Seeded example (workflows on): system-owned template
+  `latest-file-first-row` published revision 1
+  (`latest_file -> read_first_line`, params `directory="."`,
+  `recursive=false`) and profile `workflow-latest-file`
+  ("Workflow · Latest file first row"). System templates are
+  readable/launchable by every owner but not mutable by them.
+  The conversation-conversion compiler emits the same deterministic
+  chain (no review flags) when a prompt asks for the first
+  row/line of the latest/last/newest file, inferring the
+  `directory`/`recursive` param defaults from the prompt.
+
 ## 14. Rollout and compatibility
 
 1. Keep current ACP chat runs on the existing path while shared event/task contracts and tests are introduced.

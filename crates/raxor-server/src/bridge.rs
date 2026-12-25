@@ -4,11 +4,12 @@
 //! against the durable REST decision. Approval records persist before the
 //! interrupt event. Every AG-UI event persists in workflow_events with a
 //! monotonic per-run sequence; SSE `id:` carries the opaque cursor.
+use crate::auth::AuthIdentity;
 use crate::db::{execute, fetch_all, fetch_one};
 use crate::routes::{bad, err, not_found, ApiError, ApiResult};
 use crate::AppState;
 use axum::{
-    extract::{Path, State},
+    extract::{Extension, Path, State},
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -2967,7 +2968,252 @@ pub fn extract_frontend_tool_results(input: &Value) -> Vec<(String, String)> {
     results
 }
 
-pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiResult {
+/// Format a completed workflow run's final output as assistant
+/// text. The latest-file example gets a readable rendering;
+/// anything else is pretty JSON (never a fabricated summary).
+fn format_workflow_output(output: &Value) -> String {
+    if let (Some(path), Some(first_line)) = (output["path"].as_str(), output["first_line"].as_str())
+    {
+        let mut text = format!("Latest file: {path}\nFirst line: {first_line}");
+        if output["truncated"] == json!(true) {
+            text.push_str("\n(first line truncated)");
+        }
+        return text;
+    }
+    if let Some(text) = output["text"].as_str().filter(|t| !t.is_empty()) {
+        return text.to_string();
+    }
+    serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string())
+}
+
+/// AG-UI leg for `executor_kind='workflow'` profiles: launch the
+/// profile's workflow (prompt text maps to `params.prompt` when
+/// declared, else stored on the run's created event;
+/// `forwardedProps.workflowParams` supplies template params),
+/// persist user/assistant messages like an ACP run, wait bounded
+/// (120s) for completion, and stream RUN_STARTED /
+/// STATE_SNAPSHOT / CUSTOM raxor.workflow.run / TEXT_MESSAGE_* /
+/// RUN_FINISHED (RUN_ERROR on workflow failure). Launch-time
+/// validation errors (missing params, unbound template) return
+/// as HTTP errors before any stream starts.
+#[allow(clippy::too_many_arguments)]
+async fn run_workflow_profile_ag_ui(
+    st: AppState,
+    owner_id: String,
+    thread_id: String,
+    run_id: String,
+    conversation_id: String,
+    conv: Value,
+    profile: Value,
+    input: Value,
+    forwarded: Value,
+) -> ApiResult {
+    let prompt = extract_prompt(&input, &json!({})).unwrap_or(PromptInput {
+        id: None,
+        text: String::new(),
+        blocks: vec![],
+        parts: vec![],
+    });
+    let params = forwarded
+        .get("workflowParams")
+        .or_else(|| forwarded.get("params"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let (_status, run) = crate::workflows::launch_profile_workflow(
+        st.clone(),
+        owner_id,
+        &profile,
+        &conversation_id,
+        conv["primary_workspace_id"].as_str().map(str::to_string),
+        conv["primary_worktree_id"].as_str().map(str::to_string),
+        params,
+        Some(prompt.text.clone()),
+        format!("ag-ui:{run_id}"),
+    )
+    .await?;
+    let workflow_run_id = run["workflow_run_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let now = now_rfc3339();
+    // Provider-run row so history/reattach treat this like any
+    // other chat run; no ACP session (acp_session_id NULL).
+    execute(&st.pool,
+        "INSERT INTO runs (id,conversation_id,acp_session_id,profile_id,profile_revision,workspace_id,worktree_id,status,branch_id,workflow_run_id,created_at,started_at) VALUES (?,?,NULL,?,?,?,?,?,'main',?,?,?) \
+         ON CONFLICT(id) DO NOTHING",
+        &[json!(run_id), json!(conversation_id),
+          profile["id"].clone(), profile["revision"].clone(),
+          run["workspace_id"].clone(), run["worktree_id"].clone(),
+          json!("running"), json!(workflow_run_id), json!(now), json!(now)]).await?;
+    let user_msg_id = prompt.id.clone().unwrap_or_else(new_id);
+    if !prompt.text.is_empty() || !prompt.parts.is_empty() {
+        execute(&st.pool,
+            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,branch_id,created_at) \
+             VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),'main',?) \
+             ON CONFLICT(id) DO NOTHING",
+            &[json!(user_msg_id), json!(conversation_id), json!(run_id),
+              json!(json!({"text": prompt.text}).to_string()),
+              json!(Value::Array(prompt.parts.clone()).to_string()),
+              json!(conversation_id), json!(now)]).await?;
+    }
+    let (tx, rx) = mpsc::channel::<Event>(256);
+    let emitter = RunEmitter {
+        st: st.clone(),
+        run_id: run_id.clone(),
+        workflow_id: None,
+        tx,
+        sequence: Arc::new(AtomicI64::new(0)),
+    };
+    let snapshot = json!({
+        "conversationId": conversation_id,
+        "workspaceId": run["workspace_id"],
+        "worktreeId": run["worktree_id"],
+        "workflowRunId": workflow_run_id,
+        "profileId": profile["id"],
+        "executorKind": "workflow",
+        "plan": [], "artifacts": [], "acp": {},
+    });
+    tokio::spawn(async move {
+        emitter
+            .emit(json!({"type":"RUN_STARTED","threadId":thread_id,"runId":run_id}))
+            .await;
+        emitter
+            .emit(json!({"type":"STATE_SNAPSHOT","snapshot":snapshot}))
+            .await;
+        emitter
+            .emit(json!({"type":"CUSTOM","name":"raxor.workflow.run","value":{
+                "workflowRunId": workflow_run_id,
+                "profileId": profile["id"],
+                "templateId": run["template_id"],
+                "templateRevision": run["template_revision"],
+            }}))
+            .await;
+        // Bounded wait/poll for the deterministic run to settle.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        let (status, failure) = loop {
+            let row = fetch_one(
+                &st.pool,
+                "SELECT status, failure_json FROM workflow_runs WHERE id=?",
+                &[json!(workflow_run_id)],
+            )
+            .await
+            .ok()
+            .flatten();
+            let status = row
+                .as_ref()
+                .and_then(|r| r["status"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "unknown".to_string());
+            if matches!(
+                status.as_str(),
+                "completed" | "failed" | "cancelled" | "waiting_gate" | "needs_reconciliation"
+            ) || tokio::time::Instant::now() > deadline
+            {
+                break (
+                    status,
+                    row.map(|r| r["failure_json"].clone())
+                        .unwrap_or(Value::Null),
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
+        let (text, run_status, error): (String, &str, Option<String>) = match status.as_str() {
+            "completed" => {
+                let output = fetch_one(
+                    &st.pool,
+                    "SELECT output_json FROM transition_executions \
+                     WHERE workflow_run_id=? AND status='completed' \
+                     ORDER BY completed_at DESC, created_at DESC LIMIT 1",
+                    &[json!(workflow_run_id)],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r["output_json"].clone())
+                .unwrap_or_else(|| json!({}));
+                (format_workflow_output(&output), "completed", None)
+            }
+            "failed" | "cancelled" => {
+                let message = failure["message"]
+                    .as_str()
+                    .unwrap_or("workflow run did not complete")
+                    .to_string();
+                (
+                    format!("Workflow {status}: {message}"),
+                    if status == "failed" {
+                        "failed"
+                    } else {
+                        "cancelled"
+                    },
+                    Some(message),
+                )
+            }
+            other => (
+                format!(
+                    "Workflow run {workflow_run_id} is {other}; \
+                     it continues in the background — open the workflow \
+                     run to follow it."
+                ),
+                "running",
+                None,
+            ),
+        };
+        let message_id = format!("{run_id}-assistant");
+        let branch = BranchContext {
+            branch_id: MAIN_BRANCH.to_string(),
+            parent_message_id: Some(user_msg_id),
+            ..Default::default()
+        };
+        persist_assistant_message(
+            &st,
+            &conversation_id,
+            &run_id,
+            &message_id,
+            &text,
+            &[json!({"type":"text","text":text})],
+            &branch,
+        )
+        .await;
+        if run_status != "running" {
+            let _ = execute(
+                &st.pool,
+                "UPDATE runs SET status=?, completed_at=? WHERE id=?",
+                &[json!(run_status), json!(now_rfc3339()), json!(run_id)],
+            )
+            .await;
+        }
+        emitter
+            .emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}))
+            .await;
+        emitter
+            .emit(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":message_id,"delta":text}))
+            .await;
+        emitter
+            .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
+            .await;
+        match error {
+            Some(message) => {
+                emitter
+                    .emit(json!({"type":"RUN_ERROR","message":message,"code":"workflow_failed"}))
+                    .await;
+            }
+            None => {
+                emitter
+                    .emit(
+                        json!({"type":"RUN_FINISHED","threadId":thread_id,"runId":run_id,
+                        "outcome":{"type":"success"}}),
+                    )
+                    .await;
+            }
+        }
+    });
+    Ok(sse_response(rx))
+}
+
+pub async fn ag_ui(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(input): Json<Value>,
+) -> ApiResult {
     let thread_id = input["threadId"].as_str().unwrap_or("").to_string();
     if thread_id.is_empty() {
         return Err(bad("threadId required"));
@@ -3126,6 +3372,31 @@ pub async fn ag_ui(State(st): State<AppState>, Json(input): Json<Value>) -> ApiR
     )
     .await?
     .ok_or_else(|| not_found("profile"))?;
+    // Workflow profiles execute their template instead of an ACP
+    // agent: launch the workflow run, wait bounded for completion,
+    // and stream the result as assistant text. No ACP session is
+    // created. (Branch forks/tool-result continuations are ACP
+    // concepts and do not apply; the prompt is a fresh workflow
+    // launch in the conversation's bound workspace.)
+    if profile["executor_kind"].as_str() == Some("workflow") {
+        let owner_id = identity
+            .as_ref()
+            .map(|Extension(id)| id.key_id.clone())
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "authenticated identity required"))?;
+        return run_workflow_profile_ag_ui(
+            st,
+            owner_id,
+            thread_id,
+            run_id,
+            conversation_id,
+            conv,
+            profile,
+            input,
+            forwarded,
+        )
+        .await;
+    }
     let agent_id = profile["agent_id"].as_str().unwrap_or("fake").to_string();
 
     // C1 branch determination. Edit forks arrive explicitly via

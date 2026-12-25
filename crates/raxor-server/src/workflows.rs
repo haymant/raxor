@@ -609,7 +609,31 @@ async fn append_event_standalone(
 
 // ---------- templates ----------
 
+/// Owner id of seeded example templates. System templates are
+/// readable and launchable by every owner (the seeded
+/// `latest-file-first-row` example must work for whoever holds the
+/// bootstrap/admin key) but never mutable by them: revision
+/// creation/publishing still require exact ownership.
+pub const SYSTEM_OWNER: &str = "system";
+
 async fn owned_template(st: &AppState, owner_id: &str, id: &str) -> Result<Value, ApiError> {
+    fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_templates WHERE id = ? \
+         AND (owner_id = ? OR owner_id = 'system')",
+        &[json!(id), json!(owner_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("workflow template"))
+}
+
+/// Exact-ownership check for template mutations (new revisions,
+/// publishing into an existing template).
+async fn owned_template_mutable(
+    st: &AppState,
+    owner_id: &str,
+    id: &str,
+) -> Result<Value, ApiError> {
     fetch_one(
         &st.pool,
         "SELECT * FROM workflow_templates WHERE id = ? AND owner_id = ?",
@@ -796,7 +820,8 @@ pub async fn list_templates(
     let owner_id = owner(&identity)?;
     let rows = fetch_all(
         &st.pool,
-        "SELECT * FROM workflow_templates WHERE owner_id = ? \
+        "SELECT * FROM workflow_templates \
+         WHERE (owner_id = ? OR owner_id = 'system') \
          AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 500",
         &[json!(owner_id)],
     )
@@ -830,7 +855,7 @@ pub async fn create_revision(
 ) -> ApiResult {
     gate(&st)?;
     let owner_id = owner(&identity)?;
-    owned_template(&st, &owner_id, &id).await?;
+    owned_template_mutable(&st, &owner_id, &id).await?;
     let def = parse_definition(&body)?;
     let publish = body["publish"].as_bool().unwrap_or(false);
     let provenance = body
@@ -849,7 +874,7 @@ pub async fn publish_revision(
 ) -> ApiResult {
     gate(&st)?;
     let owner_id = owner(&identity)?;
-    owned_template(&st, &owner_id, &id).await?;
+    owned_template_mutable(&st, &owner_id, &id).await?;
     let revision = fetch_one(
         &st.pool,
         "SELECT * FROM workflow_template_revisions \
@@ -969,6 +994,26 @@ pub async fn create_run(
                 "Idempotency-Key header is required",
             )
         })?;
+    let (status, run) = create_run_inner(st, owner_id, idempotency_key, body).await?;
+    Ok((status, Json(run)).into_response())
+}
+
+/// Shared run creation (§8.1 idempotency exactly as `create_run`):
+/// profile launch and the AG-UI bridge resolve a profile to a
+/// template/revision/params and call this, so every launch path
+/// gets identical validation, admission preflight, and
+/// idempotency. Body may additionally carry `prompt` (stored on
+/// the WorkflowRunCreated event when the template does not declare
+/// a `prompt` param) and `profile_id`/`profile_revision`
+/// provenance; both are part of the canonical idempotency hash.
+/// Returns (status, run_response).
+pub(crate) async fn create_run_inner(
+    st: AppState,
+    owner_id: String,
+    idempotency_key: String,
+    body: Value,
+) -> Result<(StatusCode, Value), ApiError> {
+    gate(&st)?;
     // Validate/canonicalize request shape (not yet semantics).
     let obj = body
         .as_object()
@@ -1000,14 +1045,30 @@ pub async fn create_run(
     if !params.is_object() {
         return Err(err(StatusCode::BAD_REQUEST, "params must be an object"));
     }
-    let workspace_id = obj
+    let mut workspace_id = obj
         .get("workspace_id")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
-    let worktree_id = obj
+    let mut worktree_id = obj
         .get("worktree_id")
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
+    // Profile-launch provenance: prompt text + launching profile.
+    // Stored on the WorkflowRunCreated event (and hashed), never
+    // smuggled into params the template did not declare.
+    let prompt = obj
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(8192).collect::<String>());
+    let profile_id = obj
+        .get("profile_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let profile_revision = obj.get("profile_revision").cloned();
     let admission_override_reason = obj
         .get("admission_override_reason")
         .and_then(|v| v.as_str())
@@ -1035,6 +1096,15 @@ pub async fn create_run(
     if let Some(r) = &admission_override_reason {
         canonical.insert("admission_override_reason".into(), json!(r));
     }
+    if let Some(p) = &prompt {
+        canonical.insert("prompt".into(), json!(p));
+    }
+    if let Some(p) = &profile_id {
+        canonical.insert("profile_id".into(), json!(p));
+    }
+    if let Some(r) = &profile_revision {
+        canonical.insert("profile_revision".into(), r.clone());
+    }
     let request_hash = sha256_hex(canonical_json(&Value::Object(canonical)).as_bytes());
 
     // Idempotency check BEFORE resolving latest / validating params.
@@ -1055,7 +1125,7 @@ pub async fn create_run(
         let run_id = existing["workflow_run_id"].as_str().unwrap_or_default();
         let run = owned_run(&st, &owner_id, run_id).await?;
         spawn_workflow_worker(st.clone(), run_id.to_string());
-        return Ok((StatusCode::OK, Json(run_response(&run))).into_response());
+        return Ok((StatusCode::OK, run_response(&run)));
     }
 
     // Resolve template/revision, authorization, params, workspace —
@@ -1073,6 +1143,21 @@ pub async fn create_run(
             return Err(not_found("conversation"));
         }
     }
+    // Default the run's workspace/worktree binding from the
+    // conversation when the caller did not name one: the binding
+    // is the authorization grant for workspace file handlers, and
+    // a chat-launched run must inherit the chat's workspace. The
+    // canonical hash above preserves what the caller sent.
+    if workspace_id.is_none() && worktree_id.is_none() {
+        workspace_id = conversation["primary_workspace_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        worktree_id = conversation["primary_worktree_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+    }
     if let Some(ws) = &workspace_id {
         fetch_one(
             &st.pool,
@@ -1081,6 +1166,15 @@ pub async fn create_run(
         )
         .await?
         .ok_or_else(|| not_found("workspace"))?;
+    }
+    if let Some(wt) = &worktree_id {
+        fetch_one(
+            &st.pool,
+            "SELECT id FROM workspace_worktrees WHERE id = ?",
+            &[json!(wt)],
+        )
+        .await?
+        .ok_or_else(|| not_found("worktree"))?;
     }
     let revision = match &revision_id {
         Some(rid) => {
@@ -1196,7 +1290,7 @@ pub async fn create_run(
                 AdmissionOutcome::Reject => {
                     return Ok((
                         StatusCode::CONFLICT,
-                        Json(json!({
+                        json!({
                             "error": "admission rejected",
                             "admission": {
                                 "decision_id": decision_id,
@@ -1204,14 +1298,13 @@ pub async fn create_run(
                                 "reasons": decision.reasons,
                                 "overridable": decision.overridable,
                             },
-                        })),
-                    )
-                        .into_response());
+                        }),
+                    ));
                 }
                 AdmissionOutcome::RequireUserDecision if admission_override_reason.is_none() => {
                     return Ok((
                         StatusCode::CONFLICT,
-                        Json(json!({
+                        json!({
                             "error": "admission requires a user decision;                                       resubmit with admission_override_reason to override",
                             "admission": {
                                 "decision_id": decision_id,
@@ -1219,9 +1312,8 @@ pub async fn create_run(
                                 "reasons": decision.reasons,
                                 "overridable": decision.overridable,
                             },
-                        })),
-                    )
-                        .into_response());
+                        }),
+                    ));
                 }
                 outcome => {
                     preflight_override_applies = matches!(
@@ -1309,6 +1401,9 @@ pub async fn create_run(
                 "template_revision_id": revision["id"],
                 "template_revision": revision["revision"],
                 "template_hash": revision["content_hash"],
+                "profile_id": profile_id,
+                "profile_revision": profile_revision,
+                "prompt": prompt,
             }),
             Some(&owner_id),
             None,
@@ -1400,7 +1495,7 @@ pub async fn create_run(
             }
             let run = owned_run(&st, &owner_id, &run_id).await?;
             spawn_workflow_worker(st.clone(), run_id);
-            Ok((StatusCode::CREATED, Json(run_response(&run))).into_response())
+            Ok((StatusCode::CREATED, run_response(&run)))
         }
         Ok(Some(existing_id)) => {
             rollback(&mut conn).await;
@@ -1421,13 +1516,224 @@ pub async fn create_run(
                 ));
             }
             let run = owned_run(&st, &owner_id, &existing_id).await?;
-            Ok((StatusCode::OK, Json(run_response(&run))).into_response())
+            Ok((StatusCode::OK, run_response(&run)))
         }
         Err(e) => {
             rollback(&mut conn).await;
             Err(e.into())
         }
     }
+}
+
+/// Launch a workflow profile: resolve executor/template/revision
+/// policy from the profile row, map prompt text to `params.prompt`
+/// when the template declares a string `prompt` param (otherwise
+/// the prompt is stored on the WorkflowRunCreated event), and
+/// create the run through the shared §8.1 path. Missing required
+/// params fail 400 listing every `param_required` error before
+/// anything is created. Shared by the REST endpoint and the
+/// AG-UI bridge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn launch_profile_workflow(
+    st: AppState,
+    owner_id: String,
+    profile: &Value,
+    conversation_id: &str,
+    workspace_id: Option<String>,
+    worktree_id: Option<String>,
+    mut params: Value,
+    prompt: Option<String>,
+    idempotency_key: String,
+) -> Result<(StatusCode, Value), ApiError> {
+    gate(&st)?;
+    let profile_id = profile["id"].as_str().unwrap_or_default().to_string();
+    if profile["executor_kind"].as_str().unwrap_or("acp") != "workflow" {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "profile {profile_id} is not a workflow profile \
+                 (executor_kind={})",
+                profile["executor_kind"].as_str().unwrap_or("acp")
+            ),
+        ));
+    }
+    let template_id = profile["workflow_template_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            err(
+                StatusCode::BAD_REQUEST,
+                format!("workflow profile {profile_id} has no workflow_template_id"),
+            )
+        })?
+        .to_string();
+    let policy = profile["workflow_revision_policy"]
+        .as_str()
+        .unwrap_or("latest");
+    let pinned_revision_id = match policy {
+        "latest" => None,
+        "pinned" => Some(
+            profile["workflow_template_revision_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    err(
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "workflow profile {profile_id} is pinned but has no \
+                             workflow_template_revision_id"
+                        ),
+                    )
+                })?
+                .to_string(),
+        ),
+        other => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("workflow_revision_policy must be latest|pinned, got {other}"),
+            ));
+        }
+    };
+    if !params.is_object() {
+        return Err(err(StatusCode::BAD_REQUEST, "params must be an object"));
+    }
+    // Prompt mapping needs the resolved definition; when no
+    // published revision exists, create_run_inner reports that
+    // (409) and no mapping is attempted.
+    let mut prompt_mapped_to_param = false;
+    if let Some(prompt_text) = prompt.as_deref().filter(|s| !s.is_empty()) {
+        let revision = match &pinned_revision_id {
+            Some(rid) => {
+                fetch_one(
+                    &st.pool,
+                    "SELECT * FROM workflow_template_revisions \
+                 WHERE id = ? AND workflow_template_id = ?",
+                    &[json!(rid), json!(template_id)],
+                )
+                .await?
+            }
+            None => {
+                fetch_one(
+                    &st.pool,
+                    "SELECT * FROM workflow_template_revisions \
+                 WHERE workflow_template_id = ? AND status = 'published' \
+                 ORDER BY revision DESC LIMIT 1",
+                    &[json!(template_id)],
+                )
+                .await?
+            }
+        };
+        if let Some(revision) = revision {
+            if let Ok(def) = parse_template(&revision["definition_json"]) {
+                let declares_prompt = def
+                    .params
+                    .iter()
+                    .any(|p| p.name == "prompt" && p.param_type == ParamType::String);
+                if declares_prompt && params.get("prompt").is_none() {
+                    params
+                        .as_object_mut()
+                        .unwrap()
+                        .insert("prompt".into(), json!(prompt_text));
+                    prompt_mapped_to_param = true;
+                }
+            }
+        }
+    }
+    let mut body = json!({
+        "conversation_id": conversation_id,
+        "template_id": template_id,
+        "params": params,
+        "profile_id": profile_id,
+        "profile_revision": profile["revision"],
+    });
+    if let Some(rid) = &pinned_revision_id {
+        body["template_revision_id"] = json!(rid);
+    }
+    if let Some(ws) = &workspace_id {
+        body["workspace_id"] = json!(ws);
+    }
+    if let Some(wt) = &worktree_id {
+        body["worktree_id"] = json!(wt);
+    }
+    if let Some(p) = prompt.as_deref().filter(|s| !s.is_empty()) {
+        body["prompt"] = json!(p);
+    }
+    let (status, mut run) = create_run_inner(st, owner_id, idempotency_key, body).await?;
+    if let Some(obj) = run.as_object_mut() {
+        obj.insert("profile_id".into(), json!(profile_id));
+        obj.insert("profile_revision".into(), profile["revision"].clone());
+        obj.insert("executor_kind".into(), json!("workflow"));
+        obj.insert(
+            "prompt".into(),
+            prompt.map(|p| json!(p)).unwrap_or(Value::Null),
+        );
+        obj.insert(
+            "prompt_mapped_to_param".into(),
+            json!(prompt_mapped_to_param),
+        );
+    }
+    Ok((status, run))
+}
+
+/// POST /api/v1/profiles/{id}/run-workflow
+/// {conversation_id, workspace_id?, worktree_id?, params?, prompt?}
+/// — launch the profile's workflow template (latest or pinned
+/// revision per profile policy). `Idempotency-Key` header is
+/// passed through when sent (same §8.1 contract as
+/// POST /workflow-runs); when absent a fresh key is generated, so
+/// retries without a key create a new run. Workspace/worktree
+/// default from the conversation binding. Returns the workflow
+/// run (201 created / 200 idempotent replay).
+pub async fn run_profile_workflow(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let profile = fetch_one(
+        &st.pool,
+        "SELECT * FROM profiles WHERE id = ? ORDER BY revision DESC LIMIT 1",
+        &[json!(id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("profile"))?;
+    let conversation_id = body["conversation_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "conversation_id is required"))?
+        .to_string();
+    let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+    let prompt = body["prompt"].as_str().map(|s| s.to_string());
+    let workspace_id = body["workspace_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let worktree_id = body["worktree_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .unwrap_or_else(new_id);
+    let (status, run) = launch_profile_workflow(
+        st,
+        owner_id,
+        &profile,
+        &conversation_id,
+        workspace_id,
+        worktree_id,
+        params,
+        prompt,
+        idempotency_key,
+    )
+    .await?;
+    Ok((status, Json(run)).into_response())
 }
 
 pub async fn list_runs(
@@ -2635,6 +2941,10 @@ async fn execute_handler(
         execute_subagent_dispatch(st, run_id, claim, ctx).await?
     } else if transition.handler_key == "builtin.copy_artifact" {
         copy_artifact(st, run_id, claim).await?
+    } else if transition.handler_key == "builtin.latest_file" {
+        latest_file(st, run_id, claim, ctx).await?
+    } else if transition.handler_key == "builtin.read_first_line" {
+        read_first_line(st, run_id, claim, ctx).await?
     } else {
         execute_builtin(
             &transition.handler_key,
@@ -2766,6 +3076,375 @@ async fn copy_artifact(
         "source_artifact_id": artifact_id,
         "copied": true,
     }))
+}
+
+// ---------- builtin.latest_file / builtin.read_first_line ----------
+//
+// Read-only workspace file handlers. Authorization model: the
+// workflow run's workspace/worktree binding IS the grant — the
+// user bound that workspace to the conversation/run, and these
+// handlers may only read inside its canonical root. No separate
+// capability grant or approval gate is consulted (nothing is
+// mutated, nothing leaves the root); escapes and symlink escapes
+// are rejected, symlinked directories are never descended.
+
+/// Cap on the returned first line, in chars.
+pub const MAX_FIRST_LINE_CHARS: usize = 8192;
+/// Bytes read while looking for the first newline.
+const MAX_FIRST_LINE_BYTES: u64 = 262_144;
+/// Directory entries scanned by one latest_file execution.
+const MAX_SCAN_ENTRIES: usize = 100_000;
+
+fn file_validation(message: impl Into<String>) -> HandlerFailure {
+    HandlerFailure {
+        error_class: "validation".into(),
+        message: message.into(),
+        retryable: false,
+    }
+}
+
+/// Canonical root for a run: its worktree, else its workspace,
+/// else the conversation's primary worktree/workspace binding
+/// (legacy runs created before binding defaulting). No binding is
+/// a clear validation failure, never a fallback to the lake dir
+/// or process cwd.
+async fn workspace_root_for_run(
+    st: &AppState,
+    run_id: &str,
+) -> Result<std::path::PathBuf, HandlerFailure> {
+    let run = fetch_one(
+        &st.pool,
+        "SELECT workspace_id, worktree_id, conversation_id \
+         FROM workflow_runs WHERE id = ?",
+        &[json!(run_id)],
+    )
+    .await
+    .map_err(|e| HandlerFailure {
+        error_class: "internal".into(),
+        message: e.to_string(),
+        retryable: false,
+    })?
+    .ok_or_else(|| file_validation("workflow run not found"))?;
+    let mut worktree_id = run["worktree_id"].as_str().map(str::to_string);
+    let mut workspace_id = run["workspace_id"].as_str().map(str::to_string);
+    if worktree_id.is_none() && workspace_id.is_none() {
+        if let Ok(Some(conv)) = fetch_one(
+            &st.pool,
+            "SELECT primary_workspace_id, primary_worktree_id \
+             FROM conversations WHERE id = ?",
+            &[run["conversation_id"].clone()],
+        )
+        .await
+        {
+            worktree_id = conv["primary_worktree_id"].as_str().map(str::to_string);
+            workspace_id = conv["primary_workspace_id"].as_str().map(str::to_string);
+        }
+    }
+    let root_path = if let Some(wt) = &worktree_id {
+        fetch_one(
+            &st.pool,
+            "SELECT root_path FROM workspace_worktrees WHERE id = ?",
+            &[json!(wt)],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r["root_path"].as_str().map(str::to_string))
+    } else if let Some(ws) = &workspace_id {
+        fetch_one(
+            &st.pool,
+            "SELECT root_path FROM workspaces WHERE id = ?",
+            &[json!(ws)],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r["root_path"].as_str().map(str::to_string))
+    } else {
+        None
+    };
+    let Some(root_path) = root_path else {
+        return Err(file_validation(
+            "workflow run has no workspace/worktree bound; bind a workspace \
+             to the conversation (or pass workspace_id) — the workspace \
+             binding is the authorization grant for workspace file handlers",
+        ));
+    };
+    let root = std::fs::canonicalize(&root_path).map_err(|e| {
+        file_validation(format!(
+            "bound workspace root {root_path} is not accessible: {e}"
+        ))
+    })?;
+    if !root.is_dir() {
+        return Err(file_validation(format!(
+            "bound workspace root {root_path} is not a directory"
+        )));
+    }
+    Ok(root)
+}
+
+/// Handler argument resolution: transition args win, then run
+/// params, then the first input token carrying the field.
+fn handler_arg(
+    args: &Value,
+    ctx: &EvalContext<'_>,
+    inputs: &[(String, Value)],
+    key: &str,
+) -> Option<Value> {
+    args.get(key)
+        .cloned()
+        .or_else(|| ctx.params.get(key).cloned())
+        .or_else(|| inputs.iter().find_map(|(_, p)| p.get(key).cloned()))
+}
+
+/// Resolve a candidate path inside the canonical root, rejecting
+/// `..` and symlink escapes (raxor-core containment).
+fn resolve_in_root(
+    root: &std::path::Path,
+    candidate: &str,
+    what: &str,
+) -> Result<std::path::PathBuf, HandlerFailure> {
+    raxor_core::resolve_within(root, candidate).map_err(|e| {
+        file_validation(format!(
+            "{what} {candidate:?} is not inside the bound workspace root: {e}"
+        ))
+    })
+}
+
+fn relative_slash(root: &std::path::Path, path: &std::path::Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `builtin.latest_file`: latest regular file by mtime (ties:
+/// lexicographically smallest relative path) under `directory`
+/// (relative subpath of the root, default "."), optionally
+/// `recursive` (default false; symlinked dirs never descended,
+/// symlink files counted only when their target stays in-root).
+/// Output `{path (relative), name, modified_at_ms, size}`.
+async fn latest_file(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    ctx: &EvalContext<'_>,
+) -> Result<Value, HandlerFailure> {
+    let root = workspace_root_for_run(st, run_id).await?;
+    let directory = match handler_arg(&claim.transition.args, ctx, &claim.inputs, "directory") {
+        None => ".".to_string(),
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| file_validation("directory must be a non-empty string"))?,
+    };
+    if std::path::Path::new(&directory).is_absolute() {
+        return Err(file_validation(format!(
+            "directory {directory:?} must be a workspace-relative subpath"
+        )));
+    }
+    let recursive = match handler_arg(&claim.transition.args, ctx, &claim.inputs, "recursive") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| file_validation("recursive must be a boolean"))?,
+    };
+    let start = resolve_in_root(&root, &directory, "directory")?;
+    if !start.is_dir() {
+        return Err(file_validation(format!(
+            "directory {directory:?} does not exist inside the bound workspace"
+        )));
+    }
+    // Filesystem walk is blocking; keep it off the async worker.
+    tokio::task::spawn_blocking(move || scan_latest_file(&root, &start, recursive))
+        .await
+        .map_err(|e| HandlerFailure {
+            error_class: "internal".into(),
+            message: format!("latest_file scan task failed: {e}"),
+            retryable: false,
+        })?
+}
+
+fn scan_latest_file(
+    root: &std::path::Path,
+    start: &std::path::Path,
+    recursive: bool,
+) -> Result<Value, HandlerFailure> {
+    let mut best: Option<(i64, String, String, u64)> = None; // (mtime_ms, rel, name, size)
+    let mut stack: Vec<std::path::PathBuf> = vec![start.to_path_buf()];
+    let mut scanned = 0usize;
+    let mut first_dir = true;
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if first_dir => {
+                return Err(file_validation(format!(
+                    "directory {} is not readable: {e}",
+                    relative_slash(root, &dir)
+                )));
+            }
+            Err(_) => continue, // unreadable subdir: skip, never guess
+        };
+        first_dir = false;
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            scanned += 1;
+            if scanned > MAX_SCAN_ENTRIES {
+                return Err(file_validation(format!(
+                    "directory scan exceeded {MAX_SCAN_ENTRIES} entries; \
+                     narrow the directory parameter"
+                )));
+            }
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if recursive {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !file_type.is_file() && !file_type.is_symlink() {
+                continue;
+            }
+            // Canonical target must stay inside the root (symlink
+            // escape rejection); metadata follows the link.
+            let Ok(canon) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canon.starts_with(root) || !canon.is_file() {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&canon) else {
+                continue;
+            };
+            let modified_at_ms = meta
+                .modified()
+                .ok()
+                .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => d.as_millis() as i64,
+                    Err(e) => -(e.duration().as_millis() as i64),
+                })
+                .unwrap_or(0);
+            let rel = relative_slash(root, &canon);
+            let name = canon
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let better = match &best {
+                None => true,
+                Some((best_ms, best_rel, _, _)) => {
+                    modified_at_ms > *best_ms || (modified_at_ms == *best_ms && rel < *best_rel)
+                }
+            };
+            if better {
+                best = Some((modified_at_ms, rel, name, meta.len()));
+            }
+        }
+    }
+    let Some((modified_at_ms, path, name, size)) = best else {
+        return Err(HandlerFailure {
+            error_class: "no_file_found".into(),
+            message: "no file found in the bound workspace directory".into(),
+            retryable: false,
+        });
+    };
+    Ok(json!({
+        "path": path,
+        "name": name,
+        "modified_at_ms": modified_at_ms,
+        "size": size,
+    }))
+}
+
+/// `builtin.read_first_line`: first line of the file named by
+/// args.path, else the input token's `path`
+/// (builtin.latest_file output), else params.path. The path must
+/// resolve inside the bound root (symlink escapes rejected). The
+/// line is capped at MAX_FIRST_LINE_CHARS chars (`truncated`
+/// flags a longer line). Output `{path, first_line, truncated}`.
+async fn read_first_line(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    ctx: &EvalContext<'_>,
+) -> Result<Value, HandlerFailure> {
+    let root = workspace_root_for_run(st, run_id).await?;
+    // Input token path beats params.path here: the latest_file ->
+    // read_first_line chain carries the path on the token.
+    let path_value = claim
+        .transition
+        .args
+        .get("path")
+        .cloned()
+        .or_else(|| {
+            claim
+                .inputs
+                .iter()
+                .find_map(|(_, p)| p.get("path").cloned())
+        })
+        .or_else(|| ctx.params.get("path").cloned());
+    let Some(path_value) = path_value else {
+        return Err(file_validation(
+            "builtin.read_first_line needs args.path or an input token path",
+        ));
+    };
+    let candidate = path_value
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| file_validation("path must be a non-empty string"))?
+        .to_string();
+    let resolved = resolve_in_root(&root, &candidate, "path")?;
+    let canon = std::fs::canonicalize(&resolved).map_err(|_| {
+        file_validation(format!(
+            "path {candidate:?} does not exist inside the bound workspace"
+        ))
+    })?;
+    if !canon.starts_with(&root) {
+        return Err(file_validation(format!(
+            "path {candidate:?} escapes the bound workspace root"
+        )));
+    }
+    if !canon.is_file() {
+        return Err(file_validation(format!(
+            "path {candidate:?} is not a regular file"
+        )));
+    }
+    let rel = relative_slash(&root, &canon);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let file = std::fs::File::open(&canon)
+            .map_err(|e| file_validation(format!("path {rel:?} is not readable: {e}")))?;
+        let mut buf = Vec::new();
+        file.take(MAX_FIRST_LINE_BYTES)
+            .read_to_end(&mut buf)
+            .map_err(|e| file_validation(format!("path {rel:?} read failed: {e}")))?;
+        let hit_cap = buf.len() as u64 >= MAX_FIRST_LINE_BYTES;
+        let line_bytes = match buf.iter().position(|b| *b == b'\n') {
+            Some(i) => &buf[..i],
+            None => &buf[..],
+        };
+        let line_bytes = line_bytes.strip_suffix(b"\r").unwrap_or(line_bytes);
+        let text = String::from_utf8_lossy(line_bytes);
+        let truncated =
+            hit_cap && !buf.contains(&b'\n') || text.chars().count() > MAX_FIRST_LINE_CHARS;
+        let first_line: String = text.chars().take(MAX_FIRST_LINE_CHARS).collect();
+        Ok(json!({
+            "path": rel,
+            "first_line": first_line,
+            "truncated": truncated,
+        }))
+    })
+    .await
+    .map_err(|e| HandlerFailure {
+        error_class: "internal".into(),
+        message: format!("read_first_line task failed: {e}"),
+        retryable: false,
+    })?
 }
 
 // ---------- raxor.agent_task executor (Pilot §7.3-7.4, §15.8-12) ----------
@@ -7877,7 +8556,7 @@ pub async fn publish_proposal(
     });
     let template_id = match body["template_id"].as_str() {
         Some(tid) => {
-            owned_template(&st, &owner_id, tid).await?;
+            owned_template_mutable(&st, &owner_id, tid).await?;
             tid.to_string()
         }
         None => {

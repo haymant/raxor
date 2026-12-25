@@ -122,7 +122,9 @@ pub fn entity(name: &str) -> Option<Entity> {
         },
         "profiles" => Entity {
             table: "profiles",
-            required: &["name", "agent_id"],
+            // agent_id is conditionally required (acp executor
+            // only); validate_profile enforces the executor rules.
+            required: &["name"],
             columns: &[
                 "id",
                 "revision",
@@ -133,6 +135,9 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "instructions",
                 "enabled_tools_json",
                 "workflow_template_id",
+                "executor_kind",
+                "workflow_revision_policy",
+                "workflow_template_revision_id",
                 "approval_policy_id",
                 "workspace_policy_json",
                 "status",
@@ -345,6 +350,53 @@ pub fn validate_approval_rules(rules: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Profile executor validation (migration 0017), shared by create
+/// and patch (patch validates the merged revision). Defaults are
+/// written back into `obj` so the stored row always round-trips
+/// explicit values:
+/// - `executor_kind`: `acp` (default) | `workflow`
+/// - acp: `agent_id` required non-empty
+/// - workflow: `workflow_template_id` required non-empty,
+///   `agent_id` may be `''`; `workflow_revision_policy`
+///   `latest` (default) | `pinned`, and `pinned` requires
+///   `workflow_template_revision_id`.
+pub fn validate_profile(obj: &mut serde_json::Map<String, Value>) -> Result<(), ApiError> {
+    let text = |obj: &serde_json::Map<String, Value>, key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let executor = text(obj, "executor_kind").unwrap_or_else(|| "acp".to_string());
+    if !matches!(executor.as_str(), "acp" | "workflow") {
+        return Err(bad("executor_kind must be acp|workflow"));
+    }
+    let policy = text(obj, "workflow_revision_policy").unwrap_or_else(|| "latest".to_string());
+    if !matches!(policy.as_str(), "latest" | "pinned") {
+        return Err(bad("workflow_revision_policy must be latest|pinned"));
+    }
+    if executor == "workflow" {
+        if text(obj, "workflow_template_id").is_none() {
+            return Err(bad(
+                "workflow_template_id is required for executor_kind=workflow",
+            ));
+        }
+        if policy == "pinned" && text(obj, "workflow_template_revision_id").is_none() {
+            return Err(bad("workflow_template_revision_id is required when \
+                 workflow_revision_policy=pinned"));
+        }
+        // agent_id column is NOT NULL; workflow profiles store ''.
+        if obj.get("agent_id").map(|v| v.is_null()).unwrap_or(true) {
+            obj.insert("agent_id".into(), json!(""));
+        }
+    } else if text(obj, "agent_id").is_none() {
+        return Err(bad("agent_id is required for executor_kind=acp"));
+    }
+    obj.insert("executor_kind".into(), json!(executor));
+    obj.insert("workflow_revision_policy".into(), json!(policy));
+    Ok(())
+}
+
 pub async fn list_entity(
     State(st): State<AppState>,
     Path(name): Path<String>,
@@ -488,6 +540,9 @@ pub async fn create_entity(
             {
                 return Err(bad("profile name must not be empty"));
             }
+            if name == "profiles" {
+                validate_profile(obj)?;
+            }
             let id = obj
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -615,6 +670,9 @@ pub async fn patch_entity(
                 .unwrap_or(false)
         {
             return Err(bad("profile name must not be empty"));
+        }
+        if e.table == "profiles" {
+            validate_profile(&mut merged)?;
         }
         let next = cur["revision"].as_i64().unwrap_or(1) + 1;
         merged.insert("revision".into(), json!(next));

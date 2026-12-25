@@ -274,6 +274,133 @@ pub fn classify_tool_name(name: &str) -> (EffectClass, bool, Option<String>) {
     }
 }
 
+/// Deterministic intent pattern: a prompt asking for the first
+/// row/line of the latest/last/newest file compiles to the
+/// read-only `builtin.latest_file` -> `builtin.read_first_line`
+/// chain instead of an agent task. Returns the inferred
+/// `(directory, recursive)` param defaults (directory `"."` when
+/// none is named). Pure string matching, no LLM.
+pub fn latest_file_first_line_match(text: &str) -> Option<(String, bool)> {
+    let lower = text.to_lowercase();
+    let latest = ["latest", "last", "newest", "most recent", "most-recent"]
+        .iter()
+        .any(|w| lower.contains(w));
+    let first = [
+        "first row",
+        "first line",
+        "top row",
+        "first record",
+        "header row",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    if !latest || !first || !lower.contains("file") {
+        return None;
+    }
+    let recursive = [
+        "recursive",
+        "recursively",
+        "subdirectories",
+        "subdirectory",
+        "subfolders",
+        "subfolder",
+        "nested",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+    Some((infer_directory(text), recursive))
+}
+
+fn infer_directory(text: &str) -> String {
+    // Quoted/backticked path first: `data/inbox`, "data/inbox".
+    for quote in ['`', '"', '\''] {
+        let mut rest = text;
+        while let Some(start) = rest.find(quote) {
+            let after = &rest[start + quote.len_utf8()..];
+            let Some(end) = after.find(quote) else { break };
+            let cand = after[..end].trim();
+            if valid_relative_dir(cand) && (cand.contains('/') || cand.contains('.')) {
+                return cand.trim_end_matches('/').to_string();
+            }
+            rest = &after[end + quote.len_utf8()..];
+        }
+    }
+    // "in/under/from <path>", "directory/folder <path>".
+    const STOP: &[&str] = &[
+        "the",
+        "a",
+        "an",
+        "latest",
+        "last",
+        "newest",
+        "most",
+        "recent",
+        "file",
+        "files",
+        "first",
+        "row",
+        "line",
+        "workspace",
+        "root",
+        "current",
+        "this",
+        "that",
+        "my",
+        "directory",
+        "folder",
+    ];
+    let words: Vec<&str> = text.split_whitespace().collect();
+    for (i, w) in words.iter().enumerate() {
+        let trigger = w
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_lowercase();
+        if !matches!(
+            trigger.as_str(),
+            "in" | "under" | "from" | "directory" | "folder"
+        ) {
+            continue;
+        }
+        let mut j = i + 1;
+        // Skip articles / "the directory" filler after a preposition.
+        while j < words.len() {
+            let t = words[j]
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                .to_lowercase();
+            if matches!(t.as_str(), "the" | "a" | "an" | "directory" | "folder") {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(raw) = words.get(j) {
+            let cand = raw.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    ',' | ';' | ':' | '?' | '!' | '(' | ')' | '[' | ']' | '"' | '\''
+                )
+            });
+            let cand = cand.trim_end_matches('.');
+            if !STOP.contains(&cand.to_lowercase().as_str()) && valid_relative_dir(cand) {
+                return cand.trim_end_matches('/').to_string();
+            }
+        }
+    }
+    ".".to_string()
+}
+
+/// A workspace-relative directory candidate: no absolute paths, no
+/// `..` escape, path characters only.
+fn valid_relative_dir(cand: &str) -> bool {
+    !cand.is_empty()
+        && cand.len() <= 512
+        && !cand.starts_with('/')
+        && !cand.starts_with('~')
+        && !cand.split('/').any(|seg| seg == "..")
+        && cand
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
 fn permissions_for(def: &TemplateDefinition) -> Vec<String> {
     let mut perms: Vec<String> = Vec::new();
     let mut push = |p: &str| {
@@ -285,7 +412,17 @@ fn permissions_for(def: &TemplateDefinition) -> Vec<String> {
         match lookup_handler(&t.handler_key, t.handler_schema_version) {
             Some(spec) => match spec.effect_class {
                 EffectClass::Pure => {}
-                EffectClass::LocalIdempotent => push("local_idempotent_effects"),
+                EffectClass::LocalIdempotent => {
+                    push("local_idempotent_effects");
+                    if matches!(
+                        t.handler_key.as_str(),
+                        "builtin.latest_file" | "builtin.read_first_line"
+                    ) {
+                        // Read-only under the run's workspace/
+                        // worktree binding, which is the grant.
+                        push("workspace_readonly");
+                    }
+                }
                 EffectClass::ExternalNonIdempotent => {
                     push("external_effects");
                     if t.handler_key == "raxor.agent_task" {
@@ -365,6 +502,116 @@ pub fn compile_deterministic(
                 None => None,
             }
         });
+
+    // Deterministic intent pattern: a single user prompt asking
+    // for the first row/line of the latest file, with no tool
+    // calls to preserve, compiles to the read-only
+    // latest_file -> read_first_line chain (no agent task, no
+    // review flags). Anything else keeps the general compilation.
+    {
+        let user_prompts: Vec<(&SourceMessage, String)> = source
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| {
+                let text = if !m.text.trim().is_empty() {
+                    m.text.clone()
+                } else {
+                    m.parts
+                        .iter()
+                        .filter(|p| p.part["type"] == "text")
+                        .filter_map(|p| p.part["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                (m, text)
+            })
+            .filter(|(_, t)| !t.trim().is_empty())
+            .collect();
+        let has_tool_calls = source
+            .messages
+            .iter()
+            .any(|m| m.parts.iter().any(|p| p.part["type"] == "tool-call"));
+        if user_prompts.len() == 1 && !has_tool_calls {
+            let (msg, text) = &user_prompts[0];
+            if let Some((directory, recursive)) = latest_file_first_line_match(text) {
+                let mut definition = latest_file_first_row_definition(&directory, recursive);
+                // Keep the source prompt as an editable parameter,
+                // like every other deterministic compilation.
+                definition.params.insert(
+                    0,
+                    ParamSpec {
+                        name: "prompt".into(),
+                        param_type: ParamType::String,
+                        required: true,
+                        default: (text.chars().count() <= MAX_PROMPT_CHARS).then(|| json!(text)),
+                        description: Some(format!(
+                            "User prompt from source message {} (edit before running to reuse)",
+                            msg.id
+                        )),
+                    },
+                );
+                let mut annotations: Vec<Value> = Vec::new();
+                for m in &source.messages {
+                    for p in &m.parts {
+                        if p.part["type"] == "reasoning" {
+                            annotations.push(json!({
+                                "message_id": m.id, "part_index": p.index,
+                                "part_type": "reasoning",
+                                "note": "reasoning is provenance only, not an executable step",
+                                "excerpt": truncate_chars(
+                                    p.part["text"].as_str().unwrap_or(""), 280),
+                            }));
+                        }
+                    }
+                }
+                if let Some((final_answer, refr)) = &final_text {
+                    let mut ann = refr.clone();
+                    ann["note"] = json!(
+                        "source final answer; provenance only — the deterministic \
+                         chain recomputes the first line at run time"
+                    );
+                    ann["excerpt"] = json!(truncate_chars(final_answer, 280));
+                    annotations.push(ann);
+                }
+                let classification =
+                    |key: &str, handler: &str, ann: Vec<Value>| TransitionClassification {
+                        transition_key: key.into(),
+                        handler_key: handler.into(),
+                        effect_class: EffectClass::LocalIdempotent,
+                        idempotency_policy: Some(
+                            "read-only workspace access; the run's workspace/worktree \
+                             binding is the authorization grant; idempotent, \
+                             retry up to 2 attempts"
+                                .into(),
+                        ),
+                        max_attempts: 2,
+                        requires_user_review: false,
+                        review_reasons: vec![],
+                        source_refs: vec![json!({
+                            "message_id": msg.id, "part_type": "user_message",
+                        })],
+                        annotations: ann,
+                    };
+                validate_template(&definition)?;
+                return Ok(CompiledProposal {
+                    executors: executors_for(&definition),
+                    permissions: permissions_for(&definition),
+                    definition,
+                    classifications: vec![
+                        classification("latest_file", "builtin.latest_file", vec![]),
+                        classification("read_first_line", "builtin.read_first_line", annotations),
+                    ],
+                    warnings: vec![format!(
+                        "prompt matches the deterministic latest-file/first-line \
+                         pattern; compiled to builtin.latest_file -> \
+                         builtin.read_first_line with directory={directory:?} \
+                         recursive={recursive} (editable params)"
+                    )],
+                });
+            }
+        }
+    }
 
     let agent_transition = |key: String,
                             label: String,
@@ -1168,6 +1415,110 @@ mod tests {
         assert_eq!(
             compiled.definition.transitions[0].args["context_policy"]["include_params"],
             json!(["prompt"])
+        );
+    }
+
+    #[test]
+    fn latest_file_first_line_pattern_compiles_deterministically() {
+        let mk = |text: &str| ResolvedSource {
+            conversation_id: "c".into(),
+            branch_id: None,
+            scope_kind: "prompt_unit".into(),
+            messages: vec![
+                SourceMessage {
+                    id: "m1".into(),
+                    role: "user".into(),
+                    branch_id: None,
+                    run_id: None,
+                    sequence: 1,
+                    text: text.into(),
+                    parts: vec![],
+                },
+                SourceMessage {
+                    id: "m2".into(),
+                    role: "assistant".into(),
+                    branch_id: None,
+                    run_id: Some("r1".into()),
+                    sequence: 2,
+                    text: "header,row".into(),
+                    parts: vec![SourcePart {
+                        index: 0,
+                        part: json!({"type":"text","text":"header,row"}),
+                    }],
+                },
+            ],
+        };
+        // Directory inferred from the prompt; no agent task, no
+        // review flags, read-only local-idempotent classifications.
+        let compiled = compile_deterministic(
+            &mk("Show the first row of the latest file in data/inbox"),
+            None,
+        )
+        .unwrap();
+        let def = &compiled.definition;
+        let keys: Vec<&str> = def.transitions.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["latest_file", "read_first_line"]);
+        assert_eq!(def.transitions[0].handler_key, "builtin.latest_file");
+        assert_eq!(def.transitions[1].handler_key, "builtin.read_first_line");
+        let dir = def.params.iter().find(|p| p.name == "directory").unwrap();
+        assert_eq!(dir.default, Some(json!("data/inbox")));
+        let rec = def.params.iter().find(|p| p.name == "recursive").unwrap();
+        assert_eq!(rec.default, Some(json!(false)));
+        assert!(compiled
+            .classifications
+            .iter()
+            .all(|c| c.effect_class == EffectClass::LocalIdempotent
+                && !c.requires_user_review
+                && c.idempotency_policy.is_some()));
+        assert!(compiled
+            .permissions
+            .contains(&"workspace_readonly".to_string()));
+        assert!(!compiled
+            .permissions
+            .contains(&"external_effects".to_string()));
+        // Source final answer is provenance, not an executable step.
+        assert_eq!(compiled.classifications[1].annotations.len(), 1);
+
+        // No directory named -> "."; recursive wording flips the
+        // recursive default; quoted paths are inferred.
+        let compiled = compile_deterministic(
+            &mk("What is the first line of the newest file, searching recursively?"),
+            None,
+        )
+        .unwrap();
+        let def = &compiled.definition;
+        assert_eq!(
+            def.params
+                .iter()
+                .find(|p| p.name == "directory")
+                .unwrap()
+                .default,
+            Some(json!("."))
+        );
+        assert_eq!(
+            def.params
+                .iter()
+                .find(|p| p.name == "recursive")
+                .unwrap()
+                .default,
+            Some(json!(true))
+        );
+        assert_eq!(
+            latest_file_first_line_match("first row of the last file in `reports/2026`"),
+            Some(("reports/2026".to_string(), false))
+        );
+        // Escaping / absolute directories are never inferred.
+        assert_eq!(
+            latest_file_first_line_match("first line of the latest file in ../secret"),
+            Some((".".to_string(), false))
+        );
+        // Non-matching prompts keep the general compilation.
+        assert!(latest_file_first_line_match("Summarize the latest file").is_none());
+        assert!(latest_file_first_line_match("Show the first line of README").is_none());
+        let compiled = compile_deterministic(&mk("Summarize the latest file"), None).unwrap();
+        assert_eq!(
+            compiled.definition.transitions[0].handler_key,
+            "raxor.agent_task"
         );
     }
 

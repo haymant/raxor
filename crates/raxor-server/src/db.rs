@@ -70,6 +70,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0016_admission",
         include_str!("../../../migrations/sqlite/0016_admission.sql"),
     ),
+    (
+        "0017_profile_executor",
+        include_str!("../../../migrations/sqlite/0017_profile_executor.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -135,6 +139,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0016_admission",
         include_str!("../../../migrations/postgres/0016_admission.sql"),
+    ),
+    (
+        "0017_profile_executor",
+        include_str!("../../../migrations/postgres/0017_profile_executor.sql"),
     ),
 ];
 
@@ -259,6 +267,29 @@ async fn seed(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
     exec_ignore(pool, "INSERT INTO agents (id,name,transport,command,args_json,enabled,created_at,updated_at) VALUES ('opencode','OpenCode','stdio','opencode','[\"acp\"]',1,?,?)", &[now.clone().into(), now.clone().into()]).await;
     exec_ignore(pool, "INSERT INTO approval_policies (id,revision,name,rules_json,created_at) VALUES ('default',1,'Default','{\"readOnly\":\"allow\",\"mutating\":\"approval\",\"shell\":\"approval\",\"network\":\"approval\",\"extraDir\":\"approval\"}',?)", &[now.clone().into()]).await;
     exec_ignore(pool, "INSERT INTO profiles (id,revision,name,agent_id,approval_policy_id,created_at,updated_at) VALUES ('default',1,'Default (fake agent)','fake','default',?,?)", &[now.clone().into(), now.clone().into()]).await;
+    // Seeded workflow example (workflows on by default): the
+    // system-owned `latest-file-first-row` template, published
+    // revision 1, plus the `workflow-latest-file` workflow profile
+    // pointing at it (latest-revision policy). Idempotent: fixed
+    // ids + insert-or-ignore, so restarts and user edits (profile
+    // revision 2+, template revisions 2+) are never clobbered.
+    // exec_ignore also covers a pre-0011/0017 database where the
+    // workflow/profile-executor tables or columns do not exist yet
+    // (seed runs after migrations, so this is only belt-and-braces
+    // for partially migrated stores). System-owned templates are
+    // readable/launchable by every owner but not mutable by them
+    // (see workflows::owned_template).
+    if cfg.workflows_enabled {
+        let def = raxor_workflow::template::latest_file_first_row_definition(".", false);
+        let definition_json = serde_json::to_string(&def).unwrap_or_default();
+        let content_hash = raxor_workflow::template::template_content_hash(&def);
+        exec_ignore(pool, "INSERT INTO workflow_templates (id,owner_id,name,description,created_at,updated_at) VALUES ('latest-file-first-row','system','Latest file · first row','Seeded example: first line of the most recently modified file in the bound workspace (params: directory, recursive). Read-only; the workspace binding is the grant.',?,?)", &[now.clone().into(), now.clone().into()]).await;
+        exec_ignore(pool, "INSERT INTO workflow_template_revisions (id,workflow_template_id,revision,schema_version,definition_json,content_hash,status,provenance_json,created_by,created_at,published_at) VALUES ('latest-file-first-row-rev1','latest-file-first-row',1,?,?,?, 'published',?, 'system',?,?)",
+            &[def.schema_version.clone().into(), definition_json.into(), content_hash.into(),
+              json!({"source": "seed", "example": true}).to_string().into(),
+              now.clone().into(), now.clone().into()]).await;
+        exec_ignore(pool, "INSERT INTO profiles (id,revision,name,description,agent_id,workflow_template_id,executor_kind,workflow_revision_policy,approval_policy_id,created_at,updated_at) VALUES ('workflow-latest-file',1,'Workflow · Latest file first row','Runs the latest-file-first-row workflow template instead of an ACP agent.','', 'latest-file-first-row','workflow','latest','default',?,?)", &[now.clone().into(), now.clone().into()]).await;
+    }
     // Env bootstrap keys: id:sha256hex:scope+scope[:expires_at], comma-separated.
     if let Some(spec) = &cfg.bootstrap_keys_env {
         for entry in spec.split(',').filter(|s| !s.trim().is_empty()) {

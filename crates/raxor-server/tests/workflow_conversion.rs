@@ -284,11 +284,14 @@ async fn prompt_unit_proposal_review_publish_never_executable() {
         .contains(&json!("external_effects")));
 
     let proposal_id = proposal["id"].as_str().unwrap().to_string();
-    // Proposal is never executable: no template exists for it and a
-    // run naming the proposal id 404s.
+    // Proposal is never executable: no template exists for it (only
+    // the seeded system example is listed) and a run naming the
+    // proposal id 404s.
     let (s, templates) = call(&app, "GET", "/api/v1/workflow-templates", &token, None).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(templates["items"].as_array().unwrap().len(), 0);
+    let items = templates["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{templates}");
+    assert_eq!(items[0]["id"], json!("latest-file-first-row"));
     let (s, _) = call_headers(
         &app,
         "POST",
