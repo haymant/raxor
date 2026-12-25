@@ -91,3 +91,61 @@ describe("petri export/import schema", () => {
     expect(parsePetriExport(JSON.stringify(badPos)).ok).toBe(false);
   });
 });
+
+describe("petri export secret redaction", () => {
+  it("drops prefixed/compound credential fields, keeps metrics", () => {
+    const exp = buildPetriExport({
+      title: "t",
+      view: { mode: "petri", granularity: "tool", density: "concise",
+        promptSelection: "latest" },
+      net: { places: [], transitions: [], arcs: [] },
+      tokens: [{ placeKey: "context", state: "ready" }],
+      enabled: [],
+      positions: {},
+      history: { messages: [], approvals: [], parts: [{
+        type: "tool-call",
+        args: {
+          "x-api-key": "v1", client_secret: "v2", private_key: "v3",
+          authToken: "v4", "set-cookie": "v5", access_token: "v6",
+          tokenCount: 42, publicKey: "pub", tokens: ["marking"],
+        },
+        result: "ok",
+      }] },
+    });
+    const text = serializePetriExport(exp);
+    for (const v of ["v1", "v2", "v3", "v4", "v5", "v6"]) {
+      expect(text).not.toContain(`"${v}"`);
+    }
+    expect(text).toContain("tokenCount");
+    expect(text).toContain("publicKey");
+    expect(exp.tokens).toHaveLength(1);
+  });
+
+  it("redacts credentials embedded in history text", () => {
+    const exp = buildPetriExport({
+      title: "t",
+      view: { mode: "petri", granularity: "tool", density: "concise",
+        promptSelection: "latest" },
+      net: { places: [], transitions: [], arcs: [] },
+      tokens: [], enabled: [], positions: {},
+      history: { messages: [], approvals: [], parts: [{
+        type: "tool-call",
+        result: [
+          "Authorization: Bearer abcdef0123456789",
+          "APCA_API_SECRET_KEY=supersecretvalue",
+          "fetch https://user:hunter2@example.com/x",
+          "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----",
+          "token ghp_0123456789abcdefghij0123 done",
+          "ordinary readme body stays",
+        ].join("\n"),
+      }] },
+    });
+    const text = serializePetriExport(exp);
+    for (const v of ["abcdef0123456789", "supersecretvalue", "hunter2",
+      "MIIB", "ghp_0123456789abcdefghij0123"]) {
+      expect(text).not.toContain(v);
+    }
+    expect(text).toContain("[REDACTED]");
+    expect(text).toContain("ordinary readme body stays");
+  });
+});

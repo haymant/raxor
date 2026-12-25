@@ -3565,8 +3565,9 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
     a.download = `raxor-petri-${shownNet.id}-rev${shownNet.revision}.json`;
     a.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    // Best-effort clipboard copy alongside the download.
-    void navigator.clipboard?.writeText(text).catch(() => undefined);
+    // No clipboard copy: the export embeds the full history, so it
+    // should not land on the clipboard (and from there into whatever
+    // the user pastes next) as a side effect of downloading it.
     setExportStatus(`Exported ${exp.net.places.length} places, `
       + `${exp.net.transitions.length} transitions, `
       + `${exp.history.parts.length} history parts `

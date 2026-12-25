@@ -7971,30 +7971,288 @@ pub async fn publish_proposal(
 pub const TEMPLATE_EXPORT_SCHEMA: &str = "raxor.workflow-template-export/v1";
 pub const RUN_EXPORT_SCHEMA: &str = "raxor.workflow-run-export/v1";
 
-/// Redact credential-shaped fields recursively. `secret_ref`
-/// references are kept (they are references, not secrets);
-/// token-count fields (`input_tokens`, `token_key`, …) are kept.
+/// Split a field name into word segments across camelCase,
+/// snake_case and kebab-case, so `x-api-key`, `authToken` and
+/// `private-key` are recognised. Segment-aware, so `input_tokens`,
+/// `token_key`, `tokenCount` and `public_key` survive.
+fn export_key_segments(key: &str) -> Vec<String> {
+    let mut spaced = String::new();
+    let chars: Vec<char> = key.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if i > 0 && c.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_lower)
+            {
+                spaced.push(' ');
+            }
+        }
+        spaced.push(*c);
+    }
+    spaced
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
+fn is_credential_export_key(key: &str) -> bool {
+    let seg = export_key_segments(key);
+    // `secret_ref` / `secretRef` are references, not secrets.
+    if seg.last().is_some_and(|w| w == "ref") {
+        return false;
+    }
+    let has = |w: &str| seg.iter().any(|x| x == w);
+    let adjacent = |a: &str, b: &str| seg.windows(2).any(|w| w[0] == a && w[1] == b);
+    if has("password")
+        || has("passwd")
+        || has("secret")
+        || has("credential")
+        || has("credentials")
+        || has("authorization")
+        || has("cookie")
+        || has("bearer")
+        || has("apikey")
+    {
+        return true;
+    }
+    if adjacent("api", "key")
+        || adjacent("private", "key")
+        || adjacent("signing", "key")
+        || adjacent("encryption", "key")
+    {
+        return true;
+    }
+    // Trailing `token` is a credential; leading `token` is a metric.
+    seg.last().is_some_and(|w| w == "token")
+}
+
+/// Redact credential values embedded in free text (env dumps,
+/// headers, URLs, PEM blocks, known token prefixes). Best-effort:
+/// an export still carries full run history, treat it as private.
+fn redact_export_string(text: &str) -> String {
+    let mut out = text.to_string();
+    // PEM private-key blocks.
+    while let Some(b) = out.find("PRIVATE KEY-----") {
+        let Some(begin) = out[..b].rfind("-----BEGIN") else {
+            break;
+        };
+        let Some(end_rel) = out[b..].find("-----END") else {
+            break;
+        };
+        let end_start = b + end_rel;
+        let Some(close_rel) = out[end_start..].find("-----") else {
+            break;
+        };
+        // close of the END line is the second ----- run
+        let after = end_start + close_rel + 5;
+        let Some(final_rel) = out[after..].find("-----") else {
+            break;
+        };
+        out.replace_range(begin..after + final_rel + 5, "[redacted]");
+    }
+    // URL userinfo: scheme://user:pass@host
+    {
+        let bytes: Vec<char> = out.chars().collect();
+        let mut res = String::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(&[':', '/', '/']) {
+                res.push_str("://");
+                i += 3;
+                let start = i;
+                let mut j = i;
+                while j < bytes.len() && !bytes[j].is_whitespace() && bytes[j] != '/' {
+                    if bytes[j] == '@' {
+                        break;
+                    }
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == '@' && j > start {
+                    res.push_str("[redacted]@");
+                    i = j + 1;
+                    continue;
+                }
+                continue;
+            }
+            res.push(bytes[i]);
+            i += 1;
+        }
+        out = res;
+    }
+    // Header / assignment values and known token prefixes.
+    const KEYWORDS: &[&str] = &[
+        "authorization",
+        "x-api-key",
+        "api_key",
+        "api-key",
+        "apikey",
+        "client_secret",
+        "client-secret",
+        "secret",
+        "password",
+        "passwd",
+        "access_token",
+        "refresh_token",
+        "auth_token",
+        "private_key",
+        "private-key",
+        "set-cookie",
+        "cookie",
+        "bearer",
+        "basic",
+    ];
+    const PREFIXES: &[&str] = &[
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "sk-proj-",
+        "sk-",
+        "AKIA",
+        "AIza",
+        "npm_",
+    ];
+    let lower = out.to_ascii_lowercase();
+    let chars: Vec<char> = out.chars().collect();
+    let lchars: Vec<char> = lower.chars().collect();
+    let mut res = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        // Known token prefix at a word boundary.
+        let mut matched_prefix = false;
+        for pre in PREFIXES {
+            let pc: Vec<char> = pre.chars().collect();
+            if lchars[i..].starts_with(
+                &pc.iter()
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect::<Vec<_>>()[..],
+            ) && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
+            {
+                let mut j = i + pc.len();
+                while j < chars.len()
+                    && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | '-' | '.'))
+                {
+                    j += 1;
+                }
+                if j - i >= pc.len() + 8 {
+                    res.push_str("[redacted]");
+                    i = j;
+                    matched_prefix = true;
+                    break;
+                }
+            }
+        }
+        if matched_prefix {
+            continue;
+        }
+        // JWT.
+        if lchars[i..].starts_with(&['e', 'y', 'j'])
+            && (i == 0 || !chars[i - 1].is_ascii_alphanumeric())
+        {
+            let mut j = i;
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | '-' | '.'))
+            {
+                j += 1;
+            }
+            let tok: String = chars[i..j].iter().collect();
+            if tok.matches('.').count() == 2 && tok.len() > 30 {
+                res.push_str("[redacted]");
+                i = j;
+                continue;
+            }
+        }
+        // Keyword followed by : / = / whitespace, then a value.
+        let mut handled = false;
+        for kw in KEYWORDS {
+            let kc: Vec<char> = kw.chars().collect();
+            if !lchars[i..].starts_with(&kc[..]) {
+                continue;
+            }
+            // keyword may be a suffix of a longer name (APCA_API_SECRET_KEY=)
+            let after_kw = i + kc.len();
+            // allow trailing name chars before the separator, e.g. SECRET_KEY
+            let mut sep = after_kw;
+            while sep < chars.len()
+                && (chars[sep].is_ascii_alphanumeric() || matches!(chars[sep], '_' | '-' | '.'))
+            {
+                sep += 1;
+            }
+            let mut v = sep;
+            while v < chars.len() && matches!(chars[v], ' ' | '\t' | '"' | '\'') {
+                v += 1;
+            }
+            let is_sep = v < chars.len() && matches!(chars[v], ':' | '=');
+            let bare = matches!(*kw, "bearer" | "basic") && sep == after_kw && v > sep;
+            if !is_sep && !bare {
+                continue;
+            }
+            if is_sep {
+                v += 1;
+                while v < chars.len() && matches!(chars[v], ' ' | '\t' | '"' | '\'') {
+                    v += 1;
+                }
+                // skip a scheme word: Authorization: Bearer <value>
+                for scheme in ["bearer", "basic", "token"] {
+                    let sc: Vec<char> = scheme.chars().collect();
+                    if lchars[v..].starts_with(&sc[..]) {
+                        let mut w = v + sc.len();
+                        while w < chars.len() && matches!(chars[w], ' ' | '\t') {
+                            w += 1;
+                        }
+                        if w > v + sc.len() {
+                            v = w;
+                        }
+                        break;
+                    }
+                }
+            }
+            if v >= chars.len() || chars[v].is_whitespace() {
+                continue;
+            }
+            let mut j = v;
+            while j < chars.len()
+                && !chars[j].is_whitespace()
+                && !matches!(chars[j], ',' | ';' | '}' | '"' | '\'')
+            {
+                j += 1;
+            }
+            if j == v {
+                continue;
+            }
+            // copy through the separator, redact the value
+            res.extend(&chars[i..v]);
+            res.push_str("[redacted]");
+            i = j;
+            handled = true;
+            break;
+        }
+        if handled {
+            continue;
+        }
+        res.push(chars[i]);
+        i += 1;
+    }
+    res
+}
+
+/// Redact credential-shaped fields and embedded credential values
+/// recursively. `secret_ref` references and token-count fields
+/// (`input_tokens`, `token_key`, …) are kept. Best-effort only:
+/// exports carry full history and stay private artefacts.
 pub fn redact_export(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
             let mut out = Map::new();
             for (key, val) in map {
-                let lower = key.to_ascii_lowercase();
-                let credential = lower != "secret_ref"
-                    && (lower.contains("password")
-                        || lower.contains("passwd")
-                        || lower.contains("api_key")
-                        || lower.contains("apikey")
-                        || lower.contains("credential")
-                        || lower.contains("private_key")
-                        || lower.contains("authorization")
-                        || lower.contains("bearer")
-                        || (lower.contains("secret") && !lower.ends_with("_ref"))
-                        || lower == "token"
-                        || lower.ends_with("_token") && !lower.ends_with("_tokens"));
                 out.insert(
                     key.clone(),
-                    if credential {
+                    if is_credential_export_key(key) {
                         json!("[redacted]")
                     } else {
                         redact_export(val)
@@ -8004,6 +8262,7 @@ pub fn redact_export(value: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.iter().map(redact_export).collect()),
+        Value::String(s) => Value::String(redact_export_string(s)),
         other => other.clone(),
     }
 }
@@ -8773,5 +9032,47 @@ pub async fn import_run(
             rollback(&mut conn).await;
             Err(e.into())
         }
+    }
+}
+
+#[cfg(test)]
+mod export_redaction_tests {
+    use super::redact_export;
+    use serde_json::json;
+
+    #[test]
+    fn compound_keys_redacted_metrics_and_refs_kept() {
+        let v = redact_export(&json!({
+            "x-api-key": "v1", "authToken": "v2", "private-key": "v3",
+            "client_secret": "v4", "set-cookie": "v5",
+            "input_tokens": 42, "token_key": "k", "tokenCount": 7,
+            "public_key": "pub", "secret_ref": "vault://x",
+        }));
+        let text = v.to_string();
+        for leaked in ["\"v1\"", "\"v2\"", "\"v3\"", "\"v4\"", "\"v5\""] {
+            assert!(!text.contains(leaked), "{text}");
+        }
+        assert_eq!(v["input_tokens"], json!(42));
+        assert_eq!(v["token_key"], json!("k"));
+        assert_eq!(v["public_key"], json!("pub"));
+        assert_eq!(v["secret_ref"], json!("vault://x"));
+    }
+
+    #[test]
+    fn embedded_text_credentials_redacted() {
+        let body = [
+            "Authorization: Bearer abcdef0123456789",
+            "APCA_API_SECRET_KEY=supersecretvalue",
+            "fetch https://user:hunter2@example.com/x",
+            "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----",
+            "ordinary readme body stays",
+        ]
+        .join("\n");
+        let v = redact_export(&json!({"result": body}));
+        let text = v.to_string();
+        for leaked in ["abcdef0123456789", "supersecretvalue", "hunter2", "MIIB"] {
+            assert!(!text.contains(leaked), "{text}");
+        }
+        assert!(text.contains("ordinary readme body stays"), "{text}");
     }
 }

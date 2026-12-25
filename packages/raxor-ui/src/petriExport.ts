@@ -3,8 +3,11 @@
  * the exported JSON renders the same visuals after the original
  * conversation is deleted — net graph + marking, view state, node
  * positions, and the embedded history items that detail/scroll-
- * highlight resolve against. No server, conversation, or credential
- * is needed (credential-shaped fields are stripped on export).
+ * highlight resolve against. No server or conversation is needed.
+ * Credential-shaped fields are dropped and credential values in
+ * embedded text are redacted best-effort on export, but the file
+ * still contains the full conversation history — treat it as
+ * private, not as a share-safe artefact.
  */
 export const PETRI_EXPORT_SCHEMA = "raxor.petri-export/v1";
 
@@ -35,16 +38,81 @@ export interface PetriExport {
   projection?: Record<string, any>;
 }
 
-const SECRET_KEY =
-  /^(api[_-]?key|authorization|password|passwd|secret|access[_-]?token|refresh[_-]?token|bearer|cookie)$/i;
+/** Split a field name into word segments across camelCase,
+ * snake_case, kebab-case and dotted forms, so `client_secret`,
+ * `x-api-key`, `authToken` and `set-cookie` are recognised — the
+ * previous exact-name match missed all of those. Segment-aware, so
+ * the Petri `tokens` array, `tokenCount` metrics and `publicKey`
+ * survive. */
+function keySegments(key: string): string[] {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((w) => w.toLowerCase());
+}
 
-/** Deep-clone dropping credential-shaped fields at any depth. */
+function isSecretKey(key: string): boolean {
+  const seg = keySegments(key);
+  const joined = seg.join("");
+  if (["apikey", "privatekey", "clientsecret", "setcookie",
+    "authorization", "password", "passwd", "secret", "bearer",
+    "cookie", "credential", "credentials"].includes(joined)) return true;
+  const has = (w: string) => seg.includes(w);
+  const adjacent = (a: string, b: string) =>
+    seg.some((w, i) => w === a && seg[i + 1] === b);
+  if (has("password") || has("passwd") || has("secret")
+    || has("credential") || has("credentials")
+    || has("authorization") || has("cookie") || has("bearer")) return true;
+  if (adjacent("api", "key") || adjacent("private", "key")
+    || adjacent("signing", "key") || adjacent("encryption", "key")) return true;
+  // A trailing `token` segment is a credential (auth_token,
+  // accessToken, token); a leading one is usually a metric
+  // (tokenCount, tokenUsage) and `tokens` is the Petri marking.
+  if (seg[seg.length - 1] === "token") return true;
+  return false;
+}
+
+const REDACTED = "[REDACTED]";
+
+/** Redact credential values embedded in free text. The embedded
+ * history carries full tool results, so a secret can arrive inside
+ * a string (env dump, curl header, URL) with no field name at all.
+ * Best-effort by design: explicit headers/assignments, PEM blocks,
+ * URL userinfo, JWTs and well-known token prefixes. It is not a
+ * guarantee that an export is safe to share. */
+export function redactSecretsInString(text: string): string {
+  return text
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
+      REDACTED)
+    .replace(/(authorization\s*[:=]\s*(?:bearer|basic|token)?\s*)[^\s"',}]+/gi,
+      `$1${REDACTED}`)
+    .replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+\/-]{8,}={0,2}/gi,
+      `$1 ${REDACTED}`)
+    .replace(/([A-Za-z0-9_.-]*(?:api[_-]?key|client[_-]?secret|secret|password|passwd|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key)[A-Za-z0-9_.-]*"?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}]+)/gi,
+      `$1${REDACTED}`)
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\/\s@]+@/gi, `$1${REDACTED}@`)
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g,
+      REDACTED)
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, REDACTED)
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, REDACTED)
+    .replace(/\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}\b/g, REDACTED)
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, REDACTED)
+    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, REDACTED)
+    .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, REDACTED)
+    .replace(/\bnpm_[A-Za-z0-9]{20,}\b/g, REDACTED);
+}
+
+/** Deep-clone dropping credential-shaped fields at any depth and
+ * redacting credential values embedded in strings. */
 export function stripSecrets(value: any): any {
+  if (typeof value === "string") return redactSecretsInString(value);
   if (Array.isArray(value)) return value.map(stripSecrets);
   if (value && typeof value === "object") {
     const out: Record<string, any> = {};
     for (const [k, v] of Object.entries(value)) {
-      if (!SECRET_KEY.test(k)) out[k] = stripSecrets(v);
+      if (!isSecretKey(k)) out[k] = stripSecrets(v);
     }
     return out;
   }
