@@ -40,8 +40,15 @@
   no bulk copy), contracts frozen in crates/raxor-execution
   (TaskExecutor/ToolExecutor/DeterministicHandler/
   ResourceMonitor/UsageRecorder, serializable, fake lifecycle
-  contract tests). RIGA waves R1-R6 / criteria R2/R4/R5 are not
-  claimed.
+  contract tests). RIGA Wave R1 done: ACP executor adapter
+  (`crates/raxor-server/src/acp_executor.rs`, TaskExecutor
+  start/attach-cursor/cancel/inspect/resume_gate over the existing
+  ACP path; workflow `raxor.agent_task` routes through it; gates
+  persist server-side before resume_gate wakes the driver;
+  workspace binding pinned from the run; fresh sessions labelled
+  new/history-seeded, never claimed resumed; fake-ACP lifecycle
+  tests + workflow pilot suite). RIGA waves R2-R6 / criteria
+  R2/R4/R5 are not claimed yet.
 
 - 2026-12-24 Workspace model: reusable registered workspaces (host-scoped
   canonical root, UNIQUE(host_id, root_path)); conversations.primary_workspace_id

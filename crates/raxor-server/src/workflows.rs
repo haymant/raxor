@@ -1272,7 +1272,7 @@ pub async fn cancel_run(
             fresh_status.as_str(),
             "completed" | "failed" | "cancelled" | "cancel_requested"
         ) {
-            return Ok::<Value, anyhow::Error>(fresh);
+            return Ok::<(Value, Vec<String>), anyhow::Error>((fresh, Vec::new()));
         }
         exec_conn(
             &st,
@@ -1338,19 +1338,32 @@ pub async fn cancel_run(
             None,
         )
         .await?;
-        fetch_one_conn(
+        let row = fetch_one_conn(
             &st,
             &mut conn,
             "SELECT * FROM workflow_runs WHERE id = ?",
             &[json!(id)],
         )
         .await?
-        .ok_or_else(|| anyhow::anyhow!("run vanished"))
+        .ok_or_else(|| anyhow::anyhow!("run vanished"))?;
+        let child_ids: Vec<String> = child_tasks
+            .iter()
+            .filter_map(|t| t["id"].as_str().map(|s| s.to_string()))
+            .collect();
+        Ok::<(Value, Vec<String>), anyhow::Error>((row, child_ids))
     }
     .await;
     match result {
-        Ok(row) => {
+        Ok((row, child_ids)) => {
             commit(&mut conn).await?;
+            // R1: durable cancel request first, then propagate to
+            // live executor tasks (confirmation still waits for
+            // prompt termination in the driver).
+            for task_id in &child_ids {
+                let _ = st
+                    .acp_executor
+                    .cancel_task(task_id, raxor_execution::CancelReason::UserRequested);
+            }
             spawn_workflow_worker(st.clone(), id);
             Ok(Json(run_response(&row)).into_response())
         }
@@ -1363,6 +1376,7 @@ pub async fn cancel_run(
 
 // ---------- worker ----------
 
+#[derive(Clone)]
 struct Claim {
     execution_id: String,
     task_id: String,
@@ -1533,7 +1547,10 @@ async fn execute_handler(
 ) -> Result<Value, HandlerFailure> {
     let transition = &claim.transition;
     let output = if transition.handler_key == "raxor.agent_task" {
-        execute_agent_task(st, run_id, claim, ctx).await?
+        // Wave R1: agent tasks route through the ACP executor
+        // adapter (TaskExecutor start/attach/cancel/inspect/
+        // resume_gate), not a direct inline ACP call.
+        execute_agent_task_via_executor(st, run_id, claim, ctx).await?
     } else if transition.handler_key == "builtin.copy_artifact" {
         copy_artifact(st, run_id, claim).await?
     } else {
@@ -1556,6 +1573,9 @@ async fn execute_handler(
         "approval_ids",
         "elicitation_ids",
         "context_package_hash",
+        "session_setup",
+        "session_resumed",
+        "executor_key",
     ]
     .iter()
     .filter_map(|k| output.get(*k).map(|v| (k.to_string(), v.clone())))
@@ -1750,7 +1770,14 @@ async fn wait_for_gate(
     kind: &str,
     gate_id: &str,
     deadline: Instant,
+    driver: Option<&crate::acp_executor::DriverContext>,
 ) -> GateWait {
+    // Register with the executor adapter so inspect shows
+    // WaitingGate and the decision route can wake us via
+    // resume_gate. The durable gate row (persisted by the caller)
+    // remains authoritative: an adapter wake-up only shortens the
+    // poll, the DB decision below is what resumes the attempt.
+    let mut gate_rx = driver.map(|d| d.register_gate(gate_id, kind));
     set_agent_statuses(
         st,
         run_id,
@@ -1777,7 +1804,18 @@ async fn wait_for_gate(
     )
     .await;
     loop {
-        if is_cancel_requested(st, run_id).await {
+        if let Some(rx) = gate_rx.as_mut() {
+            // Adapter wake-up (decision already persisted by the
+            // route before resume_gate); fall through to the DB
+            // check, which is the authoritative decision.
+            let _ = rx.try_recv();
+        }
+        if is_cancel_requested(st, run_id).await
+            || driver.map(|d| d.is_cancelled()).unwrap_or(false)
+        {
+            if let Some(d) = driver {
+                d.clear_gate(gate_id);
+            }
             return GateWait::Cancelled;
         }
         let row = if kind == "approval" {
@@ -1815,6 +1853,9 @@ async fn wait_for_gate(
                 _ => None,
             };
             if let Some(outcome) = decided {
+                if let Some(d) = driver {
+                    d.clear_gate(gate_id);
+                }
                 let label = match outcome {
                     GateWait::Approved => "approved",
                     GateWait::Denied => "denied",
@@ -1853,6 +1894,9 @@ async fn wait_for_gate(
             }
         }
         if Instant::now() >= deadline {
+            if let Some(d) = driver {
+                d.clear_gate(gate_id);
+            }
             return GateWait::TimedOut;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2039,11 +2083,111 @@ async fn capture_agent_artifacts(
     }
 }
 
+/// Wave R1: route one `raxor.agent_task` claim through the ACP
+/// executor adapter. The adapter owns lifecycle (start idempotency,
+/// cursor attach, inspect, cancel, gate parking, deadline); the
+/// driver closure is the existing ACP path
+/// (`execute_agent_task`), which persists gates/tool calls/
+/// artifacts durably and cross-links them as before. Terminal
+/// executor events map back to the handler output/failure exactly,
+/// including `unknown_external_effect` and `gate_denied` classes.
+async fn execute_agent_task_via_executor(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    ctx: &EvalContext<'_>,
+) -> Result<Value, HandlerFailure> {
+    let args = parse_agent_args(&claim.transition.args)?;
+    let run = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_runs WHERE id = ?",
+        &[json!(run_id)],
+    )
+    .await
+    .map_err(|e| agent_failure("internal", e.to_string(), false))?
+    .ok_or_else(|| agent_failure("internal", "workflow run vanished", false))?;
+    let timeout_ms = claim.transition.timeout_ms.unwrap_or(120_000);
+    let mut request = raxor_execution::TaskRequest::new(
+        claim.task_id.clone(),
+        run["conversation_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    );
+    request.workflow_run_id = Some(run_id.to_string());
+    request.transition_execution_id = Some(claim.execution_id.clone());
+    request.depth = args.depth;
+    request.profile_id = args.profile_id.clone();
+    request.profile_revision = args.profile_revision;
+    // Workspace binding pinned from the run, never the
+    // conversation's current binding (§15.8).
+    request.workspace_id = run["workspace_id"].as_str().map(|s| s.to_string());
+    request.worktree_id = run["worktree_id"].as_str().map(|s| s.to_string());
+    request.instruction = args.instruction.clone();
+    request.context_package = json!({
+        "workspace_id": request.workspace_id,
+        "worktree_id": request.worktree_id,
+        "transition_key": claim.transition.key,
+        "attempt": claim.attempt,
+    });
+    // Adapter deadline is a backstop beyond the driver's own
+    // timeout classification (unknown-effect vs confirmed cancel).
+    request.deadline_ms = Some(timeout_ms.saturating_add(15_000));
+    request.idempotency_key = format!(
+        "workflow-agent-task:{}:{}:{}",
+        run_id, claim.execution_id, claim.attempt
+    );
+    let driver_st = st.clone();
+    let driver_run = run_id.to_string();
+    let driver_claim = claim.clone();
+    let driver_params = ctx.params.clone();
+    let driver_tokens = ctx.tokens.clone();
+    let driver: crate::acp_executor::AcpDriverFn = std::sync::Arc::new(move |driver_ctx| {
+        let st = driver_st.clone();
+        let run_id = driver_run.clone();
+        let claim = driver_claim.clone();
+        let params = driver_params.clone();
+        let tokens = driver_tokens.clone();
+        Box::pin(async move {
+            let eval = EvalContext {
+                params: &params,
+                tokens: &tokens,
+            };
+            execute_agent_task(&st, &run_id, &claim, &eval, Some(&driver_ctx))
+                .await
+                .map_err(|f| {
+                    crate::acp_executor::DriverFailure::new(f.error_class, f.message, f.retryable)
+                })
+        })
+    });
+    let handle = st
+        .acp_executor
+        .start_with_driver(request, driver)
+        .map_err(|e| agent_failure("internal", e.message, e.retryable))?;
+    let terminal = crate::acp_executor::collect_terminal(&st.acp_executor, &handle)
+        .await
+        .map_err(|e| agent_failure("internal", e.message, e.retryable))?;
+    match terminal.kind {
+        raxor_execution::ExecutorEventKind::Completed => Ok(terminal.payload["output"].clone()),
+        _ => Err(agent_failure(
+            terminal.payload["error_class"]
+                .as_str()
+                .unwrap_or("agent_error"),
+            terminal.payload["message"]
+                .as_str()
+                .unwrap_or("agent task failed")
+                .to_string(),
+            terminal.payload["retryable"].as_bool().unwrap_or(false),
+        )),
+    }
+}
+
 async fn execute_agent_task(
     st: &AppState,
     run_id: &str,
     claim: &Claim,
     ctx: &EvalContext<'_>,
+    driver: Option<&crate::acp_executor::DriverContext>,
 ) -> Result<Value, HandlerFailure> {
     let transition = &claim.transition;
     let args = parse_agent_args(&transition.args)?;
@@ -2181,6 +2325,7 @@ async fn execute_agent_task(
     } else {
         args.instruction.clone()
     };
+    let history_seeded = !history.is_empty();
     let (package, package_hash) = build_context_package(
         run_id,
         &transition.key,
@@ -2336,6 +2481,25 @@ async fn execute_agent_task(
         .await
         .clone()
         .unwrap_or_default();
+    // R1 session labelling: a workflow attempt always creates a
+    // fresh session record, so unless the agent genuinely
+    // reattached via resume/load this is a new session — labelled
+    // history-seeded when bounded history was transmitted, never
+    // presented as a resumed provider session.
+    let negotiated_setup = handle.negotiation.lock().await["sessionSetup"]
+        .as_str()
+        .unwrap_or("new")
+        .to_string();
+    let session_label = crate::acp_executor::label_session_setup(&negotiated_setup, history_seeded);
+    if let Some(d) = driver {
+        d.bind_session(
+            &session_record_id,
+            &acp_session_id,
+            session_label,
+            workspace_id.as_deref(),
+            worktree_id.as_deref(),
+        );
+    }
     let _ = append_event_standalone(
         st,
         run_id,
@@ -2351,6 +2515,9 @@ async fn execute_agent_task(
             "provider_run_id": provider_run_id,
             "context_policy": serde_json::to_value(policy).unwrap_or(json!({})),
             "context_package_hash": package_hash,
+            "executor_key": crate::acp_executor::ACP_EXECUTOR_KEY,
+            "session_setup": session_label.as_str(),
+            "session_resumed": session_label.is_resume(),
             "expand": args.expand,
             "depth": args.depth,
         }),
@@ -2439,6 +2606,22 @@ async fn execute_agent_task(
                                 st, run_id, claim, &provider_run_id, &upd).await;
                             if !tool_call_ids.contains(&tool_id) {
                                 tool_call_ids.push(tool_id.clone());
+                            }
+                            if let Some(d) = driver {
+                                d.emit(
+                                    if matches!(upd["status"].as_str(),
+                                        Some("completed") | Some("failed")) {
+                                        raxor_execution::ExecutorEventKind::ToolResult
+                                    } else {
+                                        raxor_execution::ExecutorEventKind::ToolCall
+                                    },
+                                    json!({
+                                        "tool_call_id": tool_id,
+                                        "external_call_id": upd["toolCallId"],
+                                        "title": upd["title"],
+                                        "status": upd["status"],
+                                    }),
+                                );
                             }
                             if first
                                 || matches!(upd["status"].as_str(),
@@ -2555,7 +2738,7 @@ async fn execute_agent_task(
                         &[json!(approval_id), json!(tool_row_id)]).await;
                     let outcome = wait_for_gate(
                         st, run_id, claim, &provider_run_id,
-                        "approval", &approval_id, deadline).await;
+                        "approval", &approval_id, deadline, driver).await;
                     responded.insert(request_key);
                     match outcome {
                         GateWait::Approved => {
@@ -2635,7 +2818,7 @@ async fn execute_agent_task(
                           json!(now_rfc3339())]).await;
                     let outcome = wait_for_gate(
                         st, run_id, claim, &provider_run_id,
-                        "elicitation", &elicitation_id, deadline).await;
+                        "elicitation", &elicitation_id, deadline, driver).await;
                     responded.insert(request_key);
                     match outcome {
                         GateWait::Approved => {
@@ -2680,7 +2863,10 @@ async fn execute_agent_task(
                 break 'prompt;
             }
             _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                if !cancel_sent && is_cancel_requested(st, run_id).await {
+                if !cancel_sent
+                    && (is_cancel_requested(st, run_id).await
+                        || driver.map(|d| d.is_cancelled()).unwrap_or(false))
+                {
                     // Durable cancellation propagates to the agent;
                     // confirmation waits for prompt termination.
                     handle.notify("session/cancel",
@@ -2866,6 +3052,9 @@ async fn execute_agent_task(
         "approval_ids": approval_ids,
         "elicitation_ids": elicitation_ids,
         "context_package_hash": package_hash,
+        "executor_key": crate::acp_executor::ACP_EXECUTOR_KEY,
+        "session_setup": session_label.as_str(),
+        "session_resumed": session_label.is_resume(),
         "gate_denied": gate_denied,
     });
     if let Some(first) = artifact_ids.first() {

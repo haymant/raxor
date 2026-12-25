@@ -1,4 +1,5 @@
 //! raxor-server: authoritative backend + ACP client + AG-UI bridge.
+pub mod acp_executor;
 pub mod auth;
 pub mod bridge;
 pub mod config;
@@ -108,6 +109,10 @@ pub struct AppState {
     /// reconciliation (§12) only touches claims absent from this set
     /// (or left by a previous process epoch).
     pub workflow_live_claims: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Wave R1: live ACP executor adapter registry (task lifecycle,
+    /// gate wake-ups, cancellation) shared by the workflow worker
+    /// and the gate-decision/cancel routes.
+    pub acp_executor: acp_executor::AcpTaskExecutor,
 }
 
 pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
@@ -123,6 +128,7 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         git_status_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         workflow_workers: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         workflow_live_claims: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        acp_executor: acp_executor::AcpTaskExecutor::new(),
     })
 }
 

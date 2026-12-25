@@ -985,6 +985,20 @@ pub async fn approval_decision(
     {
         crate::workflows::spawn_workflow_worker(st.clone(), wfr);
     }
+    // R1: decision is persisted above (server-authoritative);
+    // resume_gate only wakes the parked executor driver.
+    let _ = st
+        .acp_executor
+        .resume_gate_by_id(raxor_execution::GateDecision {
+            gate_id: id.clone(),
+            outcome: if decision == "deny" {
+                raxor_execution::GateOutcome::Denied
+            } else {
+                raxor_execution::GateOutcome::Approved
+            },
+            decided_by: body["decided_by"].as_str().unwrap_or("api").to_string(),
+            payload: json!({"scope": decision}),
+        });
     Ok(Json(row.unwrap_or(json!({}))).into_response())
 }
 
@@ -1032,6 +1046,22 @@ pub async fn elicitation_answer(
     {
         crate::workflows::spawn_workflow_worker(st.clone(), wfr);
     }
+    // R1: answer persisted above; wake the parked driver.
+    let _ = st
+        .acp_executor
+        .resume_gate_by_id(raxor_execution::GateDecision {
+            gate_id: id.clone(),
+            outcome: if action == "accept" {
+                raxor_execution::GateOutcome::Answered
+            } else {
+                raxor_execution::GateOutcome::Denied
+            },
+            decided_by: body["decided_by"]
+                .as_str()
+                .unwrap_or("operator")
+                .to_string(),
+            payload: json!({"action": action}),
+        });
     Ok(Json(row.unwrap_or(json!({}))).into_response())
 }
 

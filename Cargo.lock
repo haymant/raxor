@@ -1819,6 +1819,7 @@ dependencies = [
  "futures-util",
  "hex",
  "raxor-core",
+ "raxor-execution",
  "raxor-protocol",
  "raxor-workflow",
  "reqwest",

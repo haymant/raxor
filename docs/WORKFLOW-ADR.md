@@ -329,6 +329,11 @@ RIGA's tool loop and subagent code may be tightly coupled to its WebSocket proto
 
 #### Wave R1 — Headless agent executor adapter
 
+**Status: implemented** (`crates/raxor-server/src/acp_executor.rs`;
+workflow `raxor.agent_task` routes through the adapter; fake-ACP
+lifecycle tests + pilot suite green; real-agent smoke still owed —
+only the fake ACP agent has run through it).
+
 - Implement one headless Raxor executor adapter against an existing ACP path first. Add a RIGA adapter only for capabilities ACP lacks or for a local/provider mode Raxor explicitly wants.
 - Normalize RIGA/Raxor task lifecycle into Raxor task events without losing provider IDs, tool IDs, profile revision, or error metadata.
 - Preserve Raxor approval/elicitation gates, workspace binding, and cancellation semantics. An adapter may request a gate but may not approve itself.
