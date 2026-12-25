@@ -6,6 +6,7 @@ pub mod config;
 pub mod dataparts;
 pub mod db;
 pub mod frontend_mcp;
+pub mod handler_registry;
 pub mod openapi;
 pub use raxor_protocol as protocol;
 pub mod remote;
@@ -124,7 +125,7 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
     cfg.lake_dir = Config::absolutize(&cfg.lake_dir);
     let pool = db::connect(&cfg).await?;
     db::migrate(&pool, &cfg).await?;
-    Ok(AppState {
+    let state = AppState {
         pool,
         cfg: Arc::new(cfg),
         acp: crate::bridge::AcpRegistry::default(),
@@ -134,7 +135,15 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         workflow_live_claims: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         acp_executor: acp_executor::AcpTaskExecutor::new(),
         resource_monitor: std::sync::Arc::new(telemetry::OsResourceMonitor::new()),
-    })
+    };
+    // Local handler registry (lake/handlers-repo): init/seed on
+    // first start, register from existing HEAD afterwards.
+    // Idempotent; failures surface as repo status, not startup
+    // failure.
+    if let Err(e) = handler_registry::ensure_local_registry(&state).await {
+        tracing::warn!("local handler registry init failed: {e}");
+    }
+    Ok(state)
 }
 
 pub fn router(state: AppState) -> Router {
@@ -159,6 +168,67 @@ pub fn router(state: AppState) -> Router {
         // RAXOR_WORKFLOWS=0). Registered before the generic
         // {entity} routes so static segments win.
         .route("/api/v1/workflow-handlers", get(workflows::list_handlers))
+        // Git handler registry (docs/HANDLER-REGISTRY.md).
+        .route(
+            "/api/v1/handler-repos",
+            get(handler_registry::list_repos).post(handler_registry::create_repo),
+        )
+        .route(
+            "/api/v1/handler-repos/drafts",
+            post(handler_registry::create_draft_default),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}",
+            get(handler_registry::get_repo).delete(handler_registry::delete_repo),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/sync",
+            post(handler_registry::sync_repo),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/confirm",
+            post(handler_registry::confirm_repo),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/discard-pending",
+            post(handler_registry::discard_pending),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/handlers",
+            get(handler_registry::list_repo_handlers),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/handlers/{key}",
+            get(handler_registry::get_repo_handler),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/drafts",
+            post(handler_registry::create_draft),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/remote",
+            post(handler_registry::set_remote),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/push",
+            post(handler_registry::push_repo),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/commit",
+            post(handler_registry::commit_local),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/merge",
+            post(handler_registry::merge_repo),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/merge/resolve",
+            post(handler_registry::resolve_merge),
+        )
+        .route(
+            "/api/v1/handler-repos/{id}/merge/abort",
+            post(handler_registry::abort_merge),
+        )
         .route(
             "/api/v1/workflow-templates",
             get(workflows::list_templates).post(workflows::create_template),

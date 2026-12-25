@@ -1,0 +1,20 @@
+version = "1.0.0"
+schema_version = 1
+language = "bash"
+entry = "main.sh"
+description = "Count lines in text"
+effect_class = "pure"
+mutating = false
+tags = ["text", "count", "lines"]
+retryable_error_classes = []
+input_schema = '''
+{"type":"object","required":["text"],"properties":{"text":{"type":"string"}}}
+'''
+output_schema = '''
+{"type":"object","required":["lines"],"properties":{"lines":{"type":"integer","minimum":0}}}
+'''
+
+[permissions]
+network = false
+workspace = "none"
+env = []

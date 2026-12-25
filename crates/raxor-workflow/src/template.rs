@@ -303,6 +303,24 @@ impl Default for ResourcePolicy {
     }
 }
 
+/// Exact pin of a script handler from a git handler registry
+/// (docs/HANDLER-REGISTRY.md). A published revision carrying a pin
+/// always executes that registry entry (key + schema_version on the
+/// transition, version/commit/source_hash here), never whatever a
+/// later registry sync made current. Absent on builtin transitions
+/// and on pre-registry templates (backward compatible).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandlerPin {
+    /// Handler repo (registry) id that owns the entry.
+    pub registry_id: String,
+    /// Handler-declared version string from handler.toml.
+    pub version: String,
+    /// Git commit the entry was confirmed at.
+    pub commit_sha: String,
+    /// Hash of entry source + handler.toml (see script_handler).
+    pub source_hash: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TemplateTransition {
     pub key: String,
@@ -331,6 +349,12 @@ pub struct TemplateTransition {
     /// Declared resources for admission (R5); absent = undeclared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<ResourceSpec>,
+    /// Script-handler pin; required (and exact) for transitions
+    /// whose handler comes from a git handler registry, forbidden
+    /// on builtin handlers. The server auto-pins from the current
+    /// registry at template save time when the author omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handler_pin: Option<HandlerPin>,
 }
 
 /// Bipartite arc: place -> transition (consume) or transition -> place
@@ -556,6 +580,45 @@ pub fn lookup_handler(key: &str, schema_version: u32) -> Option<HandlerSpec> {
         .find(|h| h.handler_key == key && h.schema_version == schema_version)
 }
 
+/// A handler known beyond the builtin registry: a script handler
+/// from a git handler registry, with the pin metadata template
+/// validation matches `handler_pin` against. `pin: None` describes
+/// a handler that may be named but not pinned (not produced by the
+/// server today; validation then rejects any pin on it).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisteredHandler {
+    pub spec: HandlerSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<HandlerPin>,
+    #[serde(default)]
+    pub mutating: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// Declared workspace permission: "none" | "read" | "write".
+    #[serde(default = "default_workspace_permission")]
+    pub workspace_permission: String,
+    #[serde(default)]
+    pub network: bool,
+}
+
+fn default_workspace_permission() -> String {
+    "none".into()
+}
+
+impl RegisteredHandler {
+    /// Approval gate required before execution: mutating, workspace
+    /// write, or external non-idempotent effect.
+    pub fn requires_approval(&self) -> bool {
+        self.mutating
+            || self.workspace_permission == "write"
+            || self.spec.effect_class == EffectClass::ExternalNonIdempotent
+    }
+}
+
 /// Seeded example template definition (`latest-file-first-row`):
 /// `builtin.latest_file` -> `builtin.read_first_line` over the run's
 /// bound workspace/worktree root. Also the shape the conversation
@@ -584,6 +647,7 @@ pub fn latest_file_first_row_definition(
         delay_ms: None,
         timeout_ms: None,
         resources: None,
+        handler_pin: None,
     };
     TemplateDefinition {
         schema_version: TEMPLATE_SCHEMA_VERSION.into(),
@@ -1797,6 +1861,39 @@ pub fn build_expansion_overlay(
     parent_depth: u32,
     parent_output: &Value,
 ) -> Result<Value, Vec<TemplateError>> {
+    build_expansion_overlay_with_handlers(
+        def,
+        parent_transition_key,
+        parent_outputs,
+        expansion_id,
+        children,
+        existing_dynamic_nodes,
+        parent_depth,
+        parent_output,
+        &[],
+    )
+}
+
+/// Expansion overlay with script-handler children: a child naming a
+/// handler in `extra` (the owner's current registry entries) is
+/// pinned to that entry in the durable overlay — an explicit child
+/// `handler_pin` must match it exactly, an omitted pin is filled
+/// from the current entry (the proposing agent cannot know hashes;
+/// the pin is recorded before execution, so later syncs do not
+/// change what the child runs). Ambiguous keys (same key+schema in
+/// two registries, no explicit pin) are rejected.
+#[allow(clippy::too_many_arguments)]
+pub fn build_expansion_overlay_with_handlers(
+    def: &TemplateDefinition,
+    parent_transition_key: &str,
+    parent_outputs: &[String],
+    expansion_id: &str,
+    children: &[Value],
+    existing_dynamic_nodes: usize,
+    parent_depth: u32,
+    parent_output: &Value,
+    extra: &[RegisteredHandler],
+) -> Result<Value, Vec<TemplateError>> {
     let mut errors = Vec::new();
     let depth = parent_depth + 1;
     if depth > def.bounds.max_depth {
@@ -1856,13 +1953,82 @@ pub fn build_expansion_overlay(
         }
         let handler_key = child["handler_key"].as_str().unwrap_or("");
         let schema_version = child["handler_schema_version"].as_u64().unwrap_or(1) as u32;
-        if lookup_handler(handler_key, schema_version).is_none() {
+        let builtin = lookup_handler(handler_key, schema_version);
+        let script_matches: Vec<&RegisteredHandler> = extra
+            .iter()
+            .filter(|h| {
+                h.spec.handler_key == handler_key && h.spec.schema_version == schema_version
+            })
+            .collect();
+        if builtin.is_none() && script_matches.is_empty() {
             errors.push(TemplateError::new(
                 "expansion_handler",
                 &cpath,
                 format!("child handler {handler_key} v{schema_version} is not registered"),
             ));
             continue;
+        }
+        // Resolve the script pin for this child (see fn docs).
+        let mut child_pin: Option<HandlerPin> = None;
+        if builtin.is_some() {
+            if !child["handler_pin"].is_null() {
+                errors.push(TemplateError::new(
+                    "handler_pin_on_builtin",
+                    &cpath,
+                    format!("builtin child handler {handler_key} must not carry a handler_pin"),
+                ));
+                continue;
+            }
+        } else {
+            let explicit: Option<HandlerPin> = if child["handler_pin"].is_null() {
+                None
+            } else {
+                match serde_json::from_value(child["handler_pin"].clone()) {
+                    Ok(pin) => Some(pin),
+                    Err(e) => {
+                        errors.push(TemplateError::new(
+                            "handler_pin_mismatch",
+                            &cpath,
+                            format!("child handler_pin is malformed: {e}"),
+                        ));
+                        continue;
+                    }
+                }
+            };
+            match explicit {
+                Some(pin) => {
+                    if script_matches.iter().any(|h| h.pin.as_ref() == Some(&pin)) {
+                        child_pin = Some(pin);
+                    } else {
+                        errors.push(TemplateError::new(
+                            "handler_pin_mismatch",
+                            &cpath,
+                            format!(
+                                "child handler_pin for {handler_key} does not match a current registry entry"
+                            ),
+                        ));
+                        continue;
+                    }
+                }
+                None => {
+                    let pins: Vec<&HandlerPin> = script_matches
+                        .iter()
+                        .filter_map(|h| h.pin.as_ref())
+                        .collect();
+                    if pins.len() == 1 {
+                        child_pin = Some(pins[0].clone());
+                    } else {
+                        errors.push(TemplateError::new(
+                            "handler_pin_required",
+                            &cpath,
+                            format!(
+                                "child script handler {handler_key} is ambiguous across registries; an explicit handler_pin is required"
+                            ),
+                        ));
+                        continue;
+                    }
+                }
+            }
         }
         let mut child_args = if child["args"].is_null() {
             json!({})
@@ -1925,6 +2091,9 @@ pub fn build_expansion_overlay(
         });
         if let Some(t) = timeout_ms {
             transition["timeout_ms"] = json!(t);
+        }
+        if let Some(pin) = &child_pin {
+            transition["handler_pin"] = serde_json::to_value(pin).unwrap_or(Value::Null);
         }
         if let Some(ep) = child["error_place"].as_str() {
             if def.place(ep).is_some() {
@@ -2342,8 +2511,33 @@ fn validate_guard(
     }
 }
 
-/// Full §6.2 deterministic validation. Collects all errors.
+/// Full §6.2 deterministic validation against the builtin handler
+/// registry only. Collects all errors.
 pub fn validate_template(def: &TemplateDefinition) -> Result<(), Vec<TemplateError>> {
+    validate_template_impl(def, &[], true)
+}
+
+/// Validation against builtin + extra (script) handlers. Strict on
+/// pins: a script-handler transition must carry a `handler_pin`
+/// exactly matching one of `extra` (registry_id, version,
+/// commit_sha, source_hash, plus key + schema_version), and a
+/// builtin transition must not carry a pin. The server supplies
+/// current registry entries at authoring time (after auto-pinning)
+/// and all stored entries (current + historical) at run creation,
+/// so a published revision keeps running its pinned source after
+/// later syncs or repo archival.
+pub fn validate_template_with_handlers(
+    def: &TemplateDefinition,
+    extra: &[RegisteredHandler],
+) -> Result<(), Vec<TemplateError>> {
+    validate_template_impl(def, extra, true)
+}
+
+fn validate_template_impl(
+    def: &TemplateDefinition,
+    extra: &[RegisteredHandler],
+    require_pin: bool,
+) -> Result<(), Vec<TemplateError>> {
     let mut errors = Vec::new();
     if def.schema_version != TEMPLATE_SCHEMA_VERSION {
         errors.push(TemplateError::new(
@@ -2611,7 +2805,15 @@ pub fn validate_template(def: &TemplateDefinition) -> Result<(), Vec<TemplateErr
                 "transition must have at least one output place",
             ));
         }
-        if lookup_handler(&t.handler_key, t.handler_schema_version).is_none() {
+        let builtin = lookup_handler(&t.handler_key, t.handler_schema_version);
+        let script_matches: Vec<&RegisteredHandler> = extra
+            .iter()
+            .filter(|h| {
+                h.spec.handler_key == t.handler_key
+                    && h.spec.schema_version == t.handler_schema_version
+            })
+            .collect();
+        if builtin.is_none() && script_matches.is_empty() {
             errors.push(TemplateError::new(
                 "unknown_handler",
                 &format!("{path}/handler_key"),
@@ -2620,6 +2822,48 @@ pub fn validate_template(def: &TemplateDefinition) -> Result<(), Vec<TemplateErr
                     t.handler_key, t.handler_schema_version
                 ),
             ));
+        }
+        if builtin.is_some() && t.handler_pin.is_some() {
+            errors.push(TemplateError::new(
+                "handler_pin_on_builtin",
+                &format!("{path}/handler_pin"),
+                format!(
+                    "builtin handler {} must not carry a handler_pin",
+                    t.handler_key
+                ),
+            ));
+        }
+        if builtin.is_none() && !script_matches.is_empty() {
+            match &t.handler_pin {
+                None => {
+                    if require_pin {
+                        errors.push(TemplateError::new(
+                            "handler_pin_required",
+                            &format!("{path}/handler_pin"),
+                            format!(
+                                "script handler {} must carry a handler_pin                                  matching a stored registry entry",
+                                t.handler_key
+                            ),
+                        ));
+                    }
+                }
+                Some(pin) => {
+                    if !script_matches.iter().any(|h| h.pin.as_ref() == Some(pin)) {
+                        errors.push(TemplateError::new(
+                            "handler_pin_mismatch",
+                            &format!("{path}/handler_pin"),
+                            format!(
+                                "handler_pin for {} (registry {}, version {},                                  commit {}, source_hash {}) does not match a                                  stored registry entry; it may be stale",
+                                t.handler_key,
+                                pin.registry_id,
+                                pin.version,
+                                pin.commit_sha,
+                                pin.source_hash
+                            ),
+                        ));
+                    }
+                }
+            }
         }
         if !t.args.is_object() && !t.args.is_null() {
             errors.push(TemplateError::new(
@@ -2973,8 +3217,30 @@ pub fn validate_template(def: &TemplateDefinition) -> Result<(), Vec<TemplateErr
     }
 }
 
-/// Parse + size-bound + validate a template definition from JSON.
+/// Parse + size-bound + validate a template definition from JSON
+/// (builtin handlers only).
 pub fn parse_template(value: &Value) -> Result<TemplateDefinition, Vec<TemplateError>> {
+    parse_template_impl(value, &[], true)
+}
+
+/// Authoring parse against builtin + extra (script) handlers. A
+/// script transition may omit `handler_pin` here — the server
+/// auto-pins it from the current registry at save time and then
+/// strict-validates with [`validate_template_with_handlers`]. An
+/// explicit pin must already match an entry in `extra`; a stale
+/// pin is rejected, never silently re-pinned.
+pub fn parse_template_with_handlers(
+    value: &Value,
+    extra: &[RegisteredHandler],
+) -> Result<TemplateDefinition, Vec<TemplateError>> {
+    parse_template_impl(value, extra, false)
+}
+
+fn parse_template_impl(
+    value: &Value,
+    extra: &[RegisteredHandler],
+    require_pin: bool,
+) -> Result<TemplateDefinition, Vec<TemplateError>> {
     if value.to_string().len() > MAX_TEMPLATE_BYTES {
         return Err(vec![TemplateError::new(
             "template_too_large",
@@ -2989,7 +3255,7 @@ pub fn parse_template(value: &Value) -> Result<TemplateDefinition, Vec<TemplateE
             format!("template does not match the typed schema: {e}"),
         )]
     })?;
-    validate_template(&def)?;
+    validate_template_impl(&def, extra, require_pin)?;
     Ok(def)
 }
 

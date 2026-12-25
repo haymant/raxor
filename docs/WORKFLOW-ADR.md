@@ -562,6 +562,22 @@ Approvals and elicitations continue using Raxor's durable gate model. Persist th
   row/line of the latest/last/newest file, inferring the
   `directory`/`recursive` param defaults from the prompt.
 
+### 13.2 Git handler registry + script handlers (implemented)
+
+Transitions may run Python/TypeScript/Bash script handlers from a
+git handler registry (docs/HANDLER-REGISTRY.md), pinned per
+published revision to registry + version + commit + source hash
+and executed from the stored DB snapshot, never a working tree.
+The local registry (`$RAXOR_LAKE_DIR/handlers-repo`) is seeded and
+auto-confirmed; remote repos activate only after pending-diff
+confirmation; local↔remote sync is explicit push/merge with
+handler-path conflict resolution, never automatic. Mutating,
+workspace-write, or external handlers cross the durable approval
+gate. Declared network permission is recorded, not OS-enforced in
+v1 (no netns/seccomp sandbox) — see the sandbox-limits section of
+HANDLER-REGISTRY.md before trusting a handler repo.
+
+
 ## 14. Rollout and compatibility
 
 1. Keep current ACP chat runs on the existing path while shared event/task contracts and tests are introduced.

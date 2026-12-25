@@ -5,6 +5,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { type RestFn } from "./elements.js";
+import { handlerPinLabel, isScriptHandlerKey } from "./handlers.js";
 
 /**
  * Executable workflows (WORKFLOW-ADR Slice 1 + Pilot agent tasks). This is
@@ -878,6 +879,19 @@ export function ProposalReview({ proposal }: { proposal: any }) {
           <p key={c.transition_key} className="hint"
             data-slot="workflow-proposal-classification">
             {classificationSummary(c)}
+            {isScriptHandlerKey(c.handler_key) ? (
+              <span className="rx-handler-pill rx-handler-registered"
+                data-slot="workflow-registered-handler">
+                registered handler
+                {handlerPinLabel((proposal.definition?.transitions ?? [])
+                  .find((t: any) => t.key === c.transition_key)
+                  ?.handler_pin)
+                  ? ` @ ${handlerPinLabel(
+                    (proposal.definition?.transitions ?? [])
+                      .find((t: any) => t.key === c.transition_key)
+                      ?.handler_pin)}`
+                  : ""}
+              </span>) : null}
             {(c.source_refs ?? []).length
               ? ` · source: ${(c.source_refs as any[]).map((r) =>
                 `${shortId(r.message_id)}`
@@ -887,6 +901,25 @@ export function ProposalReview({ proposal }: { proposal: any }) {
           </p>
         ))}
       </div>
+      {!(proposal.classifications ?? []).length
+        && (proposal.definition?.transitions ?? [])
+          .some((t: any) => isScriptHandlerKey(t.handler_key)) ? (
+        <div data-slot="workflow-proposal-handlers">
+          {(proposal.definition.transitions as any[])
+            .filter((t) => isScriptHandlerKey(t.handler_key))
+            .map((t) => (
+              <p key={t.key} className="hint">
+                {t.key} ({t.handler_key}){" "}
+                <span className="rx-handler-pill rx-handler-registered"
+                  data-slot="workflow-registered-handler">
+                  registered handler
+                  {handlerPinLabel(t.handler_pin)
+                    ? ` @ ${handlerPinLabel(t.handler_pin)}` : ""}
+                </span>
+              </p>
+            ))}
+        </div>
+      ) : null}
       {flags.length ? (
         <p className="hint" role="alert" data-slot="workflow-proposal-review-flags">
           {flags.length} transition(s) require explicit review before publish.

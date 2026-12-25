@@ -1142,3 +1142,98 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   font-size: 12px; color: var(--rx-muted); border: 1px solid var(--rx-border);
   border-radius: 999px; padding: 3px 10px; white-space: nowrap; }
 .rx-profile-templates .btn svg { vertical-align: -2px; }
+
+/* Git handler registry (Handlers dialog) */
+.rx-handlers { min-width: 0; }
+.rx-handlers .field textarea {
+  padding: 8px 10px; border: 1px solid var(--rx-border);
+  border-radius: 9px; background: var(--rx-bg); color: var(--rx-text);
+  font: inherit; width: 100%; box-sizing: border-box; resize: vertical;
+}
+.rx-handlers .field textarea:focus {
+  outline: 2px solid var(--rx-accent); border-color: transparent;
+}
+.rx-handler-code { font-family: ui-monospace, monospace; font-size: 12px; }
+.rx-handler-filters, .rx-handler-form {
+  display: grid; gap: 10px; margin: 10px 0;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+}
+.rx-handler-filters .field, .rx-handler-form .field { min-width: 0; }
+.rx-handler-browse {
+  display: grid; gap: 14px; align-items: start;
+  grid-template-columns: minmax(220px, 1fr) minmax(0, 1.4fr);
+}
+@media (max-width: 640px) {
+  .rx-handler-browse { grid-template-columns: minmax(0, 1fr); }
+}
+.rx-handler-lists { min-width: 0; }
+.rx-handler-section {
+  margin: 12px 0 6px; font-size: 12px; font-weight: 700;
+  text-transform: uppercase; letter-spacing: .06em; color: var(--rx-muted);
+}
+.rx-handler-group-title {
+  margin: 8px 0 4px; font-size: 12px; font-weight: 600;
+  color: var(--rx-muted); overflow-wrap: anywhere;
+}
+.rx-handler-row {
+  display: flex; align-items: center; gap: 4px 8px; width: 100%;
+  flex-wrap: wrap;
+  box-sizing: border-box; text-align: left; cursor: pointer;
+  border: 1px solid transparent; border-radius: 9px; padding: 7px 9px;
+  background: none; color: var(--rx-text); font: inherit; font-size: 13px;
+}
+.rx-handler-row:hover { background: var(--rx-surface); }
+.rx-handler-row-active {
+  background: var(--rx-surface); border-color: var(--rx-border);
+}
+.rx-handler-row-main {
+  flex: 1 1 160px; min-width: 0; display: flex;
+  flex-direction: column; gap: 1px;
+}
+.rx-handler-row-main code { overflow-wrap: anywhere; }
+.rx-handler-row-desc {
+  color: var(--rx-muted); font-size: 12px; overflow-wrap: anywhere;
+}
+/* Single-line pills: never wrap into a two-row pill. */
+.rx-handler-pills {
+  display: inline-flex; gap: 4px; flex: none; flex-wrap: nowrap;
+  margin-left: auto;
+}
+.rx-handler-pill {
+  display: inline-flex; align-items: center; white-space: nowrap;
+  font-size: 11px; line-height: 1.5; color: var(--rx-muted);
+  border: 1px solid var(--rx-border); border-radius: 999px;
+  padding: 1px 8px; margin-left: 4px; vertical-align: 1px;
+}
+.rx-handler-pills .rx-handler-pill { margin-left: 0; }
+.rx-handler-registered { color: var(--rx-accent); border-color: var(--rx-accent); }
+.rx-handler-spec { min-width: 0; }
+.rx-handler-spec-title { margin: 12px 0 6px; font-size: 14px; }
+.rx-handler-spec-title code { overflow-wrap: anywhere; }
+.rx-handler-spec-grid {
+  display: grid; grid-template-columns: auto minmax(0, 1fr);
+  gap: 3px 12px; margin: 8px 0; font-size: 12.5px;
+}
+.rx-handler-spec-grid dt { color: var(--rx-muted); white-space: nowrap; }
+.rx-handler-spec-grid dd { margin: 0; overflow-wrap: anywhere; }
+.rx-handler-pre {
+  white-space: pre-wrap; overflow-wrap: anywhere; overflow-x: auto;
+  border: 1px solid var(--rx-border); border-radius: 10px;
+  background: var(--rx-surface); padding: 8px 10px; font-size: 12px;
+  margin: 4px 0 10px; max-height: 300px; overflow-y: auto;
+}
+.rx-handler-diff, .rx-handler-repo {
+  border: 1px solid var(--rx-border); border-radius: 12px;
+  background: var(--rx-surface); padding: 12px 14px; margin: 10px 0;
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+}
+.rx-handler-diff-side { margin-left: 18px; overflow-wrap: anywhere; }
+.rx-handler-changed { color: #b8860b; font-variant-numeric: tabular-nums; }
+.rx-handler-repo-head { margin: 0; font-size: 13.5px; overflow-wrap: anywhere; }
+.rx-handler-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.rx-handler-checks { display: flex; gap: 16px; flex-wrap: wrap; margin: 8px 0; }
+.rx-handler-conflict {
+  border: 1px solid var(--rx-border); border-radius: 10px;
+  padding: 8px 12px; margin: 0; min-width: 0;
+}
+.rx-handler-conflict legend { padding: 0 4px; overflow-wrap: anywhere; }

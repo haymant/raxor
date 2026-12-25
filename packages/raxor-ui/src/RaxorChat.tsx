@@ -26,7 +26,7 @@ import {
 import { useAui, useAuiState } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
-  Activity, Archive, ArrowDown, ArrowRightLeft, ArrowUp, Bot, Check, ChevronLeft,
+  Activity, Archive, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
   ChevronRight, Copy, Download, Ellipsis, FolderGit2, History, ListPlus,
   BookMarked, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
   PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
@@ -68,6 +68,7 @@ import {
   WorkflowLaunchPanel, coerceParams, paramDefaultValues,
   requiredParamSpecs, type WorkflowParamSpec,
 } from "./workflows.js";
+import { HandlerRegistryPanel } from "./handlers.js";
 import { GenerativeView, SourcesView } from "./dataparts.js";
 import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
@@ -1863,7 +1864,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "workflow", title: "Workflow", icon: <WorkflowIcon size={15} />, w: 780, h: 600 },
     ...(workflowsEnabled
       ? [{ id: "workflows" as RaxorDialogId, title: "Run workflow",
-           icon: <FilePlay size={15} />, w: 720, h: 680 }]
+           icon: <FilePlay size={15} />, w: 720, h: 680 },
+         { id: "handlers" as RaxorDialogId, title: "Handlers",
+           icon: <Blocks size={15} />, w: 780, h: 680 }]
       : []),
     { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
@@ -2138,6 +2141,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           initialTab={workflowTab}
           quickConvert={quickConvert} />
       : notConnected,
+    handlers: status === "connected" && workflowsEnabled
+      ? <HandlerRegistryPanel rest={rest} />
+      : notConnected,
     artifacts: status === "connected"
       ? <ArtifactsPanel rest={rest} conversationId={conversationId} bare />
       : notConnected,
@@ -2203,6 +2209,10 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             label: "Create workflow from this conversation…",
             icon: <ArrowRightLeft size={15} />,
             run: () => openWorkflowsTab("convert") },
+          { id: "handler-registry", label: "Handler registry…",
+            hint: "Git handler repositories, specs and drafts",
+            icon: <Blocks size={15} />,
+            run: () => openDialog("handlers") },
         ] : []),
         { id: "dlg-prompts", label: "Open prompt library", run: () => openDialog("prompts") },
         // B7: insert a saved prompt into the composer via ⌘K

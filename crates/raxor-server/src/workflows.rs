@@ -359,7 +359,7 @@ fn spawn_resource_sampler(
     (stop_tx, handle)
 }
 
-fn gate(st: &AppState) -> Result<(), ApiError> {
+pub(crate) fn gate(st: &AppState) -> Result<(), ApiError> {
     if st.cfg.workflows_enabled {
         Ok(())
     } else {
@@ -367,7 +367,7 @@ fn gate(st: &AppState) -> Result<(), ApiError> {
     }
 }
 
-fn owner(identity: &Option<Extension<AuthIdentity>>) -> Result<String, ApiError> {
+pub(crate) fn owner(identity: &Option<Extension<AuthIdentity>>) -> Result<String, ApiError> {
     identity
         .as_ref()
         .map(|Extension(id)| id.key_id.clone())
@@ -666,11 +666,23 @@ async fn template_view(st: &AppState, template: Value) -> Result<Value, ApiError
     Ok(out)
 }
 
-fn parse_definition(body: &Value) -> Result<TemplateDefinition, ApiError> {
+/// Authoring parse: builtin + current script handlers, auto-pin
+/// script transitions from the current registry, then strict
+/// validation. Explicit stale pins are rejected by the lenient
+/// parse (pin must match a current entry).
+async fn parse_definition(
+    st: &AppState,
+    owner_id: &str,
+    body: &Value,
+) -> Result<TemplateDefinition, ApiError> {
     let definition = body
         .get("definition")
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "definition is required"))?;
-    parse_template(definition).map_err(typed_errors)
+    let current = crate::handler_registry::current_registered(st, owner_id).await?;
+    let mut def = parse_template_with_handlers(definition, &current).map_err(typed_errors)?;
+    crate::handler_registry::auto_pin(&mut def, &current)?;
+    validate_template_with_handlers(&def, &current).map_err(typed_errors)?;
+    Ok(def)
 }
 
 async fn insert_revision(
@@ -760,9 +772,11 @@ async fn insert_revision(
     }
 }
 
-pub async fn list_handlers(State(st): State<AppState>) -> ApiResult {
-    gate(&st)?;
-    Ok(Json(json!({ "items": handler_registry() })).into_response())
+pub async fn list_handlers(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+) -> ApiResult {
+    crate::handler_registry::list_workflow_handlers(State(st), identity).await
 }
 
 /// POST /api/v1/workflow-templates {name, description?, definition,
@@ -781,7 +795,7 @@ pub async fn create_template(
             "name is required (max 200 chars)",
         ));
     }
-    let def = parse_definition(&body)?;
+    let def = parse_definition(&st, &owner_id, &body).await?;
     let id = new_id();
     let now = now_rfc3339();
     crate::db::execute(
@@ -856,7 +870,7 @@ pub async fn create_revision(
     gate(&st)?;
     let owner_id = owner(&identity)?;
     owned_template_mutable(&st, &owner_id, &id).await?;
-    let def = parse_definition(&body)?;
+    let def = parse_definition(&st, &owner_id, &body).await?;
     let publish = body["publish"].as_bool().unwrap_or(false);
     let provenance = body
         .get("provenance")
@@ -886,8 +900,15 @@ pub async fn publish_revision(
     if revision["status"] == "published" {
         return Ok(Json(revision).into_response());
     }
-    // Re-validate the exact stored definition before publishing.
-    let def = parse_template(&revision["definition_json"]).map_err(typed_errors)?;
+    // Re-validate the exact stored definition before publishing
+    // against builtin + current script handlers: a draft pinned to
+    // a since-superseded registry commit is stale and must be
+    // re-saved as a new revision (published revisions, by
+    // contrast, keep running their pin).
+    let current = crate::handler_registry::current_registered(&st, &owner_id).await?;
+    let def = parse_template_with_handlers(&revision["definition_json"], &current)
+        .map_err(typed_errors)?;
+    validate_template_with_handlers(&def, &current).map_err(typed_errors)?;
     if template_content_hash(&def) != revision["content_hash"].as_str().unwrap_or("") {
         return Err(err(
             StatusCode::CONFLICT,
@@ -1209,7 +1230,13 @@ pub(crate) async fn create_run_inner(
             )
         })?,
     };
-    let def = parse_template(&revision["definition_json"]).map_err(typed_errors)?;
+    // Published revision: pins validate against all stored entries
+    // (current + historical + archived), so later registry syncs
+    // never change what this revision runs.
+    let stored = crate::handler_registry::all_registered(&st, &owner_id).await?;
+    let def = parse_template_with_handlers(&revision["definition_json"], &stored)
+        .map_err(typed_errors)?;
+    validate_template_with_handlers(&def, &stored).map_err(typed_errors)?;
     let normalized_params = validate_params(&def, &params).map_err(typed_errors)?;
 
     // Wave R5 run-level admission preflight: aggregate declared
@@ -1624,7 +1651,9 @@ pub(crate) async fn launch_profile_workflow(
             }
         };
         if let Some(revision) = revision {
-            if let Ok(def) = parse_template(&revision["definition_json"]) {
+            if let Ok(def) =
+                serde_json::from_value::<TemplateDefinition>(revision["definition_json"].clone())
+            {
                 let declares_prompt = def
                     .params
                     .iter()
@@ -2367,15 +2396,15 @@ pub async fn cancel_run(
 // ---------- worker ----------
 
 #[derive(Clone)]
-struct Claim {
-    execution_id: String,
-    task_id: String,
-    transition: TemplateTransition,
-    consumed: Vec<Value>,         // token rows consumed on success
-    failed_inputs: Vec<Value>,    // failed token rows absorbed by join
-    inputs: Vec<(String, Value)>, // handler inputs
-    read_inputs: Vec<(String, Value)>,
-    attempt: i64,
+pub(crate) struct Claim {
+    pub(crate) execution_id: String,
+    pub(crate) task_id: String,
+    pub(crate) transition: TemplateTransition,
+    pub(crate) consumed: Vec<Value>, // token rows consumed on success
+    pub(crate) failed_inputs: Vec<Value>, // failed token rows absorbed by join
+    pub(crate) inputs: Vec<(String, Value)>, // handler inputs
+    pub(crate) read_inputs: Vec<(String, Value)>,
+    pub(crate) attempt: i64,
 }
 
 enum Step {
@@ -2598,7 +2627,7 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
     Ok(())
 }
 
-async fn is_cancel_requested(st: &AppState, run_id: &str) -> bool {
+pub(crate) async fn is_cancel_requested(st: &AppState, run_id: &str) -> bool {
     fetch_one(
         &st.pool,
         "SELECT status FROM workflow_runs WHERE id = ?",
@@ -2945,6 +2974,11 @@ async fn execute_handler(
         latest_file(st, run_id, claim, ctx).await?
     } else if transition.handler_key == "builtin.read_first_line" {
         read_first_line(st, run_id, claim, ctx).await?
+    } else if transition.handler_pin.is_some()
+        || lookup_handler(&transition.handler_key, transition.handler_schema_version).is_none()
+    {
+        // Git-registry script handler (pinned entry, stored source).
+        crate::handler_registry::execute_script_handler(st, run_id, claim, ctx.params).await?
     } else {
         execute_builtin(
             &transition.handler_key,
@@ -2971,6 +3005,7 @@ async fn execute_handler(
         "child_task_ids",
         "join_policy",
         "children",
+        "_script_handler",
     ]
     .iter()
     .filter_map(|k| output.get(*k).map(|v| (k.to_string(), v.clone())))
@@ -2979,7 +3014,8 @@ async fn execute_handler(
     if matches!(
         transition.handler_key.as_str(),
         "raxor.agent_task" | "raxor.subagent_dispatch"
-    ) {
+    ) || transition.handler_pin.is_some()
+    {
         if !mapped.is_object() {
             mapped = json!({"value": mapped});
         }
@@ -3108,7 +3144,7 @@ fn file_validation(message: impl Into<String>) -> HandlerFailure {
 /// (legacy runs created before binding defaulting). No binding is
 /// a clear validation failure, never a fallback to the lake dir
 /// or process cwd.
-async fn workspace_root_for_run(
+pub(crate) async fn workspace_root_for_run(
     st: &AppState,
     run_id: &str,
 ) -> Result<std::path::PathBuf, HandlerFailure> {
@@ -3516,7 +3552,7 @@ async fn set_agent_statuses(
     }
 }
 
-enum GateWait {
+pub(crate) enum GateWait {
     Approved,
     Denied,
     Cancelled,
@@ -3529,7 +3565,7 @@ enum GateWait {
 /// the caller answers the agent. Cancellation and the transition
 /// deadline interrupt the wait.
 #[allow(clippy::too_many_arguments)]
-async fn wait_for_gate(
+pub(crate) async fn wait_for_gate(
     st: &AppState,
     run_id: &str,
     claim: &Claim,
@@ -5434,7 +5470,11 @@ async fn execute_agent_task(
             merge_definition(&pinned, &values).outputs_of(&transition.key)
         };
         let expansion_id = claim.execution_id[..8.min(claim.execution_id.len())].to_string();
-        let overlay = build_expansion_overlay(
+        let current_handlers =
+            crate::handler_registry::current_registered(st, run["owner_id"].as_str().unwrap_or(""))
+                .await
+                .unwrap_or_default();
+        let overlay = build_expansion_overlay_with_handlers(
             &pinned,
             &transition.key,
             &union_outputs,
@@ -5443,6 +5483,7 @@ async fn execute_agent_task(
             existing_nodes,
             args.depth,
             &output,
+            &current_handlers,
         )
         .map_err(|errors| {
             agent_failure(
@@ -7435,12 +7476,13 @@ async fn fail_claim(
             .await?;
         }
         let retryable = failure.retryable
-            && lookup_handler(
-                &claim.transition.handler_key,
-                claim.transition.handler_schema_version,
-            )
-            .map(|spec| spec.retryable_error_classes.contains(&failure.error_class))
-            .unwrap_or(false);
+            && (claim.transition.handler_pin.is_some()
+                || lookup_handler(
+                    &claim.transition.handler_key,
+                    claim.transition.handler_schema_version,
+                )
+                .map(|spec| spec.retryable_error_classes.contains(&failure.error_class))
+                .unwrap_or(false));
         if retryable && claim.attempt < claim.transition.retry.max_attempts as i64 {
             // Prior attempt preserved; tokens return for a new attempt.
             for token in &claim.consumed {
@@ -7721,8 +7763,8 @@ fn parse_rfc3339_ms(s: &str) -> Option<i64> {
 // Proposed -> Validated|Rejected -> (Revised)* -> Published.
 
 use raxor_workflow::conversion::{
-    compile_deterministic, validate_llm_draft, CompiledProposal, ResolvedSource, SourceMessage,
-    SourcePart,
+    compile_deterministic_with_handlers, validate_llm_draft_with_handlers, CompiledProposal,
+    ResolvedSource, SourceMessage, SourcePart,
 };
 
 fn proposal_view(row: &Value) -> Value {
@@ -8038,36 +8080,48 @@ struct ProposalDraft {
     source_kind: &'static str,
 }
 
-fn compile_proposal(source: &ResolvedSource, body: &Value) -> Result<ProposalDraft, ApiError> {
+async fn compile_proposal(
+    st: &AppState,
+    owner_id: &str,
+    source: &ResolvedSource,
+    body: &Value,
+) -> Result<ProposalDraft, ApiError> {
+    // Conversion prefers existing script handlers from the owner's
+    // current registries over agent tasks.
+    let current = crate::handler_registry::current_registered(st, owner_id).await?;
     if let Some(draft) = body.get("llm_draft").filter(|v| !v.is_null()) {
         // Untrusted authoring input: validated deterministically,
         // errors listed on the proposal, never executed as-is.
-        return Ok(match validate_llm_draft(source, draft) {
+        return Ok(
+            match validate_llm_draft_with_handlers(source, draft, &current) {
+                Ok(compiled) => ProposalDraft {
+                    compiled: Some(compiled),
+                    errors: vec![],
+                    source_kind: "llm_draft",
+                },
+                Err(errors) => ProposalDraft {
+                    compiled: None,
+                    errors,
+                    source_kind: "llm_draft",
+                },
+            },
+        );
+    }
+    let profile_id = body["profile_id"].as_str();
+    Ok(
+        match compile_deterministic_with_handlers(source, profile_id, &current) {
             Ok(compiled) => ProposalDraft {
                 compiled: Some(compiled),
                 errors: vec![],
-                source_kind: "llm_draft",
+                source_kind: "deterministic",
             },
             Err(errors) => ProposalDraft {
                 compiled: None,
                 errors,
-                source_kind: "llm_draft",
+                source_kind: "deterministic",
             },
-        });
-    }
-    let profile_id = body["profile_id"].as_str();
-    Ok(match compile_deterministic(source, profile_id) {
-        Ok(compiled) => ProposalDraft {
-            compiled: Some(compiled),
-            errors: vec![],
-            source_kind: "deterministic",
         },
-        Err(errors) => ProposalDraft {
-            compiled: None,
-            errors,
-            source_kind: "deterministic",
-        },
-    })
+    )
 }
 
 /// Persist proposal + Proposed + Validated/Rejected events in one
@@ -8238,7 +8292,7 @@ pub async fn propose_workflow(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s.chars().count() <= 200)
         .unwrap_or_else(|| "Workflow from conversation".to_string());
-    let draft = compile_proposal(&source, &body)?;
+    let draft = compile_proposal(&st, &owner_id, &source, &body).await?;
     let row = insert_proposal(&st, &owner_id, &name, &source, &draft).await?;
     Ok((StatusCode::CREATED, Json(proposal_view(&row))).into_response())
 }
@@ -8356,7 +8410,7 @@ pub async fn revise_proposal(
         }
     };
     let source = resolve_source_scope(&st, &conversation_id, &scope).await?;
-    let draft = compile_proposal(&source, &body)?;
+    let draft = compile_proposal(&st, &owner_id, &source, &body).await?;
     let status = if draft.compiled.is_some() {
         "validated"
     } else {
@@ -8538,13 +8592,20 @@ pub async fn publish_proposal(
             ),
         ));
     }
-    let def = parse_template(&proposal["definition_json"]).map_err(typed_errors)?;
+    let current = crate::handler_registry::current_registered(&st, &owner_id).await?;
+    let mut def = parse_template_with_handlers(&proposal["definition_json"], &current)
+        .map_err(typed_errors)?;
     if template_content_hash(&def) != proposal["definition_hash"].as_str().unwrap_or("") {
         return Err(err(
             StatusCode::CONFLICT,
             "stored proposal definition does not match its content hash",
         ));
     }
+    // Auto-pin any script transition the proposal left unpinned
+    // from the current registry; explicit stale pins were already
+    // rejected by the parse above.
+    crate::handler_registry::auto_pin(&mut def, &current)?;
+    validate_template_with_handlers(&def, &current).map_err(typed_errors)?;
     let provenance = json!({
         "source": "conversation_conversion",
         "proposal_id": id,
@@ -8990,8 +9051,13 @@ pub async fn import_template(
     Json(body): Json<Value>,
 ) -> ApiResult {
     gate(&st)?;
+    let owner_id = owner(&identity)?;
     let export = body.get("export").cloned().unwrap_or_else(|| body.clone());
-    let (name, definition) = parse_export_template(&export)?;
+    // Template import validates against builtin + current script
+    // handlers (explicit stale pins rejected; create_template
+    // auto-pins any omitted pin).
+    let current = crate::handler_registry::current_registered(&st, &owner_id).await?;
+    let (name, definition) = parse_export_template(&export, &current)?;
     create_template(
         State(st),
         identity,
@@ -9005,7 +9071,10 @@ pub async fn import_template(
     .await
 }
 
-fn parse_export_template(export: &Value) -> Result<(String, Value), ApiError> {
+fn parse_export_template(
+    export: &Value,
+    extra: &[RegisteredHandler],
+) -> Result<(String, Value), ApiError> {
     let schema = export["schema"].as_str().unwrap_or("");
     if schema != TEMPLATE_EXPORT_SCHEMA && schema != RUN_EXPORT_SCHEMA {
         return Err(err(
@@ -9025,7 +9094,7 @@ fn parse_export_template(export: &Value) -> Result<(String, Value), ApiError> {
         ));
     }
     // Validate before any row is created.
-    let def = parse_template(&definition).map_err(typed_errors)?;
+    let def = parse_template_with_handlers(&definition, extra).map_err(typed_errors)?;
     if let Some(hash) = export["revision"]["content_hash"].as_str() {
         if template_content_hash(&def) != hash {
             return Err(err(
@@ -9187,8 +9256,10 @@ pub async fn import_run(
             return Err(not_found("conversation"));
         }
     }
-    let (name, definition) = parse_export_template(&export)?;
-    let def = parse_template(&definition).map_err(typed_errors)?;
+    // Run-record import: pins may reference historical entries.
+    let stored = crate::handler_registry::all_registered(&st, &owner_id).await?;
+    let (name, definition) = parse_export_template(&export, &stored)?;
+    let def = parse_template_with_handlers(&definition, &stored).map_err(typed_errors)?;
     let export_hash = sha256_hex(canonical_json(&export).as_bytes());
     // Idempotent import: same export + owner returns the same run.
     if let Some(existing) = fetch_one(

@@ -39,3 +39,9 @@ export {
   coerceParams, parseTemplateImport, SAMPLE_TEMPLATE,
   type WorkflowTemplate, type WorkflowParamSpec,
 } from "./workflows.js";
+export {
+  HandlerRegistryPanel, isScriptHandlerKey, isLocalRepo, localRepo,
+  groupHandlersByNamespace,
+  filterHandlers, diffSummary, draftStub, validateDraft,
+  type HandlerSummary, type HandlerRepo, type HandlerPendingDiff,
+} from "./handlers.js";

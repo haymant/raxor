@@ -1,0 +1,20 @@
+version = "1.0.0"
+schema_version = 1
+language = "python"
+entry = "main.py"
+description = "Count words in text"
+effect_class = "pure"
+mutating = false
+tags = ["text", "count", "words"]
+retryable_error_classes = []
+input_schema = '''
+{"type":"object","required":["text"],"properties":{"text":{"type":"string"}}}
+'''
+output_schema = '''
+{"type":"object","required":["words","chars"],"properties":{"words":{"type":"integer","minimum":0},"chars":{"type":"integer","minimum":0}}}
+'''
+
+[permissions]
+network = false
+workspace = "none"
+env = []

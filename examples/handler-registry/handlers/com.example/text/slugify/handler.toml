@@ -1,0 +1,20 @@
+version = "1.0.0"
+schema_version = 1
+language = "typescript"
+entry = "main.ts"
+description = "Slugify text into a URL slug"
+effect_class = "pure"
+mutating = false
+tags = ["text", "slug"]
+retryable_error_classes = []
+input_schema = '''
+{"type":"object","required":["text"],"properties":{"text":{"type":"string"}}}
+'''
+output_schema = '''
+{"type":"object","required":["slug"],"properties":{"slug":{"type":"string"}}}
+'''
+
+[permissions]
+network = false
+workspace = "none"
+env = []

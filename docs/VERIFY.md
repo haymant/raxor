@@ -354,6 +354,29 @@ publish → run now → first line; workflow profile select → send →
 result; screenshot `your_files/raxor-quick-convert-2026-12-25.png`)
 and `cargo test -p raxor-server --test workflow_latest_file`.
 
+## Git handler registry + script handlers
+
+Backend: docs/HANDLER-REGISTRY.md. On first start the local
+registry appears at `$RAXOR_LAKE_DIR/handlers-repo` (seeded
+examples, auto-active); `GET /api/v1/handler-repos` shows it with
+git status fields, `GET /api/v1/workflow-handlers` lists builtin +
+script handlers. Add a repo (local path or URL) → pending diff →
+confirm → template transitions auto-pin the handler → runs execute
+the pinned source. Local↔remote: set remote (fetch only), push
+only with `{confirm:true}`, merge fast-forward/diverged/unrelated
+with conflict resolution (`local`/`remote`/`both`), dirty trees
+block merge/push until `commit`.
+
+Automated: `cargo test -p raxor-server --test handler_registry`
+(local init/idempotence/draft, py/ts/bash add→confirm→run, sync
+diff + pinned old source + archive, mutating approval
+approve/deny, timeout/output-cap/schema failures, invalid spec,
+empty-remote push, ff/diverged merge, dirty blocks, unrelated
+conflicts with all resolutions) and
+`cargo test -p raxor-workflow` (handler.toml parser, key
+derivation, JSON-Schema subset, conversion handler matching).
+
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |

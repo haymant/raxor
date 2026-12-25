@@ -1,0 +1,5 @@
+# RAXOR handler registry. Handlers live under
+# handlers/<namespace>/<name>/ with handler.toml + entry
+# (main.py | main.ts | main.sh). See docs/HANDLER-REGISTRY.md.
+name = "example"
+description = "Example RAXOR handler registry (python, typescript, bash)"

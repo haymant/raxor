@@ -402,6 +402,13 @@ fn valid_relative_dir(cand: &str) -> bool {
 }
 
 fn permissions_for(def: &TemplateDefinition) -> Vec<String> {
+    permissions_for_with_handlers(def, &[])
+}
+
+fn permissions_for_with_handlers(
+    def: &TemplateDefinition,
+    extra: &[RegisteredHandler],
+) -> Vec<String> {
     let mut perms: Vec<String> = Vec::new();
     let mut push = |p: &str| {
         if !perms.iter().any(|x| x == p) {
@@ -409,6 +416,30 @@ fn permissions_for(def: &TemplateDefinition) -> Vec<String> {
         }
     };
     for t in &def.transitions {
+        let script = extra.iter().find(|h| {
+            h.spec.handler_key == t.handler_key
+                && h.spec.schema_version == t.handler_schema_version
+                && (t.handler_pin.is_none() || h.pin == t.handler_pin)
+        });
+        if let Some(handler) = script {
+            push("script_handler");
+            match handler.workspace_permission.as_str() {
+                "read" => push("workspace_readonly"),
+                "write" => push("workspace_write"),
+                _ => {}
+            }
+            if handler.network {
+                // Declared, recorded, not OS-enforced in v1.
+                push("network_declared_not_enforced");
+            }
+            if handler.requires_approval() {
+                push("approval_gates_apply");
+            }
+            if handler.spec.effect_class == EffectClass::ExternalNonIdempotent {
+                push("external_effects");
+            }
+            continue;
+        }
         match lookup_handler(&t.handler_key, t.handler_schema_version) {
             Some(spec) => match spec.effect_class {
                 EffectClass::Pure => {}
@@ -454,12 +485,175 @@ struct Pending {
     classification: TransitionClassification,
 }
 
+const MATCH_STOPWORDS: &[&str] = &[
+    "the", "a", "an", "to", "of", "for", "and", "or", "in", "on", "with", "from", "into", "please",
+    "using", "use", "run", "execute", "perform", "step", "tool", "this", "that", "then", "it",
+    "is", "are", "be", "by", "at", "as", "my", "me", "i", "we", "you",
+];
+
+fn match_tokens(text: &str) -> std::collections::HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 2 && !MATCH_STOPWORDS.contains(t))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Match free text (prompt / tool name + args) against existing
+/// script handlers: tokens from handler name/key/tags score 2,
+/// description tokens score 1. A replacement requires score >= 4,
+/// at least 2 distinct matched tokens, and a unique best candidate
+/// (ties stay agent tasks — ambiguity is never guessed).
+pub fn match_script_handler<'a>(
+    text: &str,
+    extra: &'a [RegisteredHandler],
+) -> Option<(&'a RegisteredHandler, u32, Vec<String>)> {
+    let text_tokens = match_tokens(text);
+    if text_tokens.is_empty() {
+        return None;
+    }
+    let mut scored: Vec<(&RegisteredHandler, u32, Vec<String>)> = Vec::new();
+    for handler in extra {
+        if handler.pin.is_none() {
+            continue;
+        }
+        let mut strong = match_tokens(&handler.name);
+        strong.extend(match_tokens(&handler.spec.handler_key));
+        for tag in &handler.tags {
+            strong.extend(match_tokens(tag));
+        }
+        let weak = match_tokens(&handler.description);
+        let mut matched: Vec<String> = Vec::new();
+        let mut score = 0u32;
+        for token in &text_tokens {
+            if strong.contains(token) {
+                score += 2;
+                matched.push(token.clone());
+            } else if weak.contains(token) {
+                score += 1;
+                matched.push(token.clone());
+            }
+        }
+        if score >= 4 && matched.len() >= 2 {
+            matched.sort();
+            scored.push((handler, score, matched));
+        }
+    }
+    scored.sort_by_key(|a| std::cmp::Reverse(a.1));
+    match scored.as_slice() {
+        [best] => Some((best.0, best.1, best.2.clone())),
+        [best, second, ..] if best.1 > second.1 => Some((best.0, best.1, best.2.clone())),
+        _ => None,
+    }
+}
+
+fn script_classification(
+    key: &str,
+    handler: &RegisteredHandler,
+    source_refs: Vec<Value>,
+    annotations: Vec<Value>,
+) -> TransitionClassification {
+    let effect = handler.spec.effect_class;
+    let review = handler.mutating || effect == EffectClass::ExternalNonIdempotent;
+    let mut reasons = Vec::new();
+    if handler.mutating {
+        reasons.push(format!(
+            "script handler {} is mutating; durable approval gate applies at execution",
+            handler.spec.handler_key
+        ));
+    }
+    if effect == EffectClass::ExternalNonIdempotent {
+        reasons.push(format!(
+            "script handler {} has external non-idempotent effects; no blind retry",
+            handler.spec.handler_key
+        ));
+    }
+    let policy = if review {
+        "approval gate before execution; no blind retry".to_string()
+    } else if effect == EffectClass::Pure {
+        "pure script handler: replay-safe".to_string()
+    } else {
+        "local idempotent script handler: bounded retry".to_string()
+    };
+    TransitionClassification {
+        transition_key: key.into(),
+        handler_key: handler.spec.handler_key.clone(),
+        effect_class: effect,
+        idempotency_policy: Some(policy),
+        max_attempts: if review { 1 } else { 2 },
+        requires_user_review: review,
+        review_reasons: reasons,
+        source_refs,
+        annotations,
+    }
+}
+
+fn script_transition(key: String, handler: &RegisteredHandler, args: Value) -> TemplateTransition {
+    TemplateTransition {
+        key,
+        label: Some(format!(
+            "{} ({})",
+            if handler.name.is_empty() {
+                handler.spec.handler_key.clone()
+            } else {
+                handler.name.clone()
+            },
+            handler.spec.handler_key
+        )),
+        handler_key: handler.spec.handler_key.clone(),
+        handler_schema_version: handler.spec.schema_version,
+        args,
+        guard: Guard::Always,
+        join: JoinPolicyV1::default(),
+        retry: RetrySpec {
+            max_attempts: if handler.requires_approval() { 1 } else { 2 },
+            backoff_ms: 0,
+        },
+        output_mappings: vec![],
+        error_place: None,
+        delay_ms: None,
+        timeout_ms: None,
+        resources: None,
+        handler_pin: handler.pin.clone(),
+    }
+}
+
+fn match_annotation(handler: &RegisteredHandler, score: u32, matched: &[String]) -> Value {
+    json!({
+        "note": format!(
+            "matched existing script handler {} (score {score}, tokens {});              agent_task replaced and handler pinned",
+            handler.spec.handler_key,
+            matched.join(", ")
+        ),
+        "handler_key": handler.spec.handler_key,
+        "handler_pin": handler.pin,
+        "match_score": score,
+        "matched_tokens": matched,
+    })
+}
+
 /// Deterministically compile a resolved source scope into a
 /// proposal. Errors are the full validation list (never a partial
 /// executable definition).
 pub fn compile_deterministic(
     source: &ResolvedSource,
     profile_id: Option<&str>,
+) -> Result<CompiledProposal, Vec<TemplateError>> {
+    compile_deterministic_with_handlers(source, profile_id, &[])
+}
+
+/// Like [`compile_deterministic`], but existing script handlers
+/// from the owner's registries are preferred over agent tasks: a
+/// prompt/tool step whose tokens match a handler (see
+/// [`match_script_handler`] for the threshold) compiles to that
+/// pinned script handler with classification from its
+/// effect/mutating declaration (review when mutating/external).
+/// The builtin latest-file pattern still wins over script matching
+/// (it is the narrower deterministic pattern).
+pub fn compile_deterministic_with_handlers(
+    source: &ResolvedSource,
+    profile_id: Option<&str>,
+    extra: &[RegisteredHandler],
 ) -> Result<CompiledProposal, Vec<TemplateError>> {
     let mut errors = Vec::new();
     if source.messages.is_empty() {
@@ -642,6 +836,7 @@ pub fn compile_deterministic(
             delay_ms: None,
             timeout_ms: None,
             resources: None,
+            handler_pin: None,
         }
     };
 
@@ -691,6 +886,26 @@ pub fn compile_deterministic(
             });
             if prompt_count > 1 {
                 let key = format!("prompt_step_{prompt_count}");
+                if let Some((handler, score, matched)) = match_script_handler(&text, extra) {
+                    let mut ann = std::mem::take(&mut annotations);
+                    ann.push(match_annotation(handler, score, &matched));
+                    warnings.push(format!(
+                        "follow-up prompt matched existing script handler {};                          compiled to the pinned handler instead of an agent task",
+                        handler.spec.handler_key
+                    ));
+                    pending.push(Pending {
+                        classification: script_classification(
+                            &key,
+                            handler,
+                            vec![json!({
+                                "message_id": m.id, "part_type": "user_message",
+                            })],
+                            ann,
+                        ),
+                        transition: script_transition(key, handler, json!({})),
+                    });
+                    continue;
+                }
                 let mut t = agent_transition(
                     key.clone(),
                     format!("Follow-up prompt ({name})"),
@@ -768,6 +983,40 @@ pub fn compile_deterministic(
                         _ => 1,
                     };
                     let key = format!("tool_{tool_count}");
+                    if let Some((handler, score, matched)) =
+                        match_script_handler(&format!("{tool_name} {args_text}"), extra)
+                    {
+                        let mut ann = std::mem::take(&mut annotations);
+                        ann.push(match_annotation(handler, score, &matched));
+                        if redacted {
+                            ann.push(json!({
+                                "note": "secret-shaped source argument values were                                          redacted to secret references",
+                            }));
+                        }
+                        warnings.push(format!(
+                            "tool {tool_name} matched existing script handler {};                              compiled to the pinned handler instead of an agent task",
+                            handler.spec.handler_key
+                        ));
+                        let script_args = if args.is_object() {
+                            args.clone()
+                        } else {
+                            json!({"value": args})
+                        };
+                        let mut classification =
+                            script_classification(&key, handler, vec![part_ref(m, p)], ann);
+                        if redacted || p.part["isError"].as_bool() == Some(true) {
+                            classification.requires_user_review = true;
+                            classification.review_reasons.push(
+                                "source tool call had redacted arguments or failed;                                  review before publishing"
+                                    .into(),
+                            );
+                        }
+                        pending.push(Pending {
+                            classification,
+                            transition: script_transition(key, handler, script_args),
+                        });
+                        continue;
+                    }
                     let mut t = agent_transition(
                         key.clone(),
                         format!("Tool: {tool_name}"),
@@ -862,34 +1111,63 @@ pub fn compile_deterministic(
     }
     if pending.is_empty() {
         let key = "agent_step".to_string();
-        pending.push(Pending {
-            classification: TransitionClassification {
-                transition_key: key.clone(),
-                handler_key: "raxor.agent_task".into(),
-                effect_class: EffectClass::ExternalNonIdempotent,
-                idempotency_policy: Some(
-                    "no blind retry: unknown external effects require \
-                     reconciliation before any re-attempt"
-                        .into(),
+        let prompt_text = params
+            .first()
+            .and_then(|p| p.default.as_ref())
+            .and_then(|d| d.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some((handler, score, matched)) = match_script_handler(&prompt_text, extra) {
+            let mut ann = std::mem::take(&mut annotations);
+            ann.push(match_annotation(handler, score, &matched));
+            warnings.push(format!(
+                "prompt matched existing script handler {}; compiled to the                  pinned handler instead of an agent task",
+                handler.spec.handler_key
+            ));
+            pending.push(Pending {
+                classification: script_classification(
+                    &key,
+                    handler,
+                    source
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == "user")
+                        .map(|m| json!({"message_id": m.id, "part_type": "user_message"}))
+                        .collect(),
+                    ann,
                 ),
-                max_attempts: 1,
-                requires_user_review: false,
-                review_reasons: vec![],
-                source_refs: source
-                    .messages
-                    .iter()
-                    .filter(|m| m.role == "user")
-                    .map(|m| json!({"message_id": m.id, "part_type": "user_message"}))
-                    .collect(),
-                annotations: std::mem::take(&mut annotations),
-            },
-            transition: agent_transition(
-                key,
-                "Agent step (prompt)".into(),
-                "Execute the request in the prompt parameter and report the result.".into(),
-                vec!["prompt".into()],
-            ),
-        });
+                transition: script_transition(key, handler, json!({})),
+            });
+        } else {
+            pending.push(Pending {
+                classification: TransitionClassification {
+                    transition_key: key.clone(),
+                    handler_key: "raxor.agent_task".into(),
+                    effect_class: EffectClass::ExternalNonIdempotent,
+                    idempotency_policy: Some(
+                        "no blind retry: unknown external effects require \
+                     reconciliation before any re-attempt"
+                            .into(),
+                    ),
+                    max_attempts: 1,
+                    requires_user_review: false,
+                    review_reasons: vec![],
+                    source_refs: source
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == "user")
+                        .map(|m| json!({"message_id": m.id, "part_type": "user_message"}))
+                        .collect(),
+                    annotations: std::mem::take(&mut annotations),
+                },
+                transition: agent_transition(
+                    key,
+                    "Agent step (prompt)".into(),
+                    "Execute the request in the prompt parameter and report the result.".into(),
+                    vec!["prompt".into()],
+                ),
+            });
+        }
     }
     if let Some((text, refr)) = &final_text {
         let key = "final_answer".to_string();
@@ -923,6 +1201,7 @@ pub fn compile_deterministic(
                 delay_ms: None,
                 timeout_ms: None,
                 resources: None,
+                handler_pin: None,
             },
         });
     } else if !annotations.is_empty() {
@@ -1005,10 +1284,10 @@ pub fn compile_deterministic(
         bounds: TemplateBounds::default(),
         resource_policy: None,
     };
-    validate_template(&definition)?;
+    validate_template_with_handlers(&definition, extra)?;
     Ok(CompiledProposal {
         executors: executors_for(&definition),
-        permissions: permissions_for(&definition),
+        permissions: permissions_for_with_handlers(&definition, extra),
         definition,
         classifications,
         warnings,
@@ -1040,6 +1319,7 @@ const TRANSITION_KEYS: &[&str] = &[
     "delay_ms",
     "timeout_ms",
     "resources",
+    "handler_pin",
 ];
 const ARC_KEYS: &[&str] = &["from", "to", "read"];
 
@@ -1076,6 +1356,19 @@ pub fn validate_llm_draft(
     source: &ResolvedSource,
     draft: &Value,
 ) -> Result<CompiledProposal, Vec<TemplateError>> {
+    validate_llm_draft_with_handlers(source, draft, &[])
+}
+
+/// Like [`validate_llm_draft`], with script handlers available to
+/// the draft: a transition naming a current script handler is
+/// auto-pinned when the draft omits the pin (explicit stale pins
+/// are rejected), classified from the handler's effect/mutating
+/// declaration, and flagged for review when mutating/external.
+pub fn validate_llm_draft_with_handlers(
+    source: &ResolvedSource,
+    draft: &Value,
+    extra: &[RegisteredHandler],
+) -> Result<CompiledProposal, Vec<TemplateError>> {
     let mut errors: Vec<TemplateError> = Vec::new();
     let definition_json = draft.get("definition").cloned().unwrap_or(Value::Null);
     if !definition_json.is_object() {
@@ -1109,8 +1402,41 @@ pub fn validate_llm_draft(
             }
         }
     }
-    let definition = match parse_template(&definition_json) {
-        Ok(d) => Some(d),
+    let definition = match parse_template_with_handlers(&definition_json, extra) {
+        Ok(mut d) => {
+            // Auto-pin script transitions that omitted the pin;
+            // ambiguous keys are an error, never a guess.
+            for t in &mut d.transitions {
+                if t.handler_pin.is_none()
+                    && lookup_handler(&t.handler_key, t.handler_schema_version).is_none()
+                {
+                    let pins: Vec<&HandlerPin> = extra
+                        .iter()
+                        .filter(|h| {
+                            h.spec.handler_key == t.handler_key
+                                && h.spec.schema_version == t.handler_schema_version
+                        })
+                        .filter_map(|h| h.pin.as_ref())
+                        .collect();
+                    if pins.len() == 1 {
+                        t.handler_pin = Some(pins[0].clone());
+                    } else if pins.len() > 1 {
+                        errors.push(err(
+                            "handler_pin_required",
+                            &format!("/definition/transitions/{}", t.key),
+                            format!(
+                                "script handler {} is ambiguous across registries;                                  an explicit handler_pin is required",
+                                t.handler_key
+                            ),
+                        ));
+                    }
+                }
+            }
+            if let Err(mut e) = validate_template_with_handlers(&d, extra) {
+                errors.append(&mut e);
+            }
+            Some(d)
+        }
         Err(mut e) => {
             errors.append(&mut e);
             None
@@ -1193,8 +1519,14 @@ pub fn validate_llm_draft(
     };
     let mut classifications = Vec::new();
     for t in &definition.transitions {
+        let script = extra.iter().find(|h| {
+            h.spec.handler_key == t.handler_key
+                && h.spec.schema_version == t.handler_schema_version
+                && (t.handler_pin.is_none() || h.pin == t.handler_pin)
+        });
         let handler_effect = lookup_handler(&t.handler_key, t.handler_schema_version)
             .map(|s| s.effect_class)
+            .or_else(|| script.map(|h| h.spec.effect_class))
             .unwrap_or(EffectClass::ExternalNonIdempotent);
         let claim = claimed.get(&t.key);
         let mut effect = handler_effect;
@@ -1245,6 +1577,22 @@ pub fn validate_llm_draft(
                     .into(),
             );
         }
+        if let Some(handler) = script {
+            if handler.mutating {
+                review = true;
+                reasons.push(format!(
+                    "script handler {} is mutating; durable approval gate applies at execution",
+                    handler.spec.handler_key
+                ));
+            }
+            if effect == EffectClass::ExternalNonIdempotent {
+                review = true;
+                reasons.push(format!(
+                    "script handler {} has external non-idempotent effects",
+                    handler.spec.handler_key
+                ));
+            }
+        }
         if claim.is_none() {
             review = true;
             reasons.push("no provenance claimed for this transition".into());
@@ -1260,7 +1608,18 @@ pub fn validate_llm_draft(
             source_refs: claim
                 .and_then(|c| c["source_refs"].as_array().cloned())
                 .unwrap_or_default(),
-            annotations: vec![],
+            annotations: script
+                .map(|h| {
+                    vec![json!({
+                        "note": format!(
+                            "script handler {} pinned from registry",
+                            h.spec.handler_key
+                        ),
+                        "handler_key": h.spec.handler_key,
+                        "handler_pin": t.handler_pin,
+                    })]
+                })
+                .unwrap_or_default(),
         });
     }
     if !errors.is_empty() {
@@ -1268,7 +1627,7 @@ pub fn validate_llm_draft(
     }
     Ok(CompiledProposal {
         executors: executors_for(&definition),
-        permissions: permissions_for(&definition),
+        permissions: permissions_for_with_handlers(&definition, extra),
         definition,
         classifications,
         warnings: vec![
@@ -1580,6 +1939,85 @@ mod tests {
             .unwrap()
             .remove("idempotency_policy");
         let compiled = validate_llm_draft(&src, &no_policy).unwrap();
+        assert!(compiled.classifications[0].requires_user_review);
+    }
+    fn script_handler_fixture(mutating: bool) -> RegisteredHandler {
+        RegisteredHandler {
+            spec: HandlerSpec {
+                handler_key: "com.example.text.word_count".into(),
+                schema_version: 1,
+                input_schema: json!({"type": "object"}),
+                output_schema: json!({"type": "object"}),
+                effect_class: EffectClass::Pure,
+                supports_cancel: true,
+                retryable_error_classes: vec![],
+            },
+            pin: Some(HandlerPin {
+                registry_id: "repo1".into(),
+                version: "1.0.0".into(),
+                commit_sha: "abc123".into(),
+                source_hash: "deadbeef".into(),
+            }),
+            mutating,
+            name: "word-count".into(),
+            description: "Count words in text".into(),
+            tags: vec!["text".into()],
+            workspace_permission: "none".into(),
+            network: false,
+        }
+    }
+
+    #[test]
+    fn conversion_prefers_existing_script_handler() {
+        let src = ResolvedSource {
+            conversation_id: "c".into(),
+            branch_id: None,
+            scope_kind: "prompt_unit".into(),
+            messages: vec![SourceMessage {
+                id: "m1".into(),
+                role: "user".into(),
+                branch_id: None,
+                run_id: None,
+                sequence: 1,
+                text: "Count the words in this text please".into(),
+                parts: vec![],
+            }],
+        };
+        let handlers = vec![script_handler_fixture(false)];
+        let compiled = compile_deterministic_with_handlers(&src, None, &handlers).unwrap();
+        let t = &compiled.definition.transitions[0];
+        assert_eq!(t.handler_key, "com.example.text.word_count");
+        assert_eq!(t.handler_pin.as_ref().unwrap().commit_sha, "abc123");
+        assert!(!compiled.classifications[0].requires_user_review);
+        assert!(compiled.permissions.iter().any(|p| p == "script_handler"));
+        // Below threshold: stays an agent task.
+        let mut src2 = src.clone();
+        src2.messages[0].text = "Write a poem about the sea".into();
+        let compiled = compile_deterministic_with_handlers(&src2, None, &handlers).unwrap();
+        assert_eq!(
+            compiled.definition.transitions[0].handler_key,
+            "raxor.agent_task"
+        );
+        // Mutating handler: review flagged.
+        let handlers = vec![script_handler_fixture(true)];
+        let compiled = compile_deterministic_with_handlers(&src, None, &handlers).unwrap();
+        assert!(compiled.classifications[0].requires_user_review);
+        // LLM draft naming the script handler auto-pins.
+        let draft = json!({
+            "definition": {
+                "schema_version": TEMPLATE_SCHEMA_VERSION,
+                "params": [{"name":"prompt","type":"string","required":true}],
+                "places": [{"key":"start","is_start":true},{"key":"done","is_end":true}],
+                "transitions": [{"key":"count","handler_key":"com.example.text.word_count","args":{}}],
+                "arcs": [{"from":"start","to":"count"},{"from":"count","to":"done"}]
+            },
+            "transition_provenance": [{
+                "transition_key": "count",
+                "source_refs": [{"message_id":"m1"}]
+            }]
+        });
+        let compiled = validate_llm_draft_with_handlers(&src, &draft, &handlers).unwrap();
+        assert!(compiled.definition.transitions[0].handler_pin.is_some());
         assert!(compiled.classifications[0].requires_user_review);
     }
 }
