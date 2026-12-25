@@ -7874,7 +7874,7 @@ fn source_message(row: &Value, selected_parts: Option<&HashSet<usize>>) -> Sourc
 /// - {"kind":"branch","branch_id":<id|null>} — all messages whose
 ///   branch matches (NULL branch = "main" legacy lineage).
 /// - {"kind":"selected","message_ids":[...],
-///    "parts":[{"message_id":..,"part_index":..}]} — exactly those
+///   "parts":[{"message_id":..,"part_index":..}]} — exactly those
 ///   messages; when `parts` is present, only those parts of the
 ///   named messages (messages without listed parts keep text only).
 async fn resolve_source_scope(

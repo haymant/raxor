@@ -1668,6 +1668,7 @@ fn validate_subagent_args(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // pinned context-package fields; grouping would obscure call sites
 pub fn build_context_package(
     workflow_run_id: &str,
     transition_key: &str,

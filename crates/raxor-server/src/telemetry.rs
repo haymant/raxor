@@ -450,6 +450,9 @@ pub fn parse_vm_stat_available(text: &str) -> Option<u64> {
     (total_pages > 0).then(|| total_pages * page_size)
 }
 
+/// Linux `/proc` CPU ticks per second (only used by the Linux
+/// process-tree reader; cfg-gated so macOS builds stay warning-free).
+#[cfg(target_os = "linux")]
 fn clk_tck() -> u64 {
     static TICKS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *TICKS.get_or_init(|| {
@@ -463,6 +466,8 @@ fn clk_tck() -> u64 {
     })
 }
 
+/// Linux page size for `/proc` RSS pages (Linux reader only).
+#[cfg(target_os = "linux")]
 fn page_size_bytes() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
@@ -919,11 +924,7 @@ pub async fn compact_resource_rollups(pool: &Db, now: u64) -> anyhow::Result<u64
         .await?;
         for row in rows {
             let start = row["bucket_start_ms"].as_i64().unwrap_or(0).max(0) as u64;
-            let target_start = if bucket_ms == 0 {
-                0
-            } else {
-                start / bucket_ms * bucket_ms
-            };
+            let target_start = start.checked_div(bucket_ms).map_or(0, |q| q * bucket_ms);
             merge_rollup_row(
                 pool,
                 to_kind,
@@ -1080,83 +1081,6 @@ pub async fn local_model_preflight(
         })?;
     let result = raxor_execution::local_model::preflight(&request);
     Ok(Json(serde_json::to_value(result).unwrap_or(json!({}))).into_response())
-}
-
-#[cfg(test)]
-mod monitor_tests {
-    use super::*;
-
-    #[test]
-    fn proc_stat_with_spaces_and_parens_in_comm() {
-        let text = "1234 (my (agent) proc) S 1000 1234 1234 0 -1 4194304 \
-                    100 0 0 0 50 30 0 0 20 0 4 0 999 1000000 250";
-        let stat = parse_proc_stat(text).unwrap();
-        assert_eq!(stat.pid, 1234);
-        assert_eq!(stat.ppid, 1000);
-        assert_eq!(stat.cpu_ticks, 80);
-        assert_eq!(stat.rss_pages, 250);
-    }
-
-    #[test]
-    fn proc_status_and_meminfo_parse() {
-        let status = "Name:\tagent\nVmRSS:\t  12345 kB\nVmHWM:\t  23456 kB\n";
-        assert_eq!(parse_proc_status_kb(status, "VmRSS"), Some(12345));
-        assert_eq!(parse_proc_status_kb(status, "VmHWM"), Some(23456));
-        assert_eq!(parse_proc_status_kb(status, "VmSwap"), None);
-        assert_eq!(
-            parse_meminfo_available_kb("MemTotal: 100 kB\nMemAvailable: 42 kB\n"),
-            Some(42)
-        );
-    }
-
-    #[test]
-    fn pid_tree_collects_descendants_only() {
-        let table = vec![(1, 0), (10, 1), (11, 10), (12, 11), (20, 1)];
-        let mut tree = pid_tree(10, &table);
-        tree.sort_unstable();
-        assert_eq!(tree, vec![10, 11, 12]);
-    }
-
-    #[test]
-    fn ps_and_vm_stat_parse() {
-        let (pid, ppid, rss_kb, cpu_ms) =
-            parse_ps_line("  4321     1  123456   1:02:03.50").unwrap();
-        assert_eq!((pid, ppid, rss_kb), (4321, 1, 123456));
-        assert_eq!(cpu_ms, 3_723_500);
-        assert_eq!(parse_ps_time_ms("02:03"), Some(123_000));
-        assert_eq!(parse_ps_time_ms("1-00:00:01"), Some(86_401_000));
-        let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
-                  Pages free:                               1000.\n\
-                  Pages inactive:                           2000.\n\
-                  Pages speculative:                         500.\n";
-        assert_eq!(parse_vm_stat_available(vm), Some(3500 * 16384));
-    }
-
-    #[test]
-    fn server_scope_sample_is_real_and_gpu_unknown() {
-        let monitor = OsResourceMonitor::new();
-        let sample = monitor.sample_scope(ResourceScope::ServerProcess);
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
-            assert_eq!(sample.validity, SampleValidity::Valid);
-            assert!(sample.rss_bytes.unwrap_or(0) > 0);
-            assert!(sample.cpu_time_ms.is_some());
-            // First sample: no delta yet, percent unknown not zero.
-            assert_eq!(sample.cpu_percent, None);
-        }
-        assert_eq!(sample.gpu_util_percent, None);
-        assert_eq!(sample.vram_used_bytes, None);
-        let host = monitor.sample_scope(ResourceScope::HostSystem);
-        assert_eq!(host.rss_bytes, None);
-        if cfg!(any(target_os = "linux", target_os = "macos")) {
-            assert!(host.system_available_memory_bytes.unwrap_or(0) > 0);
-        }
-        // Dead pid: unknown, never zero RSS.
-        let dead = monitor.sample_scope(ResourceScope::ChildPidTree {
-            root_pid: u32::MAX - 1,
-        });
-        assert_eq!(dead.validity, SampleValidity::Unknown);
-        assert_eq!(dead.rss_bytes, None);
-    }
 }
 
 // ---------- Wave R5: admission persistence + capacity ----------
@@ -1421,5 +1345,82 @@ pub fn admission_policy_for(
         require_known_telemetry: policy.require_known_telemetry && !allow_unknown_override,
         allowed_providers: policy.allowed_providers,
         allowed_models: policy.allowed_models,
+    }
+}
+
+#[cfg(test)]
+mod monitor_tests {
+    use super::*;
+
+    #[test]
+    fn proc_stat_with_spaces_and_parens_in_comm() {
+        let text = "1234 (my (agent) proc) S 1000 1234 1234 0 -1 4194304 \
+                    100 0 0 0 50 30 0 0 20 0 4 0 999 1000000 250";
+        let stat = parse_proc_stat(text).unwrap();
+        assert_eq!(stat.pid, 1234);
+        assert_eq!(stat.ppid, 1000);
+        assert_eq!(stat.cpu_ticks, 80);
+        assert_eq!(stat.rss_pages, 250);
+    }
+
+    #[test]
+    fn proc_status_and_meminfo_parse() {
+        let status = "Name:\tagent\nVmRSS:\t  12345 kB\nVmHWM:\t  23456 kB\n";
+        assert_eq!(parse_proc_status_kb(status, "VmRSS"), Some(12345));
+        assert_eq!(parse_proc_status_kb(status, "VmHWM"), Some(23456));
+        assert_eq!(parse_proc_status_kb(status, "VmSwap"), None);
+        assert_eq!(
+            parse_meminfo_available_kb("MemTotal: 100 kB\nMemAvailable: 42 kB\n"),
+            Some(42)
+        );
+    }
+
+    #[test]
+    fn pid_tree_collects_descendants_only() {
+        let table = vec![(1, 0), (10, 1), (11, 10), (12, 11), (20, 1)];
+        let mut tree = pid_tree(10, &table);
+        tree.sort_unstable();
+        assert_eq!(tree, vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn ps_and_vm_stat_parse() {
+        let (pid, ppid, rss_kb, cpu_ms) =
+            parse_ps_line("  4321     1  123456   1:02:03.50").unwrap();
+        assert_eq!((pid, ppid, rss_kb), (4321, 1, 123456));
+        assert_eq!(cpu_ms, 3_723_500);
+        assert_eq!(parse_ps_time_ms("02:03"), Some(123_000));
+        assert_eq!(parse_ps_time_ms("1-00:00:01"), Some(86_401_000));
+        let vm = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n\
+                  Pages free:                               1000.\n\
+                  Pages inactive:                           2000.\n\
+                  Pages speculative:                         500.\n";
+        assert_eq!(parse_vm_stat_available(vm), Some(3500 * 16384));
+    }
+
+    #[test]
+    fn server_scope_sample_is_real_and_gpu_unknown() {
+        let monitor = OsResourceMonitor::new();
+        let sample = monitor.sample_scope(ResourceScope::ServerProcess);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert_eq!(sample.validity, SampleValidity::Valid);
+            assert!(sample.rss_bytes.unwrap_or(0) > 0);
+            assert!(sample.cpu_time_ms.is_some());
+            // First sample: no delta yet, percent unknown not zero.
+            assert_eq!(sample.cpu_percent, None);
+        }
+        assert_eq!(sample.gpu_util_percent, None);
+        assert_eq!(sample.vram_used_bytes, None);
+        let host = monitor.sample_scope(ResourceScope::HostSystem);
+        assert_eq!(host.rss_bytes, None);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(host.system_available_memory_bytes.unwrap_or(0) > 0);
+        }
+        // Dead pid: unknown, never zero RSS.
+        let dead = monitor.sample_scope(ResourceScope::ChildPidTree {
+            root_pid: u32::MAX - 1,
+        });
+        assert_eq!(dead.validity, SampleValidity::Unknown);
+        assert_eq!(dead.rss_bytes, None);
     }
 }

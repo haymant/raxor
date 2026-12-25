@@ -301,8 +301,8 @@ pub struct UsageReconciliation {
     pub discrepancies: Vec<String>,
 }
 
-fn group_by<'a>(
-    records: &'a [UsageRecord],
+fn group_by(
+    records: &[UsageRecord],
     key: fn(&UsageRecord) -> Option<&str>,
 ) -> (BTreeMap<String, UsageStats>, UsageStats) {
     let mut groups: BTreeMap<String, Vec<UsageRecord>> = BTreeMap::new();
