@@ -2,7 +2,7 @@
 //! usage accounting, task timing, resource samples, admission
 //! decisions. Pure aggregation/decision logic lives in
 //! `raxor-execution` (`usage` / `timing` / `resource` /
-//! `admission` / `local_model`); this module owns SQL, OS sampling,
+//! `admission`); this module owns SQL, OS sampling,
 //! and HTTP shapes. Unknown measurements stay `None`/NULL — never
 //! zero (§11, §15.18).
 
@@ -1052,35 +1052,6 @@ pub async fn resource_monitor_sample(
     let sample = monitor.sample_scope(scope);
     let _ = st;
     Ok(Json(serde_json::to_value(sample).unwrap_or(json!({}))).into_response())
-}
-
-/// POST /api/v1/local-model/preflight — GGUF fit decision over
-/// measured inputs (RIGA fit adapted; see `local_model` module).
-/// Free RAM is measured when not supplied; free VRAM stays unknown
-/// unless the caller measured it — no fit is claimed on unknowns.
-pub async fn local_model_preflight(
-    State(st): State<AppState>,
-    identity: Option<Extension<AuthIdentity>>,
-    Json(mut body): Json<Value>,
-) -> ApiResult {
-    let _ = owner_of(&identity)?;
-    if body.get("safety_margin_bytes").is_none() {
-        body["safety_margin_bytes"] = json!(st.cfg.local_model_margin_bytes);
-    }
-    if body.get("free_ram_bytes").is_none() || body["free_ram_bytes"].is_null() {
-        if let Some(available) = read_host_available_memory() {
-            body["free_ram_bytes"] = json!(available);
-        }
-    }
-    let request: raxor_execution::local_model::LocalModelPreflightRequest =
-        serde_json::from_value(body).map_err(|e| {
-            err(
-                StatusCode::BAD_REQUEST,
-                format!("invalid preflight request: {e}"),
-            )
-        })?;
-    let result = raxor_execution::local_model::preflight(&request);
-    Ok(Json(serde_json::to_value(result).unwrap_or(json!({}))).into_response())
 }
 
 // ---------- Wave R5: admission persistence + capacity ----------

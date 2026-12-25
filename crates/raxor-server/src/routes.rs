@@ -138,6 +138,12 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "executor_kind",
                 "workflow_revision_policy",
                 "workflow_template_revision_id",
+                "llm_preset",
+                "llm_base_url",
+                "llm_model",
+                "llm_api_key_secret_ref",
+                "llm_temperature",
+                "llm_max_tokens",
                 "approval_policy_id",
                 "workspace_policy_json",
                 "status",
@@ -350,16 +356,24 @@ pub fn validate_approval_rules(rules: &Value) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Profile executor validation (migration 0017), shared by create
-/// and patch (patch validates the merged revision). Defaults are
-/// written back into `obj` so the stored row always round-trips
-/// explicit values:
-/// - `executor_kind`: `acp` (default) | `workflow`
+/// Profile executor validation (migrations 0017/0019), shared by
+/// create and patch (patch validates the merged revision).
+/// Defaults are written back into `obj` so the stored row always
+/// round-trips explicit values:
+/// - `executor_kind`: `acp` (default) | `workflow` | `llm`
 /// - acp: `agent_id` required non-empty
 /// - workflow: `workflow_template_id` required non-empty,
 ///   `agent_id` may be `''`; `workflow_revision_policy`
 ///   `latest` (default) | `pinned`, and `pinned` requires
 ///   `workflow_template_revision_id`.
+/// - llm (direct LLM executor, docs/LLM-PROVIDERS.md):
+///   `llm_base_url` + `llm_model` required, `agent_id` may be
+///   `''`; `llm_preset` (when set) must be a known preset id;
+///   `llm_api_key_secret_ref` is a reference (`env:NAME`/bare
+///   `NAME`), never a key; `llm_temperature` 0..=2 and
+///   `llm_max_tokens` a positive integer when set. The stored
+///   base URL is normalized and `model_id` mirrors `llm_model`
+///   so existing model-pill reads keep working.
 pub fn validate_profile(obj: &mut serde_json::Map<String, Value>) -> Result<(), ApiError> {
     let text = |obj: &serde_json::Map<String, Value>, key: &str| -> Option<String> {
         obj.get(key)
@@ -368,12 +382,61 @@ pub fn validate_profile(obj: &mut serde_json::Map<String, Value>) -> Result<(), 
             .filter(|s| !s.is_empty())
     };
     let executor = text(obj, "executor_kind").unwrap_or_else(|| "acp".to_string());
-    if !matches!(executor.as_str(), "acp" | "workflow") {
-        return Err(bad("executor_kind must be acp|workflow"));
+    if !matches!(executor.as_str(), "acp" | "workflow" | "llm") {
+        return Err(bad("executor_kind must be acp|workflow|llm"));
     }
     let policy = text(obj, "workflow_revision_policy").unwrap_or_else(|| "latest".to_string());
     if !matches!(policy.as_str(), "latest" | "pinned") {
         return Err(bad("workflow_revision_policy must be latest|pinned"));
+    }
+    // LLM field shape is validated whenever present, whatever the
+    // executor, so a typo cannot hide in an inactive revision.
+    if let Some(preset) = text(obj, "llm_preset") {
+        let known = crate::llm::presets()
+            .as_array()
+            .map(|items| items.iter().any(|p| p["id"] == preset.as_str()))
+            .unwrap_or(false);
+        if !known {
+            return Err(bad(format!(
+                "llm_preset must be one of omlx|mlx-lm|ollama|lm-studio|openai|generic \
+                 (got {preset:?})"
+            )));
+        }
+        obj.insert("llm_preset".into(), json!(preset));
+    } else if obj.contains_key("llm_preset") {
+        obj.insert("llm_preset".into(), Value::Null);
+    }
+    if let Some(base_url) = text(obj, "llm_base_url") {
+        let normalized = crate::llm::normalize_base_url(&base_url).map_err(bad)?;
+        obj.insert("llm_base_url".into(), json!(normalized));
+    } else if obj.contains_key("llm_base_url") {
+        obj.insert("llm_base_url".into(), Value::Null);
+    }
+    if let Some(model) = text(obj, "llm_model") {
+        obj.insert("llm_model".into(), json!(model));
+    } else if obj.contains_key("llm_model") {
+        obj.insert("llm_model".into(), Value::Null);
+    }
+    if let Some(secret_ref) = text(obj, "llm_api_key_secret_ref") {
+        crate::llm::validate_secret_ref_format(&secret_ref).map_err(bad)?;
+        obj.insert("llm_api_key_secret_ref".into(), json!(secret_ref));
+    } else if obj.contains_key("llm_api_key_secret_ref") {
+        obj.insert("llm_api_key_secret_ref".into(), Value::Null);
+    }
+    if let Some(t) = obj.get("llm_temperature").filter(|v| !v.is_null()) {
+        let Some(t) = t.as_f64().filter(|t| t.is_finite()) else {
+            return Err(bad("llm_temperature must be a number"));
+        };
+        if !(0.0..=2.0).contains(&t) {
+            return Err(bad("llm_temperature must be between 0 and 2"));
+        }
+        obj.insert("llm_temperature".into(), json!(t));
+    }
+    if let Some(m) = obj.get("llm_max_tokens").filter(|v| !v.is_null()) {
+        let Some(m) = m.as_i64().filter(|m| *m > 0) else {
+            return Err(bad("llm_max_tokens must be a positive integer"));
+        };
+        obj.insert("llm_max_tokens".into(), json!(m));
     }
     if executor == "workflow" {
         if text(obj, "workflow_template_id").is_none() {
@@ -389,6 +452,17 @@ pub fn validate_profile(obj: &mut serde_json::Map<String, Value>) -> Result<(), 
         if obj.get("agent_id").map(|v| v.is_null()).unwrap_or(true) {
             obj.insert("agent_id".into(), json!(""));
         }
+    } else if executor == "llm" {
+        if text(obj, "llm_base_url").is_none() {
+            return Err(bad("llm_base_url is required for executor_kind=llm"));
+        }
+        let Some(model) = text(obj, "llm_model") else {
+            return Err(bad("llm_model is required for executor_kind=llm"));
+        };
+        if obj.get("agent_id").map(|v| v.is_null()).unwrap_or(true) {
+            obj.insert("agent_id".into(), json!(""));
+        }
+        obj.insert("model_id".into(), json!(model));
     } else if text(obj, "agent_id").is_none() {
         return Err(bad("agent_id is required for executor_kind=acp"));
     }

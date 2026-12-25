@@ -1237,3 +1237,14 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   padding: 8px 12px; margin: 0; min-width: 0;
 }
 .rx-handler-conflict legend { padding: 0 4px; overflow-wrap: anywhere; }
+
+/* Direct LLM executor profiles */
+.rx-llm-fields { display: grid; gap: 8px; margin: 8px 0; }
+.rx-llm-fields .btn svg, .rx-llm-create .btn svg { vertical-align: -2px; }
+.rx-llm-create { display: grid; gap: 8px; margin: 8px 0;
+  border: 1px solid var(--rx-border); border-radius: 10px;
+  padding: 10px; }
+.rx-llm-models { display: flex; flex-wrap: wrap; gap: 4px 8px;
+  list-style: none; margin: 6px 0 0; padding: 0; }
+.rx-llm-models .ghost-btn { font-family: ui-monospace, monospace;
+  font-size: 12px; }

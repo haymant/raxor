@@ -27,8 +27,12 @@ pub struct Config {
     /// Wave R5: admit declared-resource work when telemetry is
     /// unknown/stale instead of requiring a user decision.
     pub admission_allow_unknown: bool,
-    /// Wave R4: local-model preflight safety margin
-    /// (`RAXOR_LOCAL_MODEL_MARGIN_BYTES`, default RIGA 1.5 GiB).
+    /// Deprecated (direct LLM executor): formerly the GGUF
+    /// local-model preflight safety margin. The preflight endpoint
+    /// is removed — local models run in standalone OpenAI-compatible
+    /// servers (docs/LLM-PROVIDERS.md) — and this field is retained
+    /// only so existing config construction keeps compiling. It is
+    /// not read anywhere.
     pub local_model_margin_bytes: u64,
 }
 

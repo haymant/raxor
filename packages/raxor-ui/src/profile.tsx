@@ -1,5 +1,11 @@
 import React, { useCallback, useEffect, useState } from "react";
 import type { RestFn } from "./elements.js";
+import {
+  EMPTY_LLM_DRAFT, LlmFields, isLlmProfile, llmDraftError,
+  llmDraftFromProfile, llmExecutorFields, llmPresetLabel,
+  type LlmDraft,
+} from "./llm.js";
+export { isLlmProfile } from "./llm.js";
 
 /**
  * D6 profile/policy editor. Saving a profile or an approval policy
@@ -48,7 +54,7 @@ export function normalizeRules(
 
 const items = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
 
-export type ExecutorKind = "acp" | "workflow";
+export type ExecutorKind = "acp" | "workflow" | "llm";
 export type WorkflowRevisionPolicy = "latest" | "pinned";
 
 /** Normalize a profile row's executor fields (pre-0017 rows and
@@ -58,14 +64,17 @@ export function profileExecutor(profile: any): {
   workflowTemplateId: string;
   workflowRevisionPolicy: WorkflowRevisionPolicy;
   workflowTemplateRevisionId: string;
+  llm: LlmDraft;
 } {
   return {
-    executorKind: profile?.executor_kind === "workflow" ? "workflow" : "acp",
+    executorKind: profile?.executor_kind === "workflow" ? "workflow"
+      : profile?.executor_kind === "llm" ? "llm" : "acp",
     workflowTemplateId: profile?.workflow_template_id ?? "",
     workflowRevisionPolicy:
       profile?.workflow_revision_policy === "pinned" ? "pinned" : "latest",
     workflowTemplateRevisionId:
       profile?.workflow_template_revision_id ?? "",
+    llm: llmDraftFromProfile(profile),
   };
 }
 
@@ -81,6 +90,11 @@ export function profileOptionLabel(profile: any): string {
     const tpl = profile.workflow_template_id;
     return `${name} · workflow${tpl ? ` (${tpl})` : ""}`;
   }
+  if (isLlmProfile(profile)) {
+    const detail = [llmPresetLabel(profile.llm_preset),
+      profile.llm_model].filter(Boolean).join("/");
+    return `${name} · llm${detail ? ` (${detail})` : ""}`;
+  }
   return `${name}${profile?.agent_id ? ` · ${profile.agent_id}` : ""}`;
 }
 
@@ -93,7 +107,23 @@ export function executorSaveFields(input: {
   workflowTemplateId: string;
   workflowRevisionPolicy: WorkflowRevisionPolicy;
   workflowTemplateRevisionId: string;
+  llm?: LlmDraft;
 }): Record<string, unknown> {
+  // llm_* fields ride along for every kind (like the workflow pin
+  // on ACP profiles) so switching kinds and back restores them;
+  // a never-LLM profile sends explicit nulls.
+  const llmFields = llmExecutorFields(input.llm ?? EMPTY_LLM_DRAFT);
+  if (input.executorKind === "llm") {
+    return {
+      executor_kind: "llm",
+      agent_id: "",
+      workflow_template_id: input.workflowTemplateId || null,
+      workflow_revision_policy: input.workflowRevisionPolicy,
+      workflow_template_revision_id:
+        input.workflowTemplateRevisionId || null,
+      ...llmFields,
+    };
+  }
   if (input.executorKind === "workflow") {
     return {
       executor_kind: "workflow",
@@ -103,6 +133,7 @@ export function executorSaveFields(input: {
       workflow_template_revision_id:
         input.workflowRevisionPolicy === "pinned"
           ? input.workflowTemplateRevisionId || null : null,
+      ...llmFields,
     };
   }
   return {
@@ -113,6 +144,7 @@ export function executorSaveFields(input: {
     // Preserved so switching back to workflow restores the pin.
     workflow_template_revision_id:
       input.workflowTemplateRevisionId || null,
+    ...llmFields,
   };
 }
 
@@ -138,6 +170,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
     useState<WorkflowRevisionPolicy>("latest");
   const [workflowTemplateRevisionId, setWorkflowTemplateRevisionId] =
     useState("");
+  const [llm, setLlm] = useState<LlmDraft>(EMPTY_LLM_DRAFT);
   const [templates, setTemplates] = useState<any[]>([]);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -163,6 +196,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
       setWorkflowTemplateId(exec.workflowTemplateId);
       setWorkflowRevisionPolicy(exec.workflowRevisionPolicy);
       setWorkflowTemplateRevisionId(exec.workflowTemplateRevisionId);
+      setLlm(exec.llm);
       setPolicyId(p.approval_policy_id ?? "default");
     }
     if (tr?.ok) setTemplates(items(await tr.json()));
@@ -191,6 +225,10 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
 
   const saveProfile = async () => {
     setError(""); setNotice("");
+    if (executorKind === "llm") {
+      const invalid = llmDraftError(llm);
+      if (invalid) { setError(invalid); return; }
+    }
     const r = await rest(`/profiles/${encodeURIComponent(profileId)}`, {
       method: "PATCH",
       body: JSON.stringify({
@@ -199,7 +237,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
         instructions: instructions || null,
         ...executorSaveFields({
           executorKind, agentId, workflowTemplateId,
-          workflowRevisionPolicy, workflowTemplateRevisionId,
+          workflowRevisionPolicy, workflowTemplateRevisionId, llm,
         }),
         approval_policy_id: policyId,
       }),
@@ -212,6 +250,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
     setWorkflowTemplateId(exec.workflowTemplateId);
     setWorkflowRevisionPolicy(exec.workflowRevisionPolicy);
     setWorkflowTemplateRevisionId(exec.workflowTemplateRevisionId);
+    setLlm(exec.llm);
     setAgentId(saved.agent_id ?? "");
     setNotice(`Profile saved as revision ${saved.revision}. `
       + "Existing runs keep their recorded revision.");
@@ -241,7 +280,10 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
         <dd>{executorKind === "workflow"
           ? `workflow · ${workflowTemplateId || "(no template)"} · `
             + workflowRevisionPolicy
-          : `ACP agent · ${agentId || "—"}`}</dd>
+          : executorKind === "llm"
+            ? `direct LLM · ${llmPresetLabel(llm.preset)} · `
+              + `${llm.model || "(no model)"}`
+            : `ACP agent · ${agentId || "—"}`}</dd>
       </dl>
       <p className="hint">
         Saving creates a new revision; old runs keep the revision they
@@ -264,6 +306,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
           onChange={(e) => setExecutorKind(e.target.value as ExecutorKind)}>
           <option value="acp">ACP agent (Copilot / OpenCode / fake)</option>
           <option value="workflow">Workflow template (deterministic run)</option>
+          <option value="llm">Direct LLM (OpenAI-compatible provider)</option>
         </select>
       </label>
       {executorKind === "workflow" ? (
@@ -330,6 +373,14 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
             <code> prompt</code> parameter when the template has one.
           </p>
         </>
+      ) : executorKind === "llm" ? (
+        <>
+          <LlmFields rest={rest} value={llm} onChange={setLlm} />
+          <p className="hint">
+            Sending a prompt with this profile calls the provider
+            directly from raxor-server (no ACP agent, no mode/effort).
+          </p>
+        </>
       ) : (
         <label className="field">
           <span>Agent</span>
@@ -343,11 +394,13 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
           </select>
         </label>
       )}
+      {executorKind === "acp" ? (
       <label className="field">
         <span>Model id (blank = agent default)</span>
         <input value={modelId} onChange={(e) => setModelId(e.target.value)}
           aria-label="Profile model" placeholder="(agent default)" />
       </label>
+      ) : null}
       <label className="field">
         <span>Instructions</span>
         <textarea value={instructions} rows={3}
@@ -373,7 +426,8 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
           || (executorKind === "workflow"
             && workflowRevisionPolicy === "pinned"
             && !workflowTemplateRevisionId)
-          || (executorKind === "acp" && !agentId)}
+          || (executorKind === "acp" && !agentId)
+          || (executorKind === "llm" && !!llmDraftError(llm))}
         onClick={() => void saveProfile()}>
         Save profile (new revision)
       </button>

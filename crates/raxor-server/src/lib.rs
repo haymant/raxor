@@ -7,6 +7,7 @@ pub mod dataparts;
 pub mod db;
 pub mod frontend_mcp;
 pub mod handler_registry;
+pub mod llm;
 pub mod openapi;
 pub use raxor_protocol as protocol;
 pub mod remote;
@@ -340,10 +341,11 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/resource-monitor",
             get(telemetry::resource_monitor_sample),
         )
-        .route(
-            "/api/v1/local-model/preflight",
-            post(telemetry::local_model_preflight),
-        )
+        // Direct LLM executor (docs/LLM-PROVIDERS.md): standalone
+        // OpenAI-compatible servers only, no embedded GGUF. The
+        // old /local-model/preflight GGUF endpoint is removed.
+        .route("/api/v1/llm-providers/presets", get(llm::list_presets))
+        .route("/api/v1/llm-providers/health", post(llm::health))
         .route(
             "/api/v1/usage-records",
             get(telemetry::list_usage_records).post(telemetry::post_usage_record),

@@ -1,4 +1,13 @@
-//! Local-model (GGUF) load-time preflight (WORKFLOW-ADR §10 R4).
+//! DEPRECATED: local-model (GGUF) load-time preflight
+//! (WORKFLOW-ADR §10 R4).
+//!
+//! LI decision (direct LLM executor): RAXOR does not embed GGUF /
+//! llama.cpp and does not fit local models itself. Local models run
+//! in standalone OpenAI-compatible servers (oMLX, MLX-LM, Ollama,
+//! LM Studio) reached over HTTP — see docs/LLM-PROVIDERS.md. The
+//! `POST /api/v1/local-model/preflight` endpoint is removed; this
+//! module is retained only as deprecated, unreferenced decision
+//! logic and must not gain new callers.
 //!
 //! Adapted from RIGA `crates/riga-server/src/local_model.rs` at
 //! baseline `7f0bc6e` (MIT, Copyright (c) 2026 Haymant): the

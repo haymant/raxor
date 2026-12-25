@@ -323,7 +323,7 @@ async fn agent_task_child_pid_tree_sampled() {
 }
 
 #[tokio::test]
-async fn resource_cap_rollup_compaction_and_preflight() {
+async fn resource_cap_rollup_compaction_and_no_gguf_preflight() {
     let (app, token, state) = setup(true).await;
     // 305 samples for one task: 300 raw, rest minute rollups.
     for i in 0..305u64 {
@@ -395,43 +395,19 @@ async fn resource_cap_rollup_compaction_and_preflight() {
     }
     assert_eq!(sample["gpu_util_percent"], Value::Null);
 
-    // Local-model preflight: unknown VRAM claims no fit; measured
-    // inputs fit/fallback per RIGA margin semantics.
-    let (s, pre) = call(
+    // GGUF local-model preflight is removed (direct LLM executor:
+    // standalone OpenAI-compatible servers only, docs/LLM-PROVIDERS.md).
+    let (s, _pre) = call(
         &app,
         "POST",
         "/api/v1/local-model/preflight",
         Some(&token),
-        Some(json!({
-            "model_name": "qwen3-4b", "model_bytes": 2500000000u64,
-            "total_layers": 36, "kv_bytes_per_token": 100000,
-            "trained_context": 32768
-        })),
+        Some(json!({"model_name": "qwen3-4b"})),
     )
     .await;
-    assert_eq!(s, StatusCode::OK, "{pre}");
-    assert!(
-        pre["fit"] == "unknown_require_decision" || pre["fit"] == "cpu_fallback",
-        "{pre}"
-    );
-    assert_eq!(pre["claims_per_task_gpu_use"], json!(false));
-    let (s, pre) = call(
-        &app,
-        "POST",
-        "/api/v1/local-model/preflight",
-        Some(&token),
-        Some(json!({
-            "model_name": "qwen3-4b", "model_bytes": 2500000000u64,
-            "total_layers": 36, "kv_bytes_per_token": 100000,
-            "trained_context": 32768,
-            "free_vram_bytes": 16000000000u64,
-            "free_ram_bytes": 16000000000u64
-        })),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{pre}");
-    assert_eq!(pre["fit"], json!("gpu_full"));
-    assert_eq!(pre["gpu_layers"], json!(36));
+    // 405: the generic {entity}/{id} route still matches the path
+    // shape for GET/PATCH, but no POST handler exists anymore.
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
 }
 
 #[tokio::test(flavor = "multi_thread")]

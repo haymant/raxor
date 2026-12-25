@@ -1,0 +1,211 @@
+import { test, expect } from "@playwright/test";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createServer, type Server } from "node:http";
+import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Direct LLM executor profiles (executor_kind="llm"): a fake
+// OpenAI-compatible provider (node:http, /v1/models +
+// /v1/chat/completions SSE) stands in for oMLX/Ollama/OpenAI/etc.
+// UI flow: ACP service dialog -> Add LLM profile -> preset fills
+// base_url -> point at the fake provider -> Test connection (health
+// + model list) -> create+select -> composer Model pill / direct-LLM
+// hint, no ACP mode/effort -> send a prompt -> streamed reply.
+const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
+const serverBin = join(root, "target/debug/raxor-server");
+const fakeBin = join(root, "target/debug/raxor-fake-agent");
+const BASE = "http://127.0.0.1:18788";
+const MODEL = "fake-llm-1";
+
+let proc: ChildProcess | undefined;
+let provider: Server | undefined;
+let providerBaseUrl = "";
+let token = "";
+const chatRequests: any[] = [];
+const modelRequests: string[] = [];
+
+test.beforeAll(async () => {
+  test.skip(!existsSync(serverBin) || !existsSync(fakeBin),
+    "server/fake binaries not built: cargo build -p raxor-server -p raxor-fake-agent");
+
+  // Fake OpenAI-compatible provider on an ephemeral port.
+  provider = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    if (req.method === "GET" && url.pathname === "/v1/models") {
+      modelRequests.push(url.pathname);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        object: "list",
+        data: [{ id: MODEL, object: "model", owned_by: "fake" }],
+      }));
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/v1/chat/completions") {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        chatRequests.push(JSON.parse(raw || "{}"));
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+        });
+        const chunk = (content: string, finish: string | null = null) =>
+          `data: ${JSON.stringify({
+            id: "chatcmpl-fake-1", object: "chat.completion.chunk",
+            created: 0, model: MODEL,
+            choices: [{ index: 0, delta: { role: "assistant", content },
+              finish_reason: finish }],
+          })}\n\n`;
+        res.write(chunk("Hello from "));
+        setTimeout(() => {
+          res.write(chunk("fake LLM provider"));
+          res.write(chunk("", "stop"));
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }, 50);
+      });
+      return;
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "not found" } }));
+  });
+  await new Promise<void>((resolve) =>
+    provider!.listen(0, "127.0.0.1", resolve));
+  const address = provider.address();
+  if (!address || typeof address === "string")
+    throw new Error("fake provider did not bind");
+  providerBaseUrl = `http://127.0.0.1:${address.port}/v1`;
+
+  const lake = mkdtempSync(join(tmpdir(), "raxor-pw-llm-"));
+  proc = spawn(serverBin, [], {
+    env: {
+      ...process.env,
+      RAXOR_LAKE_DIR: lake,
+      RAXOR_BIND: "127.0.0.1:18788",
+      RAXOR_FAKE_AGENT_BIN: fakeBin,
+    },
+  });
+  for (let i = 0; i < 100; i++) {
+    try {
+      if ((await fetch(BASE + "/api/v1/health")).ok) break;
+    } catch { /* not up yet */ }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  token = readFileSync(join(lake, "bootstrap-api-key.txt"), "utf8").trim();
+});
+
+test.afterAll(async () => {
+  proc?.kill();
+  await new Promise<void>((resolve) => provider?.close(() => resolve()));
+});
+
+/** Open a popup card dialog from its header icon (or overflow menu). */
+async function openDialog(page: import("@playwright/test").Page, name: string) {
+  const dlg = page.getByRole("dialog", { name, exact: true });
+  if (await dlg.isVisible().catch(() => false)) return dlg;
+  const btn = page.getByRole("button", { name, exact: true });
+  if (await btn.isVisible().catch(() => false)) {
+    await btn.click();
+  } else {
+    await page.getByRole("button", { name: "More header actions" }).click();
+    await page.getByRole("menuitem", { name, exact: true }).click();
+  }
+  await expect(dlg).toBeVisible();
+  return dlg;
+}
+
+test("direct LLM profile: add, test connection, streamed chat reply",
+  async ({ page }) => {
+    await page.goto("/");
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toBeVisible();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+    await expect(page.getByRole("status")).toContainText("Connected");
+
+    const dlg = await openDialog(page, "ACP service");
+    const addLlm = dlg.getByRole("button",
+      { name: "Add LLM profile", exact: true });
+    await expect(addLlm).toBeVisible();
+    // Distinct icon (brain-circuit), not the workflow FilePlay.
+    await expect(addLlm.locator("svg.lucide-brain-circuit")).toBeVisible();
+    await addLlm.click();
+
+    // Preset select fills base_url; then point it at the fake provider.
+    await dlg.getByLabel("LLM preset").selectOption("ollama");
+    await expect(dlg.getByLabel("LLM base URL")).toHaveValue(/https?:\/\//);
+    await dlg.getByLabel("LLM preset").selectOption("generic");
+    await dlg.getByLabel("LLM profile name").fill("Fake LLM");
+    await dlg.getByLabel("LLM base URL").fill(providerBaseUrl);
+    // Secret reference only: placeholder advertises env: refs, and
+    // the field is a plain text reference input (never a key entry).
+    const secretRef = dlg.getByLabel("LLM API key secret reference");
+    await expect(secretRef)
+      .toHaveAttribute("placeholder", "env:OPENAI_API_KEY");
+    await expect(secretRef).toHaveValue("");
+
+    // Test connection -> health result + model list (datalist source);
+    // the first reported model fills the blank model field.
+    await dlg.getByRole("button",
+      { name: "Test connection", exact: true }).click();
+    const health = dlg.locator('[data-slot="llm-health-result"]');
+    await expect(health).toContainText("Connected", { timeout: 15_000 });
+    await expect(health.locator('[data-slot="llm-health-models"]'))
+      .toContainText(MODEL);
+    await expect(dlg.getByLabel("LLM model")).toHaveValue(MODEL);
+    expect(modelRequests).toContain("/v1/models");
+
+    // Create + select.
+    await dlg.getByRole("button",
+      { name: "Create and select LLM profile", exact: true }).click();
+    await expect(dlg.getByLabel("Profile"))
+      .toHaveValue(/^llm-generic-/, { timeout: 15_000 });
+    await expect(dlg.getByLabel("Profile").locator("option:checked"))
+      .toContainText(`· llm (`);
+    await expect(dlg.getByLabel("Profile").locator("option:checked"))
+      .toContainText(MODEL);
+
+    // Profile editor round-trips the llm fields.
+    const agentDlg = await openDialog(page, "Agent");
+    await expect(agentDlg.getByLabel("Profile executor kind"))
+      .toHaveValue("llm", { timeout: 15_000 });
+    await expect(agentDlg.getByLabel("LLM base URL"))
+      .toHaveValue(providerBaseUrl);
+    await expect(agentDlg.getByLabel("LLM model")).toHaveValue(MODEL);
+    await page.getByRole("button", { name: "Close Agent", exact: true })
+      .click();
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+
+    // Composer: direct-LLM hint + Model pill (model + preset label),
+    // and no ACP mode/effort seeding controls.
+    await expect(page.locator('[data-slot="llm-profile-composer"]'))
+      .toContainText("Direct LLM profile");
+    const pill = page.locator('[data-slot="llm-model-pill"]');
+    await expect(pill).toBeVisible();
+    await expect(pill).toContainText("Model");
+    await expect(pill).toContainText(MODEL);
+    await expect(page.locator('[data-slot="mode-fallback"]'))
+      .toHaveCount(0);
+    await expect(page.locator('[data-slot="effort-fallback"]'))
+      .toHaveCount(0);
+    await expect(page.getByLabel("Agent mode")).toHaveCount(0);
+
+    // Send a prompt; the streamed provider reply renders.
+    await page.getByPlaceholder(/Send a message/)
+      .fill("hello direct llm");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByText("Hello from fake LLM provider"))
+      .toBeVisible({ timeout: 20_000 });
+
+    // The provider saw an OpenAI chat-completions call for our model
+    // carrying the prompt.
+    expect(chatRequests.length).toBeGreaterThan(0);
+    const last = chatRequests[chatRequests.length - 1];
+    expect(last.model).toBe(MODEL);
+    expect(JSON.stringify(last.messages)).toContain("hello direct llm");
+  });

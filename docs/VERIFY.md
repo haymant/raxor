@@ -377,6 +377,44 @@ conflicts with all resolutions) and
 derivation, JSON-Schema subset, conversion handler matching).
 
 
+## Direct LLM profile (standalone OpenAI-compatible server)
+
+Backend: docs/LLM-PROVIDERS.md. Prereq: a local model server
+running with a model loaded — oMLX (menu-bar Start Server or
+`omlx serve`, port 8000), `mlx_lm.server --model <repo>` (8080),
+`ollama serve` (11434), or LM Studio local server (1234).
+`curl http://127.0.0.1:8000/v1/models` should list your model.
+
+1. `GET /api/v1/llm-providers/presets` lists omlx/mlx-lm/ollama/
+   lm-studio/openai/generic. `POST /api/v1/llm-providers/health`
+   with `{"base_url":"http://127.0.0.1:8000/v1"}` returns
+   `ok:true` and the model ids; stop the server and it returns
+   `ok:false` with a connect error (HTTP 200 either way).
+2. Create an LLM profile (`executor_kind:"llm"`, preset, base
+   URL, model id from step 1; no agent). Selecting it shows the
+   model pill and seeds **no** ACP session (no slash
+   commands/mode selectors).
+3. Send a chat message: reply streams token-by-token, reload
+   keeps user+assistant in history, and usage (when the server
+   reports it) appears in the usage views; a server that reports
+   none shows unknown, never zero.
+4. Workflow: an `agent_task` transition with
+   `profile_id` = the LLM profile completes with
+   `executor_key:"llm"` output anchors and usage linked to the
+   task; cancelling the workflow run aborts the request.
+5. Hosted/keyed server: set `llm_api_key_secret_ref` to
+   `env:OPENAI_API_KEY` (exported where raxor-server runs). With
+   the variable unset, health/chat fail naming the variable; the
+   key never appears in the profile, stream, or logs.
+6. `POST /api/v1/local-model/preflight` is gone (404/405): no
+   embedded GGUF fitting remains.
+
+Automated: `cargo test -p raxor-server --test llm_providers`
+(fake OpenAI-compatible provider: presets/health, validation,
+secret-ref resolution + no key leak, chat stream/persist/usage,
+workflow agent_task + subagent children, provider error and
+tool_calls surfacing).
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |

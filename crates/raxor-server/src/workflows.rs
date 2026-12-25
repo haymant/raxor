@@ -4106,6 +4106,25 @@ async fn execute_subagent_dispatch(
             attempt: claim.attempt,
         };
         // Normalized child task record before any effect (§15.14).
+        // Children run through execute_agent_task, so an llm-profile
+        // child takes the direct LLM path; record its executor key
+        // honestly from the start.
+        let child_profile_id = child_claim.transition.args["profile_id"]
+            .as_str()
+            .unwrap_or("default")
+            .to_string();
+        let child_executor_key = fetch_one(
+            &st.pool,
+            "SELECT executor_kind FROM profiles WHERE id = ?              ORDER BY revision DESC LIMIT 1",
+            &[json!(child_profile_id)],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r["executor_kind"].as_str().map(str::to_string))
+        .filter(|k| k == "llm")
+        .map(|_| crate::llm::LLM_EXECUTOR_KEY)
+        .unwrap_or(crate::acp_executor::ACP_EXECUTOR_KEY);
         crate::db::execute(
             &st.pool,
             "INSERT INTO tasks (id, workflow_run_id, transition_execution_id, \
@@ -4118,9 +4137,10 @@ async fn execute_subagent_dispatch(
                 json!(run_id),
                 json!(claim.execution_id),
                 json!(claim.task_id),
-                json!(crate::acp_executor::ACP_EXECUTOR_KEY),
+                json!(child_executor_key),
                 json!(json!({
                     "child_index": i,
+                    "profile_id": child_profile_id,
                     "key": child["key"],
                     "subagent_profile": profile_name,
                     "instruction": instruction,
@@ -4438,6 +4458,424 @@ async fn execute_agent_task_via_executor(
     }
 }
 
+/// Dynamic expansion (§7.4) shared by the ACP and direct-LLM
+/// agent_task executors: parse proposed child work from the reply
+/// text and attach the validated overlay as `output._expansion`.
+async fn expand_agent_output(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    run: &Value,
+    args: &AgentTaskArgs,
+    text: &str,
+    output: &mut Value,
+) -> Result<(), HandlerFailure> {
+    let transition = &claim.transition;
+    let children =
+        parse_child_work(text).map_err(|e| agent_failure("expansion_invalid", e, false))?;
+    let (pinned, existing_nodes) = {
+        let revision = fetch_one(
+            &st.pool,
+            "SELECT definition_json FROM workflow_template_revisions WHERE id = ?",
+            &[run["workflow_template_revision_id"].clone()],
+        )
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| agent_failure("internal", "template revision vanished", false))?;
+        let pinned: TemplateDefinition =
+            serde_json::from_value(revision["definition_json"].clone())
+                .map_err(|e| agent_failure("internal", e.to_string(), false))?;
+        let overlays = fetch_all(
+            &st.pool,
+            "SELECT overlay_json FROM workflow_expansion_overlays \
+             WHERE workflow_run_id = ?",
+            &[json!(run_id)],
+        )
+        .await
+        .unwrap_or_default();
+        let existing: usize = overlays
+            .iter()
+            .map(|o| o["overlay_json"]["added_nodes"].as_u64().unwrap_or(0) as usize)
+            .sum();
+        (pinned, existing)
+    };
+    let union_outputs = {
+        let overlays = fetch_all(
+            &st.pool,
+            "SELECT overlay_json FROM workflow_expansion_overlays \
+             WHERE workflow_run_id = ? ORDER BY event_sequence",
+            &[json!(run_id)],
+        )
+        .await
+        .unwrap_or_default();
+        let values: Vec<Value> = overlays.iter().map(|o| o["overlay_json"].clone()).collect();
+        merge_definition(&pinned, &values).outputs_of(&transition.key)
+    };
+    let expansion_id = claim.execution_id[..8.min(claim.execution_id.len())].to_string();
+    let current_handlers =
+        crate::handler_registry::current_registered(st, run["owner_id"].as_str().unwrap_or(""))
+            .await
+            .unwrap_or_default();
+    let overlay = build_expansion_overlay_with_handlers(
+        &pinned,
+        &transition.key,
+        &union_outputs,
+        &expansion_id,
+        &children,
+        existing_nodes,
+        args.depth,
+        output,
+        &current_handlers,
+    )
+    .map_err(|errors| {
+        agent_failure(
+            "expansion_invalid",
+            format!(
+                "child work rejected: {}",
+                serde_json::to_string(&errors).unwrap_or_default()
+            ),
+            false,
+        )
+    })?;
+    output["_expansion"] = overlay;
+    Ok(())
+}
+
+/// Direct LLM `raxor.agent_task` (docs/LLM-PROVIDERS.md): the
+/// pinned profile's standalone OpenAI-compatible server answers
+/// the same bounded context package the ACP path would transmit,
+/// as chat messages. No ACP session, no tools — so no approval/
+/// elicitation gates can arise in v1; a provider `tool_calls`
+/// reply fails as `llm_unsupported` instead of being dropped.
+/// Cancellation (durable run cancel or executor-adapter cancel)
+/// and the transition timeout abort the HTTP request. Output
+/// anchors mirror the ACP shape with `executor_key: "llm"` and
+/// null session ids; usage is provider-reported or unknown.
+#[allow(clippy::too_many_arguments)]
+async fn execute_llm_agent_task(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    run: &Value,
+    profile: &Value,
+    profile_revision: i64,
+    args: &AgentTaskArgs,
+    instruction: &str,
+    package: &Value,
+    package_hash: &str,
+    driver: Option<&crate::acp_executor::DriverContext>,
+) -> Result<Value, HandlerFailure> {
+    let transition = &claim.transition;
+    let conversation_id = run["conversation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    // The claim-time task row defaults to the ACP executor key;
+    // correct it before any failure path can leave it misleading.
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE tasks SET executor_key = ? WHERE id = ?",
+        &[json!(crate::llm::LLM_EXECUTOR_KEY), json!(claim.task_id)],
+    )
+    .await;
+    let cfg = crate::llm::LlmConfig::from_profile(profile)
+        .map_err(|e| agent_failure("llm_config", e, false))?;
+    crate::llm::resolve_secret_ref(cfg.api_key_secret_ref.as_deref())
+        .map_err(|e| agent_failure("llm_config", e, false))?;
+    let workspace_id = run["workspace_id"].as_str().map(|s| s.to_string());
+    let worktree_id = run["worktree_id"].as_str().map(|s| s.to_string());
+    let provider_run_id = new_id();
+    let now = now_rfc3339();
+    crate::db::execute(
+        &st.pool,
+        "INSERT INTO runs (id, conversation_id, acp_session_id, profile_id, \
+         profile_revision, workspace_id, worktree_id, status, task_id, \
+         workflow_run_id, branch_id, created_at, started_at) \
+         VALUES (?,?,NULL,?,?,?,?, 'running',?,?,?,?,?)",
+        &[
+            json!(provider_run_id),
+            json!(conversation_id),
+            json!(args.profile_id),
+            json!(profile_revision),
+            workspace_id
+                .clone()
+                .map(|w| json!(w))
+                .unwrap_or(Value::Null),
+            worktree_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
+            json!(claim.task_id),
+            json!(run_id),
+            json!(format!("workflow:{run_id}")),
+            json!(now.clone()),
+            json!(now),
+        ],
+    )
+    .await
+    .map_err(|e| agent_failure("internal", e.to_string(), false))?;
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE tasks SET profile_id = ?, profile_revision = ?, agent_id = '', \
+         session_record_id = NULL, run_id = ?, executor_key = ?, \
+         context_policy_json = ?, context_package_json = ?, \
+         context_package_hash = ? WHERE id = ?",
+        &[
+            json!(args.profile_id),
+            json!(profile_revision),
+            json!(provider_run_id),
+            json!(crate::llm::LLM_EXECUTOR_KEY),
+            json!(serde_json::to_value(&args.context_policy)
+                .unwrap_or(json!({}))
+                .to_string()),
+            json!(package.to_string()),
+            json!(package_hash),
+            json!(claim.task_id),
+        ],
+    )
+    .await;
+    let _ = append_event_standalone(
+        st,
+        run_id,
+        "AgentTaskStarted",
+        json!({
+            "transition_key": transition.key,
+            "attempt": claim.attempt,
+            "profile_id": args.profile_id,
+            "profile_revision": profile_revision,
+            "agent_id": "",
+            "session_record_id": null,
+            "acp_session_id": null,
+            "provider_run_id": provider_run_id,
+            "context_package_hash": package_hash,
+            "executor_key": crate::llm::LLM_EXECUTOR_KEY,
+            "llm_preset": cfg.preset,
+            "llm_base_url": cfg.base_url,
+            "llm_model": cfg.model,
+            "expand": args.expand,
+            "depth": args.depth,
+        }),
+        Some(&claim.execution_id),
+        Some(&claim.task_id),
+    )
+    .await;
+
+    let mut prompt_text = format!(
+        "[raxor workflow agent task]\ntransition: {}\nattempt: {}\n{}\n\n\
+         Bounded context package (JSON) — only these fields were transmitted:\n\
+         ```json\n{}\n```",
+        transition.key,
+        claim.attempt,
+        instruction,
+        serde_json::to_string_pretty(package).unwrap_or_default()
+    );
+    if args.expand {
+        prompt_text.push_str(
+            "\n\nThis is a planning transition. Return proposed child work as \
+             {\"children\":[{\"key\":...,\"handler_key\":...,\"args\":{...},\
+             \"input\":{...}}]} in a ```json fence. The server validates it \
+             against declared bounds before anything runs.",
+        );
+    }
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(instructions) = profile["instructions"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        messages.push(json!({"role": "system", "content": instructions}));
+    }
+    messages.push(json!({"role": "user", "content": prompt_text}));
+
+    // Effect intent -> dispatched, recorded before the request (§12).
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE transition_executions SET effect_status = 'dispatched', \
+         prompt_dispatched_at = ? WHERE id = ?",
+        &[json!(now_rfc3339()), json!(claim.execution_id)],
+    )
+    .await;
+    let timeout_ms = transition.timeout_ms.unwrap_or(120_000);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let (mut stream_rx, handle) = crate::llm::stream_chat(&cfg, messages)
+        .map_err(|e| agent_failure("llm_config", e, false))?;
+    let mut text = String::new();
+    type LlmOutcome =
+        Result<(Option<crate::llm::LlmUsage>, Option<String>, Option<String>), HandlerFailure>;
+    let mut outcome: LlmOutcome = Err(agent_failure(
+        "llm_provider_error",
+        "LLM provider stream ended without a result",
+        true,
+    ));
+    loop {
+        tokio::select! {
+            event = stream_rx.recv() => {
+                match event {
+                    Some(crate::llm::LlmStreamEvent::Delta(delta)) => text.push_str(&delta),
+                    Some(crate::llm::LlmStreamEvent::Done { usage, finish_reason, model }) => {
+                        outcome = Ok((usage, finish_reason, model));
+                        break;
+                    }
+                    Some(crate::llm::LlmStreamEvent::Error(message)) => {
+                        outcome = Err(if message == crate::llm::TOOL_CALLS_UNSUPPORTED {
+                            agent_failure("llm_unsupported", message, false)
+                        } else {
+                            agent_failure("llm_provider_error", message, true)
+                        });
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if is_cancel_requested(st, run_id).await
+                    || driver.map(|d| d.is_cancelled()).unwrap_or(false)
+                {
+                    handle.abort();
+                    let _ = append_event_standalone(
+                        st, run_id, "CancellationPropagated",
+                        json!({"transition_key": transition.key,
+                            "provider_run_id": provider_run_id,
+                            "executor_key": crate::llm::LLM_EXECUTOR_KEY}),
+                        Some(&claim.execution_id), Some(&claim.task_id)).await;
+                    outcome = Err(agent_failure(
+                        "cancelled",
+                        "workflow cancellation aborted the LLM request",
+                        false,
+                    ));
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    handle.abort();
+                    let _ = append_event_standalone(
+                        st, run_id, "TaskTimedOut",
+                        json!({"transition_key": transition.key,
+                            "timeout_ms": timeout_ms,
+                            "provider_run_id": provider_run_id,
+                            "executor_key": crate::llm::LLM_EXECUTOR_KEY}),
+                        Some(&claim.execution_id), Some(&claim.task_id)).await;
+                    outcome = Err(agent_failure(
+                        "timeout",
+                        format!(
+                            "llm agent task timed out after {timeout_ms}ms \
+                             (HTTP request aborted; the provider may still \
+                             finish computing, but no workspace effect exists)"
+                        ),
+                        false,
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    let finish_provider = |status: &'static str| {
+        let pool = st.pool.clone();
+        let id = provider_run_id.clone();
+        async move {
+            let _ = crate::db::execute(
+                &pool,
+                "UPDATE runs SET status = ?, completed_at = ? WHERE id = ?",
+                &[json!(status), json!(now_rfc3339()), json!(id)],
+            )
+            .await;
+        }
+    };
+    let (usage, finish_reason, response_model) = match outcome {
+        Ok(done) => done,
+        Err(failure) => {
+            finish_provider(if failure.error_class == "cancelled" {
+                "cancelled"
+            } else {
+                "failed"
+            })
+            .await;
+            return Err(failure);
+        }
+    };
+    crate::llm::record_llm_usage(
+        &st.pool,
+        run["owner_id"].as_str(),
+        &cfg,
+        usage,
+        response_model.as_deref(),
+        crate::llm::LlmUsageLinks {
+            task_id: Some(claim.task_id.clone()),
+            run_id: Some(provider_run_id.clone()),
+            workflow_run_id: Some(run_id.to_string()),
+            workflow_template_id: run["workflow_template_id"].as_str().map(str::to_string),
+            conversation_id: Some(conversation_id.clone()),
+        },
+    )
+    .await;
+    let usage_json = json!({
+        "input_tokens": usage.and_then(|u| u.input_tokens),
+        "output_tokens": usage.and_then(|u| u.output_tokens),
+        "cached_tokens": usage.and_then(|u| u.cached_tokens),
+    });
+    let mut output = json!({
+        "text": text,
+        "stop_reason": finish_reason.clone().unwrap_or_else(|| "stop".into()),
+        "finish_reason": finish_reason,
+        "provider_run_id": provider_run_id,
+        "session_record_id": null,
+        "acp_session_id": null,
+        "profile_id": args.profile_id,
+        "profile_revision": profile_revision,
+        "agent_id": "",
+        "llm_preset": cfg.preset,
+        "llm_base_url": cfg.base_url,
+        "llm_model": cfg.model,
+        "tool_call_ids": [],
+        "artifact_ids": [],
+        "approval_ids": [],
+        "elicitation_ids": [],
+        "context_package_hash": package_hash,
+        "executor_key": crate::llm::LLM_EXECUTOR_KEY,
+        "session_setup": null,
+        "session_resumed": false,
+        "gate_denied": false,
+        "usage": usage_json,
+    });
+    if args.expand {
+        expand_agent_output(st, run_id, claim, run, args, &text, &mut output).await?;
+    }
+    // Persist the provider result before transition completion (§12)
+    // and anchor the assistant message like the ACP path.
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE tasks SET output_json = ? WHERE id = ?",
+        &[json!(output.to_string()), json!(claim.task_id)],
+    )
+    .await;
+    finish_provider("completed").await;
+    let message_id = format!("wfmsg-{}", &sha256_hex(claim.task_id.as_bytes())[..32]);
+    let _ = crate::db::execute(
+        &st.pool,
+        "INSERT INTO messages (id, conversation_id, run_id, role, \
+         content_json, parts_json, sequence, branch_id, created_at) \
+         VALUES (?,?,?,'assistant',?,?,\
+           (SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id = ?),\
+           ?,?) ON CONFLICT(id) DO NOTHING",
+        &[
+            json!(message_id),
+            json!(conversation_id),
+            json!(provider_run_id),
+            json!(json!({
+                "text": text,
+                "workflow_run_id": run_id,
+                "task_id": claim.task_id,
+                "transition_execution_id": claim.execution_id,
+                "transition_key": transition.key,
+            })
+            .to_string()),
+            json!(json!([{"type": "text", "text": text}]).to_string()),
+            json!(conversation_id),
+            json!(format!("workflow:{run_id}")),
+            json!(now_rfc3339()),
+        ],
+    )
+    .await;
+    Ok(output)
+}
+
 async fn execute_agent_task(
     st: &AppState,
     run_id: &str,
@@ -4494,28 +4932,42 @@ async fn execute_agent_task(
         )
     })?;
     let profile_revision = profile["revision"].as_i64().unwrap_or(1);
-    let agent_id = profile["agent_id"].as_str().unwrap_or("fake").to_string();
-    let agent = fetch_one(
-        &st.pool,
-        "SELECT * FROM agents WHERE id = ?",
-        &[json!(agent_id)],
-    )
-    .await
-    .map_err(|e| agent_failure("internal", e.to_string(), false))?
-    .ok_or_else(|| {
-        agent_failure(
-            "profile_not_found",
-            format!("agent {agent_id} for profile {} not found", args.profile_id),
-            false,
+    // Direct LLM profiles (docs/LLM-PROVIDERS.md) have no ACP
+    // agent: skip the agent lookup and delegate after the bounded
+    // context package is built, so both executors transmit exactly
+    // the declared package and nothing else.
+    let is_llm = profile["executor_kind"].as_str() == Some("llm");
+    let agent_id = if is_llm {
+        String::new()
+    } else {
+        profile["agent_id"].as_str().unwrap_or("fake").to_string()
+    };
+    let agent = if is_llm {
+        json!({})
+    } else {
+        let agent = fetch_one(
+            &st.pool,
+            "SELECT * FROM agents WHERE id = ?",
+            &[json!(agent_id)],
         )
-    })?;
-    if agent["enabled"].as_i64() == Some(0) {
-        return Err(agent_failure(
-            "profile_not_found",
-            format!("agent {agent_id} is disabled"),
-            false,
-        ));
-    }
+        .await
+        .map_err(|e| agent_failure("internal", e.to_string(), false))?
+        .ok_or_else(|| {
+            agent_failure(
+                "profile_not_found",
+                format!("agent {agent_id} for profile {} not found", args.profile_id),
+                false,
+            )
+        })?;
+        if agent["enabled"].as_i64() == Some(0) {
+            return Err(agent_failure(
+                "profile_not_found",
+                format!("agent {agent_id} is disabled"),
+                false,
+            ));
+        }
+        agent
+    };
 
     // Explicit bounded context package (§15.8): only declared params
     // and token places, plus explicitly bounded history if declared.
@@ -4593,6 +5045,22 @@ async fn execute_agent_task(
         Value::Object(selected_tokens),
         history,
     )?;
+    if is_llm {
+        return execute_llm_agent_task(
+            st,
+            run_id,
+            claim,
+            &run,
+            &profile,
+            profile_revision,
+            &args,
+            &instruction,
+            &package,
+            &package_hash,
+            driver,
+        )
+        .await;
+    }
 
     // Session record + provider run, cross-linked before any effect
     // (§7.3): child task row and provider `runs` row carry task_id +
@@ -5428,74 +5896,7 @@ async fn execute_agent_task(
     // Dynamic expansion (§7.4): child work is data, validated
     // against bounds before any overlay exists.
     if args.expand {
-        let children =
-            parse_child_work(&text).map_err(|e| agent_failure("expansion_invalid", e, false))?;
-        let (pinned, existing_nodes) = {
-            let revision = fetch_one(
-                &st.pool,
-                "SELECT definition_json FROM workflow_template_revisions WHERE id = ?",
-                &[run["workflow_template_revision_id"].clone()],
-            )
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| agent_failure("internal", "template revision vanished", false))?;
-            let pinned: TemplateDefinition =
-                serde_json::from_value(revision["definition_json"].clone())
-                    .map_err(|e| agent_failure("internal", e.to_string(), false))?;
-            let overlays = fetch_all(
-                &st.pool,
-                "SELECT overlay_json FROM workflow_expansion_overlays \
-                 WHERE workflow_run_id = ?",
-                &[json!(run_id)],
-            )
-            .await
-            .unwrap_or_default();
-            let existing: usize = overlays
-                .iter()
-                .map(|o| o["overlay_json"]["added_nodes"].as_u64().unwrap_or(0) as usize)
-                .sum();
-            (pinned, existing)
-        };
-        let union_outputs = {
-            let overlays = fetch_all(
-                &st.pool,
-                "SELECT overlay_json FROM workflow_expansion_overlays \
-                 WHERE workflow_run_id = ? ORDER BY event_sequence",
-                &[json!(run_id)],
-            )
-            .await
-            .unwrap_or_default();
-            let values: Vec<Value> = overlays.iter().map(|o| o["overlay_json"].clone()).collect();
-            merge_definition(&pinned, &values).outputs_of(&transition.key)
-        };
-        let expansion_id = claim.execution_id[..8.min(claim.execution_id.len())].to_string();
-        let current_handlers =
-            crate::handler_registry::current_registered(st, run["owner_id"].as_str().unwrap_or(""))
-                .await
-                .unwrap_or_default();
-        let overlay = build_expansion_overlay_with_handlers(
-            &pinned,
-            &transition.key,
-            &union_outputs,
-            &expansion_id,
-            &children,
-            existing_nodes,
-            args.depth,
-            &output,
-            &current_handlers,
-        )
-        .map_err(|errors| {
-            agent_failure(
-                "expansion_invalid",
-                format!(
-                    "child work rejected: {}",
-                    serde_json::to_string(&errors).unwrap_or_default()
-                ),
-                false,
-            )
-        })?;
-        output["_expansion"] = overlay;
+        expand_agent_output(st, run_id, claim, &run, &args, &text, &mut output).await?;
     }
 
     // Persist the provider result before transition completion so a

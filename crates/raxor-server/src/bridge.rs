@@ -3209,6 +3209,320 @@ async fn run_workflow_profile_ag_ui(
     Ok(sse_response(rx))
 }
 
+/// AG-UI leg for `executor_kind='llm'` profiles (direct LLM
+/// executor, docs/LLM-PROVIDERS.md): stream one OpenAI-compatible
+/// chat completion from the profile's standalone server, mirroring
+/// the workflow leg's persistence (provider run row with
+/// `acp_session_id` NULL, user/assistant messages, AG-UI
+/// RUN_STARTED / STATE_SNAPSHOT / TEXT_MESSAGE_* / RUN_FINISHED,
+/// RUN_ERROR on provider failure). No ACP session is created or
+/// seeded. History is bounded: profile instructions as the system
+/// message, then the last 40 persisted user/assistant text
+/// messages of the conversation (the new prompt last, deduplicated
+/// by id), each truncated to 8000 chars. Provider-reported usage
+/// is recorded; absent usage stays unknown. Cancellation
+/// (`POST /runs/{id}/cancel` -> `cancel_requested`) and a 300s
+/// ceiling abort the HTTP request.
+#[allow(clippy::too_many_arguments)]
+async fn run_llm_profile_ag_ui(
+    st: AppState,
+    owner_id: Option<String>,
+    thread_id: String,
+    run_id: String,
+    conversation_id: String,
+    conv: Value,
+    profile: Value,
+    input: Value,
+) -> ApiResult {
+    let cfg = crate::llm::LlmConfig::from_profile(&profile)
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    // Fail fast on a missing secret env var before persisting a run.
+    crate::llm::resolve_secret_ref(cfg.api_key_secret_ref.as_deref())
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let prompt = extract_prompt(&input, &json!({})).unwrap_or(PromptInput {
+        id: None,
+        text: String::new(),
+        blocks: vec![],
+        parts: vec![],
+    });
+    if prompt.text.trim().is_empty() {
+        return Err(bad("a user message is required for an llm profile run"));
+    }
+    let user_msg_id = prompt.id.clone().unwrap_or_else(new_id);
+    // Bounded history from persisted messages (not the AG-UI
+    // payload, which the client could pad): oldest..newest, the
+    // current prompt appended once.
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT id, role, content_json FROM messages \
+         WHERE conversation_id=? AND role IN ('user','assistant') \
+         ORDER BY sequence DESC LIMIT 40",
+        &[json!(conversation_id.clone())],
+    )
+    .await
+    .unwrap_or_default();
+    let mut messages: Vec<Value> = Vec::new();
+    if let Some(instructions) = profile["instructions"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        messages.push(json!({"role": "system", "content": instructions}));
+    }
+    for row in rows.iter().rev() {
+        if row["id"].as_str() == Some(user_msg_id.as_str()) {
+            continue;
+        }
+        let text = row["content_json"]["text"].as_str().unwrap_or("");
+        if text.trim().is_empty() {
+            continue;
+        }
+        messages.push(json!({
+            "role": row["role"],
+            "content": text.chars().take(8000).collect::<String>(),
+        }));
+    }
+    messages.push(json!({"role": "user", "content": prompt.text}));
+
+    let now = now_rfc3339();
+    execute(&st.pool,
+        "INSERT INTO runs (id,conversation_id,acp_session_id,profile_id,profile_revision,workspace_id,worktree_id,status,branch_id,created_at,started_at) VALUES (?,?,NULL,?,?,?,?,?,'main',?,?) \
+         ON CONFLICT(id) DO NOTHING",
+        &[json!(run_id), json!(conversation_id),
+          profile["id"].clone(), profile["revision"].clone(),
+          conv["primary_workspace_id"].clone(), conv["primary_worktree_id"].clone(),
+          json!("running"), json!(now), json!(now)]).await?;
+    execute(&st.pool,
+        "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,branch_id,created_at) \
+         VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),'main',?) \
+         ON CONFLICT(id) DO NOTHING",
+        &[json!(user_msg_id), json!(conversation_id), json!(run_id),
+          json!(json!({"text": prompt.text}).to_string()),
+          json!(Value::Array(prompt.parts.clone()).to_string()),
+          json!(conversation_id), json!(now)]).await?;
+
+    let (tx, rx) = mpsc::channel::<Event>(256);
+    let emitter = RunEmitter {
+        st: st.clone(),
+        run_id: run_id.clone(),
+        workflow_id: None,
+        tx,
+        sequence: Arc::new(AtomicI64::new(0)),
+    };
+    let snapshot = json!({
+        "conversationId": conversation_id,
+        "workspaceId": conv["primary_workspace_id"],
+        "worktreeId": conv["primary_worktree_id"],
+        "profileId": profile["id"],
+        "executorKind": "llm",
+        "model": cfg.model,
+        "llm": {
+            "preset": cfg.preset,
+            "baseUrl": cfg.base_url,
+            "model": cfg.model,
+        },
+        "plan": [], "artifacts": [], "acp": {},
+    });
+    tokio::spawn(async move {
+        emitter
+            .emit(json!({"type":"RUN_STARTED","threadId":thread_id,"runId":run_id}))
+            .await;
+        emitter
+            .emit(json!({"type":"STATE_SNAPSHOT","snapshot":snapshot}))
+            .await;
+        let message_id = format!("{run_id}-assistant");
+        emitter
+            .emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}))
+            .await;
+        let (mut stream_rx, handle) = match crate::llm::stream_chat(&cfg, messages) {
+            Ok(pair) => pair,
+            Err(message) => {
+                finish_llm_run(
+                    &st,
+                    &emitter,
+                    &conversation_id,
+                    &run_id,
+                    &message_id,
+                    &user_msg_id,
+                    "",
+                    Some(message),
+                )
+                .await;
+                return;
+            }
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+        let mut text = String::new();
+        let mut outcome: Result<(Option<crate::llm::LlmUsage>, Option<String>), String> =
+            Err("LLM provider stream ended without a result".into());
+        let mut cancelled = false;
+        loop {
+            tokio::select! {
+                event = stream_rx.recv() => {
+                    match event {
+                        Some(crate::llm::LlmStreamEvent::Delta(delta)) => {
+                            text.push_str(&delta);
+                            emitter.emit(json!({
+                                "type":"TEXT_MESSAGE_CONTENT",
+                                "messageId":message_id,"delta":delta,
+                            })).await;
+                        }
+                        Some(crate::llm::LlmStreamEvent::Done { usage, model, .. }) => {
+                            outcome = Ok((usage, model));
+                            break;
+                        }
+                        Some(crate::llm::LlmStreamEvent::Error(message)) => {
+                            outcome = Err(message);
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
+                    let status = fetch_one(&st.pool,
+                        "SELECT status FROM runs WHERE id=?",
+                        &[json!(run_id.clone())]).await.ok().flatten()
+                        .and_then(|r| r["status"].as_str().map(str::to_string));
+                    if status.as_deref() == Some("cancel_requested") {
+                        cancelled = true;
+                        handle.abort();
+                        break;
+                    }
+                    if tokio::time::Instant::now() > deadline {
+                        handle.abort();
+                        outcome = Err(format!(
+                            "LLM provider at {} did not finish within 300s",
+                            cfg.base_url));
+                        break;
+                    }
+                }
+            }
+        }
+        if cancelled {
+            let _ = execute(
+                &st.pool,
+                "UPDATE runs SET status='cancelled', completed_at=? WHERE id=?",
+                &[json!(now_rfc3339()), json!(run_id)],
+            )
+            .await;
+            emitter
+                .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
+                .await;
+            emitter
+                .emit(json!({"type":"RUN_ERROR","message":"run cancelled",
+                                "code":"cancelled"}))
+                .await;
+            return;
+        }
+        match outcome {
+            Ok((usage, model)) => {
+                crate::llm::record_llm_usage(
+                    &st.pool,
+                    owner_id.as_deref(),
+                    &cfg,
+                    usage,
+                    model.as_deref(),
+                    crate::llm::LlmUsageLinks {
+                        run_id: Some(run_id.clone()),
+                        conversation_id: Some(conversation_id.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                finish_llm_run(
+                    &st,
+                    &emitter,
+                    &conversation_id,
+                    &run_id,
+                    &message_id,
+                    &user_msg_id,
+                    &text,
+                    None,
+                )
+                .await;
+            }
+            Err(message) => {
+                finish_llm_run(
+                    &st,
+                    &emitter,
+                    &conversation_id,
+                    &run_id,
+                    &message_id,
+                    &user_msg_id,
+                    &text,
+                    Some(message),
+                )
+                .await;
+            }
+        }
+    });
+    Ok(sse_response(rx))
+}
+
+/// Persist the assistant message + settle the run row + close the
+/// AG-UI stream for an LLM chat run. Partial text is kept on
+/// provider error (labelled by the RUN_ERROR that follows it).
+#[allow(clippy::too_many_arguments)]
+async fn finish_llm_run(
+    st: &AppState,
+    emitter: &RunEmitter,
+    conversation_id: &str,
+    run_id: &str,
+    message_id: &str,
+    user_msg_id: &str,
+    text: &str,
+    error: Option<String>,
+) {
+    let branch = BranchContext {
+        branch_id: MAIN_BRANCH.to_string(),
+        parent_message_id: Some(user_msg_id.to_string()),
+        ..Default::default()
+    };
+    if !text.is_empty() {
+        persist_assistant_message(
+            st,
+            conversation_id,
+            run_id,
+            message_id,
+            text,
+            &[json!({"type":"text","text":text})],
+            &branch,
+        )
+        .await;
+    }
+    let _ = execute(
+        &st.pool,
+        "UPDATE runs SET status=?, completed_at=? WHERE id=?",
+        &[
+            json!(if error.is_some() {
+                "failed"
+            } else {
+                "completed"
+            }),
+            json!(now_rfc3339()),
+            json!(run_id),
+        ],
+    )
+    .await;
+    emitter
+        .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
+        .await;
+    match error {
+        Some(message) => {
+            emitter
+                .emit(json!({"type":"RUN_ERROR","message":message,
+                                "code":"llm_provider_error"}))
+                .await;
+        }
+        None => {
+            emitter
+                .emit(json!({"type":"RUN_FINISHED","runId":run_id,
+                                "outcome":{"type":"success"}}))
+                .await;
+        }
+    }
+}
+
 pub async fn ag_ui(
     State(st): State<AppState>,
     identity: Option<Extension<AuthIdentity>>,
@@ -3394,6 +3708,25 @@ pub async fn ag_ui(
             profile,
             input,
             forwarded,
+        )
+        .await;
+    }
+    // Direct LLM profiles stream from a standalone
+    // OpenAI-compatible server; no ACP session is created.
+    if profile["executor_kind"].as_str() == Some("llm") {
+        let owner_id = identity
+            .as_ref()
+            .map(|Extension(id)| id.key_id.clone())
+            .filter(|k| !k.is_empty());
+        return run_llm_profile_ag_ui(
+            st,
+            owner_id,
+            thread_id,
+            run_id,
+            conversation_id,
+            conv,
+            profile,
+            input,
         )
         .await;
     }
@@ -4319,12 +4652,43 @@ async fn ensure_conversation_session_ws(
         .map_err(|e| err(StatusCode::BAD_GATEWAY, humanize_acp_error(&e.to_string())))
 }
 
+/// Profile row for the ACP session endpoints, when it is a direct
+/// LLM profile. Selecting an LLM profile must never seed an ACP
+/// session: the session-state endpoint answers from the profile
+/// (model pill) and mode/config are rejected as ACP-only concepts.
+async fn llm_profile_for(st: &AppState, profile_id: &str) -> Option<Value> {
+    fetch_one(
+        &st.pool,
+        "SELECT * FROM profiles WHERE id=? ORDER BY revision DESC LIMIT 1",
+        &[json!(profile_id)],
+    )
+    .await
+    .ok()
+    .flatten()
+    .filter(|p| p["executor_kind"].as_str() == Some("llm"))
+}
+
 pub async fn acp_session_state(
     State(st): State<AppState>,
     Path(conversation_id): Path<String>,
     Json(input): Json<Value>,
 ) -> ApiResult {
     let profile_id = input["profileId"].as_str().unwrap_or("default");
+    if let Some(profile) = llm_profile_for(&st, profile_id).await {
+        // No ACP session is seeded for LLM profiles; expose the
+        // model from the profile for the composer pill.
+        let state = json!({
+            "plan": [], "acp": {},
+            "executorKind": "llm",
+            "model": profile["llm_model"],
+            "llm": {
+                "preset": profile["llm_preset"],
+                "baseUrl": profile["llm_base_url"],
+                "model": profile["llm_model"],
+            },
+        });
+        return Ok(Json(json!({"state": state})).into_response());
+    }
     let handle = ensure_conversation_session_ws(
         &st,
         &conversation_id,
@@ -4345,6 +4709,11 @@ pub async fn acp_set_mode(
     Json(input): Json<Value>,
 ) -> ApiResult {
     let profile_id = input["profileId"].as_str().unwrap_or("default");
+    if llm_profile_for(&st, profile_id).await.is_some() {
+        return Err(bad(
+            "llm profiles have no ACP mode; edit the profile's llm_* fields instead",
+        ));
+    }
     let mode_id = input["modeId"]
         .as_str()
         .ok_or_else(|| bad("modeId required"))?;
@@ -4378,6 +4747,11 @@ pub async fn acp_set_config(
     Json(input): Json<Value>,
 ) -> ApiResult {
     let profile_id = input["profileId"].as_str().unwrap_or("default");
+    if llm_profile_for(&st, profile_id).await.is_some() {
+        return Err(bad(
+            "llm profiles have no ACP config; edit the profile's llm_* fields instead",
+        ));
+    }
     let config_id = input["configId"]
         .as_str()
         .ok_or_else(|| bad("configId required"))?;

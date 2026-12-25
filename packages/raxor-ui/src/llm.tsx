@@ -1,0 +1,392 @@
+import React, { useEffect, useId, useState } from "react";
+import { BrainCircuit, Check, X } from "lucide-react";
+import type { RestFn } from "./elements.js";
+
+/**
+ * Direct LLM executor profiles (executor_kind="llm"): an
+ * OpenAI-compatible HTTP provider called by raxor-server directly —
+ * no ACP agent/session behind it. The browser only ever sends a
+ * secret *reference* (e.g. env:OPENAI_API_KEY); a plaintext provider
+ * API key is never asked for, stored, or sent by this UI.
+ *
+ * Server contract:
+ *   GET  /llm-providers/presets -> {items:[LlmPreset]}
+ *   POST /llm-providers/health {base_url, api_key_secret_ref?}
+ *        -> {ok, status, models:[ids], error?}
+ *   profile fields llm_preset, llm_base_url, llm_model,
+ *   llm_api_key_secret_ref, llm_temperature, llm_max_tokens.
+ */
+export interface LlmPreset {
+  id: string;
+  label: string;
+  base_url: string;
+  default_model: string;
+  api_key_required: boolean;
+  notes: string;
+}
+
+/** Fallback only if the presets endpoint is unavailable (older
+ *  server): the server list, when reachable, is authoritative. */
+export const FALLBACK_LLM_PRESETS: LlmPreset[] = [
+  { id: "omlx", label: "oMLX (Apple Silicon)", base_url: "http://127.0.0.1:8000/v1",
+    default_model: "", api_key_required: false,
+    notes: "Local oMLX server (OpenAI-compatible)." },
+  { id: "mlx-lm", label: "MLX-LM server", base_url: "http://127.0.0.1:8080/v1",
+    default_model: "", api_key_required: false,
+    notes: "mlx_lm.server (OpenAI-compatible)." },
+  { id: "ollama", label: "Ollama", base_url: "http://127.0.0.1:11434/v1",
+    default_model: "", api_key_required: false,
+    notes: "Local Ollama OpenAI-compatible endpoint." },
+  { id: "lm-studio", label: "LM Studio",
+    base_url: "http://127.0.0.1:1234/v1", default_model: "",
+    api_key_required: false,
+    notes: "LM Studio local server (OpenAI-compatible)." },
+  { id: "openai", label: "OpenAI", base_url: "https://api.openai.com/v1",
+    default_model: "", api_key_required: true,
+    notes: "OpenAI API; needs an API-key secret reference." },
+  { id: "generic", label: "Generic OpenAI-compatible",
+    base_url: "http://127.0.0.1:8000/v1",
+    default_model: "", api_key_required: false,
+    notes: "Any OpenAI-compatible /v1 endpoint." },
+];
+
+/** Short preset label for pills/dropdowns (the form select shows
+ *  the server's full label). */
+const SHORT_PRESET_LABELS: Record<string, string> = {
+  omlx: "oMLX", "mlx-lm": "MLX-LM", ollama: "Ollama",
+  "lm-studio": "LM Studio", openai: "OpenAI",
+  generic: "Generic OpenAI-compatible",
+};
+export function llmPresetLabel(presetId?: string | null): string {
+  if (!presetId) return "Generic OpenAI-compatible";
+  return SHORT_PRESET_LABELS[presetId] ?? presetId;
+}
+
+/** Normalize the presets response (items wrapper or bare array);
+ *  malformed rows are dropped, missing fields defaulted. */
+export function normalizeLlmPresets(data: any): LlmPreset[] {
+  const rows = Array.isArray(data) ? data : (data?.items ?? []);
+  if (!Array.isArray(rows)) return [];
+  return rows
+    .filter((r: any) => r && typeof r.id === "string" && r.id)
+    .map((r: any) => ({
+      id: r.id,
+      label: typeof r.label === "string" && r.label ? r.label : r.id,
+      base_url: typeof r.base_url === "string" ? r.base_url : "",
+      default_model:
+        typeof r.default_model === "string" ? r.default_model : "",
+      api_key_required: r.api_key_required === true,
+      notes: typeof r.notes === "string" ? r.notes : "",
+    }));
+}
+
+export interface LlmDraft {
+  preset: string;
+  baseUrl: string;
+  model: string;
+  apiKeySecretRef: string;
+  /** Raw input strings; parsed/validated in llmExecutorFields. */
+  temperature: string;
+  maxTokens: string;
+}
+
+export const EMPTY_LLM_DRAFT: LlmDraft = {
+  preset: "generic", baseUrl: "", model: "", apiKeySecretRef: "",
+  temperature: "", maxTokens: "",
+};
+
+/** Profile row -> editable draft (nulls read as blank). */
+export function llmDraftFromProfile(profile: any): LlmDraft {
+  return {
+    preset: profile?.llm_preset || "generic",
+    baseUrl: profile?.llm_base_url ?? "",
+    model: profile?.llm_model ?? "",
+    apiKeySecretRef: profile?.llm_api_key_secret_ref ?? "",
+    temperature: profile?.llm_temperature == null
+      ? "" : String(profile.llm_temperature),
+    maxTokens: profile?.llm_max_tokens == null
+      ? "" : String(profile.llm_max_tokens),
+  };
+}
+
+export function isLlmProfile(profile: any): boolean {
+  return profile?.executor_kind === "llm";
+}
+
+/** Selecting a preset fills base_url (and the default model when the
+ *  model is blank or still the previous preset's default). */
+export function applyLlmPreset(
+  draft: LlmDraft, preset: LlmPreset, previous?: LlmPreset,
+): LlmDraft {
+  const replaceModel = !draft.model.trim()
+    || (!!previous?.default_model
+      && draft.model.trim() === previous.default_model);
+  return {
+    ...draft,
+    preset: preset.id,
+    baseUrl: preset.base_url || draft.baseUrl,
+    model: replaceModel && preset.default_model
+      ? preset.default_model : draft.model,
+  };
+}
+
+/** Health-check payload: secret reference only, omitted when blank. */
+export function llmHealthPayload(draft: LlmDraft): Record<string, string> {
+  const payload: Record<string, string> = {
+    base_url: draft.baseUrl.trim(),
+  };
+  if (draft.apiKeySecretRef.trim())
+    payload.api_key_secret_ref = draft.apiKeySecretRef.trim();
+  return payload;
+}
+
+export interface LlmHealth {
+  ok: boolean;
+  status: number | null;
+  models: string[];
+  error: string;
+}
+
+/** Normalize a health response; models may be id strings or
+ *  OpenAI-style {id} objects. */
+export function normalizeLlmHealth(data: any): LlmHealth {
+  const models = (Array.isArray(data?.models) ? data.models : [])
+    .map((m: any) => typeof m === "string" ? m
+      : typeof m?.id === "string" ? m.id : "")
+    .filter(Boolean);
+  return {
+    ok: data?.ok === true,
+    status: typeof data?.status === "number" ? data.status : null,
+    models: [...new Set<string>(models)],
+    error: typeof data?.error === "string" ? data.error : "",
+  };
+}
+
+/** Client-side draft validation (server still enforces). */
+export function llmDraftError(draft: LlmDraft): string {
+  if (!draft.baseUrl.trim()) return "LLM base URL is required.";
+  if (!/^https?:\/\//i.test(draft.baseUrl.trim()))
+    return "LLM base URL must start with http:// or https://.";
+  if (!draft.model.trim()) return "LLM model is required.";
+  const ref = draft.apiKeySecretRef.trim();
+  // env:NAME (or a bare NAME, which the server also accepts);
+  // anything key-shaped (sk-…) is rejected.
+  if (ref && !/^([a-z][a-z0-9_-]*:)?[A-Za-z_][A-Za-z0-9_]*$/.test(ref))
+    return "API key must be a secret reference (e.g. env:OPENAI_API_KEY), "
+      + "never a plaintext key.";
+  if (draft.temperature.trim()) {
+    const t = Number(draft.temperature);
+    if (!Number.isFinite(t) || t < 0 || t > 2)
+      return "Temperature must be a number between 0 and 2.";
+  }
+  if (draft.maxTokens.trim()) {
+    const n = Number(draft.maxTokens);
+    if (!Number.isInteger(n) || n <= 0)
+      return "Max tokens must be a positive integer.";
+  }
+  return "";
+}
+
+/** Save payload for the llm_* profile fields. Blank optionals are
+ *  explicit nulls so clearing a field round-trips. */
+export function llmExecutorFields(
+  draft: LlmDraft,
+): Record<string, unknown> {
+  return {
+    llm_preset: draft.preset || null,
+    llm_base_url: draft.baseUrl.trim() || null,
+    llm_model: draft.model.trim() || null,
+    llm_api_key_secret_ref: draft.apiKeySecretRef.trim() || null,
+    llm_temperature: draft.temperature.trim()
+      ? Number(draft.temperature) : null,
+    llm_max_tokens: draft.maxTokens.trim()
+      ? Number(draft.maxTokens) : null,
+  };
+}
+
+/** Create-profile payload for a direct LLM profile. */
+export function llmProfileCreatePayload(input: {
+  id: string; name: string; draft: LlmDraft;
+}): Record<string, unknown> {
+  return {
+    id: input.id,
+    name: input.name,
+    executor_kind: "llm",
+    agent_id: "",
+    ...llmExecutorFields(input.draft),
+    approval_policy_id: "default",
+  };
+}
+
+/** Slug id for a new LLM profile, suffixed until unique. */
+export function llmProfileId(
+  draft: LlmDraft, existingIds: Iterable<string>,
+): string {
+  const slug = (s: string) => s.toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+  const base = `llm-${slug(draft.preset) || "generic"}`
+    + (slug(draft.model) ? `-${slug(draft.model)}` : "");
+  const taken = new Set(existingIds);
+  if (!taken.has(base)) return base;
+  for (let n = 2; ; n++) {
+    if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
+  }
+}
+
+/**
+ * Preset/base-url/model/secret-ref fields + Test connection, shared
+ * by the ACP-service dialog (create) and the profile editor (edit).
+ */
+export function LlmFields({ rest, value, onChange }: {
+  rest: RestFn;
+  value: LlmDraft;
+  onChange: (draft: LlmDraft) => void;
+}) {
+  const [presets, setPresets] = useState<LlmPreset[]>(FALLBACK_LLM_PRESETS);
+  const [health, setHealth] = useState<LlmHealth | null>(null);
+  const [testing, setTesting] = useState(false);
+  const datalistId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
+  const preset = presets.find((p) => p.id === value.preset);
+
+  useEffect(() => {
+    let live = true;
+    void rest("/llm-providers/presets")
+      .then(async (r) => {
+        if (!r.ok) return;
+        const list = normalizeLlmPresets(await r.json());
+        if (live && list.length) setPresets(list);
+      })
+      .catch(() => undefined); // fallback presets stay
+    return () => { live = false; };
+  }, [rest]);
+
+  const set = (patch: Partial<LlmDraft>) => onChange({ ...value, ...patch });
+
+  const testConnection = async () => {
+    setTesting(true);
+    setHealth(null);
+    try {
+      const r = await rest("/llm-providers/health", {
+        method: "POST",
+        body: JSON.stringify(llmHealthPayload(value)),
+      });
+      const body = await r.json().catch(() => null);
+      const result = normalizeLlmHealth(body);
+      if (!r.ok && !result.error)
+        result.error = `health check failed (${r.status})`;
+      if (!r.ok) result.ok = false;
+      setHealth(result);
+      // First reported model fills a blank model field.
+      if (result.ok && result.models.length && !value.model.trim())
+        set({ model: result.models[0] });
+    } catch (e: any) {
+      setHealth({ ok: false, status: null, models: [],
+        error: e?.message ?? String(e) });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  return (
+    <div className="rx-llm-fields" data-slot="llm-fields">
+      <label className="field">
+        <span>LLM preset</span>
+        <select value={value.preset} aria-label="LLM preset"
+          onChange={(e) => {
+            const next = presets.find((p) => p.id === e.target.value);
+            if (next) onChange(applyLlmPreset(value, next, preset));
+            else set({ preset: e.target.value });
+            setHealth(null);
+          }}>
+          {presets.map((p) => (
+            <option key={p.id} value={p.id}>{p.label}</option>
+          ))}
+          {value.preset && !preset
+            ? <option value={value.preset}>{value.preset}</option> : null}
+        </select>
+      </label>
+      {preset?.notes || preset?.api_key_required ? (
+        <p className="hint">
+          {preset.notes}
+          {preset.api_key_required
+            ? " An API-key secret reference is required." : ""}
+        </p>
+      ) : null}
+      <label className="field">
+        <span>Base URL</span>
+        <input value={value.baseUrl} aria-label="LLM base URL"
+          placeholder="http://127.0.0.1:11434/v1"
+          onChange={(e) => { set({ baseUrl: e.target.value }); setHealth(null); }} />
+      </label>
+      <label className="field">
+        <span>Model</span>
+        <input value={value.model} aria-label="LLM model"
+          list={datalistId} placeholder="model id (test connection to list)"
+          onChange={(e) => set({ model: e.target.value })} />
+        <datalist id={datalistId}>
+          {(health?.models ?? []).map((m) => (
+            <option key={m} value={m} />
+          ))}
+        </datalist>
+      </label>
+      <label className="field">
+        <span>API key secret reference (optional)</span>
+        <input value={value.apiKeySecretRef}
+          aria-label="LLM API key secret reference"
+          placeholder="env:OPENAI_API_KEY"
+          onChange={(e) => set({ apiKeySecretRef: e.target.value })} />
+      </label>
+      <p className="hint">
+        Secret reference only (e.g. <code>env:OPENAI_API_KEY</code>) —
+        never paste a plaintext API key here; the server resolves the
+        reference when calling the provider.
+      </p>
+      <label className="field">
+        <span>Temperature (blank = provider default)</span>
+        <input value={value.temperature} aria-label="LLM temperature"
+          type="number" min="0" max="2" step="0.1" placeholder="0.7"
+          onChange={(e) => set({ temperature: e.target.value })} />
+      </label>
+      <label className="field">
+        <span>Max tokens (blank = provider default)</span>
+        <input value={value.maxTokens} aria-label="LLM max tokens"
+          type="number" min="1" step="1" placeholder="4096"
+          onChange={(e) => set({ maxTokens: e.target.value })} />
+      </label>
+      <button type="button" className="btn btn-ghost"
+        disabled={testing || !value.baseUrl.trim()}
+        onClick={() => void testConnection()}>
+        <BrainCircuit size={14} aria-hidden />
+        {testing ? "Testing…" : "Test connection"}
+      </button>
+      {health ? (
+        <div className={health.ok ? "hint" : "rx-error"}
+          role={health.ok ? "status" : "alert"}
+          data-slot="llm-health-result">
+          {health.ok
+            ? <><Check size={13} aria-hidden /> Connected
+                {health.status != null ? ` · status ${health.status}` : ""}
+                {health.models.length
+                  ? ` · ${health.models.length} model(s)` : " · no models reported"}
+              </>
+            : <><X size={13} aria-hidden /> Connection failed
+                {health.status != null ? ` · status ${health.status}` : ""}
+                {health.error ? `: ${health.error}` : ""}</>}
+          {health.models.length ? (
+            <ul className="rx-llm-models" data-slot="llm-health-models">
+              {health.models.map((m) => (
+                <li key={m}>
+                  <button type="button" className="ghost-btn"
+                    aria-label={`Use model ${m}`}
+                    onClick={() => set({ model: m })}>
+                    {m}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}

@@ -78,6 +78,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0018_handler_registry",
         include_str!("../../../migrations/sqlite/0018_handler_registry.sql"),
     ),
+    (
+        "0019_profile_llm",
+        include_str!("../../../migrations/sqlite/0019_profile_llm.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -151,6 +155,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0018_handler_registry",
         include_str!("../../../migrations/postgres/0018_handler_registry.sql"),
+    ),
+    (
+        "0019_profile_llm",
+        include_str!("../../../migrations/postgres/0019_profile_llm.sql"),
     ),
 ];
 

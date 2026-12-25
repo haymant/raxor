@@ -47,7 +47,7 @@ The flag remains as a kill switch:
 | `RAXOR_ADMISSION_MEMORY_BYTES` | measured host available | Operator-declared admission memory capacity |
 | `RAXOR_ADMISSION_VRAM_BYTES` | unknown | Operator-declared VRAM capacity (no GPU sensor) |
 | `RAXOR_ADMISSION_ALLOW_UNKNOWN` | false | Admit declared requests despite unknown telemetry |
-| `RAXOR_LOCAL_MODEL_MARGIN_BYTES` | 1.5 GiB | Local-model preflight safety margin (RIGA `FIT_MARGIN_BYTES`) |
+| `RAXOR_LOCAL_MODEL_MARGIN_BYTES` | 1.5 GiB | Deprecated: GGUF preflight removed (docs/LLM-PROVIDERS.md); parsed but unused |
 
 ## Usage accounting (R3)
 
@@ -88,11 +88,13 @@ The flag remains as a kill switch:
   there). Remote agents have no local PID, so child metrics are
   unknown. **GPU/VRAM has no sensor and is always reported
   unknown, never zero.**
-- Local-model preflight (`POST /api/v1/local-model/preflight`) is
-  the RIGA GGUF fit logic adapted as a pure decision over measured
-  inputs (full/partial GPU, CPU fallback, reject, or
-  unknown-require-decision). It downloads nothing, runs no engine,
-  and claims no per-task GPU use.
+- Local-model GGUF preflight is **removed** (direct LLM executor):
+  RAXOR embeds no GGUF/llama.cpp and fits no local models. Local
+  models run in standalone OpenAI-compatible servers (oMLX,
+  MLX-LM, Ollama, LM Studio) reached over HTTP by
+  `executor_kind='llm'` profiles — see docs/LLM-PROVIDERS.md.
+  `raxor-execution::local_model` is deprecated, unreferenced
+  decision logic only.
 
 ## Admission (R5)
 

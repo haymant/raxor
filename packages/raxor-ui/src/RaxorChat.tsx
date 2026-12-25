@@ -28,7 +28,7 @@ import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
   Activity, Archive, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
   ChevronRight, Copy, Download, Ellipsis, FolderGit2, History, ListPlus,
-  BookMarked, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
+  BookMarked, BrainCircuit, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
   PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
   Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
@@ -62,8 +62,13 @@ import {
   SavedPromptsPanel, insertPromptText, type SavedPrompt,
 } from "./prompts.js";
 import {
-  ProfilePolicyPanel, isWorkflowProfile, profileOptionLabel,
+  ProfilePolicyPanel, isLlmProfile, isWorkflowProfile,
+  profileOptionLabel,
 } from "./profile.js";
+import {
+  EMPTY_LLM_DRAFT, LlmFields, llmDraftError, llmPresetLabel,
+  llmProfileCreatePayload, llmProfileId, type LlmDraft,
+} from "./llm.js";
 import {
   WorkflowLaunchPanel, coerceParams, paramDefaultValues,
   requiredParamSpecs, type WorkflowParamSpec,
@@ -121,6 +126,9 @@ interface Profile {
   executor_kind?: string; workflow_template_id?: string | null;
   workflow_revision_policy?: string;
   workflow_template_revision_id?: string | null;
+  llm_preset?: string | null; llm_base_url?: string | null;
+  llm_model?: string | null; llm_api_key_secret_ref?: string | null;
+  llm_temperature?: number | null; llm_max_tokens?: number | null;
 }
 interface AgentInfo { id: string; name?: string; transport?: string }
 interface ThreadInfo { id: string; title?: string; title_source?: string | null; archived_at?: string | null; created_at?: string; updated_at?: string; primary_workspace_id?: string | null }
@@ -667,8 +675,9 @@ class ArtifactAttachmentAdapter {
  *  while a run streams (LI 2026-12-25 couldn't find how to queue —
  *  the old control was an icon-only button with a tooltip). Must
  *  render inside AssistantRuntimeProvider to read thread state. */
-function QueueAwareComposerInput({ workflow = false }: {
+function QueueAwareComposerInput({ workflow = false, llm = false }: {
   workflow?: boolean;
+  llm?: boolean;
 }) {
   const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
   return (
@@ -679,7 +688,9 @@ function QueueAwareComposerInput({ workflow = false }: {
         ? "Queue a follow-up… (sends when run finishes)"
         : workflow
           ? "Send a prompt to run the workflow…"
-          : "Send a message…  (/ commands, @ mentions)"}
+          : llm
+            ? "Send a message to the direct LLM…"
+            : "Send a message…  (/ commands, @ mentions)"}
       aria-label="Message"
       rows={1}
     />
@@ -701,6 +712,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
     return () => registerComposer(null);
   }, [registerComposer]);
   const acp = mergeAcpState(ctx.acpSeed?.acp ?? ctx.acpSeed ?? {}, liveAcp ?? {});
+  const selectedProfile = ctx.profiles.find((p) => p.id === ctx.profileId);
+  const selectedIsLlm = isLlmProfile(selectedProfile);
   // A7: approvals from a known subagent render in its task card only.
   const knownSubagents = new Set<string>([
     ...Object.keys((acp as any)?.subagents ?? {}),
@@ -821,7 +834,9 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
         id: p.id, type: "profile", label: p.name ?? p.id,
         description: isWorkflowProfile(p)
           ? `workflow ${p.workflow_template_id ?? ""}`
-          : p.agent_id ? `agent ${p.agent_id}` : undefined })) },
+          : isLlmProfile(p)
+            ? `llm ${llmPresetLabel(p.llm_preset)}/${p.llm_model ?? ""}`
+            : p.agent_id ? `agent ${p.agent_id}` : undefined })) },
       { id: "agents", label: "Agents", items: ctx.agents.map((a) => ({
         id: a.id, type: "agent", label: a.name ?? a.id, description: a.transport })) },
       ...(ctx.workspaceFiles.length ? [{ id: "files", label: "Workspace files",
@@ -1182,17 +1197,44 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           {/* E8: dir="auto" on message bubbles + composer (+ queued
               chips) so mixed-direction content renders sanely; no
               i18n framework / full RTL layout for v1 (WAVES E8). */}
-          <QueueAwareComposerInput workflow={!!ctx.workflowComposer} />
+          {selectedIsLlm && selectedProfile ? (
+            <div className="rx-workflow-composer"
+              data-slot="llm-profile-composer">
+              <p className="hint" role="status">
+                <BrainCircuit size={13} aria-hidden /> Direct LLM profile{" "}
+                <strong>{selectedProfile.name ?? selectedProfile.id}</strong>
+                {" "}— sending a prompt calls{" "}
+                <code>{selectedProfile.llm_model ?? "(no model)"}</code>
+                {" "}({llmPresetLabel(selectedProfile.llm_preset)}) directly
+                from raxor-server, instead of an ACP agent. No ACP
+                mode/effort applies.
+              </p>
+            </div>
+          ) : null}
+          <QueueAwareComposerInput workflow={!!ctx.workflowComposer}
+            llm={selectedIsLlm} />
           <div className="rx-composer-toolbar">
             <ComposerPrimitive.AddAttachment
               className="rx-icon-btn" aria-label="Attach file" title="Attach file (uploads to artifact lake)">
               <Plus size={18} />
             </ComposerPrimitive.AddAttachment>
-            {/* ACP Mode/Model/Effort pills are meaningless for a
-                workflow profile (no ACP session): hidden, not N/A. */}
+            {/* ACP Mode/Model/Effort pills are meaningless for
+                workflow/LLM profiles (no ACP session): hidden, not
+                N/A; LLM shows its profile model pill instead. */}
             {ctx.workflowComposer ? (
               <span className="rx-workflow-pill" data-slot="workflow-pill">
                 <FilePlay size={13} aria-hidden /> Workflow
+              </span>
+            ) : selectedIsLlm && selectedProfile ? (
+              <span className="rx-select-wrap"
+                data-slot="llm-model-pill"
+                title="Direct LLM model from the profile (no ACP mode/effort)">
+                <BrainCircuit size={13} aria-hidden />
+                <span className="rx-select-label">Model</span>
+                <span className="rx-select-value">
+                  {selectedProfile.llm_model ?? "N/A"}
+                  {" "}({llmPresetLabel(selectedProfile.llm_preset)})
+                </span>
               </span>
             ) : (
               <ModeConfigSelects seed={acp}
@@ -1528,6 +1570,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   // nothing required -> the form stays collapsed.
   const selectedProfile = profiles.find((p) => p.id === profileId);
   const selectedIsWorkflow = isWorkflowProfile(selectedProfile);
+  const selectedIsLlm = isLlmProfile(selectedProfile);
   const [workflowSpecs, setWorkflowSpecs] = useState<WorkflowParamSpec[]>([]);
   const [workflowParamValues, setWorkflowParamValues] =
     useState<Record<string, string>>({});
@@ -1605,9 +1648,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   const seedConvRef = useRef("");
   useEffect(() => {
     if (status !== "connected") return;
-    // Workflow profiles have no ACP session to seed (and no pills):
-    // never POST acp-session for them.
-    if (selectedIsWorkflow) return;
+    // Workflow/LLM profiles have no ACP session to seed (and no
+    // ACP mode/effort pills): never POST acp-session for them.
+    if (selectedIsWorkflow || selectedIsLlm) return;
     let live = true;
     if (seedConvRef.current !== conversationId) {
       seedConvRef.current = conversationId;
@@ -1641,7 +1684,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     attempt(0);
     return () => { live = false; if (timer) clearTimeout(timer); };
   }, [status, conversationId, profileId, workspaceId, rest,
-    selectedIsWorkflow]);
+    selectedIsWorkflow, selectedIsLlm]);
 
   useEffect(() => {
     if (status !== "connected") return;
@@ -1699,9 +1742,10 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     }
     setProfileId(value);
     agent?.setProfileId(value);
-    if (isWorkflowProfile(profiles.find((p) => p.id === value))) {
-      // No ACP session behind a workflow profile: drop stale ACP
-      // state so slash commands/pills from the previous agent go.
+    const chosen = profiles.find((p) => p.id === value);
+    if (isWorkflowProfile(chosen) || isLlmProfile(chosen)) {
+      // No ACP session behind a workflow/LLM profile: drop stale
+      // ACP state so slash commands/pills from the previous agent go.
       setLiveAcp(undefined);
       setAcpSeed(undefined);
     }
@@ -1741,6 +1785,51 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     agent?.setProfileId(created.id);
     setLiveAcp(undefined);
     setAcpSeed(undefined);
+  };
+
+  // Add LLM profile (ACP service dialog): preset/base-url/model/
+  // secret-ref form; create + select on submit.
+  const [showLlmForm, setShowLlmForm] = useState(false);
+  const [llmName, setLlmName] = useState("");
+  const [llmDraft, setLlmDraft] = useState<LlmDraft>(EMPTY_LLM_DRAFT);
+  const [llmError, setLlmError] = useState("");
+  const [llmCreating, setLlmCreating] = useState(false);
+  const createLlmProfile = async () => {
+    const invalid = llmDraftError(llmDraft);
+    if (invalid) { setLlmError(invalid); return; }
+    setLlmCreating(true);
+    setLlmError("");
+    try {
+      const name = llmName.trim()
+        || `${llmPresetLabel(llmDraft.preset)} · ${llmDraft.model.trim()}`;
+      const res = await rest("/profiles", {
+        method: "POST",
+        body: JSON.stringify(llmProfileCreatePayload({
+          id: llmProfileId(llmDraft, profiles.map((p) => p.id)),
+          name, draft: llmDraft,
+        })),
+      });
+      if (!res.ok) {
+        const detail = await res.json().catch(() => null);
+        setLlmError(detail?.error
+          ? `Could not create LLM profile: ${detail.error}`
+          : `Could not create LLM profile (${res.status})`);
+        return;
+      }
+      const created = await res.json();
+      setProfiles((ps) => [...ps.filter((p) => p.id !== created.id), created]);
+      setProfileId(created.id);
+      agent?.setProfileId(created.id);
+      setLiveAcp(undefined);
+      setAcpSeed(undefined);
+      setShowLlmForm(false);
+      setLlmName("");
+      setError("");
+    } catch (e: any) {
+      setLlmError(`Could not create LLM profile: ${e?.message ?? e}`);
+    } finally {
+      setLlmCreating(false);
+    }
   };
 
   const [workspaceNotice, setWorkspaceNotice] = useState("");
@@ -1953,7 +2042,30 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             onClick={() => void selectWorkflowProfile()}>
             <FilePlay size={14} aria-hidden /> Add workflow profile</button>
         ) : null}
+        <button className="btn btn-ghost" aria-expanded={showLlmForm}
+          onClick={() => setShowLlmForm((v) => !v)}>
+          <BrainCircuit size={14} aria-hidden /> Add LLM profile</button>
       </div>
+      {showLlmForm ? (
+        <div className="rx-llm-create" data-slot="llm-profile-create">
+          <label className="field">
+            <span>LLM profile name (blank = preset · model)</span>
+            <input value={llmName} aria-label="LLM profile name"
+              placeholder="Ollama · llama3.1"
+              onChange={(e) => setLlmName(e.target.value)} />
+          </label>
+          <LlmFields rest={rest} value={llmDraft} onChange={setLlmDraft} />
+          {llmError ? (
+            <p className="rx-error" role="alert">{llmError}</p>
+          ) : null}
+          <button className="btn btn-primary"
+            disabled={llmCreating || !!llmDraftError(llmDraft)}
+            onClick={() => void createLlmProfile()}>
+            <BrainCircuit size={14} aria-hidden />
+            {llmCreating ? "Creating…" : "Create and select LLM profile"}
+          </button>
+        </div>
+      ) : null}
       <p className="hint">
         OpenCode runs <code>opencode acp</code> (stdio) on the server
         host — prerequisite: OpenCode CLI on PATH there and
