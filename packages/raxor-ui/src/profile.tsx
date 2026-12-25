@@ -48,6 +48,74 @@ export function normalizeRules(
 
 const items = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
 
+export type ExecutorKind = "acp" | "workflow";
+export type WorkflowRevisionPolicy = "latest" | "pinned";
+
+/** Normalize a profile row's executor fields (pre-0017 rows and
+ *  ACP profiles read as acp/latest). */
+export function profileExecutor(profile: any): {
+  executorKind: ExecutorKind;
+  workflowTemplateId: string;
+  workflowRevisionPolicy: WorkflowRevisionPolicy;
+  workflowTemplateRevisionId: string;
+} {
+  return {
+    executorKind: profile?.executor_kind === "workflow" ? "workflow" : "acp",
+    workflowTemplateId: profile?.workflow_template_id ?? "",
+    workflowRevisionPolicy:
+      profile?.workflow_revision_policy === "pinned" ? "pinned" : "latest",
+    workflowTemplateRevisionId:
+      profile?.workflow_template_revision_id ?? "",
+  };
+}
+
+export function isWorkflowProfile(profile: any): boolean {
+  return profileExecutor(profile).executorKind === "workflow";
+}
+
+/** Dropdown label distinguishing workflow profiles (FilePlay /
+ *  template) from ACP agent profiles (Copilot/OpenCode/fake). */
+export function profileOptionLabel(profile: any): string {
+  const name = profile?.name ?? profile?.id ?? "";
+  if (isWorkflowProfile(profile)) {
+    const tpl = profile.workflow_template_id;
+    return `${name} · workflow${tpl ? ` (${tpl})` : ""}`;
+  }
+  return `${name}${profile?.agent_id ? ` · ${profile.agent_id}` : ""}`;
+}
+
+/** Save payload for the executor fields: workflow profiles carry
+ *  template + revision policy and agent_id '' (server contract);
+ *  ACP profiles keep their agent and clear the pin. */
+export function executorSaveFields(input: {
+  executorKind: ExecutorKind;
+  agentId: string;
+  workflowTemplateId: string;
+  workflowRevisionPolicy: WorkflowRevisionPolicy;
+  workflowTemplateRevisionId: string;
+}): Record<string, unknown> {
+  if (input.executorKind === "workflow") {
+    return {
+      executor_kind: "workflow",
+      agent_id: "",
+      workflow_template_id: input.workflowTemplateId || null,
+      workflow_revision_policy: input.workflowRevisionPolicy,
+      workflow_template_revision_id:
+        input.workflowRevisionPolicy === "pinned"
+          ? input.workflowTemplateRevisionId || null : null,
+    };
+  }
+  return {
+    executor_kind: "acp",
+    agent_id: input.agentId,
+    workflow_template_id: input.workflowTemplateId || null,
+    workflow_revision_policy: input.workflowRevisionPolicy,
+    // Preserved so switching back to workflow restores the pin.
+    workflow_template_revision_id:
+      input.workflowTemplateRevisionId || null,
+  };
+}
+
 export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: {
   rest: RestFn;
   profileId: string;
@@ -64,16 +132,25 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
   const [modelId, setModelId] = useState("");
   const [instructions, setInstructions] = useState("");
   const [agentId, setAgentId] = useState("");
+  const [executorKind, setExecutorKind] = useState<ExecutorKind>("acp");
+  const [workflowTemplateId, setWorkflowTemplateId] = useState("");
+  const [workflowRevisionPolicy, setWorkflowRevisionPolicy] =
+    useState<WorkflowRevisionPolicy>("latest");
+  const [workflowTemplateRevisionId, setWorkflowTemplateRevisionId] =
+    useState("");
+  const [templates, setTemplates] = useState<any[]>([]);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [apiKeys, setApiKeys] = useState<any[] | null>(null);
   const [apiKeysForbidden, setApiKeysForbidden] = useState(false);
 
   const load = useCallback(async () => {
-    const [pr, polr, kr] = await Promise.all([
+    const [pr, polr, kr, tr] = await Promise.all([
       rest(`/profiles/${encodeURIComponent(profileId)}`).catch(() => null),
       rest("/approval-policies").catch(() => null),
       rest("/api-keys").catch(() => null),
+      // 404 when workflows are disabled: editor still works for ACP.
+      rest("/workflow-templates").catch(() => null),
     ]);
     if (pr?.ok) {
       const p = await pr.json();
@@ -81,8 +158,14 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
       setName(p.name ?? ""); setDescription(p.description ?? "");
       setModelId(p.model_id ?? ""); setInstructions(p.instructions ?? "");
       setAgentId(p.agent_id ?? "");
+      const exec = profileExecutor(p);
+      setExecutorKind(exec.executorKind);
+      setWorkflowTemplateId(exec.workflowTemplateId);
+      setWorkflowRevisionPolicy(exec.workflowRevisionPolicy);
+      setWorkflowTemplateRevisionId(exec.workflowTemplateRevisionId);
       setPolicyId(p.approval_policy_id ?? "default");
     }
+    if (tr?.ok) setTemplates(items(await tr.json()));
     if (polr?.ok) setPolicies(items(await polr.json()));
     if (kr?.ok) { setApiKeys(items(await kr.json())); setApiKeysForbidden(false); }
     else if (kr && (kr.status === 401 || kr.status === 403)) {
@@ -114,12 +197,22 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
         name: name.trim(), description: description || null,
         model_id: modelId.trim() || null,
         instructions: instructions || null,
-        agent_id: agentId, approval_policy_id: policyId,
+        ...executorSaveFields({
+          executorKind, agentId, workflowTemplateId,
+          workflowRevisionPolicy, workflowTemplateRevisionId,
+        }),
+        approval_policy_id: policyId,
       }),
     });
     if (!r.ok) { await fail(r, "Save profile"); return; }
     const saved = await r.json();
     setProfile(saved);
+    const exec = profileExecutor(saved);
+    setExecutorKind(exec.executorKind);
+    setWorkflowTemplateId(exec.workflowTemplateId);
+    setWorkflowRevisionPolicy(exec.workflowRevisionPolicy);
+    setWorkflowTemplateRevisionId(exec.workflowTemplateRevisionId);
+    setAgentId(saved.agent_id ?? "");
     setNotice(`Profile saved as revision ${saved.revision}. `
       + "Existing runs keep their recorded revision.");
     onProfileSaved?.(saved);
@@ -144,7 +237,11 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
     <div aria-label="Agent details">
       <dl className="rx-spec">
         <dt>Profile</dt><dd>{profile.id} · rev {profile.revision}</dd>
-        <dt>Agent</dt><dd>{agentId || "—"}</dd>
+        <dt>Executor</dt>
+        <dd>{executorKind === "workflow"
+          ? `workflow · ${workflowTemplateId || "(no template)"} · `
+            + workflowRevisionPolicy
+          : `ACP agent · ${agentId || "—"}`}</dd>
       </dl>
       <p className="hint">
         Saving creates a new revision; old runs keep the revision they
@@ -162,16 +259,90 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
           aria-label="Profile description" />
       </label>
       <label className="field">
-        <span>Agent</span>
-        <select value={agentId} onChange={(e) => setAgentId(e.target.value)}
-          aria-label="Profile agent">
-          {agents.map((a) => (
-            <option key={a.id} value={a.id}>{a.name ?? a.id}</option>
-          ))}
-          {agentId && !agents.some((a) => a.id === agentId)
-            ? <option value={agentId}>{agentId}</option> : null}
+        <span>Executor kind</span>
+        <select value={executorKind} aria-label="Profile executor kind"
+          onChange={(e) => setExecutorKind(e.target.value as ExecutorKind)}>
+          <option value="acp">ACP agent (Copilot / OpenCode / fake)</option>
+          <option value="workflow">Workflow template (deterministic run)</option>
         </select>
       </label>
+      {executorKind === "workflow" ? (
+        <>
+          <label className="field">
+            <span>Workflow template</span>
+            <select value={workflowTemplateId}
+              aria-label="Profile workflow template"
+              onChange={(e) => {
+                setWorkflowTemplateId(e.target.value);
+                setWorkflowTemplateRevisionId("");
+              }}>
+              <option value="">(select a template)</option>
+              {templates.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name ?? t.id}
+                  {t.latest_published_revision
+                    ? ` · rev ${t.latest_published_revision.revision}`
+                    : " · no published revision"}
+                </option>
+              ))}
+              {workflowTemplateId
+                  && !templates.some((t) => t.id === workflowTemplateId)
+                ? <option value={workflowTemplateId}>
+                    {workflowTemplateId}</option> : null}
+            </select>
+          </label>
+          <label className="field">
+            <span>Revision policy</span>
+            <select value={workflowRevisionPolicy}
+              aria-label="Profile workflow revision policy"
+              onChange={(e) => setWorkflowRevisionPolicy(
+                e.target.value as WorkflowRevisionPolicy)}>
+              <option value="latest">Latest published revision</option>
+              <option value="pinned">Pinned revision</option>
+            </select>
+          </label>
+          {workflowRevisionPolicy === "pinned" ? (
+            <label className="field">
+              <span>Pinned template revision</span>
+              <select value={workflowTemplateRevisionId}
+                aria-label="Profile workflow template revision"
+                onChange={(e) =>
+                  setWorkflowTemplateRevisionId(e.target.value)}>
+                <option value="">(select a revision)</option>
+                {(templates.find((t) => t.id === workflowTemplateId)
+                    ?.revisions ?? []).map((r: any) => (
+                  <option key={r.id} value={r.id}>
+                    rev {r.revision} · {r.status} · {r.id}
+                  </option>
+                ))}
+                {workflowTemplateRevisionId
+                    && !(templates.find((t) => t.id === workflowTemplateId)
+                      ?.revisions ?? [])
+                      .some((r: any) => r.id === workflowTemplateRevisionId)
+                  ? <option value={workflowTemplateRevisionId}>
+                      {workflowTemplateRevisionId}</option> : null}
+              </select>
+            </label>
+          ) : null}
+          <p className="hint">
+            Sending a prompt with this profile launches the workflow
+            (no ACP agent); the prompt fills a declared string
+            <code> prompt</code> parameter when the template has one.
+          </p>
+        </>
+      ) : (
+        <label className="field">
+          <span>Agent</span>
+          <select value={agentId} onChange={(e) => setAgentId(e.target.value)}
+            aria-label="Profile agent">
+            {agents.map((a) => (
+              <option key={a.id} value={a.id}>{a.name ?? a.id}</option>
+            ))}
+            {agentId && !agents.some((a) => a.id === agentId)
+              ? <option value={agentId}>{agentId}</option> : null}
+          </select>
+        </label>
+      )}
       <label className="field">
         <span>Model id (blank = agent default)</span>
         <input value={modelId} onChange={(e) => setModelId(e.target.value)}
@@ -197,7 +368,13 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
         </select>
       </label>
       <button type="button" className="btn btn-primary"
-        disabled={!name.trim()} onClick={() => void saveProfile()}>
+        disabled={!name.trim()
+          || (executorKind === "workflow" && !workflowTemplateId)
+          || (executorKind === "workflow"
+            && workflowRevisionPolicy === "pinned"
+            && !workflowTemplateRevisionId)
+          || (executorKind === "acp" && !agentId)}
+        onClick={() => void saveProfile()}>
         Save profile (new revision)
       </button>
 

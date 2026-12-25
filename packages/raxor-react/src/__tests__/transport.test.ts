@@ -41,6 +41,34 @@ describe("RaxorHttpAgent.runAgent forwardedProps", () => {
     await agent.runAgent();
     expect(bodies[2].forwardedProps.profileId).toBe("copilot");
   });
+
+  it("workflow params ride forwardedProps only when set", async () => {
+    const bodies: any[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      bodies.push(JSON.parse(init.body as string));
+      return new Response(sse, {
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+    const agent = new RaxorHttpAgent({
+      url: "http://127.0.0.1:8787/ag-ui",
+      getAccessToken: () => "rx_test",
+      conversationId: "conv-1",
+      profileId: "workflow-latest-file",
+    });
+    agent.addMessage({ id: "m1", role: "user", content: "hi" } as any);
+    await agent.runAgent();
+    expect(bodies[0].forwardedProps.workflowParams).toBeUndefined();
+
+    agent.setWorkflowParams({ directory: ".", recursive: false });
+    await agent.runAgent();
+    expect(bodies[1].forwardedProps.workflowParams)
+      .toEqual({ directory: ".", recursive: false });
+
+    agent.setWorkflowParams(undefined);
+    await agent.runAgent();
+    expect(bodies[2].forwardedProps.workflowParams).toBeUndefined();
+  });
 });
 
 describe("RaxorHttpAgent reattach (A1)", () => {

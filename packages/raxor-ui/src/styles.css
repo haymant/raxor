@@ -1126,3 +1126,19 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-profile-templates { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; }
 .rx-acp-diagnostics { font-size:12px; margin-top:10px; }
 .rx-acp-diagnostics pre { white-space:pre-wrap; word-break:break-word; border:1px solid var(--rx-border); border-radius:10px; background:var(--rx-surface); padding:8px 10px; max-height:220px; overflow:auto; }
+
+/* Quick convert + workflow profiles */
+.rx-workflow-result { white-space: pre-wrap; overflow-wrap: anywhere;
+  border: 1px solid var(--rx-border); border-radius: 10px;
+  background: var(--rx-surface); padding: 10px 12px; font-size: 13px;
+  margin: 8px 0; }
+.rx-workflow-composer { display: grid; gap: 6px; padding: 2px 6px 4px;
+  border-bottom: 1px dashed var(--rx-border); }
+.rx-workflow-composer .hint { display: block; }
+.rx-workflow-composer .hint svg { vertical-align: -2px; }
+.rx-workflow-params summary { cursor: pointer; font-size: 12px;
+  color: var(--rx-muted); }
+.rx-workflow-pill { display: inline-flex; align-items: center; gap: 5px;
+  font-size: 12px; color: var(--rx-muted); border: 1px solid var(--rx-border);
+  border-radius: 999px; padding: 3px 10px; white-space: nowrap; }
+.rx-profile-templates .btn svg { vertical-align: -2px; }

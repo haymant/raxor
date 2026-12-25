@@ -6,6 +6,8 @@ import {
   workflowAnchorId, workflowAnchors,
   proposalScopeSummary, unknownExecutions,
   admissionSummary, fmtBytes, fmtMs, fmtUnknown,
+  latestPromptMessage, paramDefaultValues, requiredParamSpecs,
+  workflowRunOutput, workflowRunResultText,
 } from "./workflows.js";
 
 describe("executable workflow UI helpers", () => {
@@ -202,6 +204,64 @@ describe("executable workflow UI helpers", () => {
     expect(proposalScopeSummary(proposal)).toContain("abcdef012345");
   });
 
+});
+
+describe("quick convert + workflow profile helpers", () => {
+  it("latest prompt is the most recent user message", () => {
+    const msgs = [
+      { id: "u1", role: "user", sequence: 1 },
+      { id: "a1", role: "assistant", sequence: 2 },
+      { id: "u2", role: "user", sequence: 3 },
+      { id: "a2", role: "assistant", sequence: 4 },
+    ];
+    expect(latestPromptMessage(msgs)?.id).toBe("u2");
+    expect(latestPromptMessage([{ id: "a", role: "assistant" }])).toBeNull();
+    expect(latestPromptMessage([])).toBeNull();
+  });
+
+  it("param defaults prefill; required-without-default needs a form", () => {
+    const specs = [
+      { name: "prompt", type: "string" as const, required: true,
+        default: "find last file" },
+      { name: "directory", type: "string" as const, default: "." },
+      { name: "recursive", type: "boolean" as const, default: false },
+      { name: "count", type: "integer" as const, required: true },
+      { name: "api", type: "secret_ref" as const, default: "vault://x" },
+    ];
+    expect(paramDefaultValues(specs)).toEqual({
+      prompt: "find last file", directory: ".", recursive: "false",
+    });
+    // prompt is filled by composer text; count must be supplied.
+    expect(requiredParamSpecs(specs).map((s) => s.name)).toEqual(["count"]);
+    expect(requiredParamSpecs(specs.slice(0, 3))).toEqual([]);
+  });
+
+  it("run result reads the end token, latest-file shape readable", () => {
+    const run = {
+      definition: { places: [
+        { key: "start", is_start: true }, { key: "done", is_end: true },
+      ] },
+      tokens: [
+        { place_key: "start", state: "done", payload_json: {} },
+        { place_key: "done", state: "active",
+          payload_json: { path: "new.csv", first_line: "new-header,cols" } },
+      ],
+      transition_executions: [],
+    };
+    expect(workflowRunOutput(run)).toEqual(
+      { path: "new.csv", first_line: "new-header,cols" });
+    expect(workflowRunResultText(run))
+      .toBe("Latest file: new.csv\nFirst line: new-header,cols");
+    expect(workflowRunResultText({ tokens: [] })).toBeNull();
+    expect(workflowRunResultText(null)).toBeNull();
+    // Fallback: last completed execution output (JSON string parsed).
+    expect(workflowRunResultText({
+      tokens: [],
+      transition_executions: [
+        { status: "completed", output_json: "{\"text\":\"hi\"}" },
+      ],
+    })).toBe("hi");
+  });
 });
 
 describe("telemetry formatting (R3-R5)", () => {

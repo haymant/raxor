@@ -29,7 +29,7 @@ import {
   Activity, Archive, ArrowDown, ArrowRightLeft, ArrowUp, Bot, Check, ChevronLeft,
   ChevronRight, Copy, Download, Ellipsis, FolderGit2, History, ListPlus,
   BookMarked, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
-  PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2,
+  PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
   Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
@@ -61,8 +61,13 @@ import { EffectsLeasesPanel, RunInspector } from "./ops.js";
 import {
   SavedPromptsPanel, insertPromptText, type SavedPrompt,
 } from "./prompts.js";
-import { ProfilePolicyPanel } from "./profile.js";
-import { WorkflowLaunchPanel } from "./workflows.js";
+import {
+  ProfilePolicyPanel, isWorkflowProfile, profileOptionLabel,
+} from "./profile.js";
+import {
+  WorkflowLaunchPanel, coerceParams, paramDefaultValues,
+  requiredParamSpecs, type WorkflowParamSpec,
+} from "./workflows.js";
 import { GenerativeView, SourcesView } from "./dataparts.js";
 import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
@@ -109,7 +114,13 @@ const DEFAULT_SERVER = "http://127.0.0.1:8787";
 type Theme = "dark" | "light";
 type ConnStatus = "disconnected" | "connecting" | "connected" | "error";
 
-interface Profile { id: string; name?: string; agent_id?: string; model_id?: string; description?: string; revision?: number }
+interface Profile {
+  id: string; name?: string; agent_id?: string; model_id?: string;
+  description?: string; revision?: number;
+  executor_kind?: string; workflow_template_id?: string | null;
+  workflow_revision_policy?: string;
+  workflow_template_revision_id?: string | null;
+}
 interface AgentInfo { id: string; name?: string; transport?: string }
 interface ThreadInfo { id: string; title?: string; title_source?: string | null; archived_at?: string | null; created_at?: string; updated_at?: string; primary_workspace_id?: string | null }
 interface WorkspaceInfo { id: string; name?: string; root_path?: string; vcs_kind?: string }
@@ -530,6 +541,17 @@ interface ChatContext {
   onRegisterComposer: (setText: ((text: string) => void) | null) => void;
   /** C2 host frontend tools. */
   frontendTools?: RaxorFrontendTool[];
+  /** Selected profile is executor_kind=workflow: composer hint +
+   *  template params form (null for ACP profiles). */
+  workflowComposer?: {
+    profileName: string;
+    templateId: string;
+    revisionPolicy: string;
+    specs: WorkflowParamSpec[];
+    values: Record<string, string>;
+    error: string;
+    onChange: (name: string, value: string) => void;
+  } | null;
 }
 
 /** Inside the runtime provider: lift AG-UI state (/acp) to Chat for the
@@ -644,7 +666,9 @@ class ArtifactAttachmentAdapter {
  *  while a run streams (LI 2026-12-25 couldn't find how to queue —
  *  the old control was an icon-only button with a tooltip). Must
  *  render inside AssistantRuntimeProvider to read thread state. */
-function QueueAwareComposerInput() {
+function QueueAwareComposerInput({ workflow = false }: {
+  workflow?: boolean;
+}) {
   const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
   return (
     <ComposerPrimitive.Input
@@ -652,7 +676,9 @@ function QueueAwareComposerInput() {
       dir="auto"
       placeholder={isRunning
         ? "Queue a follow-up… (sends when run finishes)"
-        : "Send a message…  (/ commands, @ mentions)"}
+        : workflow
+          ? "Send a prompt to run the workflow…"
+          : "Send a message…  (/ commands, @ mentions)"}
       aria-label="Message"
       rows={1}
     />
@@ -662,6 +688,11 @@ function QueueAwareComposerInput() {
 function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const liveAcp = ctx.liveAcp;
   const { requestConfirm, confirmCard } = useFrontendToolConfirms();
+  // Workflow params <details>: open by default only when required
+  // params exist; user toggle wins (controlled, reset per profile).
+  const [workflowParamsOpen, setWorkflowParamsOpen] =
+    useState<boolean | null>(null);
+  useEffect(() => { setWorkflowParamsOpen(null); }, [ctx.profileId]);
   const composerRef = useRef<((text: string) => void) | null>(null);
   const registerComposer = ctx.onRegisterComposer;
   useEffect(() => {
@@ -787,7 +818,9 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
     categories: [
       { id: "profiles", label: "Profiles", items: ctx.profiles.map((p) => ({
         id: p.id, type: "profile", label: p.name ?? p.id,
-        description: p.agent_id ? `agent ${p.agent_id}` : undefined })) },
+        description: isWorkflowProfile(p)
+          ? `workflow ${p.workflow_template_id ?? ""}`
+          : p.agent_id ? `agent ${p.agent_id}` : undefined })) },
       { id: "agents", label: "Agents", items: ctx.agents.map((a) => ({
         id: a.id, type: "agent", label: a.name ?? a.id, description: a.transport })) },
       ...(ctx.workspaceFiles.length ? [{ id: "files", label: "Workspace files",
@@ -1085,20 +1118,88 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             )}
           </ComposerPrimitive.Attachments>
           </div>
+          {/* Workflow profile: sending launches the template via
+              AG-UI (no ACP agent). Hint + params form for params
+              without defaults; seeded defaults need no form. */}
+          {ctx.workflowComposer ? (
+            <div className="rx-workflow-composer"
+              data-slot="workflow-profile-composer">
+              <p className="hint" role="status">
+                <FilePlay size={13} aria-hidden /> Workflow profile{" "}
+                <strong>{ctx.workflowComposer.profileName}</strong> —
+                sending a prompt runs template{" "}
+                <code>{ctx.workflowComposer.templateId}</code> (
+                {ctx.workflowComposer.revisionPolicy} revision) in the
+                bound workspace, instead of an ACP agent.
+                {ctx.workflowComposer.specs.some((s) => s.name === "prompt")
+                  ? " Your prompt fills the template's prompt parameter."
+                  : ""}
+                {requiredParamSpecs(ctx.workflowComposer.specs).length
+                  ? " Fill the required parameters below."
+                  : ctx.workflowComposer.specs.length
+                    ? " Template parameters use their defaults unless edited below."
+                    : ""}
+              </p>
+              {ctx.workflowComposer.specs
+                .filter((s) => s.name !== "prompt").length ? (
+                <details className="rx-workflow-params"
+                  open={workflowParamsOpen
+                    ?? requiredParamSpecs(ctx.workflowComposer.specs).length > 0}
+                  onToggle={(e) =>
+                    setWorkflowParamsOpen(e.currentTarget.open)}>
+                  <summary>Workflow parameters</summary>
+                  {ctx.workflowComposer.specs
+                    .filter((s) => s.name !== "prompt")
+                    .map((spec) => (
+                      <label className="field" key={spec.name}>
+                        <span>
+                          {spec.name} ({spec.type}
+                          {spec.required ? ", required" : ""})
+                          {spec.description ? ` — ${spec.description}` : ""}
+                        </span>
+                        <input
+                          value={ctx.workflowComposer!.values[spec.name] ?? ""}
+                          aria-label={`Workflow parameter ${spec.name}`}
+                          placeholder={spec.type === "secret_ref"
+                            ? "secret reference (never plaintext)"
+                            : spec.default !== undefined
+                              ? `default: ${JSON.stringify(spec.default)}`
+                              : ""}
+                          onChange={(e) => ctx.workflowComposer!
+                            .onChange(spec.name, e.target.value)}
+                        />
+                      </label>
+                    ))}
+                </details>
+              ) : null}
+              {ctx.workflowComposer.error ? (
+                <p className="rx-error" role="alert">
+                  {ctx.workflowComposer.error}</p>
+              ) : null}
+            </div>
+          ) : null}
           {/* E8: dir="auto" on message bubbles + composer (+ queued
               chips) so mixed-direction content renders sanely; no
               i18n framework / full RTL layout for v1 (WAVES E8). */}
-          <QueueAwareComposerInput />
+          <QueueAwareComposerInput workflow={!!ctx.workflowComposer} />
           <div className="rx-composer-toolbar">
             <ComposerPrimitive.AddAttachment
               className="rx-icon-btn" aria-label="Attach file" title="Attach file (uploads to artifact lake)">
               <Plus size={18} />
             </ComposerPrimitive.AddAttachment>
-            <ModeConfigSelects seed={acp}
-              fallbackModel={ctx.profiles.find((p) => p.id === ctx.profileId)?.model_id}
-              modelPersistKey={`${ctx.conversationId}:${ctx.profileId}`}
-              onSetMode={(m) => void setMode(m)}
-              onSetConfig={(id, v) => void setConfig(id, v)} />
+            {/* ACP Mode/Model/Effort pills are meaningless for a
+                workflow profile (no ACP session): hidden, not N/A. */}
+            {ctx.workflowComposer ? (
+              <span className="rx-workflow-pill" data-slot="workflow-pill">
+                <FilePlay size={13} aria-hidden /> Workflow
+              </span>
+            ) : (
+              <ModeConfigSelects seed={acp}
+                fallbackModel={ctx.profiles.find((p) => p.id === ctx.profileId)?.model_id}
+                modelPersistKey={`${ctx.conversationId}:${ctx.profileId}`}
+                onSetMode={(m) => void setMode(m)}
+                onSetConfig={(id, v) => void setConfig(id, v)} />
+            )}
             <span className="rx-composer-spacer" />
             <ContextRing />
             <ComposerPrimitive.Dictate
@@ -1282,6 +1383,22 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   // header hide Run/Create workflow entirely.
   const [workflowsEnabled, setWorkflowsEnabled] = useState(false);
   const [workflowTab, setWorkflowTab] = useState<"run" | "create" | "convert">("run");
+  // Quick convert: nonce remounts the launch panel so each click
+  // re-proposes from the then-latest prompt, even if already open.
+  const [quickConvert, setQuickConvert] = useState(false);
+  const [quickConvertNonce, setQuickConvertNonce] = useState(0);
+  const openQuickConvert = useCallback(() => {
+    setQuickConvert(true);
+    setQuickConvertNonce((n) => n + 1);
+    setWorkflowTab("convert");
+    openDialog("workflows");
+  }, [openDialog]);
+  const openWorkflowsTab = useCallback(
+    (tab: "run" | "create" | "convert") => {
+      setQuickConvert(false);
+      setWorkflowTab(tab);
+      openDialog("workflows");
+    }, [openDialog]);
   const composerSetRef = useRef<((text: string) => void) | null>(null);
   const registerComposer = useCallback(
     (setText: ((text: string) => void) | null) => {
@@ -1402,11 +1519,94 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     }
   }, [serverUrl, rest, profileId, refreshThreads, closeDialog]);
 
+  // Selected profile + workflow-profile composer params. For a
+  // workflow profile, fetch its template's params (pinned revision
+  // when policy=pinned, else latest published), prefill defaults,
+  // and push coerced values to the transport as
+  // forwardedProps.workflowParams. Seeded defaults alone are fine:
+  // nothing required -> the form stays collapsed.
+  const selectedProfile = profiles.find((p) => p.id === profileId);
+  const selectedIsWorkflow = isWorkflowProfile(selectedProfile);
+  const [workflowSpecs, setWorkflowSpecs] = useState<WorkflowParamSpec[]>([]);
+  const [workflowParamValues, setWorkflowParamValues] =
+    useState<Record<string, string>>({});
+  const [workflowParamError, setWorkflowParamError] = useState("");
+  useEffect(() => {
+    if (status !== "connected" || !selectedIsWorkflow
+        || !selectedProfile?.workflow_template_id) {
+      setWorkflowSpecs([]);
+      setWorkflowParamValues({});
+      setWorkflowParamError("");
+      agent?.setWorkflowParams(undefined);
+      return;
+    }
+    let live = true;
+    const templateId = selectedProfile.workflow_template_id;
+    void (async () => {
+      try {
+        const res = await rest(
+          `/workflow-templates/${encodeURIComponent(templateId)}`);
+        if (!live) return;
+        if (!res.ok) {
+          setWorkflowSpecs([]);
+          setWorkflowParamError(
+            `Workflow template ${templateId} could not be loaded (${res.status}).`);
+          return;
+        }
+        const template = await res.json();
+        const revision = selectedProfile.workflow_revision_policy === "pinned"
+          ? (template.revisions ?? []).find(
+              (r: any) => r.id
+                === selectedProfile.workflow_template_revision_id)
+            ?? template.latest_published_revision
+          : template.latest_published_revision;
+        const definition = typeof revision?.definition_json === "string"
+          ? (() => { try { return JSON.parse(revision.definition_json); }
+                     catch { return null; } })()
+          : revision?.definition_json;
+        const specs: WorkflowParamSpec[] = definition?.params ?? [];
+        if (!live) return;
+        setWorkflowSpecs(specs);
+        setWorkflowParamValues(paramDefaultValues(specs));
+        setWorkflowParamError(revision ? ""
+          : `Workflow template ${templateId} has no published revision yet.`);
+      } catch (e: any) {
+        if (live) {
+          setWorkflowParamError(
+            `Workflow template load failed: ${e?.message ?? e}`);
+        }
+      }
+    })();
+    return () => { live = false; };
+    // Re-fetch when the profile (or its template/policy) changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status, profileId, selectedIsWorkflow,
+    selectedProfile?.workflow_template_id,
+    selectedProfile?.workflow_revision_policy,
+    selectedProfile?.workflow_template_revision_id, rest]);
+  useEffect(() => {
+    if (!selectedIsWorkflow) return;
+    const specs = workflowSpecs.filter((s) => s.name !== "prompt");
+    const coerced = coerceParams(specs, workflowParamValues);
+    if (coerced.ok) {
+      setWorkflowParamError((prev) =>
+        prev.startsWith("Parameter ") ? "" : prev);
+      agent?.setWorkflowParams(
+        Object.keys(coerced.params).length ? coerced.params : undefined);
+    } else {
+      setWorkflowParamError(coerced.error);
+      agent?.setWorkflowParams(undefined);
+    }
+  }, [agent, selectedIsWorkflow, workflowSpecs, workflowParamValues]);
+
   // Seed folded ACP state (commands/mode/config) before the first prompt
   // so the slash palette and composer selectors are populated.
   const seedConvRef = useRef("");
   useEffect(() => {
     if (status !== "connected") return;
+    // Workflow profiles have no ACP session to seed (and no pills):
+    // never POST acp-session for them.
+    if (selectedIsWorkflow) return;
     let live = true;
     if (seedConvRef.current !== conversationId) {
       seedConvRef.current = conversationId;
@@ -1439,7 +1639,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     };
     attempt(0);
     return () => { live = false; if (timer) clearTimeout(timer); };
-  }, [status, conversationId, profileId, workspaceId, rest]);
+  }, [status, conversationId, profileId, workspaceId, rest,
+    selectedIsWorkflow]);
 
   useEffect(() => {
     if (status !== "connected") return;
@@ -1497,6 +1698,48 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     }
     setProfileId(value);
     agent?.setProfileId(value);
+    if (isWorkflowProfile(profiles.find((p) => p.id === value))) {
+      // No ACP session behind a workflow profile: drop stale ACP
+      // state so slash commands/pills from the previous agent go.
+      setLiveAcp(undefined);
+      setAcpSeed(undefined);
+    }
+  };
+
+  // Add workflow profile: select the seeded workflow-latest-file
+  // profile; on a server without the seed, create it pointing at
+  // the seeded latest-file-first-row template (latest policy).
+  const selectWorkflowProfile = async () => {
+    const seeded = profiles.find((p) => p.id === "workflow-latest-file")
+      ?? profiles.find((p) => isWorkflowProfile(p));
+    if (seeded) {
+      await selectProfile(seeded.id);
+      return;
+    }
+    const res = await rest("/profiles", {
+      method: "POST",
+      body: JSON.stringify({
+        id: "workflow-latest-file",
+        name: "Workflow · Latest file first row",
+        description: "Runs the latest-file-first-row workflow template "
+          + "instead of an ACP agent.",
+        executor_kind: "workflow",
+        workflow_template_id: "latest-file-first-row",
+        workflow_revision_policy: "latest",
+        agent_id: "",
+        approval_policy_id: "default",
+      }),
+    });
+    if (!res.ok) {
+      setError(`Could not create workflow profile (${res.status})`);
+      return;
+    }
+    const created = await res.json();
+    setProfiles((ps) => [...ps.filter((p) => p.id !== created.id), created]);
+    setProfileId(created.id);
+    agent?.setProfileId(created.id);
+    setLiveAcp(undefined);
+    setAcpSeed(undefined);
   };
 
   const [workspaceNotice, setWorkspaceNotice] = useState("");
@@ -1600,7 +1843,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   const profileOptions = [
     ...profiles.map((p) => ({
       value: p.id,
-      label: `${p.name ?? p.id}${p.agent_id ? ` · ${p.agent_id}` : ""}`,
+      label: profileOptionLabel(p),
     })),
     ...agents
       .filter((a) => !profiles.some((p) => p.agent_id === a.id))
@@ -1702,6 +1945,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           onClick={() => void selectProfile(
             profiles.find((p) => p.agent_id === "opencode")?.id ?? "agent:opencode")}>
           Add OpenCode profile</button>
+        {workflowsEnabled ? (
+          <button className="btn btn-ghost"
+            onClick={() => void selectWorkflowProfile()}>
+            <FilePlay size={14} aria-hidden /> Add workflow profile</button>
+        ) : null}
       </div>
       <p className="hint">
         OpenCode runs <code>opencode acp</code> (stdio) on the server
@@ -1710,6 +1958,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         Workspace binding sets its session cwd, same as Copilot.
         Select the profile above (or Add) then send a prompt to test
         whether Copilot is the issue.
+        {workflowsEnabled ? <>
+          {" "}The workflow profile (FilePlay) runs the seeded{" "}
+          <code>latest-file-first-row</code> template instead of an
+          agent: bind a workspace, select it, and send a prompt to
+          get the latest file's first line.
+        </> : null}
       </p>
       <button className="btn btn-ghost" onClick={disconnect}>Disconnect</button>
       </>
@@ -1876,10 +2130,13 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           onPromptOptionsChange={setWorkflowPrompts} />
       : notConnected,
     workflows: status === "connected" && workflowsEnabled
-      ? <WorkflowLaunchPanel key={workflowTab} rest={rest}
+      ? <WorkflowLaunchPanel
+          key={`${workflowTab}:${quickConvert ? quickConvertNonce : 0}`}
+          rest={rest}
           conversationId={conversationId}
           workspaceId={workspaceId || undefined}
-          initialTab={workflowTab} />
+          initialTab={workflowTab}
+          quickConvert={quickConvert} />
       : notConnected,
     artifacts: status === "connected"
       ? <ArtifactsPanel rest={rest} conversationId={conversationId} bare />
@@ -1932,16 +2189,20 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         { id: "dlg-workflow", label: "Open workflow dialog",
           icon: <WorkflowIcon size={15} />, run: () => openDialog("workflow") },
         ...(workflowsEnabled && status === "connected" ? [
+          { id: "quick-convert-workflow", label: "Convert to workflow",
+            hint: "One click from your latest prompt: review, publish, run",
+            icon: <WandSparkles size={15} />,
+            run: openQuickConvert },
           { id: "run-workflow", label: "Run workflow…",
             icon: <FilePlay size={15} />,
-            run: () => { setWorkflowTab("run"); openDialog("workflows"); } },
+            run: () => openWorkflowsTab("run") },
           { id: "create-workflow", label: "Create workflow…",
             icon: <FilePlus size={15} />,
-            run: () => { setWorkflowTab("create"); openDialog("workflows"); } },
+            run: () => openWorkflowsTab("create") },
           { id: "convert-workflow",
             label: "Create workflow from this conversation…",
             icon: <ArrowRightLeft size={15} />,
-            run: () => { setWorkflowTab("convert"); openDialog("workflows"); } },
+            run: () => openWorkflowsTab("convert") },
         ] : []),
         { id: "dlg-prompts", label: "Open prompt library", run: () => openDialog("prompts") },
         // B7: insert a saved prompt into the composer via ⌘K
@@ -1961,11 +2222,22 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         {(() => {
           const convTitle = threads.find((t) => t.id === conversationId)?.title ?? "";
           const actions = [
-            ...dialogDefs.map((d) => ({
-              id: `dlg-${d.id}`, label: d.title, icon: d.icon,
-              run: () => toggleDialog(d.id),
-              expanded: openDialogs.includes(d.id),
-            })),
+            ...dialogDefs.flatMap((d) => [
+              {
+                id: `dlg-${d.id}`, label: d.title, icon: d.icon,
+                run: () => toggleDialog(d.id),
+                expanded: openDialogs.includes(d.id) as boolean | undefined,
+              },
+              // One-click quick convert (WandSparkles, distinct from
+              // Workflow projection / FilePlay run): auto-proposes
+              // from the latest prompt. Only with workflows on.
+              ...(d.id === "workflows" && status === "connected" ? [{
+                id: "quick-convert", label: "Convert to workflow",
+                icon: <WandSparkles size={15} />,
+                run: openQuickConvert,
+                expanded: undefined as boolean | undefined,
+              }] : []),
+            ]),
             { id: "new", label: "New conversation", icon: <Plus size={15} />,
               run: newConversation, expanded: undefined as boolean | undefined },
             { id: "theme", label: "Toggle theme",
@@ -2084,6 +2356,19 @@ export function RaxorChat(props: RaxorChatProps = {}) {
               onRegisterDecider: registerDecider,
               onRegisterComposer: registerComposer,
               frontendTools: props.frontendTools,
+              workflowComposer: selectedIsWorkflow && selectedProfile ? {
+                profileName: selectedProfile.name ?? selectedProfile.id,
+                templateId: selectedProfile.workflow_template_id ?? "",
+                revisionPolicy:
+                  selectedProfile.workflow_revision_policy ?? "latest",
+                specs: workflowSpecs,
+                values: workflowParamValues,
+                error: workflowParamError,
+                onChange: (name: string, value: string) =>
+                  setWorkflowParamValues((prev) => ({
+                    ...prev, [name]: value,
+                  })),
+              } : null,
             }} />
           ) : (
             <div className="welcome">

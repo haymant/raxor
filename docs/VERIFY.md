@@ -298,6 +298,62 @@ Automated: `cargo test -p raxor-server --test workflow_usage
 (`e2e/browser/workflow-*.spec.ts`). Real-agent workflow smoke is
 an operator check; tests exercise the fake ACP agent.
 
+## 13. Quick convert + workflow profile (latest file, first row)
+
+Prereq: a workspace directory with at least two files where you
+know which is newest and its first line, e.g. `old.csv` (older,
+first line `old-header`) and `new.csv` (newer, first line
+`new-header,cols`). Workflows on (default).
+
+Quick convert (one click from the latest prompt):
+
+1. **Workspace** dialog → register that directory (it becomes the
+   conversation's bound workspace).
+2. With the fake (or any ACP) profile, send:
+   `find last file in the workspace and show first row of it`
+   Wait for the reply.
+3. Click the header **Convert to workflow** icon (WandSparkles,
+   right of the FilePlay Run-workflow icon) — or ⌘K →
+   **Convert to workflow**. No scope picking: the Run-workflow
+   dialog opens on the convert tab already proposing from that
+   latest prompt.
+4. Review: readonly graph (`latest_file → read_first_line`),
+   inferred parameters (`prompt`, `directory="."`,
+   `recursive=false`), and per-transition side-effect
+   classifications (read-only/idempotent, no review flags for this
+   pattern; flagged transitions would need the acknowledge
+   checkbox). **Choose scope manually…** reveals the original
+   explicit-scope form (also ⌘K → **Create workflow from this
+   conversation…**).
+5. **Publish** → the Run-now form appears, parameters prefilled,
+   workspace bound. **Run now** → the executable viewer settles
+   `completed` and the result reads
+   `Latest file: new.csv` / `First line: new-header,cols`.
+
+Workflow profile (seeded, no agent):
+
+1. **ACP service** dialog → **Add workflow profile** (FilePlay).
+   It selects the seeded **Workflow · Latest file first row**
+   profile (also in the Profile dropdown, labelled
+   `· workflow (latest-file-first-row)`, alongside Copilot/OpenCode).
+2. The composer shows a Workflow hint + pill instead of
+   Mode/Model/Effort pills (no ACP session is seeded);
+   **Workflow parameters** is collapsed because `directory` /
+   `recursive` have defaults — expand to edit them.
+3. Send `show first row of the latest file`. The reply streams the
+   workflow result (`Latest file: new.csv` / `First line: …`) via
+   AG-UI; reload keeps it in history.
+4. **Agent** dialog edits the profile: executor kind
+   ACP/workflow, workflow template select, revision policy
+   latest/pinned (+ pinned revision), agent select only for ACP.
+   Save creates a new revision and round-trips the executor fields.
+
+Automated: `cd e2e && npx playwright test
+browser/workflow-quick-convert.spec.ts` (quick convert →
+publish → run now → first line; workflow profile select → send →
+result; screenshot `your_files/raxor-quick-convert-2026-12-25.png`)
+and `cargo test -p raxor-server --test workflow_latest_file`.
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |
@@ -312,3 +368,4 @@ an operator check; tests exercise the fake ACP agent.
 | 8 | Git status | register a repo path | Workspace dialog status line | no |
 | 9 | Subagent substitution | `hi tool d5 probe` | Workflow → Tool level | subagent updates |
 | 10 | Profile/policy editor | any prompt, then Agent dialog | editor + read-only keys | no |
+| 13 | Quick convert + workflow profile | `find last file in the workspace and show first row of it`, then header Convert-to-workflow icon; or Add workflow profile + send | Run-workflow dialog review → Publish → Run now result; composer Workflow hint | no |

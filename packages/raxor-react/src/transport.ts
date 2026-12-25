@@ -8,6 +8,10 @@ export interface RaxorHttpAgentConfig {
   conversationId?: string;
   profileId?: string;
   workspaceId?: string;
+  /** Template params for `executor_kind=workflow` profiles, sent as
+   *  `forwardedProps.workflowParams` on every run (the bridge maps
+   *  the prompt text to a declared string `prompt` param itself). */
+  workflowParams?: Record<string, unknown>;
   /** C2 host frontend tool declarations (name/description/
    *  parameters), sent as AG-UI `tools` on every run; the server
    *  exposes them to the agent as MCP tools. */
@@ -243,6 +247,9 @@ export class RaxorHttpAgent extends HttpAgent {
       conversationId: this.cfg.conversationId,
       profileId: this.cfg.profileId,
       workspaceId: this.cfg.workspaceId,
+      ...(this.cfg.workflowParams
+          && Object.keys(this.cfg.workflowParams).length
+        ? { workflowParams: this.cfg.workflowParams } : {}),
       eventCursor: this.lastEventCursor,
       ...extra,
     };
@@ -280,6 +287,16 @@ export class RaxorHttpAgent extends HttpAgent {
 
   get workspaceId(): string | undefined {
     return this.cfg.workspaceId;
+  }
+
+  /** Template params for workflow profiles (composer params form);
+   *  undefined/empty clears them so template defaults apply. */
+  setWorkflowParams(params: Record<string, unknown> | undefined): void {
+    this.cfg = { ...this.cfg, workflowParams: params };
+  }
+
+  get workflowParams(): Record<string, unknown> | undefined {
+    return this.cfg.workflowParams;
   }
 
   /**

@@ -143,6 +143,83 @@ export function coerceParams(
   return { ok: true, params };
 }
 
+/** Param-form initial values from declared defaults (quick-convert
+ *  Run-now + workflow-profile composer form prefill). Secret refs
+ *  are never prefilled from a default. */
+export function paramDefaultValues(
+  specs: WorkflowParamSpec[],
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const spec of specs) {
+    if (spec.default === undefined || spec.type === "secret_ref") continue;
+    out[spec.name] = typeof spec.default === "string"
+      ? spec.default
+      : typeof spec.default === "object"
+        ? JSON.stringify(spec.default)
+        : String(spec.default);
+  }
+  return out;
+}
+
+/** Params the user must supply: required, no default, and not the
+ *  `prompt` param the composer text fills server-side. */
+export function requiredParamSpecs(
+  specs: WorkflowParamSpec[],
+): WorkflowParamSpec[] {
+  return specs.filter((s) => s.required && s.default === undefined
+    && s.name !== "prompt");
+}
+
+const parseMaybeJson = (v: any): any => {
+  if (typeof v !== "string") return v;
+  try { return JSON.parse(v); } catch { return v; }
+};
+
+/** Final output of a workflow run snapshot: active token payload at
+ *  an end place (definition `is_end`, else `done`), else the last
+ *  completed transition's output. Null while nothing has landed. */
+export function workflowRunOutput(run: any): any {
+  if (!run) return null;
+  const endKeys = new Set<string>(
+    (run.definition?.places ?? [])
+      .filter((p: any) => p.is_end).map((p: any) => p.key));
+  if (!endKeys.size) endKeys.add("done");
+  const token = [...(run.tokens ?? [])].reverse().find(
+    (t: any) => endKeys.has(t.place_key) && t.state === "active"
+      && t.payload_json != null);
+  if (token) return parseMaybeJson(token.payload_json);
+  const exec = [...(run.transition_executions ?? [])].reverse().find(
+    (e: any) => e.status === "completed" && e.output_json != null);
+  return exec ? parseMaybeJson(exec.output_json) : null;
+}
+
+/** Human result text for a run snapshot (mirrors the bridge's
+ *  AG-UI rendering: latest-file shape readable, else text/JSON —
+ *  never a fabricated summary). Null = no output yet. */
+export function workflowRunResultText(run: any): string | null {
+  const output = workflowRunOutput(run);
+  if (output == null) return null;
+  if (typeof output === "string") return output;
+  if (typeof output.path === "string"
+      && typeof output.first_line === "string") {
+    return `Latest file: ${output.path}\nFirst line: ${output.first_line}`
+      + (output.truncated ? "\n(first line truncated)" : "");
+  }
+  if (typeof output.text === "string" && output.text) return output.text;
+  return JSON.stringify(output, null, 2);
+}
+
+/** Latest user prompt message (quick convert's source: the most
+ *  recent prompt unit, no scope picking). */
+export function latestPromptMessage(messages: any[]): any | null {
+  const users = (messages ?? []).filter((m) => m?.role === "user");
+  if (!users.length) return null;
+  return [...users].sort((a, b) =>
+    (a.sequence ?? 0) - (b.sequence ?? 0)
+    || String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")))
+    .at(-1) ?? null;
+}
+
 /** Server typed validation errors ride in the error string as JSON. */
 export function formatWorkflowError(body: any, fallback: string): string {
   const message = body?.error;
@@ -821,16 +898,24 @@ export function ProposalReview({ proposal }: { proposal: any }) {
           {shortId(proposal.workflow_template_revision_id)} of template{" "}
           {shortId(proposal.workflow_template_id)} (hash{" "}
           {String(proposal.definition_hash ?? "").slice(0, 12)}…) — run it
-          from the Run workflow tab.
+          now below, or later from the Run workflow tab.
         </p>
       ) : null}
     </div>
   );
 }
 
-export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
+export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
+  quick = false, onPublished }: {
   rest: RestFn;
   conversationId: string;
+  /** Bound workspace for Run-now (conversation binding is the
+   *  server-side default when omitted). */
+  workspaceId?: string;
+  /** One-click quick convert: auto-propose from the LATEST prompt
+   *  unit (no scope picking), review, Publish, then Run now. The
+   *  manual scope picker stays one toggle away. */
+  quick?: boolean;
   onPublished?: () => void;
 }) {
   const [messages, setMessages] = useState<any[]>([]);
@@ -846,6 +931,16 @@ export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  // Quick mode hides the scope picker until asked; manual mode is
+  // the original explicit-scope flow, unchanged.
+  const [manual, setManual] = useState(!quick);
+  const [quickPrompt, setQuickPrompt] = useState<any>(null);
+  const [runParamValues, setRunParamValues] =
+    useState<Record<string, string>>({});
+  const [run, setRun] = useState<any>(null);
+  const [runBusy, setRunBusy] = useState(false);
+  const watchRef = useRef(0);
+  useEffect(() => () => { watchRef.current += 1; }, []);
 
   useEffect(() => {
     let live = true;
@@ -860,10 +955,26 @@ export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
         setMessages(items);
         const firstUser = items.find((m: any) => m.role === "user");
         if (firstUser) setPromptMessageId(firstUser.id);
+        if (quick) {
+          const latest = latestPromptMessage(items);
+          if (!latest) {
+            setError("No user prompt in this conversation yet — send a "
+              + "prompt first, then convert it to a workflow.");
+            return;
+          }
+          setQuickPrompt(latest);
+          setPromptMessageId(latest.id);
+          void proposeScope(
+            { kind: "prompt_unit", message_id: latest.id },
+            `Workflow: ${messageExcerpt(latest)}`.slice(0, 120));
+        }
       } catch { /* scope picker stays empty; server validates */ }
     })();
     return () => { live = false; };
-  }, [rest, conversationId]);
+    // proposeScope is stable enough for the one-shot auto-propose;
+    // re-running on its identity would re-propose.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rest, conversationId, quick]);
 
   const branches = useMemo(() => {
     const seen = new Set<string>();
@@ -874,22 +985,11 @@ export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
   const toggle = (list: string[], set: (v: string[]) => void, value: string) =>
     set(list.includes(value) ? list.filter((v) => v !== value) : [...list, value]);
 
-  const propose = useCallback(async (revise: boolean) => {
-    const built = buildConversionScope(kind, {
-      promptMessageId,
-      branchId,
-      messageIds: selectedMessages,
-      parts: selectedParts.map((key) => {
-        const [message_id, index] = key.split("#");
-        return { message_id, part_index: Number(index) };
-      }),
-    });
-    if (!built.ok) {
-      setError(built.error);
-      return;
-    }
+  const proposeScope = useCallback(async (
+    scope: any, nameOverride?: string, revise = false,
+  ) => {
     let llmDraft: any;
-    if (llmDraftText.trim()) {
+    if (!nameOverride && llmDraftText.trim()) {
       const parsed = parseTemplateImport(llmDraftText);
       if (!parsed.ok) {
         setError(`LLM draft JSON: ${parsed.error}`);
@@ -901,16 +1001,18 @@ export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
     setError("");
     setNotice("");
     setAck(false);
+    setRun(null);
     try {
       const path = revise && proposal?.id
         ? `/workflow-proposals/${proposal.id}/revise`
         : "/workflow-proposals";
+      const workflowName = (nameOverride ?? name).trim();
       const res = await rest(path, {
         method: "POST",
         body: JSON.stringify({
           conversation_id: conversationId,
-          ...(name.trim() ? { name: name.trim() } : {}),
-          scope: built.scope,
+          ...(workflowName ? { name: workflowName } : {}),
+          scope,
           ...(llmDraft ? { llm_draft: llmDraft } : {}),
         }),
       });
@@ -928,8 +1030,25 @@ export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
     } finally {
       setBusy(false);
     }
+  }, [llmDraftText, name, conversationId, proposal, rest]);
+
+  const propose = useCallback(async (revise: boolean) => {
+    const built = buildConversionScope(kind, {
+      promptMessageId,
+      branchId,
+      messageIds: selectedMessages,
+      parts: selectedParts.map((key) => {
+        const [message_id, index] = key.split("#");
+        return { message_id, part_index: Number(index) };
+      }),
+    });
+    if (!built.ok) {
+      setError(built.error);
+      return;
+    }
+    await proposeScope(built.scope, undefined, revise);
   }, [kind, promptMessageId, branchId, selectedMessages, selectedParts,
-    llmDraftText, name, conversationId, proposal, rest]);
+    proposeScope]);
 
   const publish = useCallback(async () => {
     if (!proposal?.id) return;
@@ -946,7 +1065,9 @@ export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
         return;
       }
       setProposal(body);
-      setNotice("Published immutable revision — the proposal itself never ran.");
+      setRunParamValues(paramDefaultValues(body.definition?.params ?? []));
+      setNotice("Published immutable revision — the proposal itself never ran. "
+        + "Run it now below, or later from the Run workflow tab.");
       onPublished?.();
     } catch (e: any) {
       setError(`Publish failed: ${e?.message ?? e}`);
@@ -955,14 +1076,94 @@ export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
     }
   }, [proposal, ack, rest, onPublished]);
 
+  // Run now: launch the just-published revision with the prefilled
+  // params form, bound to the conversation's workspace, and watch
+  // the snapshot until it settles (viewer + result below).
+  const runNow = useCallback(async () => {
+    if (!proposal?.workflow_template_id) return;
+    const specs: WorkflowParamSpec[] = proposal.definition?.params ?? [];
+    const coerced = coerceParams(specs, runParamValues);
+    if (!coerced.ok) {
+      setError(coerced.error);
+      return;
+    }
+    setRunBusy(true);
+    setError("");
+    try {
+      const res = await rest("/workflow-runs", {
+        method: "POST",
+        headers: { "idempotency-key": crypto.randomUUID() },
+        body: JSON.stringify({
+          conversation_id: conversationId,
+          template_id: proposal.workflow_template_id,
+          ...(proposal.workflow_template_revision_id
+            ? { template_revision_id: proposal.workflow_template_revision_id }
+            : {}),
+          params: coerced.params,
+          ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError(formatWorkflowError(body,
+          `Workflow launch failed (${res.status})`));
+        return;
+      }
+      const runId = body.workflow_run_id;
+      const generation = ++watchRef.current;
+      for (;;) {
+        const snapRes = await rest(`/workflow-runs/${runId}`);
+        if (!snapRes.ok) {
+          setError(formatWorkflowError(
+            await snapRes.json().catch(() => null),
+            `Run status failed (${snapRes.status})`));
+          return;
+        }
+        const snapshot = await snapRes.json();
+        if (watchRef.current !== generation) return;
+        setRun(snapshot);
+        if (["completed", "failed", "cancelled", "needs_reconciliation"]
+            .includes(snapshot.status)) return;
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    } catch (e: any) {
+      setError(`Workflow launch failed: ${e?.message ?? e}`);
+    } finally {
+      setRunBusy(false);
+    }
+  }, [proposal, runParamValues, rest, conversationId, workspaceId]);
+
   const flags = proposalReviewFlags(proposal);
+  const runSpecs: WorkflowParamSpec[] = proposal?.definition?.params ?? [];
+  const resultText = workflowRunResultText(run);
   return (
     <div data-slot="workflow-convert" aria-label="Create workflow from this conversation">
-      <p className="hint">
-        Convert an explicit slice of this conversation into a reviewed,
-        non-executable proposal. Tool calls become agent transitions with
-        provenance; nothing runs until you publish an immutable revision.
-      </p>
+      {quick && !manual ? (
+        <div data-slot="workflow-quick-convert">
+          <p className="hint">
+            <strong>Convert to workflow</strong> — one click proposed a
+            workflow from your latest prompt
+            {quickPrompt ? <>: “{messageExcerpt(quickPrompt)}”</> : null}.
+            Review the graph, inferred parameters and side-effect
+            classifications, then Publish and Run now. Nothing runs
+            until you publish.
+          </p>
+          {busy && !proposal ? (
+            <p className="hint" role="status">Proposing workflow…</p>
+          ) : null}
+          <button type="button" className="btn btn-ghost"
+            onClick={() => setManual(true)}>
+            Choose scope manually…
+          </button>
+        </div>
+      ) : (
+        <p className="hint">
+          Convert an explicit slice of this conversation into a reviewed,
+          non-executable proposal. Tool calls become agent transitions with
+          provenance; nothing runs until you publish an immutable revision.
+        </p>
+      )}
+      {manual ? (<>
       <label className="field">
         <span>Source scope</span>
         <select value={kind} aria-label="Conversion scope"
@@ -1053,6 +1254,7 @@ export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
           </button>
         ) : null}
       </div>
+      </>) : null}
       <ProposalReview proposal={proposal} />
       {proposal?.status === "validated" ? (
         <>
@@ -1067,9 +1269,64 @@ export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
           <button type="button" className="btn btn-primary"
             disabled={busy || (flags.length > 0 && !ack)}
             onClick={() => void publish()}>
-            Publish immutable revision
+            {quick && !manual ? "Publish" : "Publish immutable revision"}
           </button>
         </>
+      ) : null}
+      {proposal?.status === "published" ? (
+        <div data-slot="workflow-run-now">
+          <p className="hint">
+            <strong>Run now</strong> — parameters prefilled from the
+            inferred defaults; the run is bound to{" "}
+            {workspaceId
+              ? <>workspace <code>{workspaceId}</code></>
+              : "this conversation's bound workspace (server default if none)"}.
+          </p>
+          {runSpecs.map((spec) => (
+            <label className="field" key={spec.name}>
+              <span>
+                {spec.name} ({spec.type}{spec.required ? ", required" : ""})
+                {spec.description ? ` — ${spec.description}` : ""}
+              </span>
+              <input
+                value={runParamValues[spec.name] ?? ""}
+                aria-label={`Run parameter ${spec.name}`}
+                placeholder={spec.type === "secret_ref"
+                  ? "secret reference (never plaintext)"
+                  : spec.default !== undefined
+                    ? `default: ${JSON.stringify(spec.default)}`
+                    : ""}
+                onChange={(e) => setRunParamValues((prev) => ({
+                  ...prev, [spec.name]: e.target.value,
+                }))}
+              />
+            </label>
+          ))}
+          <button type="button" className="btn btn-primary"
+            disabled={runBusy} onClick={() => void runNow()}>
+            {runBusy ? "Running…" : "Run now"}
+          </button>
+          {run ? (
+            <>
+              <ExecutableWorkflowView
+                definition={run.definition ?? proposal.definition}
+                tokens={run.tokens}
+                executions={run.transition_executions}
+                status={run.status}
+              />
+              <p className="hint" role="status"
+                data-slot="workflow-run-now-status">
+                Run {run.workflow_run_id} · {run.status}
+                {run.failure
+                  ? ` · failure ${JSON.stringify(run.failure)}` : ""}
+              </p>
+              {resultText ? (
+                <pre className="rx-workflow-result" role="status"
+                  data-slot="workflow-run-result">{resultText}</pre>
+              ) : null}
+            </>
+          ) : null}
+        </div>
       ) : null}
       {notice ? <p className="hint" role="status">{notice}</p> : null}
       {error ? <p className="rx-error" role="alert">{error}</p> : null}
@@ -1231,11 +1488,14 @@ export function WorkflowTelemetryPanel({ rest, run, onChanged }: {
   );
 }
 
-export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initialTab = "run" }: {
+export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
+  initialTab = "run", quickConvert = false }: {
   rest: RestFn;
   conversationId: string;
   workspaceId?: string;
   initialTab?: "run" | "create" | "convert";
+  /** Open the convert tab in one-click quick mode (latest prompt). */
+  quickConvert?: boolean;
 }) {
   const [tab, setTab] = useState<"run" | "create" | "convert">(initialTab);
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
@@ -1456,6 +1716,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initial
       </div>
       {tab === "convert" ? (
         <WorkflowConvertPanel rest={rest} conversationId={conversationId}
+          workspaceId={workspaceId} quick={quickConvert}
           onPublished={() => void refreshTemplates()} />
       ) : tab === "create" ? (
         <>
@@ -1560,6 +1821,12 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initial
                 : ""}
               {run.failure ? ` · failure ${JSON.stringify(run.failure)}` : ""}
             </p>
+          ) : null}
+          {run && workflowRunResultText(run) ? (
+            <pre className="rx-workflow-result" role="status"
+              data-slot="workflow-run-result">
+              {workflowRunResultText(run)}
+            </pre>
           ) : null}
           {events.length ? (
             <p className="hint" data-slot="workflow-run-events">
