@@ -912,6 +912,18 @@ pub async fn ensure_session(
     st: &AppState,
     session_record_id: &str,
 ) -> anyhow::Result<Arc<AcpHandle>> {
+    ensure_session_with_cwd(st, session_record_id, None, None).await
+}
+
+/// Pilot: workflow agent tasks pin workspace/worktree on the run, so
+/// their session record carries an explicit cwd/workspace instead of
+/// inheriting whatever the conversation is currently bound to.
+pub async fn ensure_session_with_cwd(
+    st: &AppState,
+    session_record_id: &str,
+    cwd_override: Option<&str>,
+    workspace_override: Option<Option<&str>>,
+) -> anyhow::Result<Arc<AcpHandle>> {
     let sess = fetch_one(
         &st.pool,
         "SELECT * FROM acp_sessions WHERE id = ?",
@@ -933,7 +945,12 @@ pub async fn ensure_session(
         &[json!(sess["conversation_id"].as_str().unwrap_or(""))],
     )
     .await?;
-    let cwd = desired_cwd(st, conv.as_ref()).await;
+    let cwd = match cwd_override {
+        Some(c) => crate::config::Config::absolutize(std::path::Path::new(c))
+            .to_string_lossy()
+            .to_string(),
+        None => desired_cwd(st, conv.as_ref()).await,
+    };
     {
         // Reuse the live handle only if it was created in this cwd.
         let existing = st.acp.lock().await.sessions.get(session_record_id).cloned();
@@ -1131,10 +1148,18 @@ pub async fn ensure_session(
         )
         .await;
     }
+    let session_workspace = match workspace_override {
+        Some(w) => w.map(|w| json!(w)).unwrap_or(Value::Null),
+        None => conv
+            .as_ref()
+            .and_then(|c| c["primary_workspace_id"].as_str())
+            .map(|w| json!(w))
+            .unwrap_or(Value::Null),
+    };
     execute(&st.pool,
         "UPDATE acp_sessions SET acp_session_id=?, status='active', protocol_revision=?, cwd=?, workspace_id=?, updated_at=? WHERE id=?",
         &[json!(acp_id), json!(version.to_string()), json!(cwd),
-          conv.as_ref().and_then(|c| c["primary_workspace_id"].as_str()).map(|w| json!(w)).unwrap_or(Value::Null),
+          session_workspace,
           json!(now_rfc3339()), json!(session_record_id)]).await?;
     st.acp
         .lock()
@@ -1246,7 +1271,7 @@ async fn move_token(st: &AppState, run_id: &str, place_key: &str, state: &str) {
     .await;
 }
 
-fn capability_for_tool(params: &Value) -> String {
+pub(crate) fn capability_for_tool(params: &Value) -> String {
     match params["toolCall"]["kind"].as_str().unwrap_or("") {
         "execute" => "shell.exec".into(),
         "edit" | "delete" | "move" => "fs.write".into(),
@@ -1261,7 +1286,7 @@ fn capability_for_tool(params: &Value) -> String {
 /// supersedes the session; an Always-Allow grant for that workspace
 /// must survive it), and by target path when the grant is path-scoped:
 /// canonical prefix-boundary containment, never string prefix.
-async fn find_grant(
+pub(crate) async fn find_grant(
     st: &AppState,
     session_record_id: &str,
     workspace_id: Option<&str>,

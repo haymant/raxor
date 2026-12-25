@@ -2,9 +2,13 @@
 
 **Status:** Accepted (LI, 2026-12-25) — explicit reversal of the
 projection-only decision in `docs/ADR.md` §10 and `docs/WAVES.md` E7.
-Slice 1 (deterministic-only workflow launch, §15.1–7) is implemented
-behind the opt-in `RAXOR_WORKFLOWS=1` flag; Pilot/Wave R2/R4/R5
-criteria (§15.8–20) remain future work and must not be claimed yet.
+Slice 1 (deterministic-only workflow launch, §15.1–7) and the Pilot
+agent-task wave (§15.8–12: `raxor.agent_task` ACP execution, gates,
+retry/unknown-effect reconciliation, cancellation, restart recovery,
+dynamic expansion overlays) are implemented behind the opt-in
+`RAXOR_WORKFLOWS=1` flag. Conversation conversion (§15.13) and Wave
+R2/R4/R5 criteria (§15.14–20) remain future work and must not be
+claimed yet.
 
 **LI decisions recorded at acceptance (2026-12-25):**
 
@@ -21,8 +25,7 @@ criteria (§15.8–20) remain future work and must not be claimed yet.
   remains available.
 - Registered handlers: `builtin.validate`, `builtin.map`,
   `builtin.join`, `builtin.copy_artifact`, and `raxor.agent_task`
-  (registry spec pinned now; execution is a typed stub failure
-  until the Pilot slice).
+  (Pilot execution implemented; see status above).
 **Repository:** `https://github.com/haymant/raxor`
 **Audience:** Raxor maintainers and implementation agents
 **Date:** 2026-12-25

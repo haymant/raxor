@@ -406,15 +406,20 @@ pub fn handler_registry() -> Vec<HandlerSpec> {
             retryable_error_classes: vec!["artifact_not_found".into()],
         },
         HandlerSpec {
-            // Registered now so templates can pin it; execution is the
-            // Pilot slice (ACP agent task). Until then it fails typed.
+            // Pilot (§15.8-12): ACP agent task dispatched by the
+            // server executor. Only failures the executor proves had
+            // no external effect are retryable; unknown effects are
+            // reconciled, never blindly replayed (§12).
             handler_key: "raxor.agent_task".into(),
             schema_version: 1,
             input_schema: obj.clone(),
             output_schema: obj,
             effect_class: EffectClass::ExternalNonIdempotent,
             supports_cancel: true,
-            retryable_error_classes: vec![],
+            retryable_error_classes: vec![
+                "agent_error".into(),
+                "transport_closed_before_dispatch".into(),
+            ],
         },
     ]
 }
@@ -922,8 +927,8 @@ pub fn execute_builtin(
             retryable: false,
         }),
         "raxor.agent_task" => Err(HandlerFailure {
-            error_class: "not_implemented".into(),
-            message: "raxor.agent_task execution lands in the Pilot slice".into(),
+            error_class: "internal".into(),
+            message: "raxor.agent_task is dispatched by the server ACP executor".into(),
             retryable: false,
         }),
         other => Err(HandlerFailure {
@@ -932,6 +937,665 @@ pub fn execute_builtin(
             retryable: false,
         }),
     }
+}
+
+// ---------- raxor.agent_task args + context policy (Pilot §7.3-7.4) ----------
+
+pub const AGENT_CONTEXT_SCHEMA: &str = "raxor.agent_context.v1";
+pub const EXPANSION_SCHEMA: &str = "raxor.workflow-expansion.v1";
+pub const MAX_CONTEXT_BYTES: usize = 262_144;
+pub const DEFAULT_CONTEXT_BYTES: usize = 32_768;
+
+/// Explicit bounded context policy (§15.8): the agent receives exactly
+/// the declared params/token fields (plus explicitly bounded history
+/// when declared) — never an implied unseen transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextPolicy {
+    /// "none" | "all" | [param names]. Default "none": params are
+    /// opt-in per field.
+    #[serde(default)]
+    pub include_params: Value,
+    /// Token place keys to include. Default: the transition's
+    /// consuming input places (resolved by the server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_tokens: Option<Vec<String>>,
+    #[serde(default = "default_context_bytes")]
+    pub max_bytes: usize,
+    /// {"mode":"none"} (default) or
+    /// {"mode":"recent_messages","max_messages":N<=20}.
+    #[serde(default)]
+    pub history: Value,
+}
+fn default_context_bytes() -> usize {
+    DEFAULT_CONTEXT_BYTES
+}
+impl Default for ContextPolicy {
+    fn default() -> Self {
+        Self {
+            include_params: json!("none"),
+            include_tokens: None,
+            max_bytes: DEFAULT_CONTEXT_BYTES,
+            history: json!({"mode": "none"}),
+        }
+    }
+}
+impl ContextPolicy {
+    pub fn history_mode(&self) -> &str {
+        self.history["mode"].as_str().unwrap_or("none")
+    }
+    pub fn history_max_messages(&self) -> usize {
+        self.history["max_messages"].as_u64().unwrap_or(0) as usize
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentTaskArgs {
+    pub profile_id: String,
+    pub profile_revision: Option<i64>,
+    pub instruction: String,
+    pub context_policy: ContextPolicy,
+    /// Planning transition: agent returns proposed child work that
+    /// the server validates into a GraphExpanded overlay (§7.4).
+    pub expand: bool,
+    /// "branch" (default: denial routes via error_place / failure
+    /// tokens) or "continue" (agent result stands despite denial).
+    pub on_denial: String,
+    /// Expansion depth injected by the overlay builder (0 = pinned).
+    pub depth: u32,
+}
+
+pub fn parse_agent_args(args: &Value) -> Result<AgentTaskArgs, HandlerFailure> {
+    let bad = |m: &str| HandlerFailure {
+        error_class: "validation".into(),
+        message: m.into(),
+        retryable: false,
+    };
+    let obj = if args.is_null() {
+        json!({})
+    } else {
+        args.clone()
+    };
+    if !obj.is_object() {
+        return Err(bad("raxor.agent_task args must be an object"));
+    }
+    let context_policy: ContextPolicy = match obj.get("context_policy") {
+        None | Some(Value::Null) => ContextPolicy::default(),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| bad(&format!("context_policy invalid: {e}")))?,
+    };
+    Ok(AgentTaskArgs {
+        profile_id: obj["profile_id"].as_str().unwrap_or("default").to_string(),
+        profile_revision: obj["profile_revision"].as_i64(),
+        instruction: obj["instruction"].as_str().unwrap_or("").to_string(),
+        context_policy,
+        expand: obj["expand"].as_bool().unwrap_or(false),
+        on_denial: obj["on_denial"].as_str().unwrap_or("branch").to_string(),
+        depth: obj["_depth"].as_u64().unwrap_or(0) as u32,
+    })
+}
+
+fn validate_agent_args(
+    t: &TemplateTransition,
+    def: &TemplateDefinition,
+    path: &str,
+    errors: &mut Vec<TemplateError>,
+) {
+    let args = if t.args.is_null() {
+        json!({})
+    } else {
+        t.args.clone()
+    };
+    let Some(obj) = args.as_object() else {
+        return; // args_not_object already reported
+    };
+    let allowed = [
+        "profile_id",
+        "profile_revision",
+        "instruction",
+        "context_policy",
+        "expand",
+        "on_denial",
+    ];
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            errors.push(TemplateError::new(
+                "unknown_agent_arg",
+                &format!("{path}/args/{key}"),
+                format!("raxor.agent_task arg {key} is not declared"),
+            ));
+        }
+    }
+    if let Some(v) = obj.get("profile_id") {
+        if v.as_str()
+            .map(|s| s.is_empty() || s.len() > 128)
+            .unwrap_or(true)
+        {
+            errors.push(TemplateError::new(
+                "invalid_agent_arg",
+                &format!("{path}/args/profile_id"),
+                "profile_id must be a non-empty string",
+            ));
+        }
+    }
+    if let Some(v) = obj.get("profile_revision") {
+        if v.as_i64().map(|n| n < 1).unwrap_or(true) {
+            errors.push(TemplateError::new(
+                "invalid_agent_arg",
+                &format!("{path}/args/profile_revision"),
+                "profile_revision must be an integer >= 1",
+            ));
+        }
+    }
+    if let Some(v) = obj.get("instruction") {
+        if v.as_str().map(|s| s.len() > 8192).unwrap_or(true) {
+            errors.push(TemplateError::new(
+                "invalid_agent_arg",
+                &format!("{path}/args/instruction"),
+                "instruction must be a string of at most 8192 bytes",
+            ));
+        }
+    }
+    if let Some(v) = obj.get("on_denial") {
+        if !matches!(v.as_str(), Some("branch") | Some("continue")) {
+            errors.push(TemplateError::new(
+                "invalid_agent_arg",
+                &format!("{path}/args/on_denial"),
+                "on_denial must be \"branch\" or \"continue\"",
+            ));
+        }
+    }
+    if obj.get("expand").and_then(|v| v.as_bool()) == Some(true)
+        && (def.bounds.max_dynamic_nodes == 0 || def.bounds.max_depth == 0)
+    {
+        errors.push(TemplateError::new(
+            "expansion_unbounded",
+            &format!("{path}/args/expand"),
+            "expand requires bounds.max_dynamic_nodes > 0 and bounds.max_depth > 0",
+        ));
+    }
+    if let Some(cp) = obj.get("context_policy") {
+        let cpath = format!("{path}/args/context_policy");
+        let parsed: Result<ContextPolicy, _> = serde_json::from_value(cp.clone());
+        match parsed {
+            Err(e) => errors.push(TemplateError::new(
+                "invalid_context_policy",
+                &cpath,
+                format!("context_policy invalid: {e}"),
+            )),
+            Ok(policy) => {
+                match &policy.include_params {
+                    Value::String(s) if s == "none" || s == "all" => {}
+                    Value::Array(names) => {
+                        for n in names {
+                            let ok = n
+                                .as_str()
+                                .map(|name| def.params.iter().any(|p| p.name == name))
+                                .unwrap_or(false);
+                            if !ok {
+                                errors.push(TemplateError::new(
+                                    "invalid_context_policy",
+                                    &format!("{cpath}/include_params"),
+                                    format!("include_params entry {n} is not a declared parameter"),
+                                ));
+                            }
+                        }
+                    }
+                    _ => errors.push(TemplateError::new(
+                        "invalid_context_policy",
+                        &format!("{cpath}/include_params"),
+                        "include_params must be \"none\", \"all\", or an array of parameter names",
+                    )),
+                }
+                if let Some(places) = &policy.include_tokens {
+                    for place in places {
+                        if def.place(place).is_none() {
+                            errors.push(TemplateError::new(
+                                "invalid_context_policy",
+                                &format!("{cpath}/include_tokens"),
+                                format!("include_tokens place {place} is not declared"),
+                            ));
+                        }
+                    }
+                }
+                if policy.max_bytes < 256 || policy.max_bytes > MAX_CONTEXT_BYTES {
+                    errors.push(TemplateError::new(
+                        "invalid_context_policy",
+                        &format!("{cpath}/max_bytes"),
+                        format!("max_bytes must be 256..={MAX_CONTEXT_BYTES}"),
+                    ));
+                }
+                match policy.history_mode() {
+                    "none" => {}
+                    "recent_messages" => {
+                        let n = policy.history_max_messages();
+                        if n == 0 || n > 20 {
+                            errors.push(TemplateError::new(
+                                "invalid_context_policy",
+                                &format!("{cpath}/history"),
+                                "recent_messages max_messages must be 1..=20",
+                            ));
+                        }
+                    }
+                    other => errors.push(TemplateError::new(
+                        "invalid_context_policy",
+                        &format!("{cpath}/history"),
+                        format!("history mode {other} is not supported (none|recent_messages)"),
+                    )),
+                }
+            }
+        }
+    }
+}
+
+/// Build the exact bounded package transmitted to the agent (§15.8).
+/// `params`/`tokens` are already policy-selected by the caller;
+/// `history` is empty unless the policy declared bounded history.
+/// Fails typed when the package exceeds the declared byte bound —
+/// context is never silently truncated or silently widened.
+#[allow(clippy::too_many_arguments)]
+pub fn build_context_package(
+    workflow_run_id: &str,
+    transition_key: &str,
+    attempt: i64,
+    instruction: &str,
+    policy: &ContextPolicy,
+    selected_params: Value,
+    selected_tokens: Value,
+    history: Vec<Value>,
+) -> Result<(Value, String), HandlerFailure> {
+    // Secret references are never transmitted, even when a token
+    // payload carried the params object upstream: the reference
+    // name itself is redacted in the package.
+    fn scrub_secret_refs(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                if is_secret_ref(v) {
+                    return json!({"secret_ref": "[redacted]"});
+                }
+                Value::Object(
+                    map.iter()
+                        .map(|(k, val)| (k.clone(), scrub_secret_refs(val)))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(scrub_secret_refs).collect()),
+            other => other.clone(),
+        }
+    }
+    let package = json!({
+        "schema_version": AGENT_CONTEXT_SCHEMA,
+        "workflow_run_id": workflow_run_id,
+        "transition_key": transition_key,
+        "attempt": attempt,
+        "instruction": instruction,
+        "params": scrub_secret_refs(&selected_params),
+        "tokens": scrub_secret_refs(&selected_tokens),
+        "context_policy": serde_json::to_value(policy).unwrap_or(json!({})),
+        "history": scrub_secret_refs(&Value::Array(history)),
+        "note": "Only the fields in this package were transmitted. \
+                 No other conversation transcript, tool internals, or \
+                 hidden agent state is included unless listed under \
+                 history per the declared context_policy.",
+    });
+    let bytes = canonical_json(&package).len();
+    if bytes > policy.max_bytes {
+        return Err(HandlerFailure {
+            error_class: "context_too_large".into(),
+            message: format!(
+                "context package is {bytes} bytes, exceeding declared max_bytes {}",
+                policy.max_bytes
+            ),
+            retryable: false,
+        });
+    }
+    let hash = sha256_hex(canonical_json(&package).as_bytes());
+    Ok((package, hash))
+}
+
+/// Select policy-declared params. Secret references stay references.
+pub fn select_params(policy: &ContextPolicy, params: &Value) -> Value {
+    match &policy.include_params {
+        Value::String(s) if s == "all" => params.clone(),
+        Value::Array(names) => {
+            let mut out = Map::new();
+            for n in names.iter().filter_map(|n| n.as_str()) {
+                if let Some(v) = params.get(n) {
+                    out.insert(n.to_string(), v.clone());
+                }
+            }
+            Value::Object(out)
+        }
+        _ => json!({}),
+    }
+}
+
+// ---------- dynamic expansion overlays (§7.2/§7.4) ----------
+
+/// Parse proposed child work from agent output text: a ```json fence
+/// or a bare JSON object carrying {"children":[...]}. The result is
+/// data for validation, never an instruction to bypass the scheduler.
+pub fn parse_child_work(text: &str) -> Result<Vec<Value>, String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("```") {
+        let after = &rest[start + 3..];
+        let after = after.strip_prefix("json").unwrap_or(after);
+        match after.find("```") {
+            Some(end) => {
+                candidates.push(after[..end].trim().to_string());
+                rest = &after[end + 3..];
+            }
+            None => break,
+        }
+    }
+    if let (Some(a), Some(b)) = (text.find('{'), text.rfind('}')) {
+        if b > a {
+            candidates.push(text[a..=b].to_string());
+        }
+    }
+    for cand in candidates {
+        if let Ok(v) = serde_json::from_str::<Value>(&cand) {
+            if let Some(children) = v["children"].as_array() {
+                return Ok(children.clone());
+            }
+            if let Some(children) = v.as_array() {
+                return Ok(children.clone());
+            }
+        }
+    }
+    Err("agent output contains no {\"children\":[...]} child-work proposal".into())
+}
+
+/// Validate proposed child work against template bounds and build the
+/// durable overlay (added places/transitions/arcs + child input
+/// payloads). The pinned revision is never mutated; runtime lookup
+/// is pinned ∪ overlays in event order (§7.2).
+#[allow(clippy::too_many_arguments)]
+pub fn build_expansion_overlay(
+    def: &TemplateDefinition,
+    parent_transition_key: &str,
+    parent_outputs: &[String],
+    expansion_id: &str,
+    children: &[Value],
+    existing_dynamic_nodes: usize,
+    parent_depth: u32,
+    parent_output: &Value,
+) -> Result<Value, Vec<TemplateError>> {
+    let mut errors = Vec::new();
+    let depth = parent_depth + 1;
+    if depth > def.bounds.max_depth {
+        errors.push(TemplateError::new(
+            "expansion_depth",
+            "/children",
+            format!(
+                "expansion depth {depth} exceeds bounds.max_depth {}",
+                def.bounds.max_depth
+            ),
+        ));
+    }
+    if children.is_empty() {
+        errors.push(TemplateError::new(
+            "expansion_empty",
+            "/children",
+            "child work proposal must contain at least one child",
+        ));
+    }
+    // Nodes added: per child an in-place, out-place, transition; plus
+    // one join transition.
+    let added_nodes = children.len() * 3 + 1;
+    if existing_dynamic_nodes + added_nodes > def.bounds.max_dynamic_nodes as usize {
+        errors.push(TemplateError::new(
+            "expansion_bounds",
+            "/children",
+            format!(
+                "expansion adds {added_nodes} nodes; {existing_dynamic_nodes} existing + \
+                 {added_nodes} exceeds bounds.max_dynamic_nodes {}",
+                def.bounds.max_dynamic_nodes
+            ),
+        ));
+    }
+    if parent_outputs.is_empty() {
+        errors.push(TemplateError::new(
+            "expansion_no_output",
+            "/children",
+            "planning transition has no output place to join into",
+        ));
+    }
+    let prefix = format!("exp-{expansion_id}");
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut places: Vec<Value> = Vec::new();
+    let mut transitions: Vec<Value> = Vec::new();
+    let mut arcs: Vec<Value> = Vec::new();
+    let mut child_inputs: Vec<Value> = Vec::new();
+    for (i, child) in children.iter().enumerate() {
+        let cpath = format!("/children/{i}");
+        let key = child["key"].as_str().unwrap_or("");
+        if !valid_key(key) || !seen_keys.insert(key.to_string()) {
+            errors.push(TemplateError::new(
+                "expansion_child_key",
+                &cpath,
+                format!("child key {key:?} is invalid or duplicated"),
+            ));
+            continue;
+        }
+        let handler_key = child["handler_key"].as_str().unwrap_or("");
+        let schema_version = child["handler_schema_version"].as_u64().unwrap_or(1) as u32;
+        if lookup_handler(handler_key, schema_version).is_none() {
+            errors.push(TemplateError::new(
+                "expansion_handler",
+                &cpath,
+                format!("child handler {handler_key} v{schema_version} is not registered"),
+            ));
+            continue;
+        }
+        let mut child_args = if child["args"].is_null() {
+            json!({})
+        } else {
+            child["args"].clone()
+        };
+        if !child_args.is_object() {
+            errors.push(TemplateError::new(
+                "expansion_child_args",
+                &cpath,
+                "child args must be an object",
+            ));
+            continue;
+        }
+        scan_secret_plaintext(&child_args, &cpath, &mut errors);
+        if handler_key == "raxor.agent_task" {
+            // Nested planning is bounded by the same depth rule.
+            if child_args["expand"].as_bool() == Some(true) && depth >= def.bounds.max_depth {
+                errors.push(TemplateError::new(
+                    "expansion_depth",
+                    &cpath,
+                    "nested expand would exceed bounds.max_depth",
+                ));
+            }
+            if let Some(obj) = child_args.as_object_mut() {
+                obj.insert("_depth".into(), json!(depth));
+            }
+            // Reuse template arg validation on a synthetic transition.
+            let synthetic: TemplateTransition = serde_json::from_value(json!({
+                "key": key, "handler_key": handler_key, "args": child_args,
+            }))
+            .unwrap();
+            let mut arg_errors = Vec::new();
+            validate_agent_args(&synthetic, def, &cpath, &mut arg_errors);
+            // _depth is server-injected, not an author error.
+            arg_errors.retain(|e| !e.path.ends_with("/_depth"));
+            errors.extend(arg_errors);
+        }
+        let timeout_ms = child["timeout_ms"].as_u64();
+        if timeout_ms.map(|t| t == 0 || t > 3_600_000).unwrap_or(false) {
+            errors.push(TemplateError::new(
+                "expansion_bounds",
+                &cpath,
+                "child timeout_ms must be 1..=3600000",
+            ));
+        }
+        let in_place = format!("{prefix}-in-{key}");
+        let out_place = format!("{prefix}-out-{key}");
+        let transition_key = format!("{prefix}-{key}");
+        places.push(json!({"key": in_place, "label": format!("{key} input")}));
+        places.push(json!({"key": out_place, "label": format!("{key} output")}));
+        let mut transition = json!({
+            "key": transition_key,
+            "label": child["label"].as_str().unwrap_or(key),
+            "handler_key": handler_key,
+            "handler_schema_version": schema_version,
+            "args": child_args,
+            "join": {"kind": "all", "on_failure": "fail"},
+            "retry": child.get("retry").cloned().unwrap_or(json!({"max_attempts": 1})),
+        });
+        if let Some(t) = timeout_ms {
+            transition["timeout_ms"] = json!(t);
+        }
+        if let Some(ep) = child["error_place"].as_str() {
+            if def.place(ep).is_some() {
+                transition["error_place"] = json!(ep);
+            } else {
+                errors.push(TemplateError::new(
+                    "expansion_child_args",
+                    &cpath,
+                    format!("child error_place {ep} is not a declared place"),
+                ));
+            }
+        }
+        transitions.push(transition);
+        arcs.push(json!({"from": in_place, "to": transition_key}));
+        arcs.push(json!({"from": transition_key, "to": out_place}));
+        arcs.push(json!({"from": out_place, "to": format!("{prefix}-join")}));
+        let input = if child["input"].is_null() {
+            json!({})
+        } else {
+            child["input"].clone()
+        };
+        child_inputs.push(json!({
+            "place": in_place,
+            "child_key": key,
+            "payload": {
+                "child_key": key,
+                "input": input,
+                "parent_transition_key": parent_transition_key,
+                "parent_output": parent_output,
+            },
+        }));
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    transitions.push(json!({
+        "key": format!("{prefix}-join"),
+        "label": "expansion join",
+        "handler_key": "builtin.join",
+        "handler_schema_version": 1,
+        "args": {},
+        "join": {"kind": "all", "on_failure": "fail"},
+        "retry": {"max_attempts": 1},
+    }));
+    for out in parent_outputs {
+        arcs.push(json!({"from": format!("{prefix}-join"), "to": out}));
+    }
+    Ok(json!({
+        "schema_version": EXPANSION_SCHEMA,
+        "expansion_id": expansion_id,
+        "parent_transition_key": parent_transition_key,
+        "depth": depth,
+        "added_nodes": added_nodes,
+        "places": places,
+        "transitions": transitions,
+        "arcs": arcs,
+        "child_inputs": child_inputs,
+        "children": children,
+    }))
+}
+
+/// Runtime graph = pinned revision ∪ accepted overlays in event
+/// order. Replay reconstructs the same graph without the agent.
+pub fn merge_definition(base: &TemplateDefinition, overlays: &[Value]) -> TemplateDefinition {
+    let mut def = base.clone();
+    for overlay in overlays {
+        if let Ok(places) = serde_json::from_value::<Vec<TemplatePlace>>(overlay["places"].clone())
+        {
+            for place in places {
+                if def.place(&place.key).is_none() {
+                    def.places.push(place);
+                }
+            }
+        }
+        if let Ok(transitions) =
+            serde_json::from_value::<Vec<TemplateTransition>>(overlay["transitions"].clone())
+        {
+            for transition in transitions {
+                if def.transition(&transition.key).is_none() {
+                    def.transitions.push(transition);
+                }
+            }
+        }
+        if let Ok(arcs) = serde_json::from_value::<Vec<TemplateArc>>(overlay["arcs"].clone()) {
+            for arc in arcs {
+                if !def
+                    .arcs
+                    .iter()
+                    .any(|a| a.from == arc.from && a.to == arc.to && a.read == arc.read)
+                {
+                    def.arcs.push(arc);
+                }
+            }
+        }
+    }
+    def
+}
+
+// ---------- restart reconciliation classification (§12) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconciliationClass {
+    /// No external effect was dispatched (or the handler is
+    /// pure/local-idempotent): release the claim for a new attempt.
+    SafelyRetryable,
+    /// Provider result is already persisted: harvest it, never
+    /// re-invoke the agent.
+    Queryable,
+    /// A durable gate is pending: wait for the user.
+    WaitingForUser,
+    /// Effect may have happened and cannot be queried: human
+    /// reconciliation required, no blind replay.
+    Unknown,
+}
+
+impl ReconciliationClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ReconciliationClass::SafelyRetryable => "safely_retryable",
+            ReconciliationClass::Queryable => "queryable",
+            ReconciliationClass::WaitingForUser => "waiting_for_user",
+            ReconciliationClass::Unknown => "unknown",
+        }
+    }
+}
+
+pub fn classify_reconciliation(
+    handler_key: &str,
+    prompt_dispatched: bool,
+    provider_completed_with_output: bool,
+    gate_pending: bool,
+) -> ReconciliationClass {
+    if gate_pending {
+        return ReconciliationClass::WaitingForUser;
+    }
+    if provider_completed_with_output {
+        return ReconciliationClass::Queryable;
+    }
+    if handler_key != "raxor.agent_task" {
+        // Deterministic handlers are pure or local-idempotent
+        // (copy_artifact uses a deterministic copy id).
+        return ReconciliationClass::SafelyRetryable;
+    }
+    if !prompt_dispatched {
+        return ReconciliationClass::SafelyRetryable;
+    }
+    ReconciliationClass::Unknown
 }
 
 // ---------- validation (§6.2) ----------
@@ -1386,6 +2050,17 @@ pub fn validate_template(def: &TemplateDefinition) -> Result<(), Vec<TemplateErr
                 grew = true;
             }
         }
+        // Declared failure routing is a real edge for reachability:
+        // a denial/error branch place is reachable via its transition.
+        for t in &def.transitions {
+            if reachable.contains(&t.key) {
+                if let Some(ep) = &t.error_place {
+                    if reachable.insert(ep.clone()) {
+                        grew = true;
+                    }
+                }
+            }
+        }
         if !grew {
             break;
         }
@@ -1398,7 +2073,11 @@ pub fn validate_template(def: &TemplateDefinition) -> Result<(), Vec<TemplateErr
                 format!("place {} is not reachable from a start place", p.key),
             ));
         }
-        let has_in = def.arcs.iter().any(|a| a.to == p.key);
+        let has_in = def.arcs.iter().any(|a| a.to == p.key)
+            || def
+                .transitions
+                .iter()
+                .any(|t| t.error_place.as_deref() == Some(p.key.as_str()));
         let has_out = def.arcs.iter().any(|a| a.from == p.key);
         if p.is_start && has_in {
             errors.push(TemplateError::new(
@@ -1474,6 +2153,18 @@ pub fn validate_template(def: &TemplateDefinition) -> Result<(), Vec<TemplateErr
             ));
         }
         scan_secret_plaintext(&t.args, &format!("{path}/args"), &mut errors);
+        if t.handler_key == "raxor.agent_task" {
+            validate_agent_args(t, def, &path, &mut errors);
+        }
+        if let Some(tmo) = t.timeout_ms {
+            if tmo == 0 || tmo > 3_600_000 {
+                errors.push(TemplateError::new(
+                    "bounds",
+                    &format!("{path}/timeout_ms"),
+                    "timeout_ms must be 1..=3600000",
+                ));
+            }
+        }
         let mut guard_inputs = inputs.clone();
         guard_inputs.extend(def.read_inputs_of(&t.key));
         let mut nodes = 0usize;
@@ -1969,11 +2660,15 @@ mod tests {
         .unwrap();
         assert_eq!(out, json!({"results": [1, 2], "count": 2}));
 
-        // agent_task is registered but fails typed until Pilot.
+        // Pilot: agent_task is server-dispatched (ACP executor), not
+        // a builtin body; only proven no-effect failures retry.
         let spec = lookup_handler("raxor.agent_task", 1).unwrap();
         assert_eq!(spec.effect_class, EffectClass::ExternalNonIdempotent);
+        assert!(spec
+            .retryable_error_classes
+            .contains(&"agent_error".to_string()));
         let err = execute_builtin("raxor.agent_task", &json!({}), &inputs, &ctx).unwrap_err();
-        assert_eq!(err.error_class, "not_implemented");
+        assert_eq!(err.error_class, "internal");
         for key in [
             "builtin.validate",
             "builtin.map",
@@ -2012,5 +2707,183 @@ mod tests {
             json!({}),
         )
         .is_err());
+    }
+    #[test]
+    fn agent_args_context_package_and_policy_validation() {
+        // §15.8: explicit bounded package; params opt-in per field.
+        let mut def = sample_def();
+        def.transitions[1].handler_key = "raxor.agent_task".into();
+        def.transitions[1].args = json!({
+            "profile_id": "default", "profile_revision": 2,
+            "instruction": "summarize",
+            "context_policy": {
+                "include_params": ["name"],
+                "include_tokens": ["checked"],
+                "max_bytes": 4096,
+                "history": {"mode": "none"}
+            }
+        });
+        validate_template(&def).unwrap();
+        let parsed = parse_agent_args(&def.transitions[1].args).unwrap();
+        assert_eq!(parsed.profile_revision, Some(2));
+        let selected = select_params(
+            &parsed.context_policy,
+            &json!({"name": "li", "count": 2, "api": {"secret_ref": "vault://k"}}),
+        );
+        assert_eq!(selected, json!({"name": "li"}));
+        let (package, hash) = build_context_package(
+            "run-1",
+            "map",
+            1,
+            "summarize",
+            &parsed.context_policy,
+            selected,
+            json!({"checked": {"x": 1}}),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(package["history"], json!([]));
+        assert!(package["note"]
+            .as_str()
+            .unwrap()
+            .contains("Only the fields"));
+        assert_eq!(hash.len(), 64);
+        // Oversized package fails typed, never truncates silently.
+        let mut tight = parsed.context_policy.clone();
+        tight.max_bytes = 256;
+        let err = build_context_package(
+            "run-1",
+            "map",
+            1,
+            &"x".repeat(500),
+            &tight,
+            json!({}),
+            json!({}),
+            vec![],
+        )
+        .unwrap_err();
+        assert_eq!(err.error_class, "context_too_large");
+        // Undeclared param / history mode / unbounded expand rejected.
+        def.transitions[1].args["context_policy"]["include_params"] = json!(["nope"]);
+        assert!(validate_template(&def).is_err());
+        def.transitions[1].args["context_policy"]["include_params"] = json!("none");
+        def.transitions[1].args["context_policy"]["history"] = json!({"mode": "everything"});
+        assert!(validate_template(&def).is_err());
+        def.transitions[1].args["context_policy"]["history"] = json!({"mode": "none"});
+        def.transitions[1].args["expand"] = json!(true);
+        assert!(validate_template(&def).is_err(), "expand needs bounds");
+        def.bounds.max_dynamic_nodes = 32;
+        def.bounds.max_depth = 2;
+        validate_template(&def).unwrap();
+    }
+
+    #[test]
+    fn expansion_overlay_bounds_and_replay_union() {
+        let mut def = sample_def();
+        def.bounds.max_dynamic_nodes = 16;
+        def.bounds.max_depth = 1;
+        let children = parse_child_work(
+            "plan:\n```json\n{\"children\":[{\"key\":\"a\",\"handler_key\":\"builtin.map\",\"args\":{\"set\":{\"v\":1}}},{\"key\":\"b\",\"handler_key\":\"builtin.map\"}]}\n```",
+        )
+        .unwrap();
+        assert_eq!(children.len(), 2);
+        let overlay = build_expansion_overlay(
+            &def,
+            "map",
+            &["done".to_string()],
+            "x1",
+            &children,
+            0,
+            0,
+            &json!({"text": "plan"}),
+        )
+        .unwrap();
+        assert_eq!(overlay["added_nodes"], json!(7));
+        let merged = merge_definition(&def, std::slice::from_ref(&overlay));
+        assert!(merged.transition("exp-x1-a").is_some());
+        assert!(merged.transition("exp-x1-join").is_some());
+        assert_eq!(merged.outputs_of("exp-x1-join"), vec!["done".to_string()]);
+        // Replay is idempotent (union dedups by key).
+        let merged2 = merge_definition(&merged, &[overlay]);
+        assert_eq!(merged2.transitions.len(), merged.transitions.len());
+        // Bounds: node budget, depth, unknown handler, duplicate key.
+        assert!(build_expansion_overlay(
+            &def,
+            "map",
+            &["done".into()],
+            "x2",
+            &children,
+            12,
+            0,
+            &json!({})
+        )
+        .is_err());
+        assert!(build_expansion_overlay(
+            &def,
+            "map",
+            &["done".into()],
+            "x3",
+            &children,
+            0,
+            1,
+            &json!({})
+        )
+        .is_err());
+        let bad = vec![json!({"key": "a", "handler_key": "nope"})];
+        assert!(build_expansion_overlay(
+            &def,
+            "map",
+            &["done".into()],
+            "x4",
+            &bad,
+            0,
+            0,
+            &json!({})
+        )
+        .is_err());
+        let dup = vec![
+            json!({"key": "a", "handler_key": "builtin.map"}),
+            json!({"key": "a", "handler_key": "builtin.map"}),
+        ];
+        assert!(build_expansion_overlay(
+            &def,
+            "map",
+            &["done".into()],
+            "x5",
+            &dup,
+            0,
+            0,
+            &json!({})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn reconciliation_classification() {
+        use ReconciliationClass::*;
+        assert_eq!(
+            classify_reconciliation("raxor.agent_task", true, false, true),
+            WaitingForUser
+        );
+        assert_eq!(
+            classify_reconciliation("raxor.agent_task", true, true, false),
+            Queryable
+        );
+        assert_eq!(
+            classify_reconciliation("raxor.agent_task", false, false, false),
+            SafelyRetryable
+        );
+        assert_eq!(
+            classify_reconciliation("raxor.agent_task", true, false, false),
+            Unknown
+        );
+        assert_eq!(
+            classify_reconciliation("builtin.map", true, false, false),
+            SafelyRetryable
+        );
+        assert_eq!(
+            classify_reconciliation("builtin.copy_artifact", true, false, false),
+            SafelyRetryable
+        );
     }
 }

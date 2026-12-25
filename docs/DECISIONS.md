@@ -9,9 +9,23 @@
   per-owner templates/runs (no sharing), secrets as references only,
   separate palette launch (profiles do not dispatch workflows),
   handlers builtin.validate/map/join/copy_artifact +
-  raxor.agent_task registered (typed stub failure until Pilot).
-  The ACP-run Petri projection remains observability-only; E6
-  hosted world remains deferred. Pilot (ACP task, gates, conversion)
+  raxor.agent_task. The ACP-run Petri projection remains
+  observability-only; E6 hosted world remains deferred.
+- 2026-12-25 Workflow Pilot (§15.8-12) implemented behind the same
+  flag: agent transitions pin profile revision + session record,
+  transmit an explicit bounded context package (declared
+  params/tokens/history only, secret references redacted), and
+  cross-link child task/provider run/tool calls/gates/artifacts.
+  Approval/elicitation decisions resume the same attempt once;
+  denial follows the declared branch. Retries preserve attempts;
+  unknown external effects park for explicit resolution
+  (mark_failed/mark_completed/retry), never blind replay.
+  Cancellation is durable, propagates to children, and the UI
+  distinguishes requested from confirmed. Restart reconciliation
+  (§12) classifies stale claims safely_retryable/queryable/
+  waiting_for_user/unknown. Planning transitions may return child
+  work validated against bounds into a GraphExpanded overlay;
+  runtime graph is pinned revision ∪ overlays. Conversion (§15.13)
   and RIGA waves R2/R4/R5 are not claimed.
 
 - 2026-12-24 Workspace model: reusable registered workspaces (host-scoped

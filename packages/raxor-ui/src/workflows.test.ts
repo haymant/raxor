@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  SAMPLE_TEMPLATE, buildExecutableNet, coerceParams,
-  formatWorkflowError, parseTemplateImport,
+  SAMPLE_TEMPLATE, agentTasks, buildExecutableNet, cancelState,
+  coerceParams, formatWorkflowError, parseTemplateImport,
+  pendingGates, unknownExecutions,
 } from "./workflows.js";
 
 describe("executable workflow UI helpers", () => {
@@ -60,4 +61,57 @@ describe("executable workflow UI helpers", () => {
     expect(x("start")).toBeLessThan(x("validate"));
     expect(x("validate")).toBeLessThan(x("done"));
   });
+  it("pilot snapshot helpers: agent tasks, gates, cancel states", () => {
+    const snapshot = {
+      status: "waiting_gate",
+      cancellation: { state: "requested" },
+      tasks: [
+        { id: "t1", kind: "deterministic_handler", status: "completed" },
+        { id: "t2", kind: "agent_task", status: "waiting_gate" },
+      ],
+      pending_gates: [{ kind: "approval", id: "a1", capability: "shell.exec" }],
+      transition_executions: [
+        { id: "e1", status: "waiting_gate" },
+        { id: "e2", status: "unknown" },
+      ],
+    };
+    expect(agentTasks(snapshot).map((t) => t.id)).toEqual(["t2"]);
+    expect(pendingGates(snapshot)).toHaveLength(1);
+    expect(unknownExecutions(snapshot).map((e) => e.id)).toEqual(["e2"]);
+    expect(cancelState(snapshot)).toBe("requested");
+    expect(cancelState({ status: "cancelled" })).toBe("confirmed");
+    expect(cancelState({ status: "running" })).toBe("none");
+    expect(cancelState({
+      cancel_requested_at: "2026-12-25T00:00:00Z",
+      cancel_confirmed_at: "2026-12-25T00:00:01Z",
+    })).toBe("confirmed");
+  });
+
+  it("colors waiting_gate and unknown executions in the net", () => {
+    const def = {
+      places: [
+        { key: "start", is_start: true },
+        { key: "done", is_end: true },
+      ],
+      transitions: [
+        { key: "agent", handler_key: "raxor.agent_task" },
+      ],
+      arcs: [
+        { from: "start", to: "agent" },
+        { from: "agent", to: "done" },
+      ],
+    };
+    const waiting = buildExecutableNet(def, [], [
+      { transition_key: "agent", status: "waiting_gate" },
+    ]);
+    const node = waiting.nodes.find((n) => n.id === "agent");
+    expect(String(node?.data.label)).toContain("waiting_gate");
+    expect((node?.style as any)?.border).toContain("#b8860b");
+    const unknown = buildExecutableNet(def, [], [
+      { transition_key: "agent", status: "unknown" },
+    ]);
+    expect((unknown.nodes.find((n) => n.id === "agent")?.style as any)?.border)
+      .toContain("#c0392b");
+  });
+
 });

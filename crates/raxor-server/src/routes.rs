@@ -976,6 +976,15 @@ pub async fn approval_decision(
         &[json!(id)],
     )
     .await?;
+    // Pilot: a workflow gate decision resumes the waiting attempt
+    // (live driver polls; after restart the respawned worker
+    // reconciles the decided gate). Spawn is deduped per run.
+    if let Some(wfr) = row
+        .as_ref()
+        .and_then(|r| r["workflow_run_id"].as_str().map(|s| s.to_string()))
+    {
+        crate::workflows::spawn_workflow_worker(st.clone(), wfr);
+    }
     Ok(Json(row.unwrap_or(json!({}))).into_response())
 }
 
@@ -1017,6 +1026,12 @@ pub async fn elicitation_answer(
         &[json!(id)],
     )
     .await?;
+    if let Some(wfr) = row
+        .as_ref()
+        .and_then(|r| r["workflow_run_id"].as_str().map(|s| s.to_string()))
+    {
+        crate::workflows::spawn_workflow_worker(st.clone(), wfr);
+    }
     Ok(Json(row.unwrap_or(json!({}))).into_response())
 }
 

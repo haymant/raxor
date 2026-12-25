@@ -20,7 +20,12 @@ async fn setup(enabled: bool) -> (axum::Router, String, AppState) {
         bootstrap_keys_env: None,
         public_origin: None,
         bind: "127.0.0.1:0".into(),
-        fake_agent_bin: "raxor-fake-agent".into(),
+        fake_agent_bin: std::env::var("RAXOR_FAKE_AGENT_BIN").unwrap_or_else(|_| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/debug/raxor-fake-agent")
+                .to_string_lossy()
+                .to_string()
+        }),
         acp_tunnel_token: None,
         remote_acp_url: None,
         max_artifact_bytes: 1024 * 1024,
@@ -647,7 +652,7 @@ async fn fanout_join_failure_retry_cancel_agent_stub() {
         .iter()
         .all(|e| e["error_class"] == "artifact_not_found"));
 
-    // raxor.agent_task is registered but fails typed until Pilot.
+    // Pilot: raxor.agent_task executes via the ACP executor.
     let (s, handlers) = call(&app, "GET", "/api/v1/workflow-handlers", Some(&token), None).await;
     assert_eq!(s, StatusCode::OK);
     assert!(handlers["items"]
@@ -666,12 +671,13 @@ async fn fanout_join_failure_retry_cancel_agent_stub() {
     });
     let tpl = publish_template(&app, &token, agent_def).await;
     let run_id = launch(app.clone(), token.clone(), conv.clone(), tpl, "agent").await;
-    let failed = wait_status(&app, &token, &run_id, &["failed"]).await;
-    assert!(failed["transition_executions"]
+    let done = wait_status(&app, &token, &run_id, &["completed"]).await;
+    assert!(done["transition_executions"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["error_class"] == "not_implemented"));
+        .any(|e| e["handler_key"] == "raxor.agent_task" && e["status"] == "completed"));
+    assert_eq!(done["provider_runs"].as_array().unwrap().len(), 1);
 
     // Cancel during a bounded delay.
     let slow_def = json!({

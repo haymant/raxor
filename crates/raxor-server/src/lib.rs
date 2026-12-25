@@ -104,6 +104,10 @@ pub struct AppState {
     /// Workflow runs with a live in-process worker (spawn dedup;
     /// claim safety itself is transactional, see workflows.rs).
     pub workflow_workers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Transition executions with a live in-process driver; restart
+    /// reconciliation (§12) only touches claims absent from this set
+    /// (or left by a previous process epoch).
+    pub workflow_live_claims: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
@@ -118,6 +122,7 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         frontend_mcp: frontend_mcp::FrontendMcpState::default(),
         git_status_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         workflow_workers: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        workflow_live_claims: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
     })
 }
 
@@ -171,6 +176,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/workflow-runs/{id}/cancel",
             post(workflows::cancel_run),
+        )
+        .route(
+            "/api/v1/workflow-runs/{id}/executions/{execution_id}/resolve",
+            post(workflows::resolve_execution),
         )
         .route("/api/v1/readiness", get(routes::readiness))
         .route("/api/v1/openapi.json", get(routes::openapi))

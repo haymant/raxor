@@ -1,4 +1,9 @@
-//! Executable deterministic workflows (WORKFLOW-ADR Slice 1).
+//! Executable workflows (WORKFLOW-ADR Slice 1 + Pilot §15.8-12).
+//! Deterministic handlers run in-process; `raxor.agent_task` claims
+//! pin an ACP profile revision + session record, transmit an explicit
+//! bounded context package, and cross-link child task / provider run
+//! / tool calls / gates / artifacts. Unknown external effects are
+//! reconciled (§12), never blindly replayed.
 //!
 //! Flag-gated (`RAXOR_WORKFLOWS=1`): with the flag off every handler
 //! here answers 404 and the projection path is untouched. Templates
@@ -217,6 +222,82 @@ async fn append_event(
     )
     .await?;
     Ok(sequence)
+}
+
+/// Pinned revision ∪ accepted expansion overlays (§7.2), inside the
+/// caller's run transaction.
+async fn load_union_def_conn(
+    st: &AppState,
+    conn: &mut AnyConnection,
+    run: &Value,
+) -> anyhow::Result<TemplateDefinition> {
+    let revision = fetch_one_conn(
+        st,
+        conn,
+        "SELECT * FROM workflow_template_revisions WHERE id = ?",
+        &[run["workflow_template_revision_id"].clone()],
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("template revision vanished"))?;
+    let pinned: TemplateDefinition = serde_json::from_value(revision["definition_json"].clone())?;
+    let overlay_rows = fetch_conn(
+        st,
+        conn,
+        "SELECT overlay_json FROM workflow_expansion_overlays \
+         WHERE workflow_run_id = ? ORDER BY event_sequence, created_at",
+        &[run["id"].clone()],
+    )
+    .await?;
+    let overlay_values: Vec<Value> = overlay_rows
+        .iter()
+        .map(|o| o["overlay_json"].clone())
+        .collect();
+    Ok(merge_definition(&pinned, &overlay_values))
+}
+
+/// Append one event in its own run transaction (agent executor
+/// anchors/gates observed outside the claim/complete transactions).
+async fn append_event_standalone(
+    st: &AppState,
+    run_id: &str,
+    kind: &str,
+    payload: Value,
+    transition_execution_id: Option<&str>,
+    task_id: Option<&str>,
+) -> anyhow::Result<i64> {
+    let mut conn = begin_run_txn(st, run_id).await?;
+    let result = async {
+        let run = fetch_one_conn(
+            st,
+            &mut conn,
+            "SELECT * FROM workflow_runs WHERE id = ?",
+            &[json!(run_id)],
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("workflow run vanished"))?;
+        append_event(
+            st,
+            &mut conn,
+            &run,
+            kind,
+            payload,
+            None,
+            transition_execution_id,
+            task_id,
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(seq) => {
+            commit(&mut conn).await?;
+            Ok(seq)
+        }
+        Err(e) => {
+            rollback(&mut conn).await;
+            Err(e)
+        }
+    }
 }
 
 // ---------- templates ----------
@@ -518,6 +599,19 @@ fn run_response(run: &Value) -> Value {
         "worktree_id": run["worktree_id"],
         "event_cursor": run["event_sequence"],
         "failure": run["failure_json"],
+        "cancel_requested_at": run["cancel_requested_at"],
+        "cancel_confirmed_at": run["cancel_confirmed_at"],
+        "cancellation": {
+            "state": if !run["cancel_confirmed_at"].is_null() {
+                "confirmed"
+            } else if !run["cancel_requested_at"].is_null() {
+                "requested"
+            } else {
+                "none"
+            },
+            "requested_at": run["cancel_requested_at"],
+            "confirmed_at": run["cancel_confirmed_at"],
+        },
         "created_at": run["created_at"],
         "started_at": run["started_at"],
         "completed_at": run["completed_at"],
@@ -876,45 +970,167 @@ pub async fn list_runs(
 }
 
 async fn run_snapshot(st: &AppState, run: &Value) -> Result<Value, ApiError> {
+    // One read transaction: gate/task/run statuses must be a
+    // consistent snapshot, not interleaved with the worker's writes.
+    let mut conn = begin_txn(st).await?;
+    if is_postgres(&st.pool) {
+        let _ = sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .execute(&mut *conn)
+            .await;
+    }
+    let result = run_snapshot_txn(st, &mut conn, run).await;
+    rollback(&mut conn).await;
+    result
+}
+
+async fn run_snapshot_txn(
+    st: &AppState,
+    conn: &mut AnyConnection,
+    run: &Value,
+) -> Result<Value, ApiError> {
     let run_id = run["id"].clone();
-    let revision = fetch_one(
-        &st.pool,
+    // Re-read the run row inside the transaction.
+    let run_owned;
+    let run = match fetch_one_conn(
+        st,
+        conn,
+        "SELECT * FROM workflow_runs WHERE id = ?",
+        std::slice::from_ref(&run_id),
+    )
+    .await?
+    {
+        Some(fresh) => {
+            run_owned = fresh;
+            &run_owned
+        }
+        None => run,
+    };
+    let revision = fetch_one_conn(
+        st,
+        conn,
         "SELECT * FROM workflow_template_revisions WHERE id = ?",
         &[run["workflow_template_revision_id"].clone()],
     )
     .await?;
-    let tokens = fetch_all(
-        &st.pool,
+    let tokens = fetch_conn(
+        st,
+        conn,
         "SELECT * FROM workflow_tokens WHERE workflow_run_id = ? \
          ORDER BY created_at, token_key",
         std::slice::from_ref(&run_id),
     )
     .await?;
-    let executions = fetch_all(
-        &st.pool,
+    let executions = fetch_conn(
+        st,
+        conn,
         "SELECT * FROM transition_executions WHERE workflow_run_id = ? \
          ORDER BY created_at, transition_key, attempt",
         std::slice::from_ref(&run_id),
     )
     .await?;
-    let tasks = fetch_all(
-        &st.pool,
+    let tasks = fetch_conn(
+        st,
+        conn,
         "SELECT * FROM tasks WHERE workflow_run_id = ? ORDER BY created_at",
         std::slice::from_ref(&run_id),
     )
     .await?;
+    // Pilot anchors (§15.9): every record cross-links back to the
+    // workflow run / transition execution / child task, so reload and
+    // restart render the same graph without duplicating execution.
+    let overlays = fetch_conn(
+        st,
+        conn,
+        "SELECT * FROM workflow_expansion_overlays WHERE workflow_run_id = ? \
+         ORDER BY event_sequence, created_at",
+        std::slice::from_ref(&run_id),
+    )
+    .await?;
+    let tool_calls = fetch_conn(
+        st,
+        conn,
+        "SELECT * FROM tool_calls WHERE workflow_run_id = ? ORDER BY created_at",
+        std::slice::from_ref(&run_id),
+    )
+    .await?;
+    let approvals = fetch_conn(
+        st,
+        conn,
+        "SELECT * FROM approvals WHERE workflow_run_id = ? ORDER BY created_at",
+        std::slice::from_ref(&run_id),
+    )
+    .await?;
+    let elicitations = fetch_conn(
+        st,
+        conn,
+        "SELECT * FROM elicitations WHERE workflow_run_id = ? ORDER BY created_at",
+        std::slice::from_ref(&run_id),
+    )
+    .await?;
+    let artifacts = fetch_conn(
+        st,
+        conn,
+        "SELECT * FROM artifacts WHERE workflow_run_id = ? \
+         AND deleted_at IS NULL ORDER BY created_at",
+        std::slice::from_ref(&run_id),
+    )
+    .await?;
+    let provider_runs = fetch_conn(
+        st,
+        conn,
+        "SELECT * FROM runs WHERE workflow_run_id = ? ORDER BY created_at",
+        std::slice::from_ref(&run_id),
+    )
+    .await?;
+    // Definition shown is pinned revision ∪ accepted overlays (§7.2);
+    // the pinned revision itself is returned separately, unmutated.
+    let pinned = revision
+        .as_ref()
+        .map(|r| r["definition_json"].clone())
+        .unwrap_or(Value::Null);
+    let union = serde_json::from_value::<TemplateDefinition>(pinned.clone())
+        .map(|def| {
+            let overlay_values: Vec<Value> =
+                overlays.iter().map(|o| o["overlay_json"].clone()).collect();
+            serde_json::to_value(merge_definition(&def, &overlay_values))
+                .unwrap_or_else(|_| pinned.clone())
+        })
+        .unwrap_or_else(|_| pinned.clone());
+    let pending_gates: Vec<Value> = approvals
+        .iter()
+        .filter(|a| a["status"] == "pending")
+        .map(|a| {
+            json!({"kind": "approval", "id": a["id"],
+            "task_id": a["task_id"],
+            "transition_execution_id": a["transition_execution_id"],
+            "capability": a["capability"], "tool_call_id": a["tool_call_id"]})
+        })
+        .chain(
+            elicitations
+                .iter()
+                .filter(|e| e["status"] == "pending")
+                .map(|e| {
+                    json!({"kind": "elicitation", "id": e["id"],
+                    "task_id": e["task_id"],
+                    "transition_execution_id": e["transition_execution_id"],
+                    "message": e["message"]})
+                }),
+        )
+        .collect();
     let mut out = run_response(run);
     if let Some(obj) = out.as_object_mut() {
-        obj.insert(
-            "definition".into(),
-            revision
-                .as_ref()
-                .map(|r| r["definition_json"].clone())
-                .unwrap_or(Value::Null),
-        );
+        obj.insert("definition".into(), union);
+        obj.insert("pinned_definition".into(), pinned);
         obj.insert("tokens".into(), json!(tokens));
         obj.insert("transition_executions".into(), json!(executions));
         obj.insert("tasks".into(), json!(tasks));
+        obj.insert("expansion_overlays".into(), json!(overlays));
+        obj.insert("tool_calls".into(), json!(tool_calls));
+        obj.insert("approvals".into(), json!(approvals));
+        obj.insert("elicitations".into(), json!(elicitations));
+        obj.insert("artifacts".into(), json!(artifacts));
+        obj.insert("provider_runs".into(), json!(provider_runs));
+        obj.insert("pending_gates".into(), json!(pending_gates));
     }
     Ok(out)
 }
@@ -1062,8 +1278,46 @@ pub async fn cancel_run(
             &st,
             &mut conn,
             "UPDATE workflow_runs SET status = 'cancel_requested', \
-             cancel_requested_at = ? WHERE id = ?",
+             cancel_requested_at = COALESCE(cancel_requested_at, ?) WHERE id = ?",
             &[json!(now_rfc3339()), json!(id)],
+        )
+        .await?;
+        // Durable propagation to active children (§15.12): child
+        // tasks, provider runs and tool calls record the request now;
+        // confirmation waits until executors actually terminate.
+        let child_tasks = fetch_conn(
+            &st,
+            &mut conn,
+            "SELECT id, run_id FROM tasks WHERE workflow_run_id = ? \
+             AND status IN ('queued', 'running', 'waiting_gate')",
+            &[json!(id)],
+        )
+        .await?;
+        exec_conn(
+            &st,
+            &mut conn,
+            "UPDATE tasks SET status = 'cancel_requested' \
+             WHERE workflow_run_id = ? \
+             AND status IN ('queued', 'running', 'waiting_gate')",
+            &[json!(id)],
+        )
+        .await?;
+        exec_conn(
+            &st,
+            &mut conn,
+            "UPDATE runs SET status = 'cancel_requested' \
+             WHERE workflow_run_id = ? \
+             AND status IN ('queued', 'running', 'waiting_gate')",
+            &[json!(id)],
+        )
+        .await?;
+        exec_conn(
+            &st,
+            &mut conn,
+            "UPDATE tool_calls SET status = 'cancel_requested' \
+             WHERE workflow_run_id = ? \
+             AND status IN ('queued', 'pending', 'in_progress', 'running')",
+            &[json!(id)],
         )
         .await?;
         append_event(
@@ -1071,7 +1325,14 @@ pub async fn cancel_run(
             &mut conn,
             &fresh,
             "WorkflowRunCancelRequested",
-            json!({"status": "cancel_requested"}),
+            json!({
+                "status": "cancel_requested",
+                "cancellation": "requested",
+                "child_task_ids": child_tasks.iter()
+                    .map(|t| t["id"].clone()).collect::<Vec<_>>(),
+                "provider_run_ids": child_tasks.iter()
+                    .map(|t| t["run_id"].clone()).collect::<Vec<_>>(),
+            }),
             Some(&owner_id),
             None,
             None,
@@ -1131,12 +1392,18 @@ pub fn spawn_workflow_worker(st: AppState, run_id: String) {
         }
     }
     tokio::spawn(async move {
-        let _ = drive_workflow_run(&st, &run_id).await;
+        if let Err(e) = drive_workflow_run(&st, &run_id).await {
+            eprintln!("workflow worker {run_id} failed: {e:#}");
+        }
         st.workflow_workers.lock().unwrap().remove(&run_id);
     });
 }
 
-/// Resume non-terminal runs after restart (serve path).
+/// Resume non-terminal runs after restart (serve path): reconcile
+/// stale claims first (§12 — safely retryable / queryable / waiting
+/// for user / unknown), then drive what is drivable. Waiting-gate
+/// and needs-reconciliation runs stay parked until a gate decision
+/// or an explicit resolve command spawns a worker again.
 pub async fn resume_workflow_runs(st: &AppState) {
     if !st.cfg.workflows_enabled {
         return;
@@ -1144,13 +1411,15 @@ pub async fn resume_workflow_runs(st: &AppState) {
     if let Ok(rows) = fetch_all(
         &st.pool,
         "SELECT id FROM workflow_runs WHERE status IN \
-         ('queued', 'running', 'cancel_requested') LIMIT 500",
+         ('queued', 'running', 'cancel_requested', 'waiting_gate', \
+          'needs_reconciliation') LIMIT 500",
         &[],
     )
     .await
     {
         for row in rows {
             if let Some(id) = row["id"].as_str() {
+                let _ = reconcile_stale_run(st, id).await;
                 spawn_workflow_worker(st.clone(), id.to_string());
             }
         }
@@ -1170,6 +1439,12 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                 tokio::time::sleep(Duration::from_millis(ms.min(1000))).await;
             }
             Step::Claimed(claim) => {
+                // Live from claim receipt (incl. delay) so restart
+                // reconciliation never touches an owned claim.
+                st.workflow_live_claims
+                    .lock()
+                    .unwrap()
+                    .insert(claim.execution_id.clone());
                 if let Some(delay) = claim.transition.delay_ms {
                     // Bounded deterministic delay; poll for cancel.
                     let mut waited = 0u64;
@@ -1183,6 +1458,10 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                     }
                 }
                 if is_cancel_requested(st, run_id).await {
+                    st.workflow_live_claims
+                        .lock()
+                        .unwrap()
+                        .remove(&claim.execution_id);
                     finalize_cancel(st, run_id).await?;
                     return Ok(());
                 }
@@ -1203,8 +1482,22 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                     tokens: &token_map,
                 };
                 let outcome = execute_handler(st, run_id, &claim, &ctx).await;
+                st.workflow_live_claims
+                    .lock()
+                    .unwrap()
+                    .remove(&claim.execution_id);
                 match outcome {
                     Ok(output) => complete_claim(st, run_id, &claim, output).await?,
+                    Err(failure) if failure.error_class == "cancelled" => {
+                        finalize_cancel(st, run_id).await?;
+                        return Ok(());
+                    }
+                    Err(failure) if failure.error_class == "unknown_external_effect" => {
+                        // §12: never blindly replay an ambiguous
+                        // external effect; park for reconciliation.
+                        mark_unknown_claim(st, run_id, &claim, &failure).await?;
+                        return Ok(());
+                    }
                     Err(failure) => {
                         if let Some(backoff) = fail_claim(st, run_id, &claim, &failure).await? {
                             if backoff > 0 {
@@ -1239,7 +1532,9 @@ async fn execute_handler(
     ctx: &EvalContext<'_>,
 ) -> Result<Value, HandlerFailure> {
     let transition = &claim.transition;
-    let output = if transition.handler_key == "builtin.copy_artifact" {
+    let output = if transition.handler_key == "raxor.agent_task" {
+        execute_agent_task(st, run_id, claim, ctx).await?
+    } else if transition.handler_key == "builtin.copy_artifact" {
         copy_artifact(st, run_id, claim).await?
     } else {
         execute_builtin(
@@ -1249,7 +1544,34 @@ async fn execute_handler(
             ctx,
         )?
     };
-    apply_mappings(&transition.output_mappings, ctx, output)
+    let anchors: Vec<(String, Value)> = [
+        "_expansion",
+        "provider_run_id",
+        "session_record_id",
+        "profile_id",
+        "profile_revision",
+        "artifact_id",
+        "artifact_ids",
+        "tool_call_ids",
+        "approval_ids",
+        "elicitation_ids",
+        "context_package_hash",
+    ]
+    .iter()
+    .filter_map(|k| output.get(*k).map(|v| (k.to_string(), v.clone())))
+    .collect();
+    let mut mapped = apply_mappings(&transition.output_mappings, ctx, output)?;
+    if transition.handler_key == "raxor.agent_task" {
+        if !mapped.is_object() {
+            mapped = json!({"value": mapped});
+        }
+        if let Some(obj) = mapped.as_object_mut() {
+            for (k, v) in anchors {
+                obj.entry(k).or_insert(v);
+            }
+        }
+    }
+    Ok(mapped)
 }
 
 async fn copy_artifact(
@@ -1338,6 +1660,2013 @@ async fn copy_artifact(
     }))
 }
 
+// ---------- raxor.agent_task executor (Pilot §7.3-7.4, §15.8-12) ----------
+
+fn agent_failure(error_class: &str, message: impl Into<String>, retryable: bool) -> HandlerFailure {
+    HandlerFailure {
+        error_class: error_class.into(),
+        message: message.into(),
+        retryable,
+    }
+}
+
+async fn set_agent_statuses(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    provider_run_id: &str,
+    execution_status: &str,
+    task_status: &str,
+    run_status: Option<&str>,
+) {
+    // One run transaction: a pending gate must never be visible
+    // while the run still reads "running" (or vice versa).
+    let Ok(mut conn) = begin_run_txn(st, run_id).await else {
+        return;
+    };
+    let result = async {
+        exec_conn(
+            st,
+            &mut conn,
+            "UPDATE transition_executions SET status = ? WHERE id = ?",
+            &[json!(execution_status), json!(claim.execution_id)],
+        )
+        .await?;
+        exec_conn(
+            st,
+            &mut conn,
+            "UPDATE tasks SET status = ? WHERE id = ?",
+            &[json!(task_status), json!(claim.task_id)],
+        )
+        .await?;
+        exec_conn(
+            st,
+            &mut conn,
+            "UPDATE runs SET status = ? WHERE id = ?",
+            &[json!(task_status), json!(provider_run_id)],
+        )
+        .await?;
+        if let Some(status) = run_status {
+            // Never overwrite a durable cancel request with running.
+            exec_conn(
+                st,
+                &mut conn,
+                "UPDATE workflow_runs SET status = ? WHERE id = ? \
+                 AND status NOT IN ('cancel_requested', 'cancelled', \
+                                     'completed', 'failed')",
+                &[json!(status), json!(run_id)],
+            )
+            .await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            let _ = commit(&mut conn).await;
+        }
+        Err(_) => rollback(&mut conn).await,
+    }
+}
+
+enum GateWait {
+    Approved,
+    Denied,
+    Cancelled,
+    TimedOut,
+}
+
+/// Wait for a durable gate decision (§12/§15.10). The gate row is
+/// persisted before this wait; the decision endpoint is authoritative
+/// and idempotent, and this same attempt resumes exactly once when
+/// the caller answers the agent. Cancellation and the transition
+/// deadline interrupt the wait.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_gate(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    provider_run_id: &str,
+    kind: &str,
+    gate_id: &str,
+    deadline: Instant,
+) -> GateWait {
+    set_agent_statuses(
+        st,
+        run_id,
+        claim,
+        provider_run_id,
+        "waiting_gate",
+        "waiting_gate",
+        Some("waiting_gate"),
+    )
+    .await;
+    let _ = append_event_standalone(
+        st,
+        run_id,
+        "GateRequested",
+        json!({
+            "kind": kind,
+            "gate_id": gate_id,
+            "transition_key": claim.transition.key,
+            "attempt": claim.attempt,
+            "provider_run_id": provider_run_id,
+        }),
+        Some(&claim.execution_id),
+        Some(&claim.task_id),
+    )
+    .await;
+    loop {
+        if is_cancel_requested(st, run_id).await {
+            return GateWait::Cancelled;
+        }
+        let row = if kind == "approval" {
+            fetch_one(
+                &st.pool,
+                "SELECT status FROM approvals WHERE id = ?",
+                &[json!(gate_id)],
+            )
+            .await
+            .ok()
+            .flatten()
+        } else {
+            fetch_one(
+                &st.pool,
+                "SELECT status, action FROM elicitations WHERE id = ?",
+                &[json!(gate_id)],
+            )
+            .await
+            .ok()
+            .flatten()
+        };
+        if let Some(row) = row {
+            let decided = match (kind, row["status"].as_str()) {
+                ("approval", Some("approved")) => Some(GateWait::Approved),
+                ("approval", Some("denied")) => Some(GateWait::Denied),
+                ("approval", Some("cancelled")) => Some(GateWait::Cancelled),
+                ("elicitation", Some("answered")) => {
+                    if row["action"] == "accept" {
+                        Some(GateWait::Approved)
+                    } else {
+                        Some(GateWait::Denied)
+                    }
+                }
+                ("elicitation", Some("cancelled")) => Some(GateWait::Cancelled),
+                _ => None,
+            };
+            if let Some(outcome) = decided {
+                let label = match outcome {
+                    GateWait::Approved => "approved",
+                    GateWait::Denied => "denied",
+                    GateWait::Cancelled => "cancelled",
+                    GateWait::TimedOut => "timed_out",
+                };
+                let _ = append_event_standalone(
+                    st,
+                    run_id,
+                    "GateDecided",
+                    json!({
+                        "kind": kind,
+                        "gate_id": gate_id,
+                        "decision": label,
+                        "transition_key": claim.transition.key,
+                        "attempt": claim.attempt,
+                        "resumed_attempt": claim.attempt,
+                    }),
+                    Some(&claim.execution_id),
+                    Some(&claim.task_id),
+                )
+                .await;
+                if !is_cancel_requested(st, run_id).await {
+                    set_agent_statuses(
+                        st,
+                        run_id,
+                        claim,
+                        provider_run_id,
+                        "claimed",
+                        "running",
+                        Some("running"),
+                    )
+                    .await;
+                }
+                return outcome;
+            }
+        }
+        if Instant::now() >= deadline {
+            return GateWait::TimedOut;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Upsert one observed ACP tool call, cross-linked to task /
+/// transition / provider run (§15.9). Returns (row id, first_seen).
+#[allow(clippy::too_many_arguments)]
+async fn record_tool_call(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    provider_run_id: &str,
+    upd: &Value,
+) -> (String, bool) {
+    let external = upd["toolCallId"].as_str().unwrap_or("").to_string();
+    let id = format!(
+        "wftool-{}",
+        &sha256_hex(format!("{}:{external}", claim.task_id).as_bytes())[..32]
+    );
+    let existing = fetch_one(
+        &st.pool,
+        "SELECT id FROM tool_calls WHERE id = ?",
+        &[json!(id)],
+    )
+    .await
+    .ok()
+    .flatten();
+    let status = match upd["status"].as_str().unwrap_or("pending") {
+        "completed" => "completed",
+        "failed" => "failed",
+        "in_progress" => "in_progress",
+        _ => "pending",
+    };
+    let now = now_rfc3339();
+    let name = upd["title"]
+        .as_str()
+        .or_else(|| upd["name"].as_str())
+        .unwrap_or("tool")
+        .to_string();
+    let _ = crate::db::execute(
+        &st.pool,
+        "INSERT INTO tool_calls (id, task_id, workflow_run_id, \
+         transition_execution_id, provider_run_id, tool_name, status, \
+         arguments_json, result_json, external_call_id, created_at, completed_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?) \
+         ON CONFLICT(id) DO UPDATE SET status = excluded.status, \
+           result_json = COALESCE(excluded.result_json, tool_calls.result_json), \
+           completed_at = COALESCE(excluded.completed_at, tool_calls.completed_at)",
+        &[
+            json!(id),
+            json!(claim.task_id),
+            json!(run_id),
+            json!(claim.execution_id),
+            json!(provider_run_id),
+            json!(name),
+            json!(status),
+            json!(upd["rawInput"].to_string()),
+            if upd["content"].is_null() {
+                Value::Null
+            } else {
+                json!(upd["content"].to_string())
+            },
+            json!(external),
+            json!(now.clone()),
+            if matches!(status, "completed" | "failed") {
+                json!(now)
+            } else {
+                Value::Null
+            },
+        ],
+    )
+    .await;
+    (id, existing.is_none())
+}
+
+/// Capture ACP diff content as a linked artifact (§15.9), mirroring
+/// the chat path's artifact lake layout.
+#[allow(clippy::too_many_arguments)]
+async fn capture_agent_artifacts(
+    st: &AppState,
+    run_id: &str,
+    conversation_id: &str,
+    claim: &Claim,
+    provider_run_id: &str,
+    session_record_id: &str,
+    upd: &Value,
+    artifact_ids: &mut Vec<String>,
+) {
+    if upd["sessionUpdate"] != "tool_call_update" || upd["status"] != "completed" {
+        return;
+    }
+    let Some(items) = upd["content"].as_array() else {
+        return;
+    };
+    for item in items {
+        if item["type"] != "diff" {
+            continue;
+        }
+        let Some(new_text) = item["newText"].as_str() else {
+            continue;
+        };
+        let path = item["path"].as_str().unwrap_or("artifact.txt");
+        let filename = path
+            .rsplit('/')
+            .next()
+            .unwrap_or("artifact.txt")
+            .chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect::<String>();
+        let filename = if filename.is_empty() {
+            "artifact.txt".to_string()
+        } else {
+            filename
+        };
+        let external = upd["toolCallId"].as_str().unwrap_or("");
+        let id = format!(
+            "wfart-{}",
+            &sha256_hex(format!("{}:{external}:{path}", claim.task_id).as_bytes())[..32]
+        );
+        let storage_key = format!(
+            "conversations/{conversation_id}/runs/{provider_run_id}/artifacts/{id}/{filename}"
+        );
+        let dest = st.cfg.lake_dir.join(&storage_key);
+        if let Some(parent) = dest.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+        }
+        if std::fs::write(&dest, new_text).is_err() {
+            continue;
+        }
+        let now = now_rfc3339();
+        let _ = crate::db::execute(
+            &st.pool,
+            "INSERT INTO artifacts (id, conversation_id, session_id, run_id, \
+             workflow_run_id, task_id, transition_execution_id, name, \
+             storage_key, content_hash, mime_type, byte_size, metadata_json, \
+             created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+             ON CONFLICT(id) DO NOTHING",
+            &[
+                json!(id),
+                json!(conversation_id),
+                json!(session_record_id),
+                json!(provider_run_id),
+                json!(run_id),
+                json!(claim.task_id),
+                json!(claim.execution_id),
+                json!(filename),
+                json!(storage_key),
+                json!(sha256_hex(new_text.as_bytes())),
+                json!("text/plain"),
+                json!(new_text.len() as i64),
+                json!(json!({
+                    "source": "workflow_agent_tool_diff",
+                    "path": path,
+                    "tool_call_id": external,
+                })
+                .to_string()),
+                json!(now.clone()),
+                json!(now),
+            ],
+        )
+        .await;
+        if !artifact_ids.contains(&id) {
+            artifact_ids.push(id.clone());
+            let _ = append_event_standalone(
+                st,
+                run_id,
+                "ArtifactCreated",
+                json!({
+                    "artifact_id": id,
+                    "name": filename,
+                    "path": path,
+                    "provider_run_id": provider_run_id,
+                    "tool_call_id": external,
+                }),
+                Some(&claim.execution_id),
+                Some(&claim.task_id),
+            )
+            .await;
+        }
+    }
+}
+
+async fn execute_agent_task(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    ctx: &EvalContext<'_>,
+) -> Result<Value, HandlerFailure> {
+    let transition = &claim.transition;
+    let args = parse_agent_args(&transition.args)?;
+    let run = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_runs WHERE id = ?",
+        &[json!(run_id)],
+    )
+    .await
+    .map_err(|e| agent_failure("internal", e.to_string(), false))?
+    .ok_or_else(|| agent_failure("internal", "workflow run vanished", false))?;
+    let conversation_id = run["conversation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    // Pin the exact profile revision (§15.8): declared revision, or
+    // latest at claim time, recorded on task + provider run so a
+    // later profile edit never moves this attempt.
+    let profile = match args.profile_revision {
+        Some(rev) => {
+            fetch_one(
+                &st.pool,
+                "SELECT * FROM profiles WHERE id = ? AND revision = ?",
+                &[json!(args.profile_id), json!(rev)],
+            )
+            .await
+        }
+        None => {
+            fetch_one(
+                &st.pool,
+                "SELECT * FROM profiles WHERE id = ? ORDER BY revision DESC LIMIT 1",
+                &[json!(args.profile_id)],
+            )
+            .await
+        }
+    }
+    .map_err(|e| agent_failure("internal", e.to_string(), false))?
+    .ok_or_else(|| {
+        agent_failure(
+            "profile_not_found",
+            format!(
+                "profile {} revision {:?} not found",
+                args.profile_id, args.profile_revision
+            ),
+            false,
+        )
+    })?;
+    let profile_revision = profile["revision"].as_i64().unwrap_or(1);
+    let agent_id = profile["agent_id"].as_str().unwrap_or("fake").to_string();
+    let agent = fetch_one(
+        &st.pool,
+        "SELECT * FROM agents WHERE id = ?",
+        &[json!(agent_id)],
+    )
+    .await
+    .map_err(|e| agent_failure("internal", e.to_string(), false))?
+    .ok_or_else(|| {
+        agent_failure(
+            "profile_not_found",
+            format!("agent {agent_id} for profile {} not found", args.profile_id),
+            false,
+        )
+    })?;
+    if agent["enabled"].as_i64() == Some(0) {
+        return Err(agent_failure(
+            "profile_not_found",
+            format!("agent {agent_id} is disabled"),
+            false,
+        ));
+    }
+
+    // Explicit bounded context package (§15.8): only declared params
+    // and token places, plus explicitly bounded history if declared.
+    let policy = &args.context_policy;
+    let selected_params = select_params(policy, ctx.params);
+    let token_places: Vec<String> = match &policy.include_tokens {
+        Some(places) => places.clone(),
+        None => claim.inputs.iter().map(|(p, _)| p.clone()).collect(),
+    };
+    let mut selected_tokens = Map::new();
+    for place in &token_places {
+        let payload = claim
+            .inputs
+            .iter()
+            .chain(claim.read_inputs.iter())
+            .find(|(p, _)| p == place)
+            .map(|(_, v)| v.clone());
+        let payload = match payload {
+            Some(v) => v,
+            None => fetch_one(
+                &st.pool,
+                "SELECT payload_json FROM workflow_tokens \
+                 WHERE workflow_run_id = ? AND place_key = ? \
+                 ORDER BY created_at DESC LIMIT 1",
+                &[json!(run_id), json!(place)],
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(|t| t["payload_json"].clone())
+            .unwrap_or(Value::Null),
+        };
+        selected_tokens.insert(place.clone(), payload);
+    }
+    let mut history: Vec<Value> = Vec::new();
+    if policy.history_mode() == "recent_messages" {
+        let limit = policy.history_max_messages() as i64;
+        if let Ok(rows) = fetch_all(
+            &st.pool,
+            "SELECT role, content_json FROM messages \
+             WHERE conversation_id = ? ORDER BY sequence DESC LIMIT ?",
+            &[json!(conversation_id), json!(limit)],
+        )
+        .await
+        {
+            history = rows
+                .iter()
+                .rev()
+                .map(|m| {
+                    let text = m["content_json"]["text"].as_str().unwrap_or("");
+                    json!({
+                        "role": m["role"],
+                        "text": text.chars().take(2000).collect::<String>(),
+                    })
+                })
+                .collect();
+        }
+    }
+    let instruction = if args.instruction.is_empty() {
+        format!(
+            "Execute workflow transition {} and report the result.",
+            transition.key
+        )
+    } else {
+        args.instruction.clone()
+    };
+    let (package, package_hash) = build_context_package(
+        run_id,
+        &transition.key,
+        claim.attempt,
+        &instruction,
+        policy,
+        selected_params,
+        Value::Object(selected_tokens),
+        history,
+    )?;
+
+    // Session record + provider run, cross-linked before any effect
+    // (§7.3): child task row and provider `runs` row carry task_id +
+    // workflow_run_id; parent_run_id is never overloaded.
+    let workspace_id = run["workspace_id"].as_str().map(|s| s.to_string());
+    let worktree_id = run["worktree_id"].as_str().map(|s| s.to_string());
+    let cwd = if let Some(wt) = &worktree_id {
+        fetch_one(
+            &st.pool,
+            "SELECT root_path FROM workspace_worktrees WHERE id = ?",
+            &[json!(wt)],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r["root_path"].as_str().map(|s| s.to_string()))
+    } else if let Some(ws) = &workspace_id {
+        fetch_one(
+            &st.pool,
+            "SELECT root_path FROM workspaces WHERE id = ?",
+            &[json!(ws)],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r["root_path"].as_str().map(|s| s.to_string()))
+    } else {
+        None
+    };
+    let cwd = match cwd {
+        Some(c) => c,
+        None => {
+            let conv = fetch_one(
+                &st.pool,
+                "SELECT * FROM conversations WHERE id = ?",
+                &[json!(conversation_id)],
+            )
+            .await
+            .ok()
+            .flatten();
+            crate::bridge::desired_cwd(st, conv.as_ref()).await
+        }
+    };
+    let session_record_id = new_id();
+    let provider_run_id = new_id();
+    let now = now_rfc3339();
+    crate::db::execute(
+        &st.pool,
+        "INSERT INTO acp_sessions (id, conversation_id, agent_id, transport, \
+         status, cwd, workspace_id, state_json, branch_id, created_at, updated_at) \
+         VALUES (?,?,?,?, 'new',?,?, '{}',?,?,?)",
+        &[
+            json!(session_record_id),
+            json!(conversation_id),
+            json!(agent_id),
+            agent["transport"].clone(),
+            json!(cwd),
+            workspace_id
+                .clone()
+                .map(|w| json!(w))
+                .unwrap_or(Value::Null),
+            json!(format!("workflow:{run_id}")),
+            json!(now.clone()),
+            json!(now.clone()),
+        ],
+    )
+    .await
+    .map_err(|e| agent_failure("internal", e.to_string(), false))?;
+    crate::db::execute(
+        &st.pool,
+        "INSERT INTO runs (id, conversation_id, acp_session_id, profile_id, \
+         profile_revision, workspace_id, worktree_id, status, task_id, \
+         workflow_run_id, branch_id, created_at, started_at) \
+         VALUES (?,?,?,?,?,?,?,'running',?,?,?,?,?)",
+        &[
+            json!(provider_run_id),
+            json!(conversation_id),
+            json!(session_record_id),
+            json!(args.profile_id),
+            json!(profile_revision),
+            workspace_id
+                .clone()
+                .map(|w| json!(w))
+                .unwrap_or(Value::Null),
+            worktree_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
+            json!(claim.task_id),
+            json!(run_id),
+            json!(format!("workflow:{run_id}")),
+            json!(now.clone()),
+            json!(now.clone()),
+        ],
+    )
+    .await
+    .map_err(|e| agent_failure("internal", e.to_string(), false))?;
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE tasks SET profile_id = ?, profile_revision = ?, agent_id = ?, \
+         session_record_id = ?, run_id = ?, context_policy_json = ?, \
+         context_package_json = ?, context_package_hash = ? WHERE id = ?",
+        &[
+            json!(args.profile_id),
+            json!(profile_revision),
+            json!(agent_id),
+            json!(session_record_id),
+            json!(provider_run_id),
+            json!(serde_json::to_value(policy)
+                .unwrap_or(json!({}))
+                .to_string()),
+            json!(package.to_string()),
+            json!(package_hash),
+            json!(claim.task_id),
+        ],
+    )
+    .await;
+
+    let handle = match crate::bridge::ensure_session_with_cwd(
+        st,
+        &session_record_id,
+        Some(&cwd),
+        Some(workspace_id.as_deref()),
+    )
+    .await
+    {
+        Ok(h) => h,
+        Err(e) => {
+            // No prompt was dispatched: proven no external effect.
+            let _ = crate::db::execute(
+                &st.pool,
+                "UPDATE runs SET status = 'failed', completed_at = ? WHERE id = ?",
+                &[json!(now_rfc3339()), json!(provider_run_id)],
+            )
+            .await;
+            return Err(agent_failure(
+                "transport_closed_before_dispatch",
+                format!("ACP session setup failed before prompt dispatch: {e}"),
+                true,
+            ));
+        }
+    };
+    let acp_session_id = handle
+        .acp_session_id
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_default();
+    let _ = append_event_standalone(
+        st,
+        run_id,
+        "AgentTaskStarted",
+        json!({
+            "transition_key": transition.key,
+            "attempt": claim.attempt,
+            "profile_id": args.profile_id,
+            "profile_revision": profile_revision,
+            "agent_id": agent_id,
+            "session_record_id": session_record_id,
+            "acp_session_id": acp_session_id,
+            "provider_run_id": provider_run_id,
+            "context_policy": serde_json::to_value(policy).unwrap_or(json!({})),
+            "context_package_hash": package_hash,
+            "expand": args.expand,
+            "depth": args.depth,
+        }),
+        Some(&claim.execution_id),
+        Some(&claim.task_id),
+    )
+    .await;
+
+    let mut prompt_text = format!(
+        "[raxor workflow agent task]\ntransition: {}\nattempt: {}\n{}\n\n\
+         Bounded context package (JSON) — only these fields were transmitted:\n\
+         ```json\n{}\n```",
+        transition.key,
+        claim.attempt,
+        instruction,
+        serde_json::to_string_pretty(&package).unwrap_or_default()
+    );
+    if args.expand {
+        prompt_text.push_str(
+            "\n\nThis is a planning transition. Return proposed child work as \
+             {\"children\":[{\"key\":...,\"handler_key\":...,\"args\":{...},\
+             \"input\":{...}}]} in a ```json fence. The server validates it \
+             against declared bounds before anything runs.",
+        );
+    }
+    let timeout_ms = transition.timeout_ms.unwrap_or(120_000);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+
+    // Effect intent -> dispatched, recorded before the prompt (§12).
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE transition_executions SET effect_status = 'dispatched', \
+         prompt_dispatched_at = ? WHERE id = ?",
+        &[json!(now_rfc3339()), json!(claim.execution_id)],
+    )
+    .await;
+    let mut events_rx = handle.events.subscribe();
+    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<anyhow::Result<Value>>();
+    {
+        let h = handle.clone();
+        let session = acp_session_id.clone();
+        tokio::spawn(async move {
+            let r = h
+                .request(
+                    "session/prompt",
+                    json!({
+                        "sessionId": session,
+                        "prompt": [{"type": "text", "text": prompt_text}],
+                    }),
+                )
+                .await;
+            let _ = done_tx.send(r);
+        });
+    }
+
+    let mut text = String::new();
+    let mut tool_call_ids: Vec<String> = Vec::new();
+    let mut artifact_ids: Vec<String> = Vec::new();
+    let mut approval_ids: Vec<String> = Vec::new();
+    let mut elicitation_ids: Vec<String> = Vec::new();
+    let mut tool_started = false;
+    let mut gate_denied = false;
+    let mut cancel_sent = false;
+    let mut cancel_deadline: Option<Instant> = None;
+    let mut timed_out = false;
+    let mut timeout_deadline: Option<Instant> = None;
+    let mut responded: HashSet<String> = HashSet::new();
+    let mut prompt_result: Option<anyhow::Result<Value>> = None;
+
+    'prompt: loop {
+        tokio::select! {
+            ev = events_rx.recv() => {
+                let Ok(msg) = ev else { break 'prompt };
+                let method = msg["method"].as_str().unwrap_or("").to_string();
+                if method == "session/update" {
+                    let upd = msg["params"]["update"].clone();
+                    match upd["sessionUpdate"].as_str().unwrap_or("") {
+                        "agent_message_chunk" => {
+                            if let Some(chunk) = upd["content"]["text"].as_str() {
+                                text.push_str(chunk);
+                            }
+                        }
+                        "tool_call" | "tool_call_update" => {
+                            tool_started = true;
+                            let (tool_id, first) = record_tool_call(
+                                st, run_id, claim, &provider_run_id, &upd).await;
+                            if !tool_call_ids.contains(&tool_id) {
+                                tool_call_ids.push(tool_id.clone());
+                            }
+                            if first
+                                || matches!(upd["status"].as_str(),
+                                    Some("completed") | Some("failed"))
+                            {
+                                let _ = append_event_standalone(
+                                    st, run_id,
+                                    if first { "ToolCallObserved" } else { "ToolCallUpdated" },
+                                    json!({
+                                        "tool_call_id": tool_id,
+                                        "external_call_id": upd["toolCallId"],
+                                        "title": upd["title"],
+                                        "status": upd["status"],
+                                        "provider_run_id": provider_run_id,
+                                    }),
+                                    Some(&claim.execution_id),
+                                    Some(&claim.task_id),
+                                ).await;
+                            }
+                            capture_agent_artifacts(
+                                st, run_id, &conversation_id, claim,
+                                &provider_run_id, &session_record_id, &upd,
+                                &mut artifact_ids).await;
+                        }
+                        _ => {}
+                    }
+                } else if method == "session/request_permission" {
+                    let request_key = msg["id"].to_string();
+                    if responded.contains(&request_key) {
+                        continue 'prompt;
+                    }
+                    let params = msg["params"].clone();
+                    let capability = crate::bridge::capability_for_tool(&params);
+                    let target_path =
+                        crate::bridge::extract_target_path(&params["toolCall"]);
+                    let external_tool =
+                        params["toolCall"]["toolCallId"].as_str().unwrap_or("").to_string();
+                    let tool_row_id = format!(
+                        "wftool-{}",
+                        &sha256_hex(format!("{}:{external_tool}", claim.task_id)
+                            .as_bytes())[..32]);
+                    let approval_id = new_id();
+                    approval_ids.push(approval_id.clone());
+                    // Scoped grant auto-approves with a durable row so
+                    // the anchor exists either way (§15.9).
+                    let grant = crate::bridge::find_grant(
+                        st, &session_record_id, workspace_id.as_deref(),
+                        &capability, target_path.as_deref()).await;
+                    if grant.is_some() {
+                        if let Some(option) = crate::bridge::choose_permission_option(
+                            &params["options"], "allow_once")
+                        {
+                            let _ = crate::db::execute(&st.pool,
+                                "INSERT INTO approvals (id, conversation_id, session_id, \
+                                 run_id, workflow_run_id, task_id, \
+                                 transition_execution_id, tool_call_id, capability, \
+                                 target_json, workspace_id, worktree_id, status, scope, \
+                                 policy_revision, created_at, decided_at, decided_by) \
+                                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'approved','auto_grant',1,?,?, 'grant')",
+                                &[json!(approval_id), json!(conversation_id),
+                                  json!(session_record_id), json!(provider_run_id),
+                                  json!(run_id), json!(claim.task_id),
+                                  json!(claim.execution_id), json!(external_tool),
+                                  json!(capability),
+                                  json!(json!({"toolCall": params["toolCall"],
+                                      "options": params["options"],
+                                      "path": target_path}).to_string()),
+                                  workspace_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
+                                  worktree_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
+                                  json!(now_rfc3339()), json!(now_rfc3339())]).await;
+                            let _ = crate::db::execute(&st.pool,
+                                "UPDATE tool_calls SET approval_id = ? WHERE id = ?",
+                                &[json!(approval_id), json!(tool_row_id)]).await;
+                            responded.insert(request_key);
+                            handle.respond(&msg["id"], json!({"outcome":
+                                {"outcome": "selected", "optionId": option}})).await;
+                            let _ = append_event_standalone(st, run_id, "GateAutoGranted",
+                                json!({"kind": "approval", "gate_id": approval_id,
+                                    "capability": capability,
+                                    "provider_run_id": provider_run_id}),
+                                Some(&claim.execution_id), Some(&claim.task_id)).await;
+                            continue 'prompt;
+                        }
+                    }
+                    set_agent_statuses(
+                        st,
+                        run_id,
+                        claim,
+                        &provider_run_id,
+                        "waiting_gate",
+                        "waiting_gate",
+                        Some("waiting_gate"),
+                    )
+                    .await;
+                    let _ = crate::db::execute(&st.pool,
+                        "INSERT INTO approvals (id, conversation_id, session_id, \
+                         run_id, workflow_run_id, task_id, transition_execution_id, \
+                         tool_call_id, capability, target_json, workspace_id, \
+                         worktree_id, status, policy_revision, created_at) \
+                         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending',1,?)",
+                        &[json!(approval_id), json!(conversation_id),
+                          json!(session_record_id), json!(provider_run_id),
+                          json!(run_id), json!(claim.task_id),
+                          json!(claim.execution_id), json!(external_tool),
+                          json!(capability),
+                          json!(json!({"toolCall": params["toolCall"],
+                              "options": params["options"],
+                              "path": target_path}).to_string()),
+                          workspace_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
+                          worktree_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
+                          json!(now_rfc3339())]).await;
+                    let _ = crate::db::execute(&st.pool,
+                        "UPDATE tool_calls SET approval_id = ? WHERE id = ?",
+                        &[json!(approval_id), json!(tool_row_id)]).await;
+                    let outcome = wait_for_gate(
+                        st, run_id, claim, &provider_run_id,
+                        "approval", &approval_id, deadline).await;
+                    responded.insert(request_key);
+                    match outcome {
+                        GateWait::Approved => {
+                            let decision = fetch_one(&st.pool,
+                                "SELECT scope FROM approvals WHERE id = ?",
+                                &[json!(approval_id)]).await.ok().flatten()
+                                .and_then(|r| r["scope"].as_str().map(|s| s.to_string()))
+                                .unwrap_or_else(|| "allow_once".into());
+                            let option = crate::bridge::choose_permission_option(
+                                &params["options"], &decision);
+                            match option {
+                                Some(option) => handle.respond(&msg["id"],
+                                    json!({"outcome": {"outcome": "selected",
+                                        "optionId": option}})).await,
+                                None => handle.respond(&msg["id"],
+                                    json!({"outcome": {"outcome": "cancelled"}})).await,
+                            }
+                        }
+                        GateWait::Denied => {
+                            gate_denied = true;
+                            let option = crate::bridge::choose_permission_option(
+                                &params["options"], "deny");
+                            match option {
+                                Some(option) => handle.respond(&msg["id"],
+                                    json!({"outcome": {"outcome": "selected",
+                                        "optionId": option}})).await,
+                                None => handle.respond(&msg["id"],
+                                    json!({"outcome": {"outcome": "cancelled"}})).await,
+                            }
+                        }
+                        GateWait::Cancelled => {
+                            handle.respond(&msg["id"],
+                                json!({"outcome": {"outcome": "cancelled"}})).await;
+                            cancel_sent = true;
+                            cancel_deadline =
+                                Some(Instant::now() + Duration::from_secs(5));
+                        }
+                        GateWait::TimedOut => {
+                            handle.respond(&msg["id"],
+                                json!({"outcome": {"outcome": "cancelled"}})).await;
+                            timed_out = true;
+                            timeout_deadline =
+                                Some(Instant::now() + Duration::from_secs(2));
+                        }
+                    }
+                } else if method == "elicitation/create" {
+                    let request_key = msg["id"].to_string();
+                    if responded.contains(&request_key) {
+                        continue 'prompt;
+                    }
+                    let params = msg["params"].clone();
+                    let elicitation_id = new_id();
+                    elicitation_ids.push(elicitation_id.clone());
+                    set_agent_statuses(
+                        st,
+                        run_id,
+                        claim,
+                        &provider_run_id,
+                        "waiting_gate",
+                        "waiting_gate",
+                        Some("waiting_gate"),
+                    )
+                    .await;
+                    let _ = crate::db::execute(&st.pool,
+                        "INSERT INTO elicitations (id, conversation_id, session_id, \
+                         run_id, workflow_run_id, task_id, \
+                         transition_execution_id, message, mode, schema_json, \
+                         status, created_at) \
+                         VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?)",
+                        &[json!(elicitation_id), json!(conversation_id),
+                          json!(session_record_id), json!(provider_run_id),
+                          json!(run_id), json!(claim.task_id),
+                          json!(claim.execution_id),
+                          json!(params["message"].as_str().unwrap_or("")),
+                          json!(params["mode"].as_str().unwrap_or("form")),
+                          json!(params["requestedSchema"].to_string()),
+                          json!(now_rfc3339())]).await;
+                    let outcome = wait_for_gate(
+                        st, run_id, claim, &provider_run_id,
+                        "elicitation", &elicitation_id, deadline).await;
+                    responded.insert(request_key);
+                    match outcome {
+                        GateWait::Approved => {
+                            let answer = fetch_one(&st.pool,
+                                "SELECT answer_json FROM elicitations WHERE id = ?",
+                                &[json!(elicitation_id)]).await.ok().flatten()
+                                .map(|r| r["answer_json"].clone())
+                                .unwrap_or_else(|| json!({}));
+                            handle.respond(&msg["id"], json!({
+                                "action": "accept", "content": answer})).await;
+                        }
+                        GateWait::Denied => {
+                            gate_denied = true;
+                            let action = fetch_one(&st.pool,
+                                "SELECT action FROM elicitations WHERE id = ?",
+                                &[json!(elicitation_id)]).await.ok().flatten()
+                                .and_then(|r| r["action"].as_str().map(|s| s.to_string()))
+                                .unwrap_or_else(|| "decline".into());
+                            handle.respond(&msg["id"],
+                                json!({"action": action})).await;
+                        }
+                        GateWait::Cancelled => {
+                            handle.respond(&msg["id"],
+                                json!({"action": "cancel"})).await;
+                            cancel_sent = true;
+                            cancel_deadline =
+                                Some(Instant::now() + Duration::from_secs(5));
+                        }
+                        GateWait::TimedOut => {
+                            handle.respond(&msg["id"],
+                                json!({"action": "cancel"})).await;
+                            timed_out = true;
+                            timeout_deadline =
+                                Some(Instant::now() + Duration::from_secs(2));
+                        }
+                    }
+                }
+            }
+            done = &mut done_rx => {
+                prompt_result = Some(done.unwrap_or_else(|_|
+                    Err(anyhow::anyhow!("prompt task lost"))));
+                break 'prompt;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if !cancel_sent && is_cancel_requested(st, run_id).await {
+                    // Durable cancellation propagates to the agent;
+                    // confirmation waits for prompt termination.
+                    handle.notify("session/cancel",
+                        json!({"sessionId": acp_session_id})).await;
+                    cancel_sent = true;
+                    cancel_deadline =
+                        Some(Instant::now() + Duration::from_secs(5));
+                    let _ = append_event_standalone(st, run_id,
+                        "CancellationPropagated",
+                        json!({"transition_key": transition.key,
+                            "provider_run_id": provider_run_id,
+                            "session_record_id": session_record_id}),
+                        Some(&claim.execution_id), Some(&claim.task_id)).await;
+                }
+                if let Some(limit) = cancel_deadline {
+                    if Instant::now() >= limit {
+                        break 'prompt;
+                    }
+                }
+                if !timed_out && Instant::now() >= deadline {
+                    timed_out = true;
+                    handle.notify("session/cancel",
+                        json!({"sessionId": acp_session_id})).await;
+                    timeout_deadline =
+                        Some(Instant::now() + Duration::from_secs(2));
+                    let _ = append_event_standalone(st, run_id, "TaskTimedOut",
+                        json!({"transition_key": transition.key,
+                            "timeout_ms": timeout_ms,
+                            "provider_run_id": provider_run_id}),
+                        Some(&claim.execution_id), Some(&claim.task_id)).await;
+                }
+                if let Some(limit) = timeout_deadline {
+                    if Instant::now() >= limit {
+                        break 'prompt;
+                    }
+                }
+            }
+        }
+    }
+    // Drain trailing updates already broadcast.
+    while let Ok(msg) = events_rx.try_recv() {
+        if msg["method"] == "session/update" {
+            let upd = &msg["params"]["update"];
+            if upd["sessionUpdate"] == "agent_message_chunk" {
+                if let Some(chunk) = upd["content"]["text"].as_str() {
+                    text.push_str(chunk);
+                }
+            } else if matches!(
+                upd["sessionUpdate"].as_str(),
+                Some("tool_call") | Some("tool_call_update")
+            ) {
+                tool_started = true;
+                let (tool_id, _) = record_tool_call(st, run_id, claim, &provider_run_id, upd).await;
+                if !tool_call_ids.contains(&tool_id) {
+                    tool_call_ids.push(tool_id);
+                }
+                capture_agent_artifacts(
+                    st,
+                    run_id,
+                    &conversation_id,
+                    claim,
+                    &provider_run_id,
+                    &session_record_id,
+                    upd,
+                    &mut artifact_ids,
+                )
+                .await;
+            }
+        }
+    }
+
+    let finish_provider = |status: &'static str| {
+        let pool = st.pool.clone();
+        let id = provider_run_id.clone();
+        async move {
+            let _ = crate::db::execute(
+                &pool,
+                "UPDATE runs SET status = ?, completed_at = ? WHERE id = ?",
+                &[json!(status), json!(now_rfc3339()), json!(id)],
+            )
+            .await;
+        }
+    };
+
+    // Cancellation confirmed by prompt termination, or unconfirmed
+    // after the grace window (unknown, never assumed stopped).
+    if cancel_sent || is_cancel_requested(st, run_id).await {
+        match &prompt_result {
+            Some(_) => {
+                finish_provider("cancelled").await;
+                return Err(agent_failure(
+                    "cancelled",
+                    "workflow cancellation confirmed by agent prompt termination",
+                    false,
+                ));
+            }
+            None => {
+                return Err(agent_failure(
+                    "unknown_external_effect",
+                    "cancellation requested but agent did not confirm termination",
+                    false,
+                ));
+            }
+        }
+    }
+    if timed_out {
+        return match &prompt_result {
+            Some(Ok(result)) if result["stopReason"] == "cancelled" => {
+                finish_provider("failed").await;
+                Err(agent_failure(
+                    "timeout",
+                    format!("agent task timed out after {timeout_ms}ms (agent confirmed cancel)"),
+                    false,
+                ))
+            }
+            _ => Err(agent_failure(
+                "unknown_external_effect",
+                format!(
+                    "agent task timed out after {timeout_ms}ms without confirmed \
+                     termination; external effect is unknown"
+                ),
+                false,
+            )),
+        };
+    }
+    let result = match prompt_result {
+        Some(Ok(result)) => result,
+        Some(Err(e)) => {
+            if tool_started {
+                return Err(agent_failure(
+                    "unknown_external_effect",
+                    format!(
+                        "agent prompt failed after tool calls started; \
+                         external effect is unknown: {e}"
+                    ),
+                    false,
+                ));
+            }
+            finish_provider("failed").await;
+            return Err(agent_failure(
+                "agent_error",
+                format!("agent prompt failed before any tool effect: {e}"),
+                true,
+            ));
+        }
+        None => {
+            return Err(agent_failure(
+                "unknown_external_effect",
+                "agent prompt ended without a result; external effect is unknown",
+                false,
+            ));
+        }
+    };
+    let stop_reason = result["stopReason"].as_str().unwrap_or("end_turn");
+    if stop_reason == "cancelled" {
+        finish_provider("cancelled").await;
+        return Err(agent_failure(
+            "cancelled",
+            "agent reported stopReason=cancelled",
+            false,
+        ));
+    }
+    if gate_denied && args.on_denial == "branch" {
+        finish_provider("completed").await;
+        return Err(agent_failure(
+            "gate_denied",
+            "approval/elicitation denied; following declared denial branch",
+            false,
+        ));
+    }
+
+    let mut output = json!({
+        "text": text,
+        "stop_reason": stop_reason,
+        "provider_run_id": provider_run_id,
+        "session_record_id": session_record_id,
+        "acp_session_id": acp_session_id,
+        "profile_id": args.profile_id,
+        "profile_revision": profile_revision,
+        "agent_id": agent_id,
+        "tool_call_ids": tool_call_ids,
+        "artifact_ids": artifact_ids,
+        "approval_ids": approval_ids,
+        "elicitation_ids": elicitation_ids,
+        "context_package_hash": package_hash,
+        "gate_denied": gate_denied,
+    });
+    if let Some(first) = artifact_ids.first() {
+        output["artifact_id"] = json!(first);
+    }
+
+    // Dynamic expansion (§7.4): child work is data, validated
+    // against bounds before any overlay exists.
+    if args.expand {
+        let children =
+            parse_child_work(&text).map_err(|e| agent_failure("expansion_invalid", e, false))?;
+        let (pinned, existing_nodes) = {
+            let revision = fetch_one(
+                &st.pool,
+                "SELECT definition_json FROM workflow_template_revisions WHERE id = ?",
+                &[run["workflow_template_revision_id"].clone()],
+            )
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| agent_failure("internal", "template revision vanished", false))?;
+            let pinned: TemplateDefinition =
+                serde_json::from_value(revision["definition_json"].clone())
+                    .map_err(|e| agent_failure("internal", e.to_string(), false))?;
+            let overlays = fetch_all(
+                &st.pool,
+                "SELECT overlay_json FROM workflow_expansion_overlays \
+                 WHERE workflow_run_id = ?",
+                &[json!(run_id)],
+            )
+            .await
+            .unwrap_or_default();
+            let existing: usize = overlays
+                .iter()
+                .map(|o| o["overlay_json"]["added_nodes"].as_u64().unwrap_or(0) as usize)
+                .sum();
+            (pinned, existing)
+        };
+        let union_outputs = {
+            let overlays = fetch_all(
+                &st.pool,
+                "SELECT overlay_json FROM workflow_expansion_overlays \
+                 WHERE workflow_run_id = ? ORDER BY event_sequence",
+                &[json!(run_id)],
+            )
+            .await
+            .unwrap_or_default();
+            let values: Vec<Value> = overlays.iter().map(|o| o["overlay_json"].clone()).collect();
+            merge_definition(&pinned, &values).outputs_of(&transition.key)
+        };
+        let expansion_id = claim.execution_id[..8.min(claim.execution_id.len())].to_string();
+        let overlay = build_expansion_overlay(
+            &pinned,
+            &transition.key,
+            &union_outputs,
+            &expansion_id,
+            &children,
+            existing_nodes,
+            args.depth,
+            &output,
+        )
+        .map_err(|errors| {
+            agent_failure(
+                "expansion_invalid",
+                format!(
+                    "child work rejected: {}",
+                    serde_json::to_string(&errors).unwrap_or_default()
+                ),
+                false,
+            )
+        })?;
+        output["_expansion"] = overlay;
+    }
+
+    // Persist the provider result before transition completion so a
+    // crash in between is queryable on restart (§12), and anchor the
+    // assistant message to the provider run without moving the
+    // conversation head.
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE tasks SET output_json = ? WHERE id = ?",
+        &[json!(output.to_string()), json!(claim.task_id)],
+    )
+    .await;
+    finish_provider("completed").await;
+    let message_id = format!("wfmsg-{}", &sha256_hex(claim.task_id.as_bytes())[..32]);
+    let _ = crate::db::execute(
+        &st.pool,
+        "INSERT INTO messages (id, conversation_id, run_id, role, \
+         content_json, parts_json, sequence, branch_id, created_at) \
+         VALUES (?,?,?,'assistant',?,?,
+           (SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id = ?),
+           ?,?) ON CONFLICT(id) DO NOTHING",
+        &[
+            json!(message_id),
+            json!(conversation_id),
+            json!(provider_run_id),
+            json!(json!({
+                "text": text,
+                "workflow_run_id": run_id,
+                "task_id": claim.task_id,
+                "transition_execution_id": claim.execution_id,
+                "transition_key": transition.key,
+            })
+            .to_string()),
+            json!(json!([{"type": "text", "text": text}]).to_string()),
+            json!(conversation_id),
+            json!(format!("workflow:{run_id}")),
+            json!(now_rfc3339()),
+        ],
+    )
+    .await;
+    Ok(output)
+}
+
+/// Park a claim whose external effect is unknown (§12/§15.11): no
+/// blind replay, explicit resolve command required.
+async fn mark_unknown_claim(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    failure: &HandlerFailure,
+) -> anyhow::Result<()> {
+    let mut conn = begin_run_txn(st, run_id).await?;
+    let result = async {
+        let run = fetch_one_conn(
+            st,
+            &mut conn,
+            "SELECT * FROM workflow_runs WHERE id = ?",
+            &[json!(run_id)],
+        )
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("run vanished"))?;
+        let now = now_rfc3339();
+        exec_conn(
+            st,
+            &mut conn,
+            "UPDATE transition_executions SET status = 'unknown', \
+             effect_status = 'unknown', error_class = ?, error_json = ?, \
+             reconciliation_json = ? WHERE id = ?",
+            &[
+                json!(failure.error_class),
+                json!(json!({"error_class": failure.error_class,
+                    "message": failure.message})
+                .to_string()),
+                json!(json!({"classification": "unknown",
+                    "reason": failure.message,
+                    "classified_at": now})
+                .to_string()),
+                json!(claim.execution_id),
+            ],
+        )
+        .await?;
+        exec_conn(
+            st,
+            &mut conn,
+            "UPDATE tasks SET status = 'unknown' WHERE id = ?",
+            &[json!(claim.task_id)],
+        )
+        .await?;
+        exec_conn(
+            st,
+            &mut conn,
+            "UPDATE runs SET status = 'unknown' WHERE task_id = ? \
+             AND status IN ('running', 'waiting_gate', 'cancel_requested')",
+            &[json!(claim.task_id)],
+        )
+        .await?;
+        if run["status"] != "cancel_requested" {
+            exec_conn(
+                st,
+                &mut conn,
+                "UPDATE workflow_runs SET status = 'needs_reconciliation' \
+                 WHERE id = ?",
+                &[json!(run_id)],
+            )
+            .await?;
+        }
+        append_event(
+            st,
+            &mut conn,
+            &run,
+            "UnknownExternalEffect",
+            json!({
+                "transition_key": claim.transition.key,
+                "attempt": claim.attempt,
+                "classification": "unknown",
+                "message": failure.message,
+                "resolution_required": true,
+            }),
+            None,
+            Some(&claim.execution_id),
+            Some(&claim.task_id),
+        )
+        .await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    match result {
+        Ok(()) => commit(&mut conn).await,
+        Err(e) => {
+            rollback(&mut conn).await;
+            Err(e)
+        }
+    }
+}
+
+/// Reconstruct a Claim from durable rows (queryable harvest /
+/// explicit resolve), without re-invoking the agent.
+async fn build_claim_from_db(
+    st: &AppState,
+    run: &Value,
+    execution: &Value,
+) -> anyhow::Result<Option<Claim>> {
+    let mut conn = begin_run_txn(st, run["id"].as_str().unwrap_or_default()).await?;
+    let def = load_union_def_conn(st, &mut conn, run).await;
+    rollback(&mut conn).await;
+    let def = def?;
+    let transition_key = execution["transition_key"].as_str().unwrap_or_default();
+    let Some(transition) = def.transition(transition_key).cloned() else {
+        return Ok(None);
+    };
+    let binding = execution["token_binding_key"].as_str().unwrap_or_default();
+    let mut consumed = Vec::new();
+    for key in binding
+        .split('+')
+        .filter(|k| !k.is_empty() && *k != "empty")
+    {
+        if let Ok(Some(token)) = fetch_one(
+            &st.pool,
+            "SELECT * FROM workflow_tokens WHERE workflow_run_id = ? \
+             AND token_key = ?",
+            &[run["id"].clone(), json!(key)],
+        )
+        .await
+        {
+            consumed.push(token);
+        }
+    }
+    let task = fetch_one(
+        &st.pool,
+        "SELECT * FROM tasks WHERE transition_execution_id = ? \
+         ORDER BY created_at DESC LIMIT 1",
+        &[execution["id"].clone()],
+    )
+    .await?;
+    let inputs: Vec<(String, Value)> = task
+        .as_ref()
+        .and_then(|t| t["input_json"]["inputs"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|i| Some((i["place"].as_str()?.to_string(), i["payload"].clone())))
+        .collect();
+    Ok(Some(Claim {
+        execution_id: execution["id"].as_str().unwrap_or_default().to_string(),
+        task_id: task
+            .as_ref()
+            .and_then(|t| t["id"].as_str().map(|s| s.to_string()))
+            .unwrap_or_default(),
+        transition,
+        consumed,
+        failed_inputs: vec![],
+        inputs,
+        read_inputs: vec![],
+        attempt: execution["attempt"].as_i64().unwrap_or(1),
+    }))
+}
+
+/// Restart reconciliation (§12): classify every claim not owned by a
+/// live driver in this process. Safely-retryable claims release
+/// their tokens for a new attempt (prior attempt preserved);
+/// queryable results are harvested; pending gates wait; dispatched
+/// agent effects with no persisted result become unknown and park
+/// the run for explicit resolution. A gate decided while no driver
+/// was live follows the denial branch, or becomes unknown when
+/// approved (the same prompt cannot resume after restart).
+pub async fn reconcile_stale_run(st: &AppState, run_id: &str) -> anyhow::Result<()> {
+    if !st.cfg.workflows_enabled {
+        return Ok(());
+    }
+    let Some(run) = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_runs WHERE id = ?",
+        &[json!(run_id)],
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+    if matches!(
+        run["status"].as_str(),
+        Some("completed") | Some("failed") | Some("cancelled")
+    ) {
+        return Ok(());
+    }
+    let executions = fetch_all(
+        &st.pool,
+        "SELECT * FROM transition_executions WHERE workflow_run_id = ? \
+         AND status IN ('claimed', 'waiting_gate') ORDER BY created_at",
+        &[json!(run_id)],
+    )
+    .await?;
+    for execution in executions {
+        let execution_id = execution["id"].as_str().unwrap_or_default().to_string();
+        if st
+            .workflow_live_claims
+            .lock()
+            .unwrap()
+            .contains(&execution_id)
+        {
+            continue;
+        }
+        let epoch_current = execution["claim_epoch"].as_str() == Some(process_epoch());
+        if epoch_current && execution["status"] == "claimed" {
+            // Grace for the claim->execute window in this process.
+            let age_ms = execution["created_at"]
+                .as_str()
+                .and_then(parse_rfc3339_ms)
+                .map(|t| now_ms() - t)
+                .unwrap_or(i64::MAX);
+            if age_ms < 2000 {
+                continue;
+            }
+        }
+        let task = fetch_one(
+            &st.pool,
+            "SELECT * FROM tasks WHERE transition_execution_id = ? \
+             ORDER BY created_at DESC LIMIT 1",
+            &[json!(execution_id)],
+        )
+        .await?;
+        let task_id = task
+            .as_ref()
+            .and_then(|t| t["id"].as_str().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let pending_approval = fetch_one(
+            &st.pool,
+            "SELECT * FROM approvals WHERE transition_execution_id = ? \
+             AND status = 'pending' ORDER BY created_at DESC LIMIT 1",
+            &[json!(execution_id)],
+        )
+        .await?;
+        let pending_elicitation = fetch_one(
+            &st.pool,
+            "SELECT * FROM elicitations WHERE transition_execution_id = ? \
+             AND status = 'pending' ORDER BY created_at DESC LIMIT 1",
+            &[json!(execution_id)],
+        )
+        .await?;
+        let gate_pending = pending_approval.is_some() || pending_elicitation.is_some();
+        // Gate decided with no live driver (restart): denial can
+        // branch safely; approval cannot resume the dead prompt.
+        if execution["status"] == "waiting_gate" && !gate_pending {
+            let denied_approval = fetch_one(
+                &st.pool,
+                "SELECT id FROM approvals WHERE transition_execution_id = ? \
+                 AND status = 'denied' LIMIT 1",
+                &[json!(execution_id)],
+            )
+            .await?;
+            let declined_elicitation = fetch_one(
+                &st.pool,
+                "SELECT id FROM elicitations WHERE transition_execution_id = ? \
+                 AND status = 'answered' AND action != 'accept' LIMIT 1",
+                &[json!(execution_id)],
+            )
+            .await?;
+            if denied_approval.is_some() || declined_elicitation.is_some() {
+                if let Some(claim) = build_claim_from_db(st, &run, &execution).await? {
+                    let _ = append_event_standalone(
+                        st,
+                        run_id,
+                        "ReconciliationClassified",
+                        json!({"classification": "waiting_for_user",
+                            "resolution": "gate_denied_branch",
+                            "transition_key": execution["transition_key"]}),
+                        Some(&execution_id),
+                        Some(&task_id),
+                    )
+                    .await;
+                    // Run must leave waiting_gate for fail_claim.
+                    let _ = crate::db::execute(
+                        &st.pool,
+                        "UPDATE workflow_runs SET status = 'running' \
+                         WHERE id = ? AND status = 'waiting_gate'",
+                        &[json!(run_id)],
+                    )
+                    .await;
+                    fail_claim(
+                        st,
+                        run_id,
+                        &claim,
+                        &agent_failure(
+                            "gate_denied",
+                            "gate denied while no driver was live; \
+                             following declared denial branch",
+                            false,
+                        ),
+                    )
+                    .await?;
+                }
+                continue;
+            }
+            // Approved/accepted (or gate vanished): unknown.
+            if let Some(claim) = build_claim_from_db(st, &run, &execution).await? {
+                mark_unknown_claim(
+                    st,
+                    run_id,
+                    &claim,
+                    &agent_failure(
+                        "unknown_external_effect",
+                        "gate was approved while no driver was live; the \
+                         original prompt cannot resume after restart",
+                        false,
+                    ),
+                )
+                .await?;
+            }
+            continue;
+        }
+        let provider = if task_id.is_empty() {
+            None
+        } else {
+            fetch_one(
+                &st.pool,
+                "SELECT * FROM runs WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+                &[json!(task_id)],
+            )
+            .await?
+        };
+        let provider_completed_with_output = provider
+            .as_ref()
+            .map(|p| p["status"] == "completed")
+            .unwrap_or(false)
+            && task
+                .as_ref()
+                .map(|t| !t["output_json"].is_null())
+                .unwrap_or(false);
+        let class = classify_reconciliation(
+            execution["handler_key"].as_str().unwrap_or_default(),
+            !execution["prompt_dispatched_at"].is_null(),
+            provider_completed_with_output,
+            gate_pending,
+        );
+        match class {
+            ReconciliationClass::WaitingForUser => {
+                if execution["status"] != "waiting_gate" || run["status"] != "waiting_gate" {
+                    let _ = crate::db::execute(
+                        &st.pool,
+                        "UPDATE transition_executions SET status = 'waiting_gate', \
+                         reconciliation_json = ? WHERE id = ?",
+                        &[
+                            json!(json!({"classification": "waiting_for_user",
+                                "classified_at": now_rfc3339()})
+                            .to_string()),
+                            json!(execution_id),
+                        ],
+                    )
+                    .await;
+                    if run["status"] != "cancel_requested" {
+                        let _ = crate::db::execute(
+                            &st.pool,
+                            "UPDATE workflow_runs SET status = 'waiting_gate' \
+                             WHERE id = ?",
+                            &[json!(run_id)],
+                        )
+                        .await;
+                    }
+                    let _ = append_event_standalone(
+                        st,
+                        run_id,
+                        "ReconciliationClassified",
+                        json!({"classification": "waiting_for_user",
+                            "transition_key": execution["transition_key"]}),
+                        Some(&execution_id),
+                        Some(&task_id),
+                    )
+                    .await;
+                }
+            }
+            ReconciliationClass::Queryable => {
+                let _ = append_event_standalone(
+                    st,
+                    run_id,
+                    "ReconciliationClassified",
+                    json!({"classification": "queryable",
+                        "transition_key": execution["transition_key"],
+                        "provider_run_id": provider.as_ref().map(|p| p["id"].clone())}),
+                    Some(&execution_id),
+                    Some(&task_id),
+                )
+                .await;
+                if let Some(claim) = build_claim_from_db(st, &run, &execution).await? {
+                    let output = task
+                        .as_ref()
+                        .map(|t| t["output_json"].clone())
+                        .unwrap_or_else(|| json!({}));
+                    let _ = crate::db::execute(
+                        &st.pool,
+                        "UPDATE workflow_runs SET status = 'running' \
+                         WHERE id = ? AND status IN ('waiting_gate', 'needs_reconciliation')",
+                        &[json!(run_id)],
+                    )
+                    .await;
+                    complete_claim(st, run_id, &claim, output).await?;
+                }
+            }
+            ReconciliationClass::SafelyRetryable => {
+                let mut conn = begin_run_txn(st, run_id).await?;
+                let result = async {
+                    let fresh = fetch_one_conn(
+                        st,
+                        &mut conn,
+                        "SELECT * FROM workflow_runs WHERE id = ?",
+                        &[json!(run_id)],
+                    )
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("run vanished"))?;
+                    exec_conn(
+                        st,
+                        &mut conn,
+                        "UPDATE transition_executions SET status = 'failed', \
+                         effect_status = 'reconciled_safely_retryable', \
+                         error_class = 'reconciled_safely_retryable', \
+                         error_json = ?, reconciliation_json = ?, \
+                         completed_at = ? WHERE id = ?",
+                        &[
+                            json!(json!({"error_class": "reconciled_safely_retryable",
+                                "message": "stale claim released; no external \
+                                            effect was dispatched"})
+                            .to_string()),
+                            json!(json!({"classification": "safely_retryable",
+                                "classified_at": now_rfc3339()})
+                            .to_string()),
+                            json!(now_rfc3339()),
+                            json!(execution_id),
+                        ],
+                    )
+                    .await?;
+                    exec_conn(
+                        st,
+                        &mut conn,
+                        "UPDATE tasks SET status = 'reconciled', \
+                         completed_at = ? WHERE id = ?",
+                        &[json!(now_rfc3339()), json!(task_id)],
+                    )
+                    .await?;
+                    // Release claimed tokens for the next attempt;
+                    // the prior attempt row is preserved.
+                    let binding = execution["token_binding_key"].as_str().unwrap_or_default();
+                    for key in binding.split('+').filter(|k| !k.is_empty()) {
+                        exec_conn(
+                            st,
+                            &mut conn,
+                            "UPDATE workflow_tokens SET state = 'active', \
+                             updated_at = ? WHERE workflow_run_id = ? \
+                             AND token_key = ? AND state = 'claimed'",
+                            &[json!(now_rfc3339()), json!(run_id), json!(key)],
+                        )
+                        .await?;
+                    }
+                    if fresh["status"] == "waiting_gate"
+                        || fresh["status"] == "needs_reconciliation"
+                    {
+                        exec_conn(
+                            st,
+                            &mut conn,
+                            "UPDATE workflow_runs SET status = 'running' \
+                             WHERE id = ?",
+                            &[json!(run_id)],
+                        )
+                        .await?;
+                    }
+                    append_event(
+                        st,
+                        &mut conn,
+                        &fresh,
+                        "ReconciliationClassified",
+                        json!({"classification": "safely_retryable",
+                            "transition_key": execution["transition_key"],
+                            "attempt": execution["attempt"]}),
+                        None,
+                        Some(&execution_id),
+                        Some(&task_id),
+                    )
+                    .await?;
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                match result {
+                    Ok(()) => commit(&mut conn).await?,
+                    Err(e) => {
+                        rollback(&mut conn).await;
+                        return Err(e);
+                    }
+                }
+            }
+            ReconciliationClass::Unknown => {
+                if let Some(claim) = build_claim_from_db(st, &run, &execution).await? {
+                    mark_unknown_claim(
+                        st,
+                        run_id,
+                        &claim,
+                        &agent_failure(
+                            "unknown_external_effect",
+                            "stale claim after restart: prompt was dispatched \
+                             and no provider result is persisted",
+                            false,
+                        ),
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// POST /api/v1/workflow-runs/{id}/executions/{execution_id}/resolve
+/// Explicit human reconciliation of an unknown external effect
+/// (§12): mark_failed (denial/failure branch), mark_completed with
+/// a supplied output, or retry as a new attempt. Never automatic.
+pub async fn resolve_execution(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Path((id, execution_id)): Path<(String, String)>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let run = owned_run(&st, &owner_id, &id).await?;
+    let resolution = body["resolution"].as_str().unwrap_or_default().to_string();
+    if !matches!(
+        resolution.as_str(),
+        "mark_failed" | "mark_completed" | "retry"
+    ) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "resolution must be mark_failed|mark_completed|retry",
+        ));
+    }
+    let execution = fetch_one(
+        &st.pool,
+        "SELECT * FROM transition_executions WHERE id = ? AND workflow_run_id = ?",
+        &[json!(execution_id), json!(id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("transition execution"))?;
+    if execution["status"] != "unknown" {
+        // Idempotent replay of the same resolution.
+        if execution["reconciliation_json"]["resolution"].as_str() == Some(resolution.as_str()) {
+            let fresh = owned_run(&st, &owner_id, &id).await?;
+            return Ok(Json(run_snapshot(&st, &fresh).await?).into_response());
+        }
+        return Err(err(
+            StatusCode::CONFLICT,
+            "only an unknown execution can be resolved",
+        ));
+    }
+    let claim = build_claim_from_db(&st, &run, &execution)
+        .await?
+        .ok_or_else(|| not_found("transition"))?;
+    let note = body["note"].as_str().unwrap_or_default().to_string();
+    // Record the resolution on the preserved attempt first.
+    let mut reconciliation = execution["reconciliation_json"].clone();
+    if !reconciliation.is_object() {
+        reconciliation = json!({"classification": "unknown"});
+    }
+    reconciliation["resolution"] = json!(resolution);
+    reconciliation["resolved_by"] = json!(owner_id);
+    reconciliation["resolved_at"] = json!(now_rfc3339());
+    reconciliation["note"] = json!(note);
+    crate::db::execute(
+        &st.pool,
+        "UPDATE transition_executions SET reconciliation_json = ? WHERE id = ?",
+        &[json!(reconciliation.to_string()), json!(execution_id)],
+    )
+    .await?;
+    let _ = append_event_standalone(
+        &st,
+        &id,
+        "EffectResolved",
+        json!({
+            "resolution": resolution,
+            "transition_key": execution["transition_key"],
+            "attempt": execution["attempt"],
+            "note": note,
+        }),
+        Some(&execution_id),
+        Some(&claim.task_id),
+    )
+    .await;
+    match resolution.as_str() {
+        "mark_completed" => {
+            let output = body.get("output").cloned().unwrap_or(Value::Null);
+            if !output.is_object() {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "mark_completed requires an output object",
+                ));
+            }
+            if run["status"] == "cancel_requested" {
+                finalize_cancel(&st, &id).await?;
+            } else {
+                let _ = crate::db::execute(
+                    &st.pool,
+                    "UPDATE workflow_runs SET status = 'running' WHERE id = ? \
+                     AND status = 'needs_reconciliation'",
+                    &[json!(id)],
+                )
+                .await;
+                complete_claim(&st, &id, &claim, output).await?;
+                spawn_workflow_worker(st.clone(), id.clone());
+            }
+        }
+        "mark_failed" => {
+            if run["status"] == "cancel_requested" {
+                finalize_cancel(&st, &id).await?;
+            } else {
+                let _ = crate::db::execute(
+                    &st.pool,
+                    "UPDATE workflow_runs SET status = 'running' WHERE id = ? \
+                     AND status = 'needs_reconciliation'",
+                    &[json!(id)],
+                )
+                .await;
+                fail_claim(
+                    &st,
+                    &id,
+                    &claim,
+                    &agent_failure(
+                        "effect_resolved_failed",
+                        format!("unknown effect resolved as failed: {note}"),
+                        false,
+                    ),
+                )
+                .await?;
+                spawn_workflow_worker(st.clone(), id.clone());
+            }
+        }
+        _ => {
+            // Explicit retry: preserved attempt, tokens released,
+            // next claim is a new attempt.
+            let mut conn = begin_run_txn(&st, &id).await?;
+            let result = async {
+                exec_conn(
+                    &st,
+                    &mut conn,
+                    "UPDATE transition_executions SET status = 'reconciled_retry', \
+                     effect_status = 'reconciled_retry', completed_at = ? \
+                     WHERE id = ?",
+                    &[json!(now_rfc3339()), json!(execution_id)],
+                )
+                .await?;
+                exec_conn(
+                    &st,
+                    &mut conn,
+                    "UPDATE tasks SET status = 'reconciled', completed_at = ? \
+                     WHERE id = ?",
+                    &[json!(now_rfc3339()), json!(claim.task_id)],
+                )
+                .await?;
+                for token in &claim.consumed {
+                    exec_conn(
+                        &st,
+                        &mut conn,
+                        "UPDATE workflow_tokens SET state = 'active', \
+                         updated_at = ? WHERE id = ?",
+                        &[json!(now_rfc3339()), token["id"].clone()],
+                    )
+                    .await?;
+                }
+                exec_conn(
+                    &st,
+                    &mut conn,
+                    "UPDATE workflow_runs SET status = 'running' WHERE id = ? \
+                     AND status = 'needs_reconciliation'",
+                    &[json!(id)],
+                )
+                .await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            match result {
+                Ok(()) => commit(&mut conn).await?,
+                Err(e) => {
+                    rollback(&mut conn).await;
+                    return Err(e.into());
+                }
+            }
+            if run["status"] == "cancel_requested" {
+                finalize_cancel(&st, &id).await?;
+            } else {
+                spawn_workflow_worker(st.clone(), id.clone());
+            }
+        }
+    }
+    let fresh = owned_run(&st, &owner_id, &id).await?;
+    Ok(Json(run_snapshot(&st, &fresh).await?).into_response())
+}
+
 fn token_payload(token: &Value) -> Value {
     match &token["payload_json"] {
         Value::Null => json!({}),
@@ -1365,6 +3694,9 @@ fn reachable_places(def: &TemplateDefinition, from: &str) -> HashSet<String> {
 }
 
 async fn claim_next(st: &AppState, run_id: &str) -> anyhow::Result<Step> {
+    // Restart recovery (§12): a claim left by a previous process
+    // epoch is classified before anything new fires.
+    reconcile_stale_run(st, run_id).await?;
     let mut conn = begin_run_txn(st, run_id).await?;
     let result = claim_next_txn(st, &mut conn, run_id).await;
     match result {
@@ -1396,8 +3728,9 @@ async fn claim_next_txn(
     if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
         return Ok(Step::Terminal);
     }
-    if status == "cancel_requested" {
-        finalize_cancel_txn(st, conn, &run).await?;
+    // Parked states: a gate decision / resolve command respawns the
+    // worker; this driver stops instead of spinning.
+    if matches!(status.as_str(), "waiting_gate" | "needs_reconciliation") {
         return Ok(Step::Terminal);
     }
     let revision = fetch_one_conn(
@@ -1408,7 +3741,22 @@ async fn claim_next_txn(
     )
     .await?
     .ok_or_else(|| anyhow::anyhow!("template revision vanished"))?;
-    let def: TemplateDefinition = serde_json::from_value(revision["definition_json"].clone())?;
+    let pinned: TemplateDefinition = serde_json::from_value(revision["definition_json"].clone())?;
+    // Runtime graph = pinned revision ∪ accepted expansion overlays
+    // in event order (§7.2); replay needs no agent.
+    let overlay_rows = fetch_conn(
+        st,
+        conn,
+        "SELECT overlay_json FROM workflow_expansion_overlays \
+         WHERE workflow_run_id = ? ORDER BY event_sequence, created_at",
+        &[json!(run_id)],
+    )
+    .await?;
+    let overlay_values: Vec<Value> = overlay_rows
+        .iter()
+        .map(|o| o["overlay_json"].clone())
+        .collect();
+    let def = merge_definition(&pinned, &overlay_values);
     let tokens = fetch_conn(
         st,
         conn,
@@ -1425,9 +3773,25 @@ async fn claim_next_txn(
     )
     .await?;
 
-    // Another worker holds a claim: observe, don't double-fire.
-    if executions.iter().any(|e| e["status"] == "claimed") {
+    // Another worker holds a claim (or a live gate wait): observe,
+    // don't double-fire. Stale-epoch claims were reconciled above.
+    if executions
+        .iter()
+        .any(|e| matches!(e["status"].as_str(), Some("claimed") | Some("waiting_gate")))
+    {
+        if status == "cancel_requested" {
+            // The owning driver observes the request, propagates it
+            // to the agent, and confirms; never confirm early here.
+            return Ok(Step::Wait(50));
+        }
         return Ok(Step::Wait(50));
+    }
+    if executions.iter().any(|e| e["status"] == "unknown") {
+        return Ok(Step::Terminal);
+    }
+    if status == "cancel_requested" {
+        finalize_cancel_txn(st, conn, &run).await?;
+        return Ok(Step::Terminal);
     }
 
     // Late join inputs: tokens arriving at a place a completed
@@ -1695,14 +4059,16 @@ async fn claim_next_txn(
                 } else {
                     vec![]
                 };
+                let depth = transition.args["_depth"].as_u64().unwrap_or(0);
                 exec_conn(
                     st,
                     conn,
                     "INSERT INTO transition_executions (id, workflow_run_id, \
                      transition_key, token_binding_key, attempt, status, \
                      handler_key, handler_schema_version, output_json, \
+                     claim_epoch, effect_status, depth, \
                      created_at, started_at) \
-                     VALUES (?,?,?,?,?,'claimed',?,?,?,?,?)",
+                     VALUES (?,?,?,?,?,'claimed',?,?,?,?,'intent',?,?,?)",
                     &[
                         json!(execution_id),
                         json!(run_id),
@@ -1712,6 +4078,8 @@ async fn claim_next_txn(
                         json!(transition.handler_key),
                         json!(transition.handler_schema_version),
                         json!(json!({"_cancelled_places": cancelled_places}).to_string()),
+                        json!(process_epoch()),
+                        json!(depth),
                         json!(now.clone()),
                         json!(now.clone()),
                     ],
@@ -1734,17 +4102,23 @@ async fn claim_next_txn(
                             })
                             .collect()
                     };
+                let task_kind = if transition.handler_key == "raxor.agent_task" {
+                    "agent_task"
+                } else {
+                    "deterministic_handler"
+                };
                 exec_conn(
                     st,
                     conn,
                     "INSERT INTO tasks (id, workflow_run_id, \
                      transition_execution_id, kind, status, executor_key, \
                      input_json, created_at, started_at) \
-                     VALUES (?,?,?,'deterministic_handler','running',?,?,?,?)",
+                     VALUES (?,?,?,?, 'running',?,?,?,?)",
                     &[
                         json!(task_id),
                         json!(run_id),
                         json!(execution_id),
+                        json!(task_kind),
                         json!(transition.handler_key),
                         json!(json!({
                             "transition_key": transition.key,
@@ -2156,15 +4530,7 @@ async fn complete_claim(
             finalize_cancel_txn(st, &mut conn, &run).await?;
             return Ok::<(), anyhow::Error>(());
         }
-        let revision = fetch_one_conn(
-            st,
-            &mut conn,
-            "SELECT * FROM workflow_template_revisions WHERE id = ?",
-            &[run["workflow_template_revision_id"].clone()],
-        )
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("revision vanished"))?;
-        let def: TemplateDefinition = serde_json::from_value(revision["definition_json"].clone())?;
+        let def = load_union_def_conn(st, &mut conn, &run).await?;
         // Preserve _cancelled_places recorded at claim time.
         let exec_row = fetch_one_conn(
             st,
@@ -2192,6 +4558,7 @@ async fn complete_claim(
             st,
             &mut conn,
             "UPDATE transition_executions SET status = 'completed', \
+             effect_status = 'completed', \
              output_json = ?, completed_at = ? WHERE id = ?",
             &[
                 json!(stored_output.to_string()),
@@ -2267,6 +4634,93 @@ async fn complete_claim(
             return Ok(());
         }
         let parent = claim.consumed.first().and_then(|t| t["token_key"].as_str());
+        // Dynamic expansion (§7.4): overlay + GraphExpanded event +
+        // child input tokens commit atomically with completion; the
+        // pinned revision is never mutated. Tokens flow to child
+        // inputs instead of the planning transition's output places
+        // (the overlay join produces there).
+        if let Some(overlay) = output.get("_expansion").filter(|o| o.is_object()) {
+            let expansion_id = overlay["expansion_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let child_inputs = overlay["child_inputs"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if token_count + child_inputs.len() as i64 > def.bounds.max_tokens as i64 {
+                fail_run_txn(
+                    st,
+                    &mut conn,
+                    &run,
+                    "max_tokens_exceeded",
+                    json!({"reason": "max_tokens_exceeded",
+                           "max_tokens": def.bounds.max_tokens}),
+                )
+                .await?;
+                return Ok(());
+            }
+            let seq = append_event(
+                st,
+                &mut conn,
+                &run,
+                "GraphExpanded",
+                json!({
+                    "expansion_id": expansion_id,
+                    "parent_transition_key": claim.transition.key,
+                    "parent_transition_execution_id": claim.execution_id,
+                    "depth": overlay["depth"],
+                    "added_nodes": overlay["added_nodes"],
+                    "children": overlay["children"],
+                }),
+                None,
+                Some(&claim.execution_id),
+                Some(&claim.task_id),
+            )
+            .await?;
+            exec_conn(
+                st,
+                &mut conn,
+                "INSERT INTO workflow_expansion_overlays (id, workflow_run_id, \
+                 expansion_id, parent_transition_execution_id, schema_version, \
+                 overlay_json, provenance_json, event_sequence, created_at) \
+                 VALUES (?,?,?,?,?,?,?,?,?) \
+                 ON CONFLICT(workflow_run_id, expansion_id) DO NOTHING",
+                &[
+                    json!(new_id()),
+                    json!(run_id),
+                    json!(expansion_id),
+                    json!(claim.execution_id),
+                    json!(EXPANSION_SCHEMA),
+                    json!(overlay.to_string()),
+                    json!(json!({
+                        "task_id": claim.task_id,
+                        "provider_run_id": output["provider_run_id"],
+                        "depth": overlay["depth"],
+                    })
+                    .to_string()),
+                    json!(seq),
+                    json!(now_rfc3339()),
+                ],
+            )
+            .await?;
+            for child in &child_inputs {
+                let place = child["place"].as_str().unwrap_or_default();
+                insert_token(
+                    st,
+                    &mut conn,
+                    &run,
+                    &format!("{}:{}:{}", claim.transition.key, claim.execution_id, place),
+                    place,
+                    "active",
+                    child["payload"].clone(),
+                    parent,
+                    seq,
+                )
+                .await?;
+            }
+            return Ok(());
+        }
         for place in &outputs {
             insert_token(
                 st,
@@ -2314,15 +4768,7 @@ async fn fail_claim(
             finalize_cancel_txn(st, &mut conn, &run).await?;
             return Ok::<Option<u64>, anyhow::Error>(None);
         }
-        let revision = fetch_one_conn(
-            st,
-            &mut conn,
-            "SELECT * FROM workflow_template_revisions WHERE id = ?",
-            &[run["workflow_template_revision_id"].clone()],
-        )
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("revision vanished"))?;
-        let def: TemplateDefinition = serde_json::from_value(revision["definition_json"].clone())?;
+        let def = load_union_def_conn(st, &mut conn, &run).await?;
         let now = now_rfc3339();
         exec_conn(
             st,
@@ -2374,6 +4820,24 @@ async fn fail_claim(
             Some(&claim.task_id),
         )
         .await?;
+        if failure.error_class == "gate_denied" {
+            // Declared denial branch (§15.10): route_failure below
+            // sends the token to error_place or failure tokens.
+            append_event(
+                st,
+                &mut conn,
+                &run,
+                "GateDeniedBranch",
+                json!({
+                    "transition_key": claim.transition.key,
+                    "error_place": claim.transition.error_place,
+                }),
+                None,
+                Some(&claim.execution_id),
+                Some(&claim.task_id),
+            )
+            .await?;
+        }
         let retryable = failure.retryable
             && lookup_handler(
                 &claim.transition.handler_key,
@@ -2482,6 +4946,21 @@ async fn finalize_cancel_txn(
         return Ok(());
     }
     let now = now_rfc3339();
+    // Children whose effect state is unknown stay unknown in the
+    // record even though the run's cancellation is confirmed: the
+    // confirmation says no new work fires and in-flight work was
+    // observed terminal or recorded unknown, never assumed stopped.
+    let unknown_children = fetch_conn(
+        st,
+        conn,
+        "SELECT id FROM transition_executions WHERE workflow_run_id = ? \
+         AND status = 'unknown'",
+        &[run["id"].clone()],
+    )
+    .await?
+    .iter()
+    .map(|e| e["id"].clone())
+    .collect::<Vec<_>>();
     exec_conn(
         st,
         conn,
@@ -2494,7 +4973,8 @@ async fn finalize_cancel_txn(
         st,
         conn,
         "UPDATE transition_executions SET status = 'cancelled', \
-         completed_at = ? WHERE workflow_run_id = ? AND status = 'claimed'",
+         effect_status = 'cancelled', completed_at = ? \
+         WHERE workflow_run_id = ? AND status IN ('claimed', 'waiting_gate')",
         &[json!(now.clone()), run["id"].clone()],
     )
     .await?;
@@ -2502,16 +4982,52 @@ async fn finalize_cancel_txn(
         st,
         conn,
         "UPDATE tasks SET status = 'cancelled', completed_at = ? \
-         WHERE workflow_run_id = ? AND status IN ('queued', 'running')",
+         WHERE workflow_run_id = ? \
+         AND status IN ('queued', 'running', 'waiting_gate', 'cancel_requested')",
         &[json!(now.clone()), run["id"].clone()],
     )
     .await?;
     exec_conn(
         st,
         conn,
-        "UPDATE workflow_runs SET status = 'cancelled', completed_at = ? \
-         WHERE id = ?",
-        &[json!(now), run["id"].clone()],
+        "UPDATE runs SET status = 'cancelled', completed_at = ? \
+         WHERE workflow_run_id = ? \
+         AND status IN ('queued', 'running', 'waiting_gate', 'cancel_requested')",
+        &[json!(now.clone()), run["id"].clone()],
+    )
+    .await?;
+    exec_conn(
+        st,
+        conn,
+        "UPDATE tool_calls SET status = 'cancelled', completed_at = ? \
+         WHERE workflow_run_id = ? \
+         AND status IN ('queued', 'pending', 'in_progress', 'running', \
+                        'cancel_requested')",
+        &[json!(now.clone()), run["id"].clone()],
+    )
+    .await?;
+    exec_conn(
+        st,
+        conn,
+        "UPDATE approvals SET status = 'cancelled', decided_at = ? \
+         WHERE workflow_run_id = ? AND status = 'pending'",
+        &[json!(now.clone()), run["id"].clone()],
+    )
+    .await?;
+    exec_conn(
+        st,
+        conn,
+        "UPDATE elicitations SET status = 'cancelled', action = 'cancel', \
+         answered_at = ? WHERE workflow_run_id = ? AND status = 'pending'",
+        &[json!(now.clone()), run["id"].clone()],
+    )
+    .await?;
+    exec_conn(
+        st,
+        conn,
+        "UPDATE workflow_runs SET status = 'cancelled', completed_at = ?, \
+         cancel_confirmed_at = ? WHERE id = ?",
+        &[json!(now.clone()), json!(now), run["id"].clone()],
     )
     .await?;
     append_event(
@@ -2519,7 +5035,11 @@ async fn finalize_cancel_txn(
         conn,
         run,
         "WorkflowRunCancelled",
-        json!({"status": "cancelled"}),
+        json!({
+            "status": "cancelled",
+            "cancellation": "confirmed",
+            "unknown_child_execution_ids": unknown_children,
+        }),
         None,
         None,
         None,

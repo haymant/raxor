@@ -7,7 +7,7 @@ import "@xyflow/react/dist/style.css";
 import { type RestFn } from "./elements.js";
 
 /**
- * Executable deterministic workflows (WORKFLOW-ADR Slice 1). This is
+ * Executable workflows (WORKFLOW-ADR Slice 1 + Pilot agent tasks). This is
  * the launch surface: list published templates, import + publish a
  * template from JSON, fill the typed parameter form, start a run
  * (server-validated, idempotent), and watch the readonly xyflow
@@ -236,8 +236,10 @@ export function buildExecutableNet(
       const status = exec?.status ?? "pending";
       const color =
         status === "completed" ? "#2e7d32"
-        : status === "failed" || status === "skipped" ? "#c0392b"
-        : status === "claimed" ? "#b8860b"
+        : status === "failed" || status === "skipped" || status === "unknown"
+          ? "#c0392b"
+        : status === "claimed" || status === "waiting_gate" ? "#b8860b"
+        : status === "cancelled" ? "#666"
         : "#888";
       return {
         id: transition.key,
@@ -306,6 +308,218 @@ export function ExecutableWorkflowView({ definition, tokens, executions, status 
     </div>
   );
 }
+
+
+/** Pilot (§15.8-12) snapshot helpers: agent tasks, gates, and the
+ * requested-vs-confirmed cancellation distinction. */
+export function agentTasks(snapshot: any): any[] {
+  return (snapshot?.tasks ?? []).filter((t: any) => t.kind === "agent_task");
+}
+
+export function pendingGates(snapshot: any): any[] {
+  if (Array.isArray(snapshot?.pending_gates)) return snapshot.pending_gates;
+  const approvals = (snapshot?.approvals ?? [])
+    .filter((a: any) => a.status === "pending")
+    .map((a: any) => ({ kind: "approval", id: a.id, capability: a.capability }));
+  const elicitations = (snapshot?.elicitations ?? [])
+    .filter((e: any) => e.status === "pending")
+    .map((e: any) => ({ kind: "elicitation", id: e.id, message: e.message }));
+  return [...approvals, ...elicitations];
+}
+
+export function cancelState(run: any): "none" | "requested" | "confirmed" {
+  const state = run?.cancellation?.state;
+  if (state === "requested" || state === "confirmed") return state;
+  if (run?.cancel_confirmed_at || run?.status === "cancelled") return "confirmed";
+  if (run?.cancel_requested_at || run?.status === "cancel_requested") {
+    return "requested";
+  }
+  return "none";
+}
+
+export function unknownExecutions(snapshot: any): any[] {
+  return (snapshot?.transition_executions ?? []).filter(
+    (e: any) => e.status === "unknown",
+  );
+}
+
+const shortId = (id: unknown) =>
+  typeof id === "string" && id.length > 12 ? `${id.slice(0, 8)}…` : String(id ?? "—");
+
+/**
+ * Agent-task status/gates panel for the executable viewer: pinned
+ * profile revision + session record, provider run, bounded-context
+ * hash/policy, tool calls, artifacts, expansion overlays, pending
+ * approval/elicitation gates (decision resumes the same attempt),
+ * unknown-effect resolution, and cancellation requested vs
+ * confirmed. Commands only — the server fires transitions.
+ */
+export function AgentTaskPanel({ rest, run, onChanged }: {
+  rest: RestFn;
+  run: any;
+  onChanged?: () => void;
+}) {
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const tasks = agentTasks(run);
+  const gates = pendingGates(run);
+  const unknowns = unknownExecutions(run);
+  const overlays: any[] = run?.expansion_overlays ?? [];
+  const toolCalls: any[] = run?.tool_calls ?? [];
+  const artifacts: any[] = run?.artifacts ?? [];
+  const cancel = cancelState(run);
+  if (!tasks.length && !gates.length && !unknowns.length && !overlays.length
+      && cancel === "none") {
+    return null;
+  }
+  const act = async (key: string, path: string, body: any) => {
+    setBusy(key);
+    setError("");
+    try {
+      const res = await rest(path, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        setError(formatWorkflowError(await res.json().catch(() => null),
+          `Command failed (${res.status})`));
+        return;
+      }
+      onChanged?.();
+    } catch (e: any) {
+      setError(`Command failed: ${e?.message ?? e}`);
+    } finally {
+      setBusy("");
+    }
+  };
+  return (
+    <div data-slot="workflow-agent-tasks" aria-label="Agent tasks">
+      <p className="hint" role="status" data-slot="workflow-cancel-state">
+        Cancellation: {cancel}
+        {cancel === "requested"
+          ? " — waiting for executors to confirm termination"
+          : cancel === "confirmed"
+            ? " — executors terminated or recorded unknown"
+            : ""}
+        {run?.status === "waiting_gate" ? " · waiting on a gate decision" : ""}
+        {run?.status === "needs_reconciliation"
+          ? " · unknown external effect needs reconciliation"
+          : ""}
+      </p>
+      {tasks.map((task: any) => (
+        <div key={task.id} data-slot="workflow-agent-task">
+          <p className="hint">
+            Agent task {shortId(task.id)} · {task.status}
+            {" · "}profile {task.profile_id ?? "—"} rev {task.profile_revision ?? "—"}
+            {" · "}agent {task.agent_id ?? "—"}
+            {" · "}session {shortId(task.session_record_id)}
+            {" · "}provider run {shortId(task.run_id)}
+            {task.context_package_hash
+              ? ` · context ${String(task.context_package_hash).slice(0, 12)}…`
+              : ""}
+          </p>
+          {task.context_policy_json ? (
+            <p className="hint">
+              Context policy: {JSON.stringify(task.context_policy_json)}
+            </p>
+          ) : null}
+        </div>
+      ))}
+      {toolCalls.length ? (
+        <p className="hint" data-slot="workflow-tool-calls">
+          Tool calls: {toolCalls.map((t: any) =>
+            `${t.tool_name} (${t.status})`).join(", ")}
+        </p>
+      ) : null}
+      {artifacts.length ? (
+        <p className="hint" data-slot="workflow-artifacts">
+          Artifacts: {artifacts.map((a: any) =>
+            `${a.name ?? shortId(a.id)}`).join(", ")}
+        </p>
+      ) : null}
+      {overlays.length ? (
+        <p className="hint" data-slot="workflow-expansions">
+          Graph expanded: {overlays.map((o: any) =>
+            `${o.expansion_id} (+${o.overlay_json?.added_nodes ?? "?"} nodes)`)
+            .join(", ")} — overlay replayed with the pinned revision
+        </p>
+      ) : null}
+      {gates.map((gate: any) => (
+        <div key={`${gate.kind}-${gate.id}`} data-slot="workflow-gate">
+          <p className="hint" role="status">
+            {gate.kind === "approval"
+              ? `Approval required: ${gate.capability ?? "tool call"}`
+              : `Question: ${gate.message ?? "elicitation"}`}
+            {" "}({shortId(gate.id)}) — decision resumes the same attempt
+          </p>
+          <div style={{ display: "flex", gap: 8 }}>
+            {gate.kind === "approval" ? (
+              <>
+                <button type="button" className="btn btn-primary"
+                  disabled={busy === gate.id}
+                  onClick={() => void act(gate.id,
+                    `/approvals/${gate.id}/decision`,
+                    { decision: "allow_once" })}>
+                  Approve
+                </button>
+                <button type="button" className="btn btn-ghost"
+                  disabled={busy === gate.id}
+                  onClick={() => void act(gate.id,
+                    `/approvals/${gate.id}/decision`,
+                    { decision: "deny" })}>
+                  Deny
+                </button>
+              </>
+            ) : (
+              <>
+                <button type="button" className="btn btn-primary"
+                  disabled={busy === gate.id}
+                  onClick={() => void act(gate.id,
+                    `/elicitations/${gate.id}/answer`,
+                    { action: "accept", content: {} })}>
+                  Accept
+                </button>
+                <button type="button" className="btn btn-ghost"
+                  disabled={busy === gate.id}
+                  onClick={() => void act(gate.id,
+                    `/elicitations/${gate.id}/answer`,
+                    { action: "decline" })}>
+                  Decline
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      ))}
+      {unknowns.map((exec: any) => (
+        <div key={exec.id} data-slot="workflow-unknown-effect">
+          <p className="hint" role="alert">
+            Unknown external effect on {exec.transition_key} attempt{" "}
+            {exec.attempt} — not replayed automatically. Resolve explicitly:
+          </p>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button type="button" className="btn btn-ghost"
+              disabled={busy === exec.id}
+              onClick={() => void act(exec.id,
+                `/workflow-runs/${run.workflow_run_id}/executions/${exec.id}/resolve`,
+                { resolution: "mark_failed" })}>
+              Mark failed
+            </button>
+            <button type="button" className="btn btn-ghost"
+              disabled={busy === exec.id}
+              onClick={() => void act(exec.id,
+                `/workflow-runs/${run.workflow_run_id}/executions/${exec.id}/resolve`,
+                { resolution: "retry" })}>
+              Retry as new attempt
+            </button>
+          </div>
+        </div>
+      ))}
+      {error ? <p className="rx-error" role="alert">{error}</p> : null}
+    </div>
+  );
+}
+
 
 const TERMINAL = ["completed", "failed", "cancelled"];
 
@@ -402,6 +616,9 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initial
       if (watchRef.current !== generation) return;
       setRun(snapshot);
       if (TERMINAL.includes(snapshot.status)) return;
+      // Parked for explicit reconciliation; the resolve command
+      // restarts watching. Waiting gates keep polling.
+      if (snapshot.status === "needs_reconciliation") return;
       await new Promise((resolve) => setTimeout(resolve, 500));
     }
   }, [rest]);
@@ -590,9 +807,19 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initial
             />
           ) : null}
           {run ? (
+            <AgentTaskPanel
+              rest={rest}
+              run={run}
+              onChanged={() => void watchRun(run.workflow_run_id)}
+            />
+          ) : null}
+          {run ? (
             <p className="hint" role="status" data-slot="workflow-run-status">
               Run {run.workflow_run_id} · {run.status} · revision{" "}
               {run.template_revision} · hash {String(run.template_hash).slice(0, 12)}…
+              {cancelState(run) !== "none"
+                ? ` · cancellation ${cancelState(run)}`
+                : ""}
               {run.failure ? ` · failure ${JSON.stringify(run.failure)}` : ""}
             </p>
           ) : null}

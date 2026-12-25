@@ -9,8 +9,10 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 fn send(out: &mut impl Write, v: &Value) {
-    writeln!(out, "{}", v).unwrap();
-    out.flush().unwrap();
+    // Client may vanish mid-prompt (timeout/unknown-effect tests);
+    // a broken pipe is not an agent failure.
+    let _ = writeln!(out, "{}", v);
+    let _ = out.flush();
 }
 fn result(id: &Value, r: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":r})
@@ -429,6 +431,46 @@ fn main() {
                         "title": format!("Fake: {title}")}),
                 ] {
                     update(&mut out, &session, upd);
+                }
+                // WORKFLOW-ADR Pilot fixtures (raxor.agent_task):
+                // deterministic failure/retry, dynamic expansion
+                // proposals, and a hung tool call for timeout /
+                // unknown-effect reconciliation tests.
+                if text.contains("workflow-fail-first")
+                    && (text.contains("attempt: 1")
+                        || text.contains("\"attempt\":1")
+                        || text.contains("\"attempt\": 1"))
+                {
+                    send(
+                        &mut out,
+                        &error(&id, -32000, "workflow fake failure (attempt 1)"),
+                    );
+                    continue;
+                }
+                if text.contains("workflow-expand-invalid") {
+                    chunk(&mut out, &session,
+                        "```json\n{\"children\":[{\"key\":\"a\",\"handler_key\":\"no.such_handler\"}]}\n```");
+                    send(&mut out, &result(&id, json!({"stopReason":"end_turn"})));
+                    continue;
+                }
+                if text.contains("workflow-expand") {
+                    chunk(&mut out, &session,
+                        "Proposed child work:\n```json\n{\"children\":[                         {\"key\":\"alpha\",\"handler_key\":\"builtin.map\",\"args\":{\"set\":{\"child\":\"alpha\",\"value\":1}},\"input\":{\"seed\":\"a\"}},                         {\"key\":\"beta\",\"handler_key\":\"raxor.agent_task\",\"args\":{\"instruction\":\"child agent echo\"},\"input\":{\"seed\":\"b\"}}]}\n```");
+                    send(&mut out, &result(&id, json!({"stopReason":"end_turn"})));
+                    continue;
+                }
+                if text.contains("workflow-hang") {
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"tool_call","toolCallId":"tc-hang",
+                        "title":"Hung external effect","kind":"execute",
+                        "status":"in_progress","rawInput":{"command":"sleep"}}),
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(12000));
+                    chunk(&mut out, &session, "Hang finished.");
+                    send(&mut out, &result(&id, json!({"stopReason":"end_turn"})));
+                    continue;
                 }
                 let parallel = text.contains("parallel");
                 let frontend_result = text.starts_with("[frontend tool result]");

@@ -3,8 +3,9 @@
 **Final: 40 items — 31 done, 4 closed decided-not-building, 5 external
 remaining (E1–E5, LI action each below). Nothing else is open.**
 **Update 2026-12-25: E7 reversed by LI (docs/WORKFLOW-ADR.md
-accepted); deterministic workflow Slice 1 implemented behind
-`RAXOR_WORKFLOWS=1`. E6 remains deferred.**
+accepted); deterministic workflow Slice 1 and the Pilot agent-task
+wave (§15.8-12) implemented behind `RAXOR_WORKFLOWS=1`.
+Conversion (§15.13) is next; E6 remains deferred.**
 LI accepted all WAVES defaults 2026-12-24. By wave: A 7/7 done ·
 S1 done · B 10/10 done · C 5 done + C4/C7 closed · D 6/6 done ·
 E: E8/E9 done, E6/E7 closed, E1–E5 external. Every B/C/D item is

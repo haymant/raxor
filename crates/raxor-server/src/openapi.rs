@@ -46,6 +46,7 @@ pub fn document() -> Value {
         "/api/v1/workflow-runs/{id}",
         "/api/v1/workflow-runs/{id}/events",
         "/api/v1/workflow-runs/{id}/cancel",
+        "/api/v1/workflow-runs/{id}/executions/{execution_id}/resolve",
         "/api/v1/workflow-effects",
         "/api/v1/workflow-effects/{id}/resolve",
         "/api/v1/workflow-effects/{id}/resolutions",
