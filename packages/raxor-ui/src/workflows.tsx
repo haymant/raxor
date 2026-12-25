@@ -1152,15 +1152,25 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
         return;
       }
       const runId = body.workflow_run_id;
+      setRun(body);
       const generation = ++watchRef.current;
+      // Transient poll failures (e.g. database locked under
+      // concurrent writes) retry instead of abandoning the watch.
+      let failures = 0;
       for (;;) {
-        const snapRes = await rest(`/workflow-runs/${runId}`);
-        if (!snapRes.ok) {
-          setError(formatWorkflowError(
-            await snapRes.json().catch(() => null),
-            `Run status failed (${snapRes.status})`));
-          return;
+        const snapRes = await rest(`/workflow-runs/${runId}`)
+          .catch(() => null);
+        if (!snapRes?.ok) {
+          if (snapRes?.status === 404 || ++failures > 75) {
+            setError(formatWorkflowError(
+              snapRes ? await snapRes.json().catch(() => null) : null,
+              `Run status failed (${snapRes?.status ?? "network"})`));
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          continue;
         }
+        failures = 0;
         const snapshot = await snapRes.json();
         if (watchRef.current !== generation) return;
         setRun(snapshot);
@@ -1914,14 +1924,37 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
         }
       } catch { /* polling below still drives status */ }
     })();
+    // Poll until terminal. A transient failure (e.g. sqlite
+    // "database is locked" while subagent children write) must not
+    // abandon the watch: the run keeps going server-side and the
+    // status panel would otherwise never appear/update. Retry for
+    // ~30s of consecutive failures before surfacing an error.
+    let failures = 0;
     for (;;) {
-      const res = await rest(`/workflow-runs/${runId}`);
-      if (!res.ok) {
-        setError(formatWorkflowError(await res.json().catch(() => null),
-          `Run status failed (${res.status})`));
-        return;
+      let snapshot: any;
+      try {
+        const res = await rest(`/workflow-runs/${runId}`);
+        if (!res.ok) {
+          const detail = formatWorkflowError(
+            await res.json().catch(() => null),
+            `Run status failed (${res.status})`);
+          if (res.status === 404 || ++failures > 60) {
+            setError(detail);
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          continue;
+        }
+        snapshot = await res.json();
+      } catch (e: any) {
+        if (++failures > 60) {
+          setError(`Run status failed: ${e?.message ?? e}`);
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        continue;
       }
-      const snapshot = await res.json();
+      failures = 0;
       if (watchRef.current !== generation) return;
       setRun(snapshot);
       if (TERMINAL.includes(snapshot.status)) return;
@@ -1960,6 +1993,9 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       setNotice(`Workflow run ${body.workflow_run_id} ${body.status} `
         + `(revision ${body.template_revision}, hash `
         + `${String(body.template_hash).slice(0, 12)}…)`);
+      // Seed the status panel from the launch response so it exists
+      // immediately, even if the first snapshot poll is slow/fails.
+      setRun(body);
       await watchRun(body.workflow_run_id);
     } catch (e: any) {
       setError(`Workflow launch failed: ${e?.message ?? e}`);

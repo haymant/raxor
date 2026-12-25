@@ -960,9 +960,18 @@ test("petri causal: concurrent batch fork/join, order, human thinking", async ({
 test("shell: tiny header, popup dialogs drag/resize/persist, dblclick rename", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 860 });
   await login(page);
-  const headerH = await page.locator(".topbar").evaluate(
-    (el) => el.getBoundingClientRect().height);
+  // Slim header row (ribbon toggle + New + title + session) stays
+  // tiny; the grouped ribbon sits below it inside .topbar, so
+  // measure the row above the ribbon, not the whole header block.
+  const headerH = await page.locator(".topbar").evaluate((el) => {
+    const ribbon = el.querySelector('[data-slot="ribbon"]');
+    const top = el.getBoundingClientRect().top;
+    return ribbon
+      ? ribbon.getBoundingClientRect().top - top
+      : el.getBoundingClientRect().height;
+  });
   expect(headerH).toBeLessThanOrEqual(40);
+  await expect(page.locator('[data-slot="ribbon"]')).toBeVisible();
   await expect(page.locator(".sidebar")).toHaveCount(0);
   // Every card has a header icon with tooltip.
   for (const name of ["ACP service", "Conversations", "Workspace", "Agent",

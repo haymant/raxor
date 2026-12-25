@@ -160,14 +160,15 @@ test("direct LLM profile: add, test connection, streamed chat reply",
     await expect(dlg.getByLabel("LLM model")).toHaveValue(MODEL);
     expect(modelRequests).toContain("/v1/models");
 
-    // Create + select.
+    // Create + select. (exact: "Profile" substring-matches the
+    // still-open form's "LLM profile name" field.)
     await dlg.getByRole("button",
       { name: "Create and select LLM profile", exact: true }).click();
-    await expect(dlg.getByLabel("Profile"))
+    await expect(dlg.getByLabel("Profile", { exact: true }))
       .toHaveValue(/^llm-generic-/, { timeout: 15_000 });
-    await expect(dlg.getByLabel("Profile").locator("option:checked"))
+    await expect(dlg.getByLabel("Profile", { exact: true }).locator("option:checked"))
       .toContainText(`· llm (`);
-    await expect(dlg.getByLabel("Profile").locator("option:checked"))
+    await expect(dlg.getByLabel("Profile", { exact: true }).locator("option:checked"))
       .toContainText(MODEL);
 
     // Profile editor round-trips the llm fields.

@@ -180,10 +180,53 @@ pub async fn connect(cfg: &Config) -> anyhow::Result<Db> {
         }
         url = format!("{url}?mode=rwc");
     }
-    let pool = sqlx::any::AnyPoolOptions::new()
-        .max_connections(5)
-        .connect(&url)
-        .await?;
+    // SQLite concurrency: the workflow executor, subagent children,
+    // SSE/polling snapshot reads (run_snapshot holds a read
+    // transaction) and UI writes all hit one file. In the default
+    // rollback-journal mode readers block writers and vice versa, so
+    // under load requests fail with "database is locked" (code 5) —
+    // observed as failed subagent-dispatch transitions, a run-status
+    // poll that gave up, and profile creates that hung. WAL lets
+    // readers and one writer proceed concurrently; busy_timeout
+    // makes the remaining writer/writer contention wait instead of
+    // erroring; synchronous=NORMAL is the WAL-safe pairing (still
+    // durable across app crashes, only an OS crash/power loss can
+    // lose the last transactions).
+    let sqlite = url.starts_with("sqlite:");
+    let mut options = sqlx::any::AnyPoolOptions::new().max_connections(5);
+    if sqlite {
+        options = options.after_connect(|conn, _meta| {
+            Box::pin(async move {
+                use sqlx::Executor;
+                conn.execute("PRAGMA busy_timeout = 15000").await?;
+                conn.execute("PRAGMA synchronous = NORMAL").await?;
+                Ok(())
+            })
+        });
+    }
+    let pool = options.connect(&url).await?;
+    if sqlite && !url.contains(":memory:") {
+        // journal_mode is persistent in the DB header, so set it once
+        // here (before migrations / any concurrent traffic) rather
+        // than on every pooled connection: switching modes needs an
+        // exclusive lock that busy_timeout cannot wait on. Best
+        // effort — a second process holding the DB open in rollback
+        // mode must not stop this server from starting.
+        match sqlx::query_scalar::<_, String>("PRAGMA journal_mode = WAL")
+            .fetch_one(&pool)
+            .await
+        {
+            Ok(mode) if mode.eq_ignore_ascii_case("wal") => {}
+            Ok(mode) => tracing::warn!(
+                "sqlite journal_mode stayed {mode}; concurrent workflow \
+                 writes may hit database-locked errors"
+            ),
+            Err(e) => tracing::warn!(
+                "could not enable sqlite WAL ({e}); concurrent workflow \
+                 writes may hit database-locked errors"
+            ),
+        }
+    }
     Ok(pool)
 }
 

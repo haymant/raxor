@@ -2095,7 +2095,20 @@ async fn run_snapshot_txn(
         .collect();
     let mut pending_gates = pending_gates;
     for decision in &admission_decisions {
-        if decision["outcome"] == "require_user_decision" && decision["override_by"].is_null() {
+        // Only surface the admission gate once the attempt has
+        // actually parked (execution waiting_gate): the decision row
+        // is persisted before the park status updates, so without
+        // this a snapshot can show a pending gate on a still-running
+        // run. Approval/elicitation gates set statuses before
+        // inserting their row; admission cannot (outcome unknown
+        // until evaluated), so gate visibility is tied to the park.
+        let parked = executions.iter().any(|e| {
+            e["id"] == decision["transition_execution_id"] && e["status"] == "waiting_gate"
+        });
+        if parked
+            && decision["outcome"] == "require_user_decision"
+            && decision["override_by"].is_null()
+        {
             pending_gates.push(json!({
                 "kind": "admission",
                 "id": decision["id"],
