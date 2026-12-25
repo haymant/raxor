@@ -28,6 +28,26 @@ export function saveDialogGeometry(all: Record<string, DialogGeometry>) {
 
 export interface DialogBounds { w: number; h: number }
 
+/** Popup window controls follow the host platform (LI 2026-12-25):
+ *  macOS gets traffic lights on the left; everywhere else gets the
+ *  same borderless Lucide icon buttons as the rest of the shell, on
+ *  the right. "auto" (default) detects from the browser platform. */
+export type WindowControlsStyle = "mac" | "standard";
+export type WindowControlsPreference = WindowControlsStyle | "auto";
+
+export function resolveWindowControls(
+  preference: WindowControlsPreference = "auto",
+  platformHint?: string,
+): WindowControlsStyle {
+  if (preference === "mac" || preference === "standard") return preference;
+  const hint = platformHint ?? [
+    (navigator as any).userAgentData?.platform,
+    navigator.platform,
+    navigator.userAgent,
+  ].filter(Boolean).join(" ");
+  return /mac|iphone|ipad|ipod/i.test(hint) ? "mac" : "standard";
+}
+
 /** Clamp a geometry into its container (B4: the <RaxorChat/> root,
  *  not the viewport, so embedded sub-regions contain their dialogs).
  *  Without bounds, falls back to the viewport (standalone use). */
@@ -57,7 +77,8 @@ export function dialogGeometryKey(
 }
 
 export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
-  onClose, onFocus, titleBarControls, titleTooltip, bounds, children }: {
+  onClose, onFocus, titleBarControls, titleTooltip, bounds,
+  windowControls = "auto", children }: {
   id: RaxorDialogId;
   title: string;
   icon?: React.ReactNode;
@@ -75,8 +96,11 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
   titleBarControls?: React.ReactNode;
   /** Extra detail for the title tooltip (e.g. net rev / color sets). */
   titleTooltip?: string;
+  /** Window-control style; "auto" detects macOS vs standard. */
+  windowControls?: WindowControlsPreference;
   children: React.ReactNode;
 }) {
+  const controlsStyle = resolveWindowControls(windowControls);
   const geoRef = useRef(geometry);
   geoRef.current = geometry;
   const boundsRef = useRef(bounds);
@@ -163,6 +187,60 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
     setMaximised((m) => !m);
   }, [id, onFocus]);
 
+  // One control set, two platform presentations. Standard: borderless
+  // Lucide icon buttons identical to header/ribbon icons (15px,
+  // stroke 2), minimise/maximise/close on the right. Mac: traffic
+  // lights close/minimise/maximise on the left, glyphs revealed on
+  // group hover/focus like native macOS. Labels/tooltips unchanged.
+  const glyph = (node: React.ReactNode) => controlsStyle === "mac"
+    ? <span className="rx-traffic-dot" aria-hidden>{node}</span>
+    : node;
+  const iconSize = controlsStyle === "mac" ? 9 : 15;
+  const iconStroke = controlsStyle === "mac" ? 2.5 : 2;
+  const closeBtn = (
+    <button key="close" type="button"
+      className="rx-icon-btn rx-popup-control rx-popup-close"
+      aria-label={`Close ${title}`} title={`Close ${title}`}
+      data-tooltip={`Close ${title}`}
+      onClick={() => onClose(id)}>
+      {glyph(<X size={iconSize} strokeWidth={iconStroke} />)}
+    </button>
+  );
+  const minimiseBtn = (
+    <button key="minimise" type="button"
+      className="rx-icon-btn rx-popup-control rx-popup-minimise"
+      aria-label={minimised ? `Expand ${title}` : `Minimise ${title}`}
+      title={minimised ? `Expand ${title}` : `Minimise ${title} (see chat history)`}
+      data-tooltip={minimised ? "Expand" : "Minimise"}
+      aria-pressed={minimised}
+      onClick={() => { onFocus(id); setMinimised((m) => !m); }}>
+      {glyph(minimised
+        ? <Plus size={iconSize} strokeWidth={iconStroke} />
+        : <Minus size={iconSize} strokeWidth={iconStroke} />)}
+    </button>
+  );
+  const maximiseBtn = (
+    <button key="maximise" type="button"
+      className="rx-icon-btn rx-popup-control rx-popup-maximise"
+      aria-label={maximised ? `Restore ${title}` : `Maximise ${title}`}
+      title={maximised ? `Restore ${title}` : `Maximise ${title}`}
+      data-tooltip={maximised ? "Restore" : "Maximise"}
+      aria-pressed={maximised}
+      onClick={toggleMaximised}>
+      {glyph(maximised
+        ? <Minimize2 size={iconSize} strokeWidth={iconStroke} />
+        : <Maximize2 size={iconSize} strokeWidth={iconStroke} />)}
+    </button>
+  );
+  const windowControlsEl = (
+    <div className="rx-popup-window-controls" data-no-drag
+      data-window-controls={controlsStyle}>
+      {controlsStyle === "mac"
+        ? [closeBtn, minimiseBtn, maximiseBtn]
+        : [minimiseBtn, maximiseBtn, closeBtn]}
+    </div>
+  );
+
   return (
     <section
       className={`rx-popup-dialog${maximised ? " rx-popup-maximised" : ""}`}
@@ -171,6 +249,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
       data-dialog={id}
       data-maximised={maximised || undefined}
       data-minimised={minimised || undefined}
+      data-window-controls={controlsStyle}
       style={maximised && !minimised
         ? { position: bounds ? "absolute" : "fixed",
             left: 6, top: 42, right: 6, bottom: 6, zIndex }
@@ -192,6 +271,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
         title={maximised
           ? "Double-click to restore"
           : "Drag to move · double-click to maximise"}>
+        {controlsStyle === "mac" ? windowControlsEl : null}
         {icon}
         <span className="rx-popup-title"
           title={titleTooltip ? `${title} — ${titleTooltip}` : title}>
@@ -202,32 +282,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
             {titleBarControls}
           </div>
         ) : null}
-        <button type="button" className="rx-icon-btn rx-popup-minimise"
-          aria-label={minimised ? `Expand ${title}` : `Minimise ${title}`}
-          title={minimised ? `Expand ${title}` : `Minimise ${title} (see chat history)`}
-          data-tooltip={minimised ? "Expand" : "Minimise"}
-          aria-pressed={minimised}
-          onClick={() => { onFocus(id); setMinimised((m) => !m); }}>
-          {minimised
-            ? <Plus size={16} strokeWidth={2.25} />
-            : <Minus size={16} strokeWidth={2.25} />}
-        </button>
-        <button type="button" className="rx-icon-btn rx-popup-maximise"
-          aria-label={maximised ? `Restore ${title}` : `Maximise ${title}`}
-          title={maximised ? `Restore ${title}` : `Maximise ${title}`}
-          data-tooltip={maximised ? "Restore" : "Maximise"}
-          aria-pressed={maximised}
-          onClick={toggleMaximised}>
-          {maximised
-            ? <Minimize2 size={16} strokeWidth={2.25} />
-            : <Maximize2 size={16} strokeWidth={2.25} />}
-        </button>
-        <button type="button" className="rx-icon-btn rx-popup-close"
-          aria-label={`Close ${title}`} title={`Close ${title}`}
-          data-tooltip={`Close ${title}`}
-          onClick={() => onClose(id)}>
-          <X size={18} strokeWidth={2.5} />
-        </button>
+        {controlsStyle === "standard" ? windowControlsEl : null}
       </div>
       {minimised ? null : (
         <div className="rx-popup-body">{children}</div>

@@ -40,8 +40,8 @@ test.beforeAll(async () => {
 
 test.afterAll(() => proc?.kill());
 
-async function login(page: import("@playwright/test").Page) {
-  await page.goto("/");
+async function login(page: import("@playwright/test").Page, path = "/") {
+  await page.goto(path);
   // No sidebar: connection is a popup dialog, open by default,
   // server URL prefilled; chat is full-width.
   await expect(page.locator(".sidebar")).toHaveCount(0);
@@ -1356,10 +1356,12 @@ test("dialog chrome: maximise/restore, visible close, workflow controls in title
     .toBeLessThan((await maxBtn.boundingBox())!.x);
   expect((await maxBtn.boundingBox())!.x)
     .toBeLessThan((await closeBtn.boundingBox())!.x);
-  // Close is plainly visible: >=30px hit target with a border.
+  // Close is plainly visible: 28px borderless icon button, same
+  // size/style as header icons (LI 2026-12-25), standard on Linux.
+  await expect(wf).toHaveAttribute("data-window-controls", "standard");
   const closeBox = (await closeBtn.boundingBox())!;
-  expect(closeBox.width).toBeGreaterThanOrEqual(30);
-  expect(closeBox.height).toBeGreaterThanOrEqual(30);
+  expect(closeBox.width).toBeGreaterThanOrEqual(28);
+  expect(closeBox.height).toBeGreaterThanOrEqual(28);
   await expect(closeBtn).toBeVisible();
   // Auto-layout tiny icon sits in the xyflow zoom toolbar.
   await expect(diagram.locator(".react-flow__controls")
@@ -1392,6 +1394,44 @@ test("dialog chrome: maximise/restore, visible close, workflow controls in title
   expect(wfBox.x + wfBox.width).toBeLessThanOrEqual(421);
   await closeBtn.click();
   await expect(wf).toBeHidden();
+});
+
+test("window controls: mac traffic lights left, standard right", async ({ page }) => {
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await login(page, "/?windowControls=mac");
+  const dlg = page.getByRole("dialog", { name: "Conversations", exact: true });
+  if (!(await dlg.isVisible().catch(() => false))) {
+    await openDialog(page, "Conversations");
+  }
+  await expect(dlg).toHaveAttribute("data-window-controls", "mac");
+  const bar = dlg.locator(".rx-popup-titlebar");
+  const close = bar.getByRole("button", { name: "Close Conversations" });
+  const minimise = bar.getByRole("button", { name: "Minimise Conversations" });
+  const maximise = bar.getByRole("button", { name: "Maximise Conversations" });
+  const title = bar.locator(".rx-popup-title");
+  // Native order close/minimise/maximise, all left of the title.
+  expect((await close.boundingBox())!.x)
+    .toBeLessThan((await minimise.boundingBox())!.x);
+  expect((await minimise.boundingBox())!.x)
+    .toBeLessThan((await maximise.boundingBox())!.x);
+  expect((await maximise.boundingBox())!.x)
+    .toBeLessThan((await title.boundingBox())!.x);
+  // Traffic-light dots carry the native colours.
+  await expect(close.locator(".rx-traffic-dot")).toHaveCSS(
+    "background-color", "rgb(255, 95, 87)");
+  await expect(minimise.locator(".rx-traffic-dot")).toHaveCSS(
+    "background-color", "rgb(254, 188, 46)");
+  await expect(maximise.locator(".rx-traffic-dot")).toHaveCSS(
+    "background-color", "rgb(40, 200, 64)");
+  // Controls still work: maximise/restore, minimise/expand, close.
+  await maximise.click();
+  await expect(dlg).toHaveAttribute("data-maximised", "true");
+  await bar.getByRole("button", { name: "Restore Conversations" }).click();
+  await minimise.click();
+  await expect(dlg).toHaveAttribute("data-minimised", "true");
+  await bar.getByRole("button", { name: "Expand Conversations" }).click();
+  await close.click();
+  await expect(dlg).toBeHidden();
 });
 
 // ---------- Wave A ----------

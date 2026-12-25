@@ -848,18 +848,56 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   align-items: center; gap: 6px; overflow-x: auto; scrollbar-width: none;
 }
 .rx-popup-title-controls::-webkit-scrollbar { display: none; }
-.rx-popup-maximise, .rx-popup-close {
-  width: 32px; height: 32px; flex: none; padding: 0;
-  display: inline-flex; align-items: center; justify-content: center;
-  border: 1px solid var(--rx-border); border-radius: 8px;
-  background: var(--rx-bg); color: var(--rx-text); cursor: pointer;
+/* Window controls (LI 2026-12-25): standard = same borderless
+   28px Lucide icon buttons as header/ribbon (15px, stroke 2),
+   close turns danger on hover (Windows-like) but stays plainly
+   visible at rest; mac = native traffic lights on the left. */
+.rx-popup-window-controls {
+  display: flex; align-items: center; gap: 2px; flex: none;
+  margin-left: auto;
 }
-.rx-popup-maximise:hover { background: var(--rx-surface); }
-.rx-popup-close { border-color: color-mix(in srgb, var(--rx-danger, #e5484d) 45%, var(--rx-border)); }
+.rx-popup-control {
+  width: 28px; height: 28px; flex: none; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 7px; background: transparent;
+  color: var(--rx-muted); cursor: pointer;
+}
+.rx-popup-control:hover { background: var(--rx-bg); color: var(--rx-text); }
+.rx-popup-control:focus-visible {
+  outline: 2px solid var(--rx-accent); outline-offset: 1px;
+}
+.rx-popup-close { color: var(--rx-text); }
 .rx-popup-close:hover {
   background: var(--rx-danger, #e5484d); color: #fff;
-  border-color: var(--rx-danger, #e5484d);
 }
+/* macOS traffic lights: 12px dots in 20px hit targets, glyphs
+   revealed on group hover/focus exactly like native windows. */
+.rx-popup-window-controls[data-window-controls="mac"] {
+  margin-left: 0; margin-right: 2px; gap: 0;
+}
+.rx-popup-dialog[data-window-controls="mac"] .rx-popup-titlebar {
+  padding-left: 8px;
+}
+.rx-popup-window-controls[data-window-controls="mac"] .rx-popup-control {
+  width: 20px; height: 28px; border-radius: 999px; background: transparent;
+}
+.rx-popup-window-controls[data-window-controls="mac"]
+  .rx-popup-control:hover { background: transparent; }
+.rx-traffic-dot {
+  width: 12px; height: 12px; border-radius: 999px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid rgb(0 0 0 / .14); color: rgb(0 0 0 / .55);
+}
+.rx-traffic-dot svg { opacity: 0; transition: opacity .12s ease; }
+.rx-popup-window-controls[data-window-controls="mac"]:hover .rx-traffic-dot svg,
+.rx-popup-window-controls[data-window-controls="mac"]:focus-within .rx-traffic-dot svg {
+  opacity: 1;
+}
+.rx-popup-close .rx-traffic-dot { background: #ff5f57; }
+.rx-popup-minimise .rx-traffic-dot { background: #febc2e; }
+.rx-popup-maximise .rx-traffic-dot { background: #28c840; }
+.rx-popup-window-controls[data-window-controls="mac"]
+  .rx-popup-control:active .rx-traffic-dot { filter: brightness(.85); }
 .rx-popup-maximised { border-radius: 12px; }
 .rx-popup-maximised .rx-popup-titlebar { cursor: default; }
 /* Compact segmented toggles (dialog title bar). */
@@ -967,13 +1005,6 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   .rx-anchor-highlight { animation: none; }
 }
 .rx-wf-nav-status { font-size: 11px; margin-top: 4px; }
-.rx-popup-minimise {
-  width: 32px; height: 32px; flex: none; padding: 0;
-  display: inline-flex; align-items: center; justify-content: center;
-  border: 1px solid var(--rx-border); border-radius: 8px;
-  background: var(--rx-bg); color: var(--rx-text); cursor: pointer;
-}
-.rx-popup-minimise:hover { background: var(--rx-surface); }
 
 /* B2 syntax highlighting (highlight.js tokens, --rx-* themed) */
 .rx-code-block { overflow-x: auto; font-size: 12px; margin: 8px 0 0;

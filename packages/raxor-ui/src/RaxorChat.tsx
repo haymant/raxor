@@ -54,6 +54,7 @@ import {
   PopupDialog, clampGeometry, dialogGeometryKey, loadDialogGeometry,
   saveDialogGeometry,
   type DialogBounds, type DialogGeometry, type RaxorDialogId,
+  type WindowControlsPreference,
 } from "./dialogs.js";
 import { MarkdownCodeHighlighter } from "./highlight.js";
 import { AssistantMarkdown } from "./math.js";
@@ -114,6 +115,9 @@ export interface RaxorChatProps {
    *  results recorded as tool-call parts. No silent shared-state
    *  writes. */
   frontendTools?: RaxorFrontendTool[];
+  /** Popup window controls: "auto" (default) = macOS traffic
+   *  lights on Mac, standard Lucide icon buttons elsewhere. */
+  windowControls?: WindowControlsPreference;
 }
 const DEFAULT_SERVER = "http://127.0.0.1:8787";
 
@@ -1281,6 +1285,9 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
 
 export function RaxorChat(props: RaxorChatProps = {}) {
   const [theme, setThemeState] = useState<Theme>(() => initialTheme(props.theme ?? props.defaultTheme));
+  const windowControls: WindowControlsPreference = props.windowControls
+    ?? ((q) => q === "mac" || q === "standard" ? q : "auto")(
+      new URLSearchParams(location.search).get("windowControls"));
   const setTheme = useCallback((t: Theme) => { setThemeState(t); props.onThemeChange?.(t); }, [props.onThemeChange]);
   useEffect(() => { if (props.theme) setThemeState(props.theme); }, [props.theme]);
   const [serverUrl, setServerUrl] = useState(
@@ -2491,6 +2498,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             onGeometry={setGeometry} onClose={closeDialog}
             onFocus={focusDialog}
             titleTooltip={id === "workflow" ? workflowMeta : undefined}
+            windowControls={windowControls}
             titleBarControls={id === "workflow" && status === "connected"
               ? <WorkflowTitleControls view={workflowView}
                   onChange={patchWorkflowView} prompts={workflowPrompts} />
