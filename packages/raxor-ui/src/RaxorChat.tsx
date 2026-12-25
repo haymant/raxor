@@ -1281,7 +1281,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   // (RAXOR_WORKFLOWS=1, reported by /health). Off: palette and
   // header hide Run/Create workflow entirely.
   const [workflowsEnabled, setWorkflowsEnabled] = useState(false);
-  const [workflowTab, setWorkflowTab] = useState<"run" | "create">("run");
+  const [workflowTab, setWorkflowTab] = useState<"run" | "create" | "convert">("run");
   const composerSetRef = useRef<((text: string) => void) | null>(null);
   const registerComposer = useCallback(
     (setText: ((text: string) => void) | null) => {
@@ -1935,6 +1935,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             run: () => { setWorkflowTab("run"); openDialog("workflows"); } },
           { id: "create-workflow", label: "Create workflow…",
             run: () => { setWorkflowTab("create"); openDialog("workflows"); } },
+          { id: "convert-workflow",
+            label: "Create workflow from this conversation…",
+            run: () => { setWorkflowTab("convert"); openDialog("workflows"); } },
         ] : []),
         { id: "dlg-prompts", label: "Open prompt library", run: () => openDialog("prompts") },
         // B7: insert a saved prompt into the composer via ⌘K

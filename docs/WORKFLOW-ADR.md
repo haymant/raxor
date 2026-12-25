@@ -5,10 +5,13 @@ projection-only decision in `docs/ADR.md` §10 and `docs/WAVES.md` E7.
 Slice 1 (deterministic-only workflow launch, §15.1–7) and the Pilot
 agent-task wave (§15.8–12: `raxor.agent_task` ACP execution, gates,
 retry/unknown-effect reconciliation, cancellation, restart recovery,
-dynamic expansion overlays) are implemented behind the opt-in
-`RAXOR_WORKFLOWS=1` flag. Conversation conversion (§15.13) and Wave
-R2/R4/R5 criteria (§15.14–20) remain future work and must not be
-claimed yet.
+dynamic expansion overlays) and conversation conversion (§15.13:
+explicit source scope + hash, deterministic compiler and untrusted
+LLM-draft validation, per-transition side-effect classification,
+review UI, explicit publish to an immutable revision, proposal
+never executable) are implemented behind the opt-in
+`RAXOR_WORKFLOWS=1` flag. Wave R2/R4/R5 criteria (§15.14–20)
+remain future work and must not be claimed yet.
 
 **LI decisions recorded at acceptance (2026-12-25):**
 

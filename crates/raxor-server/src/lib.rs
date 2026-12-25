@@ -165,6 +165,22 @@ pub fn router(state: AppState) -> Router {
             post(workflows::publish_revision),
         )
         .route(
+            "/api/v1/workflow-proposals",
+            get(workflows::list_proposals).post(workflows::propose_workflow),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}",
+            get(workflows::get_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/revise",
+            post(workflows::revise_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/publish",
+            post(workflows::publish_proposal),
+        )
+        .route(
             "/api/v1/workflow-runs",
             get(workflows::list_runs).post(workflows::create_run),
         )

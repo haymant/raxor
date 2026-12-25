@@ -6,6 +6,7 @@
 //! deterministic path driven by the server worker. Semantic
 //! execution stays in ACP agents (Pilot); no hosted stateless world
 //! or external durable queue (E6 still deferred).
+pub mod conversion;
 pub mod template;
 
 use serde::{Deserialize, Serialize};

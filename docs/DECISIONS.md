@@ -26,7 +26,16 @@
   waiting_for_user/unknown. Planning transitions may return child
   work validated against bounds into a GraphExpanded overlay;
   runtime graph is pinned revision ∪ overlays. Conversion (§15.13)
-  and RIGA waves R2/R4/R5 are not claimed.
+  implemented: ProposeWorkflowFromConversation with explicit
+  prompt-unit/branch/selected scope persisted as ids + content
+  hash, deterministic compiler (tool calls -> agent transitions
+  with provenance, prompt -> params, reasoning/final accounted)
+  plus untrusted LLM-draft validation, per-transition side-effect
+  classification with retry/idempotency policy or review flag,
+  readonly review UI, explicit publish to an immutable revision,
+  proposal never executable, definition lifecycle events
+  Proposed/Validated/Rejected/Published/Revised. RIGA waves
+  R2/R4/R5 are not claimed.
 
 - 2026-12-24 Workspace model: reusable registered workspaces (host-scoped
   canonical root, UNIQUE(host_id, root_path)); conversations.primary_workspace_id

@@ -1,0 +1,1229 @@
+//! Conversation -> workflow conversion (WORKFLOW-ADR §6.2, §8.1,
+//! §15.13). Pure compiler: the server resolves an explicit source
+//! scope (prompt unit / branch / selected messages+parts) from
+//! persisted `messages`/`parts_json` rows into a [`ResolvedSource`];
+//! this module deterministically compiles it into a proposed
+//! template definition plus per-transition provenance and
+//! side-effect classification, and validates untrusted LLM drafts
+//! against the same scope. A proposal is never executable: only an
+//! explicitly published immutable revision can run (server-enforced).
+//!
+//! Compilation rules (deterministic, no LLM):
+//! - the first user prompt becomes the `prompt` parameter (default =
+//!   source text, editable at run time); later user prompts become
+//!   `prompt_N` parameters plus an agent transition;
+//! - each persisted tool-call part becomes one `raxor.agent_task`
+//!   transition (there is no registered tool adapter that could
+//!   replay it deterministically, and a displayed tool call is never
+//!   assumed safe to repeat — §6.2), carrying provenance refs to the
+//!   exact message/part/tool-call ids;
+//! - reasoning and intermediate text parts are provenance
+//!   annotations on the following transition, never fabricated
+//!   executable steps;
+//! - the final assistant text becomes a `builtin.map` transition
+//!   recording the source final-answer excerpt as an example output;
+//! - with no tool calls, one agent transition executes the prompt
+//!   parameter under an explicit bounded context policy.
+//!
+//! Every transition gets a side-effect classification
+//! (`pure` / `local_idempotent` / `external_non_idempotent`) shown
+//! before publish, with a retry/idempotency policy or an explicit
+//! `requires_user_review` flag. Unknown tools classify as
+//! `external_non_idempotent` + review-required.
+use crate::template::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+pub const CONVERSION_SCHEMA: &str = "raxor.workflow-conversion.v1";
+/// Compiler cap, below the template transition bound, leaving room
+/// for the final-answer transition.
+pub const MAX_SOURCE_TRANSITIONS: usize = 100;
+const MAX_PROMPT_CHARS: usize = 8192;
+const MAX_INSTRUCTION_ARGS_CHARS: usize = 3000;
+const MAX_FINAL_EXCERPT_CHARS: usize = 2000;
+
+/// One persisted message in the resolved source scope. `parts` holds
+/// only the selected parts (all parts for prompt-unit/branch scopes),
+/// each tagged with its original index via [`SourcePart`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceMessage {
+    pub id: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub sequence: i64,
+    /// Plain text (content_json.text / text parts), may be empty.
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub parts: Vec<SourcePart>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourcePart {
+    /// Index into the persisted `parts_json` array.
+    pub index: usize,
+    pub part: Value,
+}
+
+/// The explicit, server-resolved conversion input. Excluded
+/// branches/messages are absent here by construction (§6.2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedSource {
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    /// "prompt_unit" | "branch" | "selected"
+    pub scope_kind: String,
+    pub messages: Vec<SourceMessage>,
+}
+
+impl ResolvedSource {
+    /// Ordered message ids in scope.
+    pub fn message_ids(&self) -> Vec<String> {
+        self.messages.iter().map(|m| m.id.clone()).collect()
+    }
+    /// Ordered part refs in scope: message id + part index + type
+    /// (+ tool-call id for tool-call parts).
+    pub fn part_refs(&self) -> Vec<Value> {
+        let mut refs = Vec::new();
+        for m in &self.messages {
+            for p in &m.parts {
+                refs.push(part_ref(m, p));
+            }
+        }
+        refs
+    }
+    /// Content hash over the canonical resolved scope (ids, roles,
+    /// branch, text, selected parts). Any source edit changes it.
+    pub fn content_hash(&self) -> String {
+        let v = serde_json::to_value(self).unwrap_or(Value::Null);
+        sha256_hex(canonical_json(&v).as_bytes())
+    }
+    /// Persisted scope record: ids + hash only, never a second copy
+    /// of the conversation content.
+    pub fn scope_record(&self) -> Value {
+        json!({
+            "schema_version": CONVERSION_SCHEMA,
+            "kind": self.scope_kind,
+            "conversation_id": self.conversation_id,
+            "branch_id": self.branch_id,
+            "message_ids": self.message_ids(),
+            "part_refs": self.part_refs(),
+            "messages": self.messages.iter().map(|m| json!({
+                "id": m.id, "role": m.role, "sequence": m.sequence,
+                "branch_id": m.branch_id, "run_id": m.run_id,
+            })).collect::<Vec<_>>(),
+            "content_hash": self.content_hash(),
+        })
+    }
+}
+
+fn part_ref(m: &SourceMessage, p: &SourcePart) -> Value {
+    let mut r = json!({
+        "message_id": m.id,
+        "part_index": p.index,
+        "part_type": p.part["type"].as_str().unwrap_or("unknown"),
+    });
+    if let Some(tc) = p.part["toolCallId"].as_str() {
+        r["tool_call_id"] = json!(tc);
+    }
+    if let Some(name) = p.part["toolName"].as_str() {
+        r["tool_name"] = json!(name);
+    }
+    r
+}
+
+/// Per-transition side-effect classification shown pre-publish.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransitionClassification {
+    pub transition_key: String,
+    pub handler_key: String,
+    pub effect_class: EffectClass,
+    /// Retry/idempotency policy; `None` only when
+    /// `requires_user_review` is set (policy must then be decided
+    /// by the reviewer before publish acknowledgement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_policy: Option<String>,
+    pub max_attempts: u32,
+    pub requires_user_review: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_reasons: Vec<String>,
+    /// Source message/part/tool-call refs motivating this transition.
+    #[serde(default)]
+    pub source_refs: Vec<Value>,
+    /// Reasoning/text/data parts folded in as provenance only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<Value>,
+}
+
+/// A compiled (or LLM-drafted, validated) proposal body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompiledProposal {
+    pub definition: TemplateDefinition,
+    pub classifications: Vec<TransitionClassification>,
+    /// Executors (registered handler keys) the definition needs.
+    pub executors: Vec<String>,
+    /// Permission summary derived from handler effect classes.
+    pub permissions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn err(code: &str, path: &str, message: impl Into<String>) -> TemplateError {
+    // TemplateError fields are pub; construct directly.
+    TemplateError {
+        code: code.into(),
+        path: path.into(),
+        message: message.into(),
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        s.chars().take(max).collect()
+    }
+}
+
+const SECRET_KEYS: &[&str] = &[
+    "password",
+    "secret",
+    "api_key",
+    "apikey",
+    "access_token",
+    "credential",
+    "private_key",
+    "authorization",
+    "token",
+];
+
+/// Redact secret-shaped values and bound sizes before source tool
+/// args are embedded in a template. Returns true if anything was
+/// redacted (review flag + warning).
+fn sanitize_args(v: &Value, depth: usize, redacted: &mut bool) -> Value {
+    if depth > 6 {
+        return json!("[truncated]");
+    }
+    match v {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, val) in map.iter().take(64) {
+                if SECRET_KEYS.contains(&k.to_lowercase().as_str()) && val.is_string() {
+                    *redacted = true;
+                    out.insert(k.clone(), json!({"secret_ref": "redacted-source-secret"}));
+                } else {
+                    out.insert(k.clone(), sanitize_args(val, depth + 1, redacted));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .take(64)
+                .map(|i| sanitize_args(i, depth + 1, redacted))
+                .collect(),
+        ),
+        Value::String(s) => json!(truncate_chars(s, 2000)),
+        other => other.clone(),
+    }
+}
+
+/// Classify a source tool by name. Read-only-looking tools are
+/// `local_idempotent` (safe to retry); mutating or unknown tools are
+/// `external_non_idempotent`, unknown ones also review-required:
+/// a displayed tool call is never inferred safe to repeat (§6.2).
+pub fn classify_tool_name(name: &str) -> (EffectClass, bool, Option<String>) {
+    let n = name.to_lowercase();
+    let seg: Vec<&str> = n
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has = |words: &[&str]| seg.iter().any(|s| words.contains(s));
+    const READ: &[&str] = &[
+        "read", "search", "list", "get", "fetch", "view", "find", "grep", "glob", "cat", "ls",
+        "show", "describe", "inspect", "query", "lookup", "stat",
+    ];
+    const WRITE: &[&str] = &[
+        "write", "edit", "delete", "remove", "create", "update", "exec", "shell", "run", "bash",
+        "post", "send", "publish", "push", "commit", "move", "rename", "mkdir", "touch", "apply",
+        "patch", "insert", "upload", "deploy", "kill", "cancel",
+    ];
+    if has(WRITE) {
+        (
+            EffectClass::ExternalNonIdempotent,
+            false,
+            Some(
+                "no blind retry: unknown external effects require reconciliation \
+                 before any re-attempt"
+                    .into(),
+            ),
+        )
+    } else if has(READ) {
+        (
+            EffectClass::LocalIdempotent,
+            false,
+            Some("read-only: idempotent, retry up to 2 attempts".into()),
+        )
+    } else {
+        (EffectClass::ExternalNonIdempotent, true, None)
+    }
+}
+
+fn permissions_for(def: &TemplateDefinition) -> Vec<String> {
+    let mut perms: Vec<String> = Vec::new();
+    let mut push = |p: &str| {
+        if !perms.iter().any(|x| x == p) {
+            perms.push(p.to_string());
+        }
+    };
+    for t in &def.transitions {
+        match lookup_handler(&t.handler_key, t.handler_schema_version) {
+            Some(spec) => match spec.effect_class {
+                EffectClass::Pure => {}
+                EffectClass::LocalIdempotent => push("local_idempotent_effects"),
+                EffectClass::ExternalNonIdempotent => {
+                    push("external_effects");
+                    if t.handler_key == "raxor.agent_task" {
+                        push("acp_agent_task");
+                        push("tool_use_via_agent");
+                        push("approval_gates_apply");
+                    }
+                }
+            },
+            None => push("unregistered_executor"),
+        }
+    }
+    perms
+}
+
+fn executors_for(def: &TemplateDefinition) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in &def.transitions {
+        let key = format!("{}@{}", t.handler_key, t.handler_schema_version);
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+struct Pending {
+    transition: TemplateTransition,
+    classification: TransitionClassification,
+}
+
+/// Deterministically compile a resolved source scope into a
+/// proposal. Errors are the full validation list (never a partial
+/// executable definition).
+pub fn compile_deterministic(
+    source: &ResolvedSource,
+    profile_id: Option<&str>,
+) -> Result<CompiledProposal, Vec<TemplateError>> {
+    let mut errors = Vec::new();
+    if source.messages.is_empty() {
+        errors.push(err(
+            "empty_source",
+            "/source",
+            "source scope has no messages",
+        ));
+        return Err(errors);
+    }
+    let profile = profile_id.unwrap_or("default");
+    let mut warnings: Vec<String> = Vec::new();
+    let mut params: Vec<ParamSpec> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut annotations: Vec<Value> = Vec::new();
+    let mut prompt_count = 0usize;
+    let mut tool_count = 0usize;
+    // Final assistant text (last assistant message with text).
+    let final_text: Option<(String, Value)> = source
+        .messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == "assistant")
+        .find_map(|m| {
+            let text_part = m.parts.iter().rev().find(|p| {
+                p.part["type"] == "text"
+                    && p.part["text"]
+                        .as_str()
+                        .is_some_and(|t| !t.trim().is_empty())
+            });
+            match text_part {
+                Some(p) => Some((
+                    p.part["text"].as_str().unwrap_or_default().to_string(),
+                    part_ref(m, p),
+                )),
+                None if !m.text.trim().is_empty() => Some((
+                    m.text.clone(),
+                    json!({"message_id": m.id, "part_type": "text"}),
+                )),
+                None => None,
+            }
+        });
+
+    let agent_transition = |key: String,
+                            label: String,
+                            instruction: String,
+                            include_params: Vec<String>|
+     -> TemplateTransition {
+        TemplateTransition {
+            key,
+            label: Some(label),
+            handler_key: "raxor.agent_task".into(),
+            handler_schema_version: 1,
+            args: json!({
+                "profile_id": profile,
+                "instruction": truncate_chars(&instruction, 8192),
+                "context_policy": {
+                    "include_params": include_params,
+                    "history": {"mode": "none"},
+                },
+            }),
+            guard: Guard::Always,
+            join: JoinPolicyV1::default(),
+            retry: RetrySpec {
+                max_attempts: 1,
+                backoff_ms: 0,
+            },
+            output_mappings: vec![],
+            error_place: None,
+            delay_ms: None,
+            timeout_ms: None,
+        }
+    };
+
+    for m in &source.messages {
+        if m.role == "user" {
+            let text = if !m.text.trim().is_empty() {
+                m.text.clone()
+            } else {
+                m.parts
+                    .iter()
+                    .filter(|p| p.part["type"] == "text")
+                    .filter_map(|p| p.part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            if text.trim().is_empty() {
+                annotations.push(json!({
+                    "message_id": m.id, "part_type": "user_message",
+                    "note": "empty user message in scope; no parameter derived",
+                }));
+                continue;
+            }
+            prompt_count += 1;
+            let name = if prompt_count == 1 {
+                "prompt".to_string()
+            } else {
+                format!("prompt_{prompt_count}")
+            };
+            let default = if text.chars().count() <= MAX_PROMPT_CHARS {
+                Some(json!(text))
+            } else {
+                warnings.push(format!(
+                    "source prompt for parameter {name} exceeds {MAX_PROMPT_CHARS} chars; \
+                     no default recorded, value required at run time"
+                ));
+                None
+            };
+            params.push(ParamSpec {
+                name: name.clone(),
+                param_type: ParamType::String,
+                required: true,
+                default,
+                description: Some(format!(
+                    "User prompt from source message {} (edit before running to reuse)",
+                    m.id
+                )),
+            });
+            if prompt_count > 1 {
+                let key = format!("prompt_step_{prompt_count}");
+                let mut t = agent_transition(
+                    key.clone(),
+                    format!("Follow-up prompt ({name})"),
+                    format!(
+                        "Address the follow-up request in the {name} parameter, \
+                         continuing from the previous steps' results."
+                    ),
+                    vec![name.clone()],
+                );
+                t.retry.max_attempts = 1;
+                pending.push(Pending {
+                    classification: TransitionClassification {
+                        transition_key: key,
+                        handler_key: "raxor.agent_task".into(),
+                        effect_class: EffectClass::ExternalNonIdempotent,
+                        idempotency_policy: Some(
+                            "no blind retry: unknown external effects require \
+                             reconciliation before any re-attempt"
+                                .into(),
+                        ),
+                        max_attempts: 1,
+                        requires_user_review: false,
+                        review_reasons: vec![],
+                        source_refs: vec![json!({
+                            "message_id": m.id, "part_type": "user_message",
+                        })],
+                        annotations: std::mem::take(&mut annotations),
+                    },
+                    transition: t,
+                });
+            }
+            continue;
+        }
+        // Assistant (or other) message parts, in persisted order.
+        for p in &m.parts {
+            match p.part["type"].as_str().unwrap_or("") {
+                "tool-call" => {
+                    tool_count += 1;
+                    let tool_name = p.part["toolName"]
+                        .as_str()
+                        .unwrap_or("unknown_tool")
+                        .to_string();
+                    let mut redacted = false;
+                    let args = sanitize_args(&p.part["args"], 0, &mut redacted);
+                    let args_text = truncate_chars(&args.to_string(), MAX_INSTRUCTION_ARGS_CHARS);
+                    let (effect, mut review, policy) = classify_tool_name(&tool_name);
+                    let mut reasons: Vec<String> = Vec::new();
+                    if review {
+                        reasons.push(format!(
+                            "tool {tool_name} is not recognized as read-only or \
+                             mutating; side effects unknown"
+                        ));
+                    }
+                    if redacted {
+                        review = true;
+                        reasons.push(
+                            "secret-shaped source argument values were redacted to \
+                             secret references; supply real references before running"
+                                .into(),
+                        );
+                        warnings.push(format!(
+                            "tool {tool_name}: secret-shaped arguments redacted in proposal"
+                        ));
+                    }
+                    if p.part["isError"].as_bool() == Some(true) {
+                        review = true;
+                        reasons.push(
+                            "source tool call failed; repeating it may not reproduce \
+                             the source outcome"
+                                .into(),
+                        );
+                    }
+                    let max_attempts = match effect {
+                        EffectClass::LocalIdempotent => 2,
+                        _ => 1,
+                    };
+                    let key = format!("tool_{tool_count}");
+                    let mut t = agent_transition(
+                        key.clone(),
+                        format!("Tool: {tool_name}"),
+                        format!(
+                            "Perform the step the source conversation performed with \
+                             tool \"{tool_name}\" and arguments {args_text}. \
+                             The prompt parameter carries the original request; \
+                             adapt paths/values to the current workspace instead of \
+                             replaying blindly, and report what you did."
+                        ),
+                        vec!["prompt".into()],
+                    );
+                    t.retry.max_attempts = max_attempts;
+                    pending.push(Pending {
+                        classification: TransitionClassification {
+                            transition_key: key,
+                            handler_key: "raxor.agent_task".into(),
+                            effect_class: effect,
+                            idempotency_policy: policy,
+                            max_attempts,
+                            requires_user_review: review,
+                            review_reasons: reasons,
+                            source_refs: vec![part_ref(m, p)],
+                            annotations: std::mem::take(&mut annotations),
+                        },
+                        transition: t,
+                    });
+                }
+                "reasoning" => annotations.push(json!({
+                    "message_id": m.id, "part_index": p.index,
+                    "part_type": "reasoning",
+                    "note": "reasoning is provenance only, not an executable step",
+                    "excerpt": truncate_chars(p.part["text"].as_str().unwrap_or(""), 280),
+                })),
+                "text" => {
+                    // Final text is compiled below; intermediate text
+                    // is an annotation on the next transition.
+                    let is_final = final_text.as_ref().is_some_and(|(_, r)| {
+                        r["message_id"] == m.id && r["part_index"].as_u64() == Some(p.index as u64)
+                    });
+                    if !is_final {
+                        annotations.push(json!({
+                            "message_id": m.id, "part_index": p.index,
+                            "part_type": "text",
+                            "note": "intermediate assistant text; provenance only",
+                            "excerpt": truncate_chars(
+                                p.part["text"].as_str().unwrap_or(""), 280),
+                        }));
+                    }
+                }
+                other => annotations.push(json!({
+                    "message_id": m.id, "part_index": p.index,
+                    "part_type": other,
+                    "note": "non-executable part; provenance only",
+                })),
+            }
+        }
+        if m.parts.is_empty() && m.role == "assistant" && !m.text.trim().is_empty() {
+            let is_final = final_text
+                .as_ref()
+                .is_some_and(|(_, r)| r["message_id"] == m.id);
+            if !is_final {
+                annotations.push(json!({
+                    "message_id": m.id, "part_type": "text",
+                    "note": "intermediate assistant text; provenance only",
+                    "excerpt": truncate_chars(&m.text, 280),
+                }));
+            }
+        }
+    }
+
+    if prompt_count == 0 && tool_count == 0 {
+        errors.push(err(
+            "empty_source",
+            "/source",
+            "source scope contains no user prompt or tool call to convert",
+        ));
+        return Err(errors);
+    }
+    if params.is_empty() {
+        // Tool-only selection: still parameterize the request.
+        params.push(ParamSpec {
+            name: "prompt".into(),
+            param_type: ParamType::String,
+            required: true,
+            default: None,
+            description: Some(
+                "Request these steps should serve (no user prompt in source scope)".into(),
+            ),
+        });
+        warnings.push("no user prompt in source scope; prompt parameter has no default".into());
+    }
+    if pending.is_empty() {
+        let key = "agent_step".to_string();
+        pending.push(Pending {
+            classification: TransitionClassification {
+                transition_key: key.clone(),
+                handler_key: "raxor.agent_task".into(),
+                effect_class: EffectClass::ExternalNonIdempotent,
+                idempotency_policy: Some(
+                    "no blind retry: unknown external effects require \
+                     reconciliation before any re-attempt"
+                        .into(),
+                ),
+                max_attempts: 1,
+                requires_user_review: false,
+                review_reasons: vec![],
+                source_refs: source
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "user")
+                    .map(|m| json!({"message_id": m.id, "part_type": "user_message"}))
+                    .collect(),
+                annotations: std::mem::take(&mut annotations),
+            },
+            transition: agent_transition(
+                key,
+                "Agent step (prompt)".into(),
+                "Execute the request in the prompt parameter and report the result.".into(),
+                vec!["prompt".into()],
+            ),
+        });
+    }
+    if let Some((text, refr)) = &final_text {
+        let key = "final_answer".to_string();
+        pending.push(Pending {
+            classification: TransitionClassification {
+                transition_key: key.clone(),
+                handler_key: "builtin.map".into(),
+                effect_class: EffectClass::Pure,
+                idempotency_policy: Some("pure: replay-safe".into()),
+                max_attempts: 1,
+                requires_user_review: false,
+                review_reasons: vec![],
+                source_refs: vec![refr.clone()],
+                annotations: std::mem::take(&mut annotations),
+            },
+            transition: TemplateTransition {
+                key,
+                label: Some("Final answer (source example)".into()),
+                handler_key: "builtin.map".into(),
+                handler_schema_version: 1,
+                args: json!({}),
+                guard: Guard::Always,
+                join: JoinPolicyV1::default(),
+                retry: RetrySpec::default(),
+                output_mappings: vec![Mapping {
+                    to: "/source_final_answer_excerpt".into(),
+                    from: None,
+                    literal: Some(json!(truncate_chars(text, MAX_FINAL_EXCERPT_CHARS))),
+                }],
+                error_place: None,
+                delay_ms: None,
+                timeout_ms: None,
+            },
+        });
+    } else if !annotations.is_empty() {
+        if let Some(last) = pending.last_mut() {
+            last.classification.annotations.extend(annotations);
+        }
+    }
+
+    if pending.len() > MAX_SOURCE_TRANSITIONS {
+        errors.push(err(
+            "source_too_large",
+            "/source",
+            format!(
+                "source compiles to {} transitions; at most {MAX_SOURCE_TRANSITIONS} \
+                 supported — select a narrower scope",
+                pending.len()
+            ),
+        ));
+        return Err(errors);
+    }
+
+    // Linear chain: start -> t1 -> p1 -> t2 -> ... -> done.
+    let mut places = vec![TemplatePlace {
+        key: "start".into(),
+        label: Some("Start".into()),
+        is_start: true,
+        is_end: false,
+        color_set: None,
+    }];
+    let mut arcs = Vec::new();
+    let mut transitions = Vec::new();
+    let mut classifications = Vec::new();
+    let n = pending.len();
+    for (i, p) in pending.into_iter().enumerate() {
+        let from = if i == 0 {
+            "start".to_string()
+        } else {
+            format!("after_{i}")
+        };
+        let to = if i + 1 == n {
+            "done".to_string()
+        } else {
+            format!("after_{}", i + 1)
+        };
+        if i + 1 < n {
+            places.push(TemplatePlace {
+                key: to.clone(),
+                label: None,
+                is_start: false,
+                is_end: false,
+                color_set: None,
+            });
+        }
+        arcs.push(TemplateArc {
+            from,
+            to: p.transition.key.clone(),
+            read: false,
+        });
+        arcs.push(TemplateArc {
+            from: p.transition.key.clone(),
+            to,
+            read: false,
+        });
+        transitions.push(p.transition);
+        classifications.push(p.classification);
+    }
+    places.push(TemplatePlace {
+        key: "done".into(),
+        label: Some("Done".into()),
+        is_start: false,
+        is_end: true,
+        color_set: None,
+    });
+    let definition = TemplateDefinition {
+        schema_version: TEMPLATE_SCHEMA_VERSION.into(),
+        params,
+        places,
+        transitions,
+        arcs,
+        bounds: TemplateBounds::default(),
+    };
+    validate_template(&definition)?;
+    Ok(CompiledProposal {
+        executors: executors_for(&definition),
+        permissions: permissions_for(&definition),
+        definition,
+        classifications,
+        warnings,
+    })
+}
+
+const DEFINITION_KEYS: &[&str] = &[
+    "schema_version",
+    "params",
+    "places",
+    "transitions",
+    "arcs",
+    "bounds",
+];
+const PARAM_KEYS: &[&str] = &["name", "type", "required", "default", "description"];
+const PLACE_KEYS: &[&str] = &["key", "label", "is_start", "is_end", "color_set"];
+const TRANSITION_KEYS: &[&str] = &[
+    "key",
+    "label",
+    "handler_key",
+    "handler_schema_version",
+    "args",
+    "guard",
+    "join",
+    "retry",
+    "output_mappings",
+    "error_place",
+    "delay_ms",
+    "timeout_ms",
+];
+const ARC_KEYS: &[&str] = &["from", "to", "read"];
+
+fn strict_keys(value: &Value, allowed: &[&str], path: &str, errors: &mut Vec<TemplateError>) {
+    if let Some(obj) = value.as_object() {
+        for k in obj.keys() {
+            if !allowed.contains(&k.as_str()) {
+                errors.push(err(
+                    "unknown_field",
+                    &format!("{path}/{k}"),
+                    format!("field {k} is not part of the template schema"),
+                ));
+            }
+        }
+    }
+}
+
+fn effect_rank(e: EffectClass) -> u8 {
+    match e {
+        EffectClass::Pure => 0,
+        EffectClass::LocalIdempotent => 1,
+        EffectClass::ExternalNonIdempotent => 2,
+    }
+}
+
+/// Validate an untrusted LLM-drafted definition (+ optional claimed
+/// per-transition provenance) against the resolved source scope.
+/// The draft is data, never code (§6.2): strict field allowlists,
+/// full template validation, provenance refs must belong to the
+/// scope, and a claimed effect class may upgrade but never
+/// downgrade the registered handler's class. External transitions
+/// without an idempotency policy are flagged for user review.
+pub fn validate_llm_draft(
+    source: &ResolvedSource,
+    draft: &Value,
+) -> Result<CompiledProposal, Vec<TemplateError>> {
+    let mut errors: Vec<TemplateError> = Vec::new();
+    let definition_json = draft.get("definition").cloned().unwrap_or(Value::Null);
+    if !definition_json.is_object() {
+        errors.push(err(
+            "draft_schema",
+            "/definition",
+            "LLM draft must carry a definition object",
+        ));
+        return Err(errors);
+    }
+    strict_keys(
+        &definition_json,
+        DEFINITION_KEYS,
+        "/definition",
+        &mut errors,
+    );
+    for (field, allowed) in [
+        ("params", PARAM_KEYS),
+        ("places", PLACE_KEYS),
+        ("transitions", TRANSITION_KEYS),
+        ("arcs", ARC_KEYS),
+    ] {
+        if let Some(items) = definition_json[field].as_array() {
+            for (i, item) in items.iter().enumerate() {
+                strict_keys(
+                    item,
+                    allowed,
+                    &format!("/definition/{field}/{i}"),
+                    &mut errors,
+                );
+            }
+        }
+    }
+    let definition = match parse_template(&definition_json) {
+        Ok(d) => Some(d),
+        Err(mut e) => {
+            errors.append(&mut e);
+            None
+        }
+    };
+    // Claimed provenance: [{transition_key, source_refs,
+    // effect_class?, idempotency_policy?}]
+    let scope_refs: Vec<Value> = source.part_refs();
+    let scope_messages: Vec<String> = source.message_ids();
+    let mut claimed: std::collections::HashMap<String, Value> = Default::default();
+    if let Some(items) = draft["transition_provenance"].as_array() {
+        for (i, item) in items.iter().enumerate() {
+            let path = format!("/transition_provenance/{i}");
+            strict_keys(
+                item,
+                &[
+                    "transition_key",
+                    "source_refs",
+                    "effect_class",
+                    "idempotency_policy",
+                ],
+                &path,
+                &mut errors,
+            );
+            let Some(key) = item["transition_key"].as_str() else {
+                errors.push(err(
+                    "draft_schema",
+                    &path,
+                    "transition_provenance entry needs transition_key",
+                ));
+                continue;
+            };
+            if let Some(def) = &definition {
+                if def.transition(key).is_none() {
+                    errors.push(err(
+                        "unknown_transition",
+                        &path,
+                        format!("provenance names unknown transition {key}"),
+                    ));
+                }
+            }
+            if let Some(refs) = item["source_refs"].as_array() {
+                for r in refs {
+                    let mid = r["message_id"].as_str().unwrap_or("");
+                    if !scope_messages.iter().any(|m| m == mid) {
+                        errors.push(err(
+                            "provenance_outside_scope",
+                            &path,
+                            format!("source ref message {mid} is outside the selected scope"),
+                        ));
+                        continue;
+                    }
+                    if let Some(idx) = r["part_index"].as_u64() {
+                        let known = scope_refs.iter().any(|s| {
+                            s["message_id"] == mid && s["part_index"].as_u64() == Some(idx)
+                        });
+                        if !known {
+                            errors.push(err(
+                                "provenance_outside_scope",
+                                &path,
+                                format!(
+                                    "source ref {mid} part {idx} is outside the selected scope"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            claimed.insert(key.to_string(), item.clone());
+        }
+    } else if !draft["transition_provenance"].is_null() {
+        errors.push(err(
+            "draft_schema",
+            "/transition_provenance",
+            "transition_provenance must be an array",
+        ));
+    }
+    let Some(definition) = definition else {
+        return Err(errors);
+    };
+    let mut classifications = Vec::new();
+    for t in &definition.transitions {
+        let handler_effect = lookup_handler(&t.handler_key, t.handler_schema_version)
+            .map(|s| s.effect_class)
+            .unwrap_or(EffectClass::ExternalNonIdempotent);
+        let claim = claimed.get(&t.key);
+        let mut effect = handler_effect;
+        let mut review = false;
+        let mut reasons = Vec::new();
+        if let Some(c) = claim {
+            if let Some(claimed_effect) = c["effect_class"].as_str() {
+                let parsed = match claimed_effect {
+                    "pure" => Some(EffectClass::Pure),
+                    "local_idempotent" => Some(EffectClass::LocalIdempotent),
+                    "external_non_idempotent" => Some(EffectClass::ExternalNonIdempotent),
+                    _ => None,
+                };
+                match parsed {
+                    Some(e) if effect_rank(e) < effect_rank(handler_effect) => {
+                        errors.push(err(
+                            "effect_class_downgrade",
+                            &format!("/transition_provenance/{}", t.key),
+                            format!(
+                                "claimed effect class {claimed_effect} downgrades \
+                                 registered handler {} class; not accepted",
+                                t.handler_key
+                            ),
+                        ));
+                    }
+                    Some(e) => effect = e,
+                    None => errors.push(err(
+                        "draft_schema",
+                        &format!("/transition_provenance/{}", t.key),
+                        format!("unknown effect_class {claimed_effect}"),
+                    )),
+                }
+            }
+        }
+        let policy = claim
+            .and_then(|c| c["idempotency_policy"].as_str())
+            .map(|s| truncate_chars(s, 512))
+            .or_else(|| match effect {
+                EffectClass::Pure => Some("pure: replay-safe".into()),
+                EffectClass::LocalIdempotent => Some("idempotent handler: bounded retry".into()),
+                EffectClass::ExternalNonIdempotent => None,
+            });
+        if effect == EffectClass::ExternalNonIdempotent && policy.is_none() {
+            review = true;
+            reasons.push(
+                "external non-idempotent transition without a declared \
+                 retry/idempotency policy"
+                    .into(),
+            );
+        }
+        if claim.is_none() {
+            review = true;
+            reasons.push("no provenance claimed for this transition".into());
+        }
+        classifications.push(TransitionClassification {
+            transition_key: t.key.clone(),
+            handler_key: t.handler_key.clone(),
+            effect_class: effect,
+            idempotency_policy: policy,
+            max_attempts: t.retry.max_attempts,
+            requires_user_review: review,
+            review_reasons: reasons,
+            source_refs: claim
+                .and_then(|c| c["source_refs"].as_array().cloned())
+                .unwrap_or_default(),
+            annotations: vec![],
+        });
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(CompiledProposal {
+        executors: executors_for(&definition),
+        permissions: permissions_for(&definition),
+        definition,
+        classifications,
+        warnings: vec![
+            "LLM-drafted definition: untrusted authoring input, validated \
+             deterministically; review classifications before publishing"
+                .into(),
+        ],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source() -> ResolvedSource {
+        ResolvedSource {
+            conversation_id: "conv1".into(),
+            branch_id: Some("main".into()),
+            scope_kind: "prompt_unit".into(),
+            messages: vec![
+                SourceMessage {
+                    id: "m1".into(),
+                    role: "user".into(),
+                    branch_id: Some("main".into()),
+                    run_id: None,
+                    sequence: 1,
+                    text: "Fix the failing test".into(),
+                    parts: vec![],
+                },
+                SourceMessage {
+                    id: "m2".into(),
+                    role: "assistant".into(),
+                    branch_id: Some("main".into()),
+                    run_id: Some("r1".into()),
+                    sequence: 2,
+                    text: "Done".into(),
+                    parts: vec![
+                        SourcePart {
+                            index: 0,
+                            part: json!({"type":"reasoning","text":"look first"}),
+                        },
+                        SourcePart {
+                            index: 1,
+                            part: json!({"type":"tool-call","toolCallId":"tc1",
+                                "toolName":"read_file","args":{"path":"src/lib.rs"}}),
+                        },
+                        SourcePart {
+                            index: 2,
+                            part: json!({"type":"tool-call","toolCallId":"tc2",
+                                "toolName":"shell_exec",
+                                "args":{"cmd":"cargo test","api_key":"sk-secret"}}),
+                        },
+                        SourcePart {
+                            index: 3,
+                            part: json!({"type":"tool-call","toolCallId":"tc3",
+                                "toolName":"frobnicate","args":{}}),
+                        },
+                        SourcePart {
+                            index: 4,
+                            part: json!({"type":"text","text":"Done, tests pass"}),
+                        },
+                    ],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn deterministic_compile_prompt_params_tools_provenance() {
+        let src = source();
+        let compiled = compile_deterministic(&src, None).unwrap();
+        let def = &compiled.definition;
+        assert_eq!(def.params.len(), 1);
+        assert_eq!(def.params[0].name, "prompt");
+        assert_eq!(def.params[0].default, Some(json!("Fix the failing test")));
+        let keys: Vec<&str> = def.transitions.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["tool_1", "tool_2", "tool_3", "final_answer"]);
+        // Reasoning folded as annotation on first tool transition.
+        assert_eq!(compiled.classifications[0].annotations.len(), 1);
+        assert_eq!(
+            compiled.classifications[0].annotations[0]["part_type"],
+            json!("reasoning")
+        );
+        // Provenance refs carry exact ids.
+        let r = &compiled.classifications[0].source_refs[0];
+        assert_eq!(r["message_id"], json!("m2"));
+        assert_eq!(r["part_index"], json!(1));
+        assert_eq!(r["tool_call_id"], json!("tc1"));
+        // Classifications: read=local_idempotent, shell=external,
+        // unknown=external+review with no policy.
+        assert_eq!(
+            compiled.classifications[0].effect_class,
+            EffectClass::LocalIdempotent
+        );
+        assert_eq!(compiled.classifications[0].max_attempts, 2);
+        assert_eq!(
+            compiled.classifications[1].effect_class,
+            EffectClass::ExternalNonIdempotent
+        );
+        assert!(compiled.classifications[1].requires_user_review); // redacted secret
+        assert!(compiled.classifications[2].requires_user_review);
+        assert!(compiled.classifications[2].idempotency_policy.is_none());
+        assert_eq!(compiled.classifications[3].effect_class, EffectClass::Pure);
+        // Secret never embedded.
+        let text = serde_json::to_string(def).unwrap();
+        assert!(!text.contains("sk-secret"), "{text}");
+        assert!(compiled
+            .permissions
+            .contains(&"external_effects".to_string()));
+        assert!(compiled
+            .executors
+            .contains(&"raxor.agent_task@1".to_string()));
+        // Deterministic: same source, same hash + definition.
+        let again = compile_deterministic(&src, None).unwrap();
+        assert_eq!(again.definition, compiled.definition);
+        assert_eq!(src.content_hash(), src.clone().content_hash());
+        let mut changed = src.clone();
+        changed.messages[0].text = "other".into();
+        assert_ne!(changed.content_hash(), src.content_hash());
+    }
+
+    #[test]
+    fn prompt_only_source_single_agent_step() {
+        let src = ResolvedSource {
+            conversation_id: "c".into(),
+            branch_id: None,
+            scope_kind: "selected".into(),
+            messages: vec![SourceMessage {
+                id: "m1".into(),
+                role: "user".into(),
+                branch_id: None,
+                run_id: None,
+                sequence: 1,
+                text: "Summarize".into(),
+                parts: vec![],
+            }],
+        };
+        let compiled = compile_deterministic(&src, Some("prof")).unwrap();
+        assert_eq!(compiled.definition.transitions.len(), 1);
+        assert_eq!(
+            compiled.definition.transitions[0].args["profile_id"],
+            json!("prof")
+        );
+        assert_eq!(
+            compiled.definition.transitions[0].args["context_policy"]["include_params"],
+            json!(["prompt"])
+        );
+    }
+
+    #[test]
+    fn empty_and_oversized_sources_list_errors() {
+        let empty = ResolvedSource {
+            conversation_id: "c".into(),
+            branch_id: None,
+            scope_kind: "branch".into(),
+            messages: vec![],
+        };
+        let e = compile_deterministic(&empty, None).unwrap_err();
+        assert_eq!(e[0].code, "empty_source");
+    }
+
+    #[test]
+    fn llm_draft_validated_untrusted() {
+        let src = source();
+        let good = json!({
+            "definition": {
+                "schema_version": TEMPLATE_SCHEMA_VERSION,
+                "params": [{"name":"prompt","type":"string","required":true}],
+                "places": [{"key":"start","is_start":true},{"key":"done","is_end":true}],
+                "transitions": [{"key":"agent","handler_key":"raxor.agent_task",
+                    "args":{"profile_id":"default","instruction":"do it",
+                            "context_policy":{"include_params":["prompt"]}}}],
+                "arcs": [{"from":"start","to":"agent"},{"from":"agent","to":"done"}]
+            },
+            "transition_provenance": [{
+                "transition_key": "agent",
+                "source_refs": [{"message_id":"m2","part_index":1,"tool_call_id":"tc1"}],
+                "idempotency_policy": "no blind retry; reconcile unknown effects"
+            }]
+        });
+        let compiled = validate_llm_draft(&src, &good).unwrap();
+        assert_eq!(
+            compiled.classifications[0].effect_class,
+            EffectClass::ExternalNonIdempotent
+        );
+        assert!(!compiled.classifications[0].requires_user_review);
+
+        // Downgrade claim + out-of-scope provenance + unknown field
+        // are all listed, nothing accepted.
+        let mut bad = good.clone();
+        bad["definition"]["transitions"][0]["evil"] = json!("rm -rf");
+        bad["transition_provenance"][0]["effect_class"] = json!("pure");
+        bad["transition_provenance"][0]["source_refs"] =
+            json!([{"message_id":"elsewhere","part_index":0}]);
+        let errors = validate_llm_draft(&src, &bad).unwrap_err();
+        let codes: Vec<&str> = errors.iter().map(|e| e.code.as_str()).collect();
+        assert!(codes.contains(&"unknown_field"), "{codes:?}");
+        assert!(codes.contains(&"effect_class_downgrade"), "{codes:?}");
+        assert!(codes.contains(&"provenance_outside_scope"), "{codes:?}");
+
+        // External without policy -> review flag, still a proposal.
+        let mut no_policy = good.clone();
+        no_policy["transition_provenance"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("idempotency_policy");
+        let compiled = validate_llm_draft(&src, &no_policy).unwrap();
+        assert!(compiled.classifications[0].requires_user_review);
+    }
+}

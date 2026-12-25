@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
-  SAMPLE_TEMPLATE, agentTasks, buildExecutableNet, cancelState,
-  coerceParams, formatWorkflowError, parseTemplateImport,
-  pendingGates, unknownExecutions,
+  SAMPLE_TEMPLATE, agentTasks, buildConversionScope, buildExecutableNet,
+  cancelState, classificationSummary, coerceParams, formatWorkflowError,
+  parseTemplateImport, pendingGates, proposalReviewFlags,
+  proposalScopeSummary, unknownExecutions,
 } from "./workflows.js";
 
 describe("executable workflow UI helpers", () => {
@@ -112,6 +113,53 @@ describe("executable workflow UI helpers", () => {
     ]);
     expect((unknown.nodes.find((n) => n.id === "agent")?.style as any)?.border)
       .toContain("#c0392b");
+  });
+
+  it("builds explicit conversion scopes and rejects empty selections", () => {
+    expect(buildConversionScope("prompt_unit", { promptMessageId: "m1" }))
+      .toEqual({ ok: true, scope: { kind: "prompt_unit", message_id: "m1" } });
+    expect(buildConversionScope("prompt_unit", {}).ok).toBe(false);
+    expect(buildConversionScope("branch", { branchId: "fork-1" }))
+      .toEqual({ ok: true, scope: { kind: "branch", branch_id: "fork-1" } });
+    expect(buildConversionScope("branch", {}))
+      .toEqual({ ok: true, scope: { kind: "branch", branch_id: null } });
+    expect(buildConversionScope("selected", {
+      messageIds: ["m1", "m2"],
+      parts: [{ message_id: "m2", part_index: 1 }],
+    })).toEqual({ ok: true, scope: {
+      kind: "selected", message_ids: ["m1", "m2"],
+      parts: [{ message_id: "m2", part_index: 1 }],
+    } });
+    expect(buildConversionScope("selected", { messageIds: [] }).ok).toBe(false);
+  });
+
+  it("summarizes proposal classifications, review flags, and scope", () => {
+    const proposal = {
+      scope_kind: "prompt_unit",
+      source_hash: "abcdef0123456789",
+      source_scope: {
+        kind: "prompt_unit", branch_id: "main",
+        message_ids: ["m1", "m2"], part_refs: [{}, {}, {}],
+      },
+      classifications: [
+        { transition_key: "tool_1", handler_key: "raxor.agent_task",
+          effect_class: "local_idempotent", max_attempts: 2,
+          idempotency_policy: "read-only: idempotent",
+          requires_user_review: false },
+        { transition_key: "tool_2", handler_key: "raxor.agent_task",
+          effect_class: "external_non_idempotent", max_attempts: 1,
+          idempotency_policy: null, requires_user_review: true,
+          review_reasons: ["unknown tool"] },
+      ],
+    };
+    expect(proposalReviewFlags(proposal)).toHaveLength(1);
+    expect(classificationSummary(proposal.classifications[1]))
+      .toContain("REQUIRES REVIEW: unknown tool");
+    expect(classificationSummary(proposal.classifications[0]))
+      .toContain("local_idempotent");
+    expect(proposalScopeSummary(proposal))
+      .toContain("2 message(s), 3 part(s)");
+    expect(proposalScopeSummary(proposal)).toContain("abcdef012345");
   });
 
 });

@@ -5080,3 +5080,940 @@ fn parse_rfc3339_ms(s: &str) -> Option<i64> {
     let days = era * 146097 + doe - 719468;
     Some(((days * 24 + h) * 3600 + mi * 60 + sec) * 1000 + ms)
 }
+
+// ---------- conversation conversion proposals (§6.2/§8.1/§15.13) ----------
+//
+// `ProposeWorkflowFromConversation`: an explicit source scope
+// (prompt unit / branch / selected messages+parts) is resolved from
+// persisted messages/parts, hashed, and compiled deterministically
+// (or an untrusted LLM draft is validated against that scope). The
+// proposal is a reviewed draft only — never executable. Explicit
+// publish creates an immutable template revision; only that
+// revision can be instantiated by `create_run`. Definition
+// lifecycle events are append-only and sequenced per proposal:
+// Proposed -> Validated|Rejected -> (Revised)* -> Published.
+
+use raxor_workflow::conversion::{
+    compile_deterministic, validate_llm_draft, CompiledProposal, ResolvedSource, SourceMessage,
+    SourcePart,
+};
+
+fn proposal_view(row: &Value) -> Value {
+    json!({
+        "id": row["id"],
+        "proposal_id": row["id"],
+        "type": "workflow_proposal",
+        "executable": false,
+        "conversation_id": row["conversation_id"],
+        "branch_id": row["branch_id"],
+        "name": row["name"],
+        "source_kind": row["source_kind"],
+        "scope_kind": row["scope_kind"],
+        "source_scope": row["source_scope_json"],
+        "source_hash": row["source_hash"],
+        "definition": row["definition_json"],
+        "definition_hash": row["definition_hash"],
+        "classifications": row["classifications_json"],
+        "executors": row["executors_json"],
+        "permissions": row["permissions_json"],
+        "warnings": row["warnings_json"],
+        "validation_errors": row["validation_errors_json"],
+        "status": row["status"],
+        "event_cursor": row["event_sequence"],
+        "workflow_template_id": row["workflow_template_id"],
+        "workflow_template_revision_id": row["workflow_template_revision_id"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "published_at": row["published_at"],
+    })
+}
+
+async fn owned_proposal(st: &AppState, owner_id: &str, id: &str) -> Result<Value, ApiError> {
+    fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_proposals WHERE id = ? AND owner_id = ?",
+        &[json!(id), json!(owner_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("workflow proposal"))
+}
+
+/// Append a definition-lifecycle event inside the caller's
+/// transaction, allocating sequence from the proposal counter.
+#[allow(clippy::too_many_arguments)]
+async fn append_definition_event(
+    st: &AppState,
+    conn: &mut AnyConnection,
+    proposal_id: &str,
+    conversation_id: &str,
+    kind: &str,
+    payload: Value,
+    actor_id: &str,
+) -> anyhow::Result<i64> {
+    exec_conn(
+        st,
+        conn,
+        "UPDATE workflow_proposals SET event_sequence = event_sequence + 1 \
+         WHERE id = ?",
+        &[json!(proposal_id)],
+    )
+    .await?;
+    let row = fetch_one_conn(
+        st,
+        conn,
+        "SELECT event_sequence FROM workflow_proposals WHERE id = ?",
+        &[json!(proposal_id)],
+    )
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("workflow proposal vanished"))?;
+    let sequence = row["event_sequence"].as_i64().unwrap_or(0);
+    exec_conn(
+        st,
+        conn,
+        "INSERT INTO workflow_definition_events (event_id, proposal_id, \
+         sequence, kind, schema_version, payload_json, source, actor_id, \
+         correlation_id, conversation_id, process_epoch, monotonic_nanos, \
+         created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        &[
+            json!(new_id()),
+            json!(proposal_id),
+            json!(sequence),
+            json!(kind),
+            json!(EVENT_SCHEMA),
+            json!(payload.to_string()),
+            json!("workflow"),
+            json!(actor_id),
+            json!(proposal_id),
+            json!(conversation_id),
+            json!(process_epoch()),
+            json!(monotonic_nanos()),
+            json!(now_rfc3339()),
+        ],
+    )
+    .await?;
+    Ok(sequence)
+}
+
+fn message_text(row: &Value) -> String {
+    let content = &row["content_json"];
+    if let Some(t) = content["text"].as_str() {
+        return t.to_string();
+    }
+    if let Some(t) = content.as_str() {
+        return t.to_string();
+    }
+    String::new()
+}
+
+fn source_message(row: &Value, selected_parts: Option<&HashSet<usize>>) -> SourceMessage {
+    let parts_json = row["parts_json"].as_array().cloned().unwrap_or_default();
+    let parts: Vec<SourcePart> = parts_json
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| selected_parts.map(|s| s.contains(i)).unwrap_or(true))
+        .map(|(index, part)| SourcePart { index, part })
+        .collect();
+    // Selected-parts scope: unselected assistant text must not leak
+    // back in as the final answer via content_json.
+    let text = if selected_parts.is_some()
+        && row["role"] == "assistant"
+        && !row["parts_json"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+        && !parts.iter().any(|p| p.part["type"] == "text")
+    {
+        String::new()
+    } else {
+        message_text(row)
+    };
+    SourceMessage {
+        id: row["id"].as_str().unwrap_or_default().to_string(),
+        role: row["role"].as_str().unwrap_or_default().to_string(),
+        branch_id: row["branch_id"].as_str().map(|s| s.to_string()),
+        run_id: row["run_id"].as_str().map(|s| s.to_string()),
+        sequence: row["sequence"].as_i64().unwrap_or(0),
+        text,
+        parts,
+    }
+}
+
+/// Resolve the explicit source scope. Excluded branches/messages
+/// are never silently included (§6.2); unknown ids are errors, not
+/// dropped. Scope forms:
+/// - {"kind":"prompt_unit","message_id":<user msg>} — that prompt
+///   plus following messages until the next user message (same
+///   branch lineage rows in sequence order).
+/// - {"kind":"branch","branch_id":<id|null>} — all messages whose
+///   branch matches (NULL branch = "main" legacy lineage).
+/// - {"kind":"selected","message_ids":[...],
+///    "parts":[{"message_id":..,"part_index":..}]} — exactly those
+///   messages; when `parts` is present, only those parts of the
+///   named messages (messages without listed parts keep text only).
+async fn resolve_source_scope(
+    st: &AppState,
+    conversation_id: &str,
+    scope: &Value,
+) -> Result<ResolvedSource, ApiError> {
+    let conversation = fetch_one(
+        &st.pool,
+        "SELECT * FROM conversations WHERE id = ?",
+        &[json!(conversation_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("conversation"))?;
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT * FROM messages WHERE conversation_id = ? \
+         ORDER BY sequence, created_at, id LIMIT 2000",
+        &[json!(conversation_id)],
+    )
+    .await?;
+    let kind = scope["kind"].as_str().unwrap_or("");
+    let bad_scope = |m: &str| err(StatusCode::BAD_REQUEST, m.to_string());
+    let (branch_id, messages): (Option<String>, Vec<SourceMessage>) = match kind {
+        "prompt_unit" => {
+            let message_id = scope["message_id"]
+                .as_str()
+                .ok_or_else(|| bad_scope("scope.message_id is required for prompt_unit"))?;
+            let start = rows
+                .iter()
+                .position(|r| r["id"] == message_id)
+                .ok_or_else(|| bad_scope("scope.message_id is not in this conversation"))?;
+            if rows[start]["role"] != "user" {
+                return Err(bad_scope("prompt_unit scope must start at a user message"));
+            }
+            let branch = rows[start]["branch_id"].as_str().map(|s| s.to_string());
+            let mut unit = vec![source_message(&rows[start], None)];
+            for row in &rows[start + 1..] {
+                if row["role"] == "user" {
+                    break;
+                }
+                // Same lineage only: a forked branch's replies are
+                // not silently included in this prompt unit.
+                let row_branch = row["branch_id"].as_str().map(|s| s.to_string());
+                if row_branch != branch && row_branch.is_some() && branch.is_some() {
+                    continue;
+                }
+                unit.push(source_message(row, None));
+            }
+            (branch, unit)
+        }
+        "branch" => {
+            let wanted = scope
+                .get("branch_id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    conversation["active_branch_id"]
+                        .as_str()
+                        .map(|s| s.to_string())
+                });
+            let messages = rows
+                .iter()
+                .filter(|r| {
+                    let b = r["branch_id"].as_str();
+                    match (&wanted, b) {
+                        (None, None) => true,
+                        (None, Some("main")) => true,
+                        (Some(w), Some(b)) => w == b,
+                        (Some(w), None) => w == "main",
+                        _ => false,
+                    }
+                })
+                .map(|r| source_message(r, None))
+                .collect::<Vec<_>>();
+            if messages.is_empty() {
+                return Err(bad_scope("branch scope matched no messages"));
+            }
+            (wanted, messages)
+        }
+        "selected" => {
+            let ids: Vec<String> = scope["message_ids"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if ids.is_empty() || ids.len() > 500 {
+                return Err(bad_scope("scope.message_ids must list 1..=500 messages"));
+            }
+            let mut part_selection: HashMap<String, HashSet<usize>> = HashMap::new();
+            let has_parts = scope.get("parts").is_some_and(|p| !p.is_null());
+            if has_parts {
+                let parts = scope["parts"]
+                    .as_array()
+                    .ok_or_else(|| bad_scope("scope.parts must be an array"))?;
+                for p in parts {
+                    let mid = p["message_id"]
+                        .as_str()
+                        .ok_or_else(|| bad_scope("scope.parts entries need message_id"))?;
+                    let idx = p["part_index"]
+                        .as_u64()
+                        .ok_or_else(|| bad_scope("scope.parts entries need part_index"))?
+                        as usize;
+                    if !ids.iter().any(|i| i == mid) {
+                        return Err(bad_scope(
+                            "scope.parts message_id must be in scope.message_ids",
+                        ));
+                    }
+                    part_selection
+                        .entry(mid.to_string())
+                        .or_default()
+                        .insert(idx);
+                }
+            }
+            let mut messages = Vec::new();
+            for id in &ids {
+                let row = rows
+                    .iter()
+                    .find(|r| r["id"] == id.as_str())
+                    .ok_or_else(|| {
+                        bad_scope("scope.message_ids contains a message outside this conversation")
+                    })?;
+                if has_parts {
+                    let empty = HashSet::new();
+                    let selected = part_selection.get(id).unwrap_or(&empty);
+                    // Validate selected indexes exist; never drop silently.
+                    let available = row["parts_json"].as_array().map(|a| a.len()).unwrap_or(0);
+                    if selected.iter().any(|i| *i >= available) {
+                        return Err(bad_scope(
+                            "scope.parts part_index is outside the message's parts",
+                        ));
+                    }
+                    messages.push(source_message(row, Some(selected)));
+                } else {
+                    messages.push(source_message(row, None));
+                }
+            }
+            let branch = messages.first().and_then(|m| m.branch_id.clone());
+            (branch, messages)
+        }
+        _ => {
+            return Err(bad_scope(
+                "scope.kind must be prompt_unit, branch, or selected",
+            ))
+        }
+    };
+    Ok(ResolvedSource {
+        conversation_id: conversation_id.to_string(),
+        branch_id,
+        scope_kind: kind.to_string(),
+        messages,
+    })
+}
+
+struct ProposalDraft {
+    compiled: Option<CompiledProposal>,
+    errors: Vec<TemplateError>,
+    source_kind: &'static str,
+}
+
+fn compile_proposal(source: &ResolvedSource, body: &Value) -> Result<ProposalDraft, ApiError> {
+    if let Some(draft) = body.get("llm_draft").filter(|v| !v.is_null()) {
+        // Untrusted authoring input: validated deterministically,
+        // errors listed on the proposal, never executed as-is.
+        return Ok(match validate_llm_draft(source, draft) {
+            Ok(compiled) => ProposalDraft {
+                compiled: Some(compiled),
+                errors: vec![],
+                source_kind: "llm_draft",
+            },
+            Err(errors) => ProposalDraft {
+                compiled: None,
+                errors,
+                source_kind: "llm_draft",
+            },
+        });
+    }
+    let profile_id = body["profile_id"].as_str();
+    Ok(match compile_deterministic(source, profile_id) {
+        Ok(compiled) => ProposalDraft {
+            compiled: Some(compiled),
+            errors: vec![],
+            source_kind: "deterministic",
+        },
+        Err(errors) => ProposalDraft {
+            compiled: None,
+            errors,
+            source_kind: "deterministic",
+        },
+    })
+}
+
+/// Persist proposal + Proposed + Validated/Rejected events in one
+/// transaction. Invalid drafts are still recorded (status
+/// `rejected`, errors listed) so review can see exactly why.
+async fn insert_proposal(
+    st: &AppState,
+    owner_id: &str,
+    name: &str,
+    source: &ResolvedSource,
+    draft: &ProposalDraft,
+) -> Result<Value, ApiError> {
+    let id = new_id();
+    let now = now_rfc3339();
+    let status = if draft.compiled.is_some() {
+        "validated"
+    } else {
+        "rejected"
+    };
+    let (definition_json, definition_hash, classifications, executors, permissions, warnings) =
+        match &draft.compiled {
+            Some(c) => (
+                json!(serde_json::to_string(&c.definition).unwrap_or_default()),
+                json!(template_content_hash(&c.definition)),
+                json!(serde_json::to_string(&c.classifications).unwrap_or_default()),
+                json!(serde_json::to_string(&c.executors).unwrap_or_default()),
+                json!(serde_json::to_string(&c.permissions).unwrap_or_default()),
+                json!(serde_json::to_string(&c.warnings).unwrap_or_default()),
+            ),
+            None => (
+                Value::Null,
+                Value::Null,
+                json!("[]"),
+                json!("[]"),
+                json!("[]"),
+                json!("[]"),
+            ),
+        };
+    let mut conn = begin_txn(st).await?;
+    let result = async {
+        exec_conn(
+            st,
+            &mut conn,
+            "INSERT INTO workflow_proposals (id, owner_id, conversation_id, \
+             branch_id, name, source_kind, scope_kind, source_scope_json, \
+             source_hash, definition_json, definition_hash, \
+             classifications_json, executors_json, permissions_json, \
+             warnings_json, validation_errors_json, status, created_by, \
+             created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            &[
+                json!(id),
+                json!(owner_id),
+                json!(source.conversation_id),
+                source
+                    .branch_id
+                    .as_ref()
+                    .map(|b| json!(b))
+                    .unwrap_or(Value::Null),
+                json!(name),
+                json!(draft.source_kind),
+                json!(source.scope_kind),
+                json!(source.scope_record().to_string()),
+                json!(source.content_hash()),
+                definition_json,
+                definition_hash,
+                classifications,
+                executors,
+                permissions,
+                warnings,
+                json!(serde_json::to_string(&draft.errors).unwrap_or_default()),
+                json!(status),
+                json!(owner_id),
+                json!(now.clone()),
+                json!(now),
+            ],
+        )
+        .await?;
+        append_definition_event(
+            st,
+            &mut conn,
+            &id,
+            &source.conversation_id,
+            "WorkflowDefinitionProposed",
+            json!({
+                "proposal_id": id, "source_kind": draft.source_kind,
+                "scope_kind": source.scope_kind,
+                "source_hash": source.content_hash(),
+                "message_ids": source.message_ids(),
+                "executable": false,
+            }),
+            owner_id,
+        )
+        .await?;
+        let (kind, payload) = if draft.compiled.is_some() {
+            (
+                "WorkflowDefinitionValidated",
+                json!({"proposal_id": id, "executable": false}),
+            )
+        } else {
+            (
+                "WorkflowDefinitionRejected",
+                json!({
+                    "proposal_id": id,
+                    "validation_errors": draft.errors,
+                    "executable": false,
+                }),
+            )
+        };
+        append_definition_event(
+            st,
+            &mut conn,
+            &id,
+            &source.conversation_id,
+            kind,
+            payload,
+            owner_id,
+        )
+        .await?;
+        fetch_one_conn(
+            st,
+            &mut conn,
+            "SELECT * FROM workflow_proposals WHERE id = ?",
+            &[json!(id)],
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(Some(row)) => {
+            commit(&mut conn).await?;
+            Ok(row)
+        }
+        Ok(None) => {
+            rollback(&mut conn).await;
+            Err(err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "proposal insert failed",
+            ))
+        }
+        Err(e) => {
+            rollback(&mut conn).await;
+            Err(e.into())
+        }
+    }
+}
+
+/// POST /api/v1/workflow-proposals — ProposeWorkflowFromConversation
+/// {conversation_id, name?, scope, profile_id?, llm_draft?}.
+/// Creates a non-executable proposal; validation errors are listed
+/// on it (status `rejected`) instead of failing the command, so the
+/// review UI can show them. Scope/conversation errors are 400/404.
+pub async fn propose_workflow(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let conversation_id = body["conversation_id"]
+        .as_str()
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "conversation_id is required"))?;
+    let scope = body
+        .get("scope")
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "scope is required"))?;
+    let source = resolve_source_scope(&st, conversation_id, scope).await?;
+    let name = body["name"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.chars().count() <= 200)
+        .unwrap_or_else(|| "Workflow from conversation".to_string());
+    let draft = compile_proposal(&source, &body)?;
+    let row = insert_proposal(&st, &owner_id, &name, &source, &draft).await?;
+    Ok((StatusCode::CREATED, Json(proposal_view(&row))).into_response())
+}
+
+pub async fn list_proposals(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let rows = if let Some(conv) = q.get("conversation_id") {
+        fetch_all(
+            &st.pool,
+            "SELECT * FROM workflow_proposals WHERE owner_id = ? \
+             AND conversation_id = ? ORDER BY created_at DESC LIMIT 200",
+            &[json!(owner_id), json!(conv)],
+        )
+        .await?
+    } else {
+        fetch_all(
+            &st.pool,
+            "SELECT * FROM workflow_proposals WHERE owner_id = ? \
+             ORDER BY created_at DESC LIMIT 200",
+            &[json!(owner_id)],
+        )
+        .await?
+    };
+    Ok(Json(json!({
+        "items": rows.iter().map(proposal_view).collect::<Vec<_>>()
+    }))
+    .into_response())
+}
+
+pub async fn get_proposal(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let row = owned_proposal(&st, &owner_id, &id).await?;
+    let events = fetch_all(
+        &st.pool,
+        "SELECT * FROM workflow_definition_events WHERE proposal_id = ? \
+         ORDER BY sequence",
+        &[json!(id)],
+    )
+    .await?;
+    let mut view = proposal_view(&row);
+    view["events"] = json!(events
+        .iter()
+        .map(|e| json!({
+            "event_id": e["event_id"], "sequence": e["sequence"],
+            "kind": e["kind"], "schema_version": e["schema_version"],
+            "payload": e["payload_json"], "source": e["source"],
+            "actor_id": e["actor_id"], "correlation_id": e["correlation_id"],
+            "conversation_id": e["conversation_id"],
+            "recorded_at": e["created_at"],
+        }))
+        .collect::<Vec<_>>());
+    Ok(Json(view).into_response())
+}
+
+/// POST /api/v1/workflow-proposals/{id}/revise {scope?,
+/// profile_id?, llm_draft?, name?} — re-resolve the scope (default:
+/// the persisted scope record) against current persisted messages,
+/// recompile/revalidate, and append WorkflowDefinitionRevised +
+/// Validated/Rejected. Published proposals are immutable: revising
+/// one is 409 (publish creates a new template; edit via a new
+/// proposal/revision instead).
+pub async fn revise_proposal(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let existing = owned_proposal(&st, &owner_id, &id).await?;
+    if existing["status"] == "published" {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "published proposal is immutable; create a new proposal",
+        ));
+    }
+    let conversation_id = existing["conversation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let scope = match body.get("scope").filter(|v| !v.is_null()) {
+        Some(s) => s.clone(),
+        None => {
+            // Rebuild the scope command from the persisted record.
+            let record = &existing["source_scope_json"];
+            match record["kind"].as_str().unwrap_or("") {
+                "prompt_unit" => json!({
+                    "kind": "prompt_unit",
+                    "message_id": record["message_ids"][0],
+                }),
+                "branch" => json!({
+                    "kind": "branch", "branch_id": record["branch_id"],
+                }),
+                _ => json!({
+                    "kind": "selected",
+                    "message_ids": record["message_ids"],
+                    "parts": record["part_refs"].as_array().map(|refs| {
+                        refs.iter().map(|r| json!({
+                            "message_id": r["message_id"],
+                            "part_index": r["part_index"],
+                        })).collect::<Vec<_>>()
+                    }),
+                }),
+            }
+        }
+    };
+    let source = resolve_source_scope(&st, &conversation_id, &scope).await?;
+    let draft = compile_proposal(&source, &body)?;
+    let status = if draft.compiled.is_some() {
+        "validated"
+    } else {
+        "rejected"
+    };
+    let name = body["name"]
+        .as_str()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.chars().count() <= 200)
+        .unwrap_or_else(|| existing["name"].as_str().unwrap_or("Workflow").to_string());
+    let (definition_json, definition_hash, classifications, executors, permissions, warnings) =
+        match &draft.compiled {
+            Some(c) => (
+                json!(serde_json::to_string(&c.definition).unwrap_or_default()),
+                json!(template_content_hash(&c.definition)),
+                json!(serde_json::to_string(&c.classifications).unwrap_or_default()),
+                json!(serde_json::to_string(&c.executors).unwrap_or_default()),
+                json!(serde_json::to_string(&c.permissions).unwrap_or_default()),
+                json!(serde_json::to_string(&c.warnings).unwrap_or_default()),
+            ),
+            None => (
+                Value::Null,
+                Value::Null,
+                json!("[]"),
+                json!("[]"),
+                json!("[]"),
+                json!("[]"),
+            ),
+        };
+    let old_hash = existing["source_hash"].clone();
+    let mut conn = begin_txn(&st).await?;
+    let result = async {
+        exec_conn(
+            &st,
+            &mut conn,
+            "UPDATE workflow_proposals SET name = ?, branch_id = ?, \
+             source_kind = ?, scope_kind = ?, source_scope_json = ?, \
+             source_hash = ?, definition_json = ?, definition_hash = ?, \
+             classifications_json = ?, executors_json = ?, \
+             permissions_json = ?, warnings_json = ?, \
+             validation_errors_json = ?, status = ?, updated_at = ? \
+             WHERE id = ? AND status != 'published'",
+            &[
+                json!(name),
+                source
+                    .branch_id
+                    .as_ref()
+                    .map(|b| json!(b))
+                    .unwrap_or(Value::Null),
+                json!(draft.source_kind),
+                json!(source.scope_kind),
+                json!(source.scope_record().to_string()),
+                json!(source.content_hash()),
+                definition_json,
+                definition_hash,
+                classifications,
+                executors,
+                permissions,
+                warnings,
+                json!(serde_json::to_string(&draft.errors).unwrap_or_default()),
+                json!(status),
+                json!(now_rfc3339()),
+                json!(id),
+            ],
+        )
+        .await?;
+        append_definition_event(
+            &st,
+            &mut conn,
+            &id,
+            &conversation_id,
+            "WorkflowDefinitionRevised",
+            json!({
+                "proposal_id": id, "source_kind": draft.source_kind,
+                "previous_source_hash": old_hash,
+                "source_hash": source.content_hash(),
+                "executable": false,
+            }),
+            &owner_id,
+        )
+        .await?;
+        let (kind, payload) = if draft.compiled.is_some() {
+            (
+                "WorkflowDefinitionValidated",
+                json!({"proposal_id": id, "executable": false}),
+            )
+        } else {
+            (
+                "WorkflowDefinitionRejected",
+                json!({
+                    "proposal_id": id,
+                    "validation_errors": draft.errors,
+                    "executable": false,
+                }),
+            )
+        };
+        append_definition_event(
+            &st,
+            &mut conn,
+            &id,
+            &conversation_id,
+            kind,
+            payload,
+            &owner_id,
+        )
+        .await?;
+        fetch_one_conn(
+            &st,
+            &mut conn,
+            "SELECT * FROM workflow_proposals WHERE id = ?",
+            &[json!(id)],
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(Some(row)) => {
+            commit(&mut conn).await?;
+            Ok(Json(proposal_view(&row)).into_response())
+        }
+        Ok(None) => {
+            rollback(&mut conn).await;
+            Err(not_found("workflow proposal"))
+        }
+        Err(e) => {
+            rollback(&mut conn).await;
+            Err(e.into())
+        }
+    }
+}
+
+/// POST /api/v1/workflow-proposals/{id}/publish
+/// {acknowledge_review_flags?: bool, template_id?: string} —
+/// explicit publication (§6.2): re-validates the exact stored
+/// definition + hash, refuses rejected proposals and unacknowledged
+/// review flags, then creates an immutable published revision
+/// (new template, or a new revision of `template_id`) carrying the
+/// conversion provenance. The proposal itself stays non-executable.
+pub async fn publish_proposal(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let proposal = owned_proposal(&st, &owner_id, &id).await?;
+    if proposal["status"] == "published" {
+        // Idempotent re-publish returns the pinned revision.
+        return Ok(Json(proposal_view(&proposal)).into_response());
+    }
+    if proposal["status"] != "validated" {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!(
+                "proposal is {}; only a validated proposal can be published: {}",
+                proposal["status"].as_str().unwrap_or("unknown"),
+                proposal["validation_errors_json"]
+            ),
+        ));
+    }
+    let review_flags: Vec<Value> = proposal["classifications_json"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|c| c["requires_user_review"] == json!(true))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if !review_flags.is_empty() && body["acknowledge_review_flags"] != json!(true) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            format!(
+                "review flags must be acknowledged before publish \
+                 (acknowledge_review_flags=true): {}",
+                Value::Array(review_flags)
+            ),
+        ));
+    }
+    let def = parse_template(&proposal["definition_json"]).map_err(typed_errors)?;
+    if template_content_hash(&def) != proposal["definition_hash"].as_str().unwrap_or("") {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "stored proposal definition does not match its content hash",
+        ));
+    }
+    let provenance = json!({
+        "source": "conversation_conversion",
+        "proposal_id": id,
+        "source_kind": proposal["source_kind"],
+        "source_scope": proposal["source_scope_json"],
+        "source_hash": proposal["source_hash"],
+        "classifications": proposal["classifications_json"],
+        "review_flags_acknowledged": !review_flags.is_empty(),
+    });
+    let template_id = match body["template_id"].as_str() {
+        Some(tid) => {
+            owned_template(&st, &owner_id, tid).await?;
+            tid.to_string()
+        }
+        None => {
+            let tid = new_id();
+            let now = now_rfc3339();
+            crate::db::execute(
+                &st.pool,
+                "INSERT INTO workflow_templates (id, owner_id, name, \
+                 description, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                &[
+                    json!(tid),
+                    json!(owner_id),
+                    proposal["name"].clone(),
+                    json!(format!(
+                        "Converted from conversation {} (proposal {})",
+                        proposal["conversation_id"].as_str().unwrap_or(""),
+                        id
+                    )),
+                    json!(now.clone()),
+                    json!(now),
+                ],
+            )
+            .await?;
+            tid
+        }
+    };
+    let revision = insert_revision(&st, &template_id, &owner_id, &def, true, &provenance).await?;
+    let revision_id = revision["id"].as_str().unwrap_or_default().to_string();
+    let mut conn = begin_txn(&st).await?;
+    let result = async {
+        exec_conn(
+            &st,
+            &mut conn,
+            "UPDATE workflow_proposals SET status = 'published', \
+             workflow_template_id = ?, workflow_template_revision_id = ?, \
+             published_at = ?, updated_at = ? WHERE id = ?",
+            &[
+                json!(template_id),
+                json!(revision_id),
+                json!(now_rfc3339()),
+                json!(now_rfc3339()),
+                json!(id),
+            ],
+        )
+        .await?;
+        append_definition_event(
+            &st,
+            &mut conn,
+            &id,
+            proposal["conversation_id"].as_str().unwrap_or_default(),
+            "WorkflowDefinitionPublished",
+            json!({
+                "proposal_id": id,
+                "workflow_template_id": template_id,
+                "workflow_template_revision_id": revision_id,
+                "definition_hash": proposal["definition_hash"],
+                "source_hash": proposal["source_hash"],
+            }),
+            &owner_id,
+        )
+        .await?;
+        fetch_one_conn(
+            &st,
+            &mut conn,
+            "SELECT * FROM workflow_proposals WHERE id = ?",
+            &[json!(id)],
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(Some(row)) => {
+            commit(&mut conn).await?;
+            let mut view = proposal_view(&row);
+            view["revision"] = revision;
+            Ok(Json(view).into_response())
+        }
+        Ok(None) => {
+            rollback(&mut conn).await;
+            Err(not_found("workflow proposal"))
+        }
+        Err(e) => {
+            rollback(&mut conn).await;
+            Err(e.into())
+        }
+    }
+}

@@ -54,6 +54,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0012_workflow_agent_pilot",
         include_str!("../../../migrations/sqlite/0012_workflow_agent_pilot.sql"),
     ),
+    (
+        "0013_workflow_conversion",
+        include_str!("../../../migrations/sqlite/0013_workflow_conversion.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -103,6 +107,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0012_workflow_agent_pilot",
         include_str!("../../../migrations/postgres/0012_workflow_agent_pilot.sql"),
+    ),
+    (
+        "0013_workflow_conversion",
+        include_str!("../../../migrations/postgres/0013_workflow_conversion.sql"),
     ),
 ];
 

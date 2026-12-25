@@ -521,15 +521,416 @@ export function AgentTaskPanel({ rest, run, onChanged }: {
 }
 
 
+
+/** Conversation conversion (§6.2/§15.13): explicit source scope ->
+ * non-executable proposal -> readonly review (graph, params,
+ * executors, permissions, per-transition side-effect
+ * classification, validation errors) -> explicit publish. */
+
+export type ConversionScopeKind = "prompt_unit" | "branch" | "selected";
+
+export function buildConversionScope(
+  kind: ConversionScopeKind,
+  selection: {
+    promptMessageId?: string;
+    branchId?: string;
+    messageIds?: string[];
+    parts?: { message_id: string; part_index: number }[];
+  },
+): { ok: true; scope: any } | { ok: false; error: string } {
+  if (kind === "prompt_unit") {
+    if (!selection.promptMessageId) {
+      return { ok: false, error: "Select a user prompt for the prompt unit" };
+    }
+    return { ok: true, scope: { kind, message_id: selection.promptMessageId } };
+  }
+  if (kind === "branch") {
+    return {
+      ok: true,
+      scope: { kind, branch_id: selection.branchId ? selection.branchId : null },
+    };
+  }
+  const messageIds = selection.messageIds ?? [];
+  if (!messageIds.length) {
+    return { ok: false, error: "Select at least one message" };
+  }
+  const scope: any = { kind, message_ids: messageIds };
+  if (selection.parts?.length) scope.parts = selection.parts;
+  return { ok: true, scope };
+}
+
+export function proposalReviewFlags(proposal: any): any[] {
+  return (proposal?.classifications ?? []).filter(
+    (c: any) => c.requires_user_review);
+}
+
+export function classificationSummary(c: any): string {
+  const policy = c.idempotency_policy
+    ? `policy: ${c.idempotency_policy}`
+    : "no retry/idempotency policy declared";
+  const review = c.requires_user_review
+    ? ` · REQUIRES REVIEW${c.review_reasons?.length
+      ? `: ${c.review_reasons.join("; ")}` : ""}`
+    : "";
+  return `${c.transition_key} (${c.handler_key}) — ${c.effect_class}, `
+    + `max ${c.max_attempts} attempt(s), ${policy}${review}`;
+}
+
+export function proposalScopeSummary(proposal: any): string {
+  const scope = proposal?.source_scope ?? {};
+  const messages = scope.message_ids?.length ?? 0;
+  const parts = scope.part_refs?.length ?? 0;
+  return `${proposal?.scope_kind ?? scope.kind ?? "?"} scope · `
+    + `${messages} message(s), ${parts} part(s) · branch `
+    + `${scope.branch_id ?? "main"} · source hash `
+    + `${String(proposal?.source_hash ?? "").slice(0, 12)}…`;
+}
+
+const messageExcerpt = (m: any) => {
+  const text = m?.content_json?.text ?? m?.content?.text ?? "";
+  const flat = String(text).replace(/\s+/g, " ").trim();
+  return flat ? flat.slice(0, 80) : "(no text)";
+};
+
+export function ProposalReview({ proposal }: { proposal: any }) {
+  if (!proposal) return null;
+  const errors: any[] = proposal.validation_errors ?? [];
+  const flags = proposalReviewFlags(proposal);
+  return (
+    <div data-slot="workflow-proposal-review" aria-label="Workflow proposal review">
+      <p className="hint" role="status" data-slot="workflow-proposal-status">
+        Proposal {shortId(proposal.id)} · {proposal.status} ·{" "}
+        {proposal.source_kind} · NOT executable until explicitly published
+      </p>
+      <p className="hint" data-slot="workflow-proposal-scope">
+        Source: {proposalScopeSummary(proposal)}
+      </p>
+      {errors.length ? (
+        <div data-slot="workflow-proposal-errors">
+          <p className="rx-error" role="alert">
+            Validation failed — proposal rejected, nothing can run:
+          </p>
+          <ul>
+            {errors.map((e: any, i: number) => (
+              <li key={i} className="hint">
+                {e.path}: {e.message} ({e.code})
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {(proposal.warnings ?? []).map((w: string, i: number) => (
+        <p key={i} className="hint" role="note">Warning: {w}</p>
+      ))}
+      {proposal.definition ? (
+        <ExecutableWorkflowView
+          definition={proposal.definition}
+          status={`proposal ${proposal.status} — readonly review, not executable`}
+        />
+      ) : null}
+      {(proposal.definition?.params ?? []).length ? (
+        <p className="hint" data-slot="workflow-proposal-params">
+          Parameters: {(proposal.definition.params as any[]).map((p) =>
+            `${p.name} (${p.type}${p.required ? ", required" : ""}`
+            + `${p.default !== undefined
+              ? `, default ${JSON.stringify(p.default).slice(0, 60)}` : ""})`,
+          ).join("; ")}
+        </p>
+      ) : null}
+      <p className="hint" data-slot="workflow-proposal-executors">
+        Executors: {(proposal.executors ?? []).join(", ") || "none"}
+        {" · "}Permissions: {(proposal.permissions ?? []).join(", ") || "none"}
+      </p>
+      <div data-slot="workflow-proposal-classifications">
+        {(proposal.classifications ?? []).map((c: any) => (
+          <p key={c.transition_key} className="hint"
+            data-slot="workflow-proposal-classification">
+            {classificationSummary(c)}
+            {(c.source_refs ?? []).length
+              ? ` · source: ${(c.source_refs as any[]).map((r) =>
+                `${shortId(r.message_id)}`
+                + `${r.part_index !== undefined ? `#${r.part_index}` : ""}`
+                + `${r.tool_call_id ? ` (${r.tool_call_id})` : ""}`).join(", ")}`
+              : ""}
+          </p>
+        ))}
+      </div>
+      {flags.length ? (
+        <p className="hint" role="alert" data-slot="workflow-proposal-review-flags">
+          {flags.length} transition(s) require explicit review before publish.
+        </p>
+      ) : null}
+      {proposal.status === "published" ? (
+        <p className="hint" role="status" data-slot="workflow-proposal-published">
+          Published as immutable revision{" "}
+          {shortId(proposal.workflow_template_revision_id)} of template{" "}
+          {shortId(proposal.workflow_template_id)} (hash{" "}
+          {String(proposal.definition_hash ?? "").slice(0, 12)}…) — run it
+          from the Run workflow tab.
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+export function WorkflowConvertPanel({ rest, conversationId, onPublished }: {
+  rest: RestFn;
+  conversationId: string;
+  onPublished?: () => void;
+}) {
+  const [messages, setMessages] = useState<any[]>([]);
+  const [kind, setKind] = useState<ConversionScopeKind>("prompt_unit");
+  const [promptMessageId, setPromptMessageId] = useState("");
+  const [branchId, setBranchId] = useState("");
+  const [selectedMessages, setSelectedMessages] = useState<string[]>([]);
+  const [selectedParts, setSelectedParts] = useState<string[]>([]);
+  const [name, setName] = useState("");
+  const [llmDraftText, setLlmDraftText] = useState("");
+  const [proposal, setProposal] = useState<any>(null);
+  const [ack, setAck] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    let live = true;
+    void (async () => {
+      try {
+        const res = await rest(
+          `/messages?conversation_id=${encodeURIComponent(conversationId)}`);
+        if (!res.ok || !live) return;
+        const body = await res.json();
+        const items = [...(body.items ?? [])].sort(
+          (a: any, b: any) => (a.sequence ?? 0) - (b.sequence ?? 0));
+        setMessages(items);
+        const firstUser = items.find((m: any) => m.role === "user");
+        if (firstUser) setPromptMessageId(firstUser.id);
+      } catch { /* scope picker stays empty; server validates */ }
+    })();
+    return () => { live = false; };
+  }, [rest, conversationId]);
+
+  const branches = useMemo(() => {
+    const seen = new Set<string>();
+    for (const m of messages) seen.add(m.branch_id ?? "main");
+    return [...seen];
+  }, [messages]);
+
+  const toggle = (list: string[], set: (v: string[]) => void, value: string) =>
+    set(list.includes(value) ? list.filter((v) => v !== value) : [...list, value]);
+
+  const propose = useCallback(async (revise: boolean) => {
+    const built = buildConversionScope(kind, {
+      promptMessageId,
+      branchId,
+      messageIds: selectedMessages,
+      parts: selectedParts.map((key) => {
+        const [message_id, index] = key.split("#");
+        return { message_id, part_index: Number(index) };
+      }),
+    });
+    if (!built.ok) {
+      setError(built.error);
+      return;
+    }
+    let llmDraft: any;
+    if (llmDraftText.trim()) {
+      const parsed = parseTemplateImport(llmDraftText);
+      if (!parsed.ok) {
+        setError(`LLM draft JSON: ${parsed.error}`);
+        return;
+      }
+      llmDraft = parsed.value;
+    }
+    setBusy(true);
+    setError("");
+    setNotice("");
+    setAck(false);
+    try {
+      const path = revise && proposal?.id
+        ? `/workflow-proposals/${proposal.id}/revise`
+        : "/workflow-proposals";
+      const res = await rest(path, {
+        method: "POST",
+        body: JSON.stringify({
+          conversation_id: conversationId,
+          ...(name.trim() ? { name: name.trim() } : {}),
+          scope: built.scope,
+          ...(llmDraft ? { llm_draft: llmDraft } : {}),
+        }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError(formatWorkflowError(body, `Proposal failed (${res.status})`));
+        return;
+      }
+      setProposal(body);
+      setNotice(body.status === "validated"
+        ? "Proposal validated — review classifications, then publish explicitly."
+        : "Proposal rejected — validation errors are listed below.");
+    } catch (e: any) {
+      setError(`Proposal failed: ${e?.message ?? e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [kind, promptMessageId, branchId, selectedMessages, selectedParts,
+    llmDraftText, name, conversationId, proposal, rest]);
+
+  const publish = useCallback(async () => {
+    if (!proposal?.id) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await rest(`/workflow-proposals/${proposal.id}/publish`, {
+        method: "POST",
+        body: JSON.stringify({ acknowledge_review_flags: ack }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError(formatWorkflowError(body, `Publish failed (${res.status})`));
+        return;
+      }
+      setProposal(body);
+      setNotice("Published immutable revision — the proposal itself never ran.");
+      onPublished?.();
+    } catch (e: any) {
+      setError(`Publish failed: ${e?.message ?? e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [proposal, ack, rest, onPublished]);
+
+  const flags = proposalReviewFlags(proposal);
+  return (
+    <div data-slot="workflow-convert" aria-label="Create workflow from this conversation">
+      <p className="hint">
+        Convert an explicit slice of this conversation into a reviewed,
+        non-executable proposal. Tool calls become agent transitions with
+        provenance; nothing runs until you publish an immutable revision.
+      </p>
+      <label className="field">
+        <span>Source scope</span>
+        <select value={kind} aria-label="Conversion scope"
+          onChange={(e) => setKind(e.target.value as ConversionScopeKind)}>
+          <option value="prompt_unit">Prompt unit (one prompt + its replies)</option>
+          <option value="branch">Branch (all messages on a branch)</option>
+          <option value="selected">Selected messages / parts</option>
+        </select>
+      </label>
+      {kind === "prompt_unit" ? (
+        <label className="field">
+          <span>User prompt</span>
+          <select value={promptMessageId} aria-label="Prompt message"
+            onChange={(e) => setPromptMessageId(e.target.value)}>
+            {messages.filter((m) => m.role === "user").map((m) => (
+              <option key={m.id} value={m.id}>
+                #{m.sequence} {messageExcerpt(m)}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
+      {kind === "branch" ? (
+        <label className="field">
+          <span>Branch</span>
+          <select value={branchId} aria-label="Branch"
+            onChange={(e) => setBranchId(e.target.value)}>
+            <option value="">Active / main</option>
+            {branches.map((b) => (
+              <option key={b} value={b}>{b}</option>
+            ))}
+          </select>
+        </label>
+      ) : null}
+      {kind === "selected" ? (
+        <div data-slot="workflow-convert-selection">
+          {messages.map((m) => (
+            <div key={m.id}>
+              <label className="hint">
+                <input type="checkbox"
+                  aria-label={`Select message ${m.id}`}
+                  checked={selectedMessages.includes(m.id)}
+                  onChange={() => toggle(selectedMessages, setSelectedMessages, m.id)} />
+                {" "}#{m.sequence} {m.role}: {messageExcerpt(m)}
+              </label>
+              {selectedMessages.includes(m.id)
+                ? (m.parts_json ?? []).map((part: any, index: number) => (
+                  <label key={index} className="hint" style={{ display: "block", marginLeft: 24 }}>
+                    <input type="checkbox"
+                      aria-label={`Select part ${index} of ${m.id}`}
+                      checked={selectedParts.includes(`${m.id}#${index}`)}
+                      onChange={() => toggle(selectedParts, setSelectedParts, `${m.id}#${index}`)} />
+                    {" "}part {index}: {part.type}
+                    {part.toolName ? ` (${part.toolName})` : ""}
+                  </label>
+                ))
+                : null}
+            </div>
+          ))}
+          <p className="hint">
+            With no parts checked, whole messages are converted; checking
+            parts converts exactly those parts.
+          </p>
+        </div>
+      ) : null}
+      <label className="field">
+        <span>Workflow name</span>
+        <input value={name} aria-label="Converted workflow name"
+          onChange={(e) => setName(e.target.value)}
+          placeholder="Workflow from conversation" />
+      </label>
+      <label className="field">
+        <span>LLM draft JSON (optional, untrusted — validated server-side)</span>
+        <textarea value={llmDraftText} aria-label="LLM draft JSON" rows={6}
+          onChange={(e) => setLlmDraftText(e.target.value)}
+          placeholder='{"definition": {...}, "transition_provenance": [...]}'
+          style={{ fontFamily: "monospace", fontSize: 12 }} />
+      </label>
+      <div style={{ display: "flex", gap: 8 }}>
+        <button type="button" className="btn btn-primary" disabled={busy}
+          onClick={() => void propose(false)}>
+          Propose workflow
+        </button>
+        {proposal && proposal.status !== "published" ? (
+          <button type="button" className="btn btn-ghost" disabled={busy}
+            onClick={() => void propose(true)}>
+            Revise proposal
+          </button>
+        ) : null}
+      </div>
+      <ProposalReview proposal={proposal} />
+      {proposal?.status === "validated" ? (
+        <>
+          {flags.length ? (
+            <label className="hint">
+              <input type="checkbox" aria-label="Acknowledge review flags"
+                checked={ack} onChange={(e) => setAck(e.target.checked)} />
+              {" "}I reviewed the flagged transitions and their
+              side-effect classifications
+            </label>
+          ) : null}
+          <button type="button" className="btn btn-primary"
+            disabled={busy || (flags.length > 0 && !ack)}
+            onClick={() => void publish()}>
+            Publish immutable revision
+          </button>
+        </>
+      ) : null}
+      {notice ? <p className="hint" role="status">{notice}</p> : null}
+      {error ? <p className="rx-error" role="alert">{error}</p> : null}
+    </div>
+  );
+}
+
 const TERMINAL = ["completed", "failed", "cancelled"];
 
 export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initialTab = "run" }: {
   rest: RestFn;
   conversationId: string;
   workspaceId?: string;
-  initialTab?: "run" | "create";
+  initialTab?: "run" | "create" | "convert";
 }) {
-  const [tab, setTab] = useState<"run" | "create">(initialTab);
+  const [tab, setTab] = useState<"run" | "create" | "convert">(initialTab);
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [paramValues, setParamValues] = useState<Record<string, string>>({});
@@ -722,8 +1123,13 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId, initial
           onClick={() => setTab("run")}>Run workflow</button>
         <button type="button" aria-pressed={tab === "create"}
           onClick={() => setTab("create")}>Create workflow</button>
+        <button type="button" aria-pressed={tab === "convert"}
+          onClick={() => setTab("convert")}>From conversation</button>
       </div>
-      {tab === "create" ? (
+      {tab === "convert" ? (
+        <WorkflowConvertPanel rest={rest} conversationId={conversationId}
+          onPublished={() => void refreshTemplates()} />
+      ) : tab === "create" ? (
         <>
           <label className="field">
             <span>Template name</span>
