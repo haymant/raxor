@@ -350,8 +350,10 @@ body {
   box-sizing: border-box; }
 .rx-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .rx-palette-list { display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow-y: auto; }
-.rx-palette-item { text-align: left; border: 0; background: none; color: inherit;
+.rx-palette-item { display: flex; align-items: center; gap: 8px; text-align: left;
+  border: 0; background: none; color: inherit;
   padding: 9px 10px; border-radius: 8px; cursor: pointer; font: inherit; }
+.rx-palette-icon { display: inline-flex; flex: none; }
 .rx-palette-item:hover { background: var(--rx-surface); }
 .rx-thread-group { font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
   color: var(--rx-muted); margin: 8px 2px 2px; }

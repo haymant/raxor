@@ -416,7 +416,8 @@ export function FeedbackDialogButton({ onSubmit }: {
 }
 
 // ---------- composer: command palette (⌘K) ----------
-export interface PaletteAction { id: string; label: string; hint?: string; run: () => void }
+export interface PaletteAction { id: string; label: string; hint?: string;
+  icon?: React.ReactNode; run: () => void }
 export function CommandPalette({ actions }: { actions: PaletteAction[] }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -449,7 +450,9 @@ export function CommandPalette({ actions }: { actions: PaletteAction[] }) {
         <div className="rx-palette-list">
           {shown.map((a) => (
             <button key={a.id} type="button" className="rx-palette-item"
+              data-action-id={a.id}
               onClick={() => { a.run(); setOpen(false); }}>
+              {a.icon ? <span className="rx-palette-icon" aria-hidden="true">{a.icon}</span> : null}
               {a.label}{a.hint ? <span className="muted"> · {a.hint}</span> : null}
             </button>
           ))}

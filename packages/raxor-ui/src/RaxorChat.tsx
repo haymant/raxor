@@ -26,9 +26,9 @@ import {
 import { useAui, useAuiState } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
-  Activity, Archive, ArrowDown, ArrowUp, Bot, Check, ChevronLeft,
+  Activity, Archive, ArrowDown, ArrowRightLeft, ArrowUp, Bot, Check, ChevronLeft,
   ChevronRight, Copy, Download, Ellipsis, FolderGit2, History, ListPlus,
-  BookMarked, Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
+  BookMarked, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
   PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2,
   Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
@@ -1620,7 +1620,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "workflow", title: "Workflow", icon: <WorkflowIcon size={15} />, w: 780, h: 600 },
     ...(workflowsEnabled
       ? [{ id: "workflows" as RaxorDialogId, title: "Run workflow",
-           icon: <WorkflowIcon size={15} />, w: 720, h: 680 }]
+           icon: <FilePlay size={15} />, w: 720, h: 680 }]
       : []),
     { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
@@ -1929,14 +1929,18 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         { id: "dlg-connection", label: "Open ACP service dialog", run: () => openDialog("connection") },
         { id: "dlg-conversations", label: "Open conversations dialog", run: () => openDialog("conversations") },
         { id: "dlg-workspace", label: "Open workspace dialog", run: () => openDialog("workspace") },
-        { id: "dlg-workflow", label: "Open workflow dialog", run: () => openDialog("workflow") },
+        { id: "dlg-workflow", label: "Open workflow dialog",
+          icon: <WorkflowIcon size={15} />, run: () => openDialog("workflow") },
         ...(workflowsEnabled && status === "connected" ? [
           { id: "run-workflow", label: "Run workflow…",
+            icon: <FilePlay size={15} />,
             run: () => { setWorkflowTab("run"); openDialog("workflows"); } },
           { id: "create-workflow", label: "Create workflow…",
+            icon: <FilePlus size={15} />,
             run: () => { setWorkflowTab("create"); openDialog("workflows"); } },
           { id: "convert-workflow",
             label: "Create workflow from this conversation…",
+            icon: <ArrowRightLeft size={15} />,
             run: () => { setWorkflowTab("convert"); openDialog("workflows"); } },
         ] : []),
         { id: "dlg-prompts", label: "Open prompt library", run: () => openDialog("prompts") },

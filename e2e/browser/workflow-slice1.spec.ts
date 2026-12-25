@@ -62,6 +62,18 @@ test("workflow slice1: create from JSON, publish, run deterministically", async 
     .toBeVisible();
   await expect(page.getByRole("button", { name: "Create workflow…", exact: true }))
     .toBeVisible();
+  // Distinct icons: Workflow = lucide workflow, Run workflow = file-play
+  // (header dialog buttons + palette entries must not share an icon).
+  await expect(page.locator('[data-action-id="run-workflow"] svg.lucide-file-play'))
+    .toBeVisible();
+  await expect(page.locator('[data-action-id="dlg-workflow"] svg.lucide-workflow'))
+    .toBeVisible();
+  await expect(page.locator('[data-action-id="create-workflow"] svg.lucide-file-plus'))
+    .toBeVisible();
+  await expect(page.getByRole("button", { name: "Workflow", exact: true })
+    .locator("svg.lucide-workflow")).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Run workflow", exact: true })
+    .locator("svg.lucide-file-play")).toHaveCount(1);
   await page.getByRole("button", { name: "Create workflow…", exact: true }).click();
 
   const dialog = page.getByRole("dialog", { name: "Run workflow", exact: true });
