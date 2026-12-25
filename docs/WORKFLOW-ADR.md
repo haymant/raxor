@@ -344,6 +344,15 @@ only the fake ACP agent has run through it).
 
 #### Wave R2 — Tool and subagent parity
 
+**Status: implemented** (new crate `crates/raxor-agent`, no RIGA
+crate dependency; RIGA code copied/adapted with provenance
+headers — task tree, tool policy/profiles/allowlists, bounded
+concurrent dispatch with join policies; `raxor.subagent_dispatch`
+workflow handler + agent-task profile/read-only/allowlist policy
+enforcement; snapshot anchors + UI task/tool/transition
+navigation. Fake-ACP integration + dispatcher/policy unit tests;
+real-agent smoke still owed).
+
 - Add normalized `Task` and `ToolCall` records, parent-child relationships, stable idempotency keys where applicable, and event correlations.
 - Port bounded concurrent subagent dispatch selectively. Each child has its own task ID, executor/profile revision, tool allowlist, workspace policy, timeout, status, token usage and result artifact references.
 - Enforce a configurable maximum depth and child count. Propagate cancellation to all active descendants. Preserve child failures in parent outcomes and support declared join policy.

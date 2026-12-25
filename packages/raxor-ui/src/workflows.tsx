@@ -316,6 +316,91 @@ export function agentTasks(snapshot: any): any[] {
   return (snapshot?.tasks ?? []).filter((t: any) => t.kind === "agent_task");
 }
 
+/** R2 (§15.15) navigation anchors: stable DOM ids cross-linking
+ * child task ↔ tool-call part ↔ Petri transition execution ↔
+ * gate/artifact, projected from the same normalized records the
+ * server snapshot carries (no duplicated execution state).
+ * `workflowAnchorId` must match `raxor_agent::anchor_id`. */
+export function workflowAnchorId(kind: string, id: string): string {
+  return `workflow-${kind}-${String(id).replace(/[^A-Za-z0-9_-]/g, "-")}`;
+}
+
+export interface WorkflowAnchor {
+  kind: string;
+  id: string;
+  anchor_id: string;
+  label: string;
+  task_id?: string | null;
+  transition_execution_id?: string | null;
+  transition_key?: string | null;
+}
+
+export function workflowAnchors(snapshot: any): WorkflowAnchor[] {
+  if (Array.isArray(snapshot?.anchors) && snapshot.anchors.length) {
+    return snapshot.anchors;
+  }
+  // Derive client-side for older snapshots without server anchors.
+  const executions: any[] = snapshot?.transition_executions ?? [];
+  const transitionKey = (execId: any) =>
+    executions.find((e) => e.id === execId)?.transition_key ?? null;
+  const anchors: WorkflowAnchor[] = [];
+  for (const t of snapshot?.tasks ?? []) {
+    anchors.push({
+      kind: "task", id: t.id, anchor_id: workflowAnchorId("task", t.id),
+      label: `${t.kind ?? "task"} task (${t.status ?? "?"})`,
+      task_id: t.id,
+      transition_execution_id: t.transition_execution_id ?? null,
+      transition_key: transitionKey(t.transition_execution_id),
+    });
+  }
+  for (const c of snapshot?.tool_calls ?? []) {
+    anchors.push({
+      kind: "tool_call", id: c.id,
+      anchor_id: workflowAnchorId("tool-call", c.id),
+      label: `tool ${c.tool_name ?? "tool"} (${c.status ?? "?"})`,
+      task_id: c.task_id ?? null,
+      transition_execution_id: c.transition_execution_id ?? null,
+      transition_key: transitionKey(c.transition_execution_id),
+    });
+  }
+  for (const e of executions) {
+    anchors.push({
+      kind: "transition", id: e.id,
+      anchor_id: workflowAnchorId("transition", e.id),
+      label: `transition ${e.transition_key ?? "?"} attempt ${e.attempt ?? 0} (${e.status ?? "?"})`,
+      transition_execution_id: e.id,
+      transition_key: e.transition_key ?? null,
+    });
+  }
+  for (const g of pendingGates(snapshot)) {
+    anchors.push({
+      kind: "gate", id: g.id, anchor_id: workflowAnchorId("gate", g.id),
+      label: `${g.kind ?? "gate"} gate`,
+      task_id: g.task_id ?? null,
+      transition_execution_id: g.transition_execution_id ?? null,
+      transition_key: transitionKey(g.transition_execution_id),
+    });
+  }
+  for (const a of snapshot?.artifacts ?? []) {
+    anchors.push({
+      kind: "artifact", id: a.id,
+      anchor_id: workflowAnchorId("artifact", a.id),
+      label: `artifact ${a.name ?? a.id}`,
+      task_id: a.task_id ?? null,
+      transition_execution_id: a.transition_execution_id ?? null,
+      transition_key: transitionKey(a.transition_execution_id),
+    });
+  }
+  return anchors;
+}
+
+/** Child tasks of a subagent-dispatch parent task. */
+export function childTasks(snapshot: any, parentTaskId: string): any[] {
+  return (snapshot?.tasks ?? []).filter(
+    (t: any) => t.parent_task_id === parentTaskId,
+  );
+}
+
 export function pendingGates(snapshot: any): any[] {
   if (Array.isArray(snapshot?.pending_gates)) return snapshot.pending_gates;
   const approvals = (snapshot?.approvals ?? [])
@@ -361,7 +446,12 @@ export function AgentTaskPanel({ rest, run, onChanged }: {
 }) {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
-  const tasks = agentTasks(run);
+  const tasks = [
+    ...(run?.tasks ?? []).filter((t: any) => t.kind === "subagent_dispatch"),
+    ...agentTasks(run),
+  ];
+  const anchors = workflowAnchors(run);
+  const executions: any[] = run?.transition_executions ?? [];
   const gates = pendingGates(run);
   const unknowns = unknownExecutions(run);
   const overlays: any[] = run?.expansion_overlays ?? [];
@@ -407,9 +497,27 @@ export function AgentTaskPanel({ rest, run, onChanged }: {
           : ""}
       </p>
       {tasks.map((task: any) => (
-        <div key={task.id} data-slot="workflow-agent-task">
+        <div key={task.id} id={workflowAnchorId("task", task.id)}
+          data-slot="workflow-agent-task">
           <p className="hint">
-            Agent task {shortId(task.id)} · {task.status}
+            {task.kind === "subagent_dispatch" ? "Subagent dispatch" : "Agent task"}{" "}
+            {shortId(task.id)} · {task.status}
+            {task.parent_task_id ? (
+              <>
+                {" · parent "}
+                <a href={`#${workflowAnchorId("task", task.parent_task_id)}`}>
+                  {shortId(task.parent_task_id)}
+                </a>
+              </>
+            ) : null}
+            {task.transition_execution_id ? (
+              <>
+                {" · "}
+                <a href={`#${workflowAnchorId("transition", task.transition_execution_id)}`}>
+                  transition
+                </a>
+              </>
+            ) : null}
             {" · "}profile {task.profile_id ?? "—"} rev {task.profile_revision ?? "—"}
             {" · "}agent {task.agent_id ?? "—"}
             {" · "}session {shortId(task.session_record_id)}
@@ -426,15 +534,61 @@ export function AgentTaskPanel({ rest, run, onChanged }: {
         </div>
       ))}
       {toolCalls.length ? (
-        <p className="hint" data-slot="workflow-tool-calls">
-          Tool calls: {toolCalls.map((t: any) =>
-            `${t.tool_name} (${t.status})`).join(", ")}
-        </p>
+        <div data-slot="workflow-tool-calls">
+          {toolCalls.map((t: any) => (
+            <p key={t.id} className="hint"
+              id={workflowAnchorId("tool-call", t.id)}>
+              Tool call {t.tool_name} ({t.status})
+              {t.task_id ? (
+                <>
+                  {" · "}
+                  <a href={`#${workflowAnchorId("task", t.task_id)}`}>task</a>
+                </>
+              ) : null}
+              {t.transition_execution_id ? (
+                <>
+                  {" · "}
+                  <a href={`#${workflowAnchorId("transition", t.transition_execution_id)}`}>
+                    transition
+                  </a>
+                </>
+              ) : null}
+              {t.approval_id ? (
+                <>
+                  {" · "}
+                  <a href={`#${workflowAnchorId("gate", t.approval_id)}`}>gate</a>
+                </>
+              ) : null}
+            </p>
+          ))}
+        </div>
+      ) : null}
+      {executions.length ? (
+        <div data-slot="workflow-transition-anchors">
+          {executions.map((e: any) => (
+            <p key={e.id} className="hint"
+              id={workflowAnchorId("transition", e.id)}>
+              Transition {e.transition_key} attempt {e.attempt} ({e.status})
+              {anchors
+                .filter((a) => a.transition_execution_id === e.id
+                  && a.kind === "task")
+                .map((a) => (
+                  <span key={a.anchor_id}>
+                    {" · "}
+                    <a href={`#${a.anchor_id}`}>{a.label}</a>
+                  </span>
+                ))}
+            </p>
+          ))}
+        </div>
       ) : null}
       {artifacts.length ? (
         <p className="hint" data-slot="workflow-artifacts">
-          Artifacts: {artifacts.map((a: any) =>
-            `${a.name ?? shortId(a.id)}`).join(", ")}
+          Artifacts: {artifacts.map((a: any) => (
+            <span key={a.id} id={workflowAnchorId("artifact", a.id)}>
+              {a.name ?? shortId(a.id)}{" "}
+            </span>
+          ))}
         </p>
       ) : null}
       {overlays.length ? (
@@ -445,7 +599,8 @@ export function AgentTaskPanel({ rest, run, onChanged }: {
         </p>
       ) : null}
       {gates.map((gate: any) => (
-        <div key={`${gate.kind}-${gate.id}`} data-slot="workflow-gate">
+        <div key={`${gate.kind}-${gate.id}`}
+          id={workflowAnchorId("gate", gate.id)} data-slot="workflow-gate">
           <p className="hint" role="status">
             {gate.kind === "approval"
               ? `Approval required: ${gate.capability ?? "tool call"}`

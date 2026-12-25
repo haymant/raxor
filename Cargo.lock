@@ -1774,6 +1774,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "raxor-agent"
+version = "0.1.0"
+dependencies = [
+ "raxor-execution",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "raxor-core"
 version = "0.1.0"
 dependencies = [
@@ -1818,6 +1829,7 @@ dependencies = [
  "axum",
  "futures-util",
  "hex",
+ "raxor-agent",
  "raxor-core",
  "raxor-execution",
  "raxor-protocol",

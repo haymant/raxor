@@ -47,8 +47,21 @@
   persist server-side before resume_gate wakes the driver;
   workspace binding pinned from the run; fresh sessions labelled
   new/history-seeded, never claimed resumed; fake-ACP lifecycle
-  tests + workflow pilot suite). RIGA waves R2-R6 / criteria
-  R2/R4/R5 are not claimed yet.
+  tests + workflow pilot suite). RIGA Wave R2 done: new crate
+  `crates/raxor-agent` (LI: no RIGA crates as dependencies;
+  required RIGA code copied in with MIT Haymant attribution/
+  provenance headers — kernel task tree, kernel tool policy,
+  catalog agent profiles, ws allowlists + sibling-dispatch
+  semantics; unknown-tool default inverted to fail closed).
+  Bounded concurrent dispatch (depth/count/concurrency limits,
+  cancellation propagation, all_or_nothing/collect_all/
+  first_success joins) over the R1 ACP adapter via workflow
+  handler `raxor.subagent_dispatch`; agent-task
+  subagent_profile/read_only/tool_allowlist enforced server-side
+  (read-only denial by policy, mutation approval-gated);
+  normalized child task/tool records + snapshot anchors + UI
+  task/tool/transition navigation (§15.14-15). RIGA waves R3-R6 /
+  criteria R4/R5 are not claimed yet.
 
 - 2026-12-24 Workspace model: reusable registered workspaces (host-scoped
   canonical root, UNIQUE(host_id, root_path)); conversations.primary_workspace_id

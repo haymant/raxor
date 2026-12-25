@@ -1,8 +1,8 @@
 # RIGA inventory — Wave R0 (WORKFLOW-ADR §10.2)
 
-**Status:** R0 inventory + contract freeze. No RIGA code has been
-copied, wrapped, or depended on yet; RIGA was inspected read-only
-and is untouched. This document records provenance, modules,
+**Status:** R0 inventory + contract freeze; R1/R2 since
+implemented (see §8). RIGA was inspected read-only and is
+untouched; no RIGA crate is a RAXOR dependency. This document records provenance, modules,
 dependencies, tests, and a reuse/wrap/adapt/rewrite decision with
 an owner for every candidate, per the R0 exit criteria. The
 contracts these decisions target live in `crates/raxor-execution`
@@ -236,3 +236,21 @@ Slice 1/Pilot fakes).
 - [x] No bulk copy, no new cross-repository dependency, RIGA
   untouched; no RIGA state-store type is a RAXOR key or canonical
   state (contracts use RAXOR ids + opaque checkpoint refs).
+
+## 8. R1/R2 provenance record (copied/adapted modules)
+
+LI direction: no RIGA crates as dependencies; create new RAXOR
+crates copying required RIGA code in with attribution/provenance
+headers (MIT, Copyright (c) 2026 Haymant, baseline `7f0bc6e`).
+
+| RAXOR module | RIGA source | Treatment |
+|---|---|---|
+| `crates/raxor-server/src/acp_executor.rs` (R1) | — (RAXOR ACP path + R0 contracts) | New code; no RIGA copy. Session labelling, gate/cancel semantics per §10 R1. |
+| `crates/raxor-agent/src/task_tree.rs` (R2) | `crates/riga-kernel/src/task.rs` | Adapted: TaskState/TaskTree spawn/depth/settle + MAX_TASK_DEPTH=2/MAX_TASK_FANOUT=4 defaults. Changes: caller-supplied RAXOR ids (no `task-N` minting), configurable limits, profile/workspace/allowlist record fields, descendants(). Graph/Plan/TodoList not copied. |
+| `crates/raxor-agent/src/policy.rs` (R2) | `crates/riga-kernel/src/policy.rs`; `crates/riga-server/src/catalog.rs` (AgentProfile + explore/plan/build/review data); `crates/riga-server/src/ws.rs` (`allowed_tools_for`, `profile_tool_permission`) | Adapted with unknown-tool default inverted (Unknown = approval-gated, mutating for read-only), read-only stripping of write/dispatch/grant tools, caller-allowlist intersection, RAXOR capability mapping. |
+| `crates/raxor-agent/src/dispatch.rs` (R2) | `crates/riga-server/src/ws.rs` (sibling concurrent dispatch, `dispatch_subagent` depth bound, shared cancellation, child-failure preservation) | Semantics adapted over `raxor_execution::TaskExecutor`; explicit join policies (all_or_nothing/collect_all/first_success), bounded concurrency semaphore, executor-cancel propagation. Provider loop/tool execution not copied (ACP provides it). |
+| `crates/raxor-agent/src/lib.rs` anchors/records (R2) | — | New RAXOR code over normalized task/tool records. |
+
+Not copied: RIGA provider/tool loop, local-model GGUF, usage
+store (R3), session/secure stores, UI/CLI/Tauri, zero elapsed
+times. RIGA tree remains read-only and unmodified.

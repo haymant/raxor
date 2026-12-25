@@ -322,6 +322,16 @@ impl AcpTaskExecutor {
         }
     }
 
+    /// Same live registry, different bound driver (R2 subagent
+    /// dispatch: children share the server registry so gate
+    /// resume/cancel routes address them like any agent task).
+    pub fn with_bound_driver(&self, driver: AcpDriverFn) -> Self {
+        Self {
+            tasks: self.tasks.clone(),
+            bound_driver: Some(driver),
+        }
+    }
+
     fn entry(&self, task_id: &str) -> ExecutorResult<Arc<TaskEntry>> {
         self.tasks
             .lock()

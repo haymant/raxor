@@ -14,6 +14,7 @@ raxor-core={version="0.1.0", path="../raxor-core"}
 raxor-protocol={version="0.1.0", path="../raxor-protocol"}
 raxor-workflow={version="0.1.0", path="../raxor-workflow"}
 raxor-execution={version="0.1.0", path="../raxor-execution"}
+raxor-agent={version="0.1.0", path="../raxor-agent"}
 serde.workspace=true
 serde_json.workspace=true
 tokio.workspace=true

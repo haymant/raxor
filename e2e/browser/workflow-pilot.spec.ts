@@ -157,3 +157,51 @@ test("pilot: approval gate decided from viewer resumes attempt", async ({ page }
   await expect(dialog.locator('[data-slot="workflow-run-status"]'))
     .toContainText("completed", { timeout: 20_000 });
 });
+
+test("r2: subagent dispatch children with task/transition anchors", async ({ page }) => {
+  await connect(page);
+  const dialog = await importTemplate(page, "R2 dispatch demo", {
+    schema_version: "raxor.workflow-template.v1",
+    places: [
+      { key: "start", is_start: true },
+      { key: "done", is_end: true },
+    ],
+    transitions: [
+      {
+        key: "fanout", handler_key: "raxor.subagent_dispatch",
+        args: {
+          join_policy: "collect_all",
+          max_concurrent: 2,
+          children: [
+            { key: "scout", subagent_profile: "explore",
+              instruction: "look around the repo" },
+            { key: "worker", subagent_profile: "build",
+              instruction: "implement the thing" },
+          ],
+        },
+      },
+    ],
+    arcs: [
+      { from: "start", to: "fanout" },
+      { from: "fanout", to: "done" },
+    ],
+  });
+  await dialog.getByRole("button", { name: "Start run" }).click();
+  await expect(dialog.locator('[data-slot="workflow-run-status"]'))
+    .toContainText("completed", { timeout: 20_000 });
+  const panel = dialog.locator('[data-slot="workflow-agent-tasks"]');
+  await expect(panel).toContainText("Subagent dispatch");
+  // Parent + 2 children, each with a stable task anchor id, and a
+  // transition anchor cross-linking back to the tasks (§15.15).
+  await expect(panel.locator('[data-slot="workflow-agent-task"]'))
+    .toHaveCount(3);
+  const taskAnchors = panel.locator('[id^="workflow-task-"]');
+  await expect(taskAnchors).toHaveCount(3);
+  const transitionAnchors = panel.locator(
+    '[data-slot="workflow-transition-anchors"] [id^="workflow-transition-"]');
+  await expect(transitionAnchors.first()).toContainText("Transition fanout");
+  await expect(panel.getByRole("link", { name: "transition" }).first())
+    .toBeVisible();
+  await expect(dialog.locator('[data-slot="workflow-run-events"]'))
+    .toContainText("SubagentDispatchCompleted", { timeout: 10_000 });
+});

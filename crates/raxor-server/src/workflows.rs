@@ -1132,6 +1132,16 @@ async fn run_snapshot_txn(
         obj.insert("provider_runs".into(), json!(provider_runs));
         obj.insert("pending_gates".into(), json!(pending_gates));
     }
+    // R2 (§15.15): navigation anchors projected from the
+    // normalized records above — task/tool/transition/gate/
+    // artifact cross-links, no duplicated execution state.
+    let anchors = raxor_agent::anchors_from_snapshot(&out);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "anchors".into(),
+            serde_json::to_value(anchors).unwrap_or(json!([])),
+        );
+    }
     Ok(out)
 }
 
@@ -1551,6 +1561,8 @@ async fn execute_handler(
         // adapter (TaskExecutor start/attach/cancel/inspect/
         // resume_gate), not a direct inline ACP call.
         execute_agent_task_via_executor(st, run_id, claim, ctx).await?
+    } else if transition.handler_key == "raxor.subagent_dispatch" {
+        execute_subagent_dispatch(st, run_id, claim, ctx).await?
     } else if transition.handler_key == "builtin.copy_artifact" {
         copy_artifact(st, run_id, claim).await?
     } else {
@@ -1576,12 +1588,18 @@ async fn execute_handler(
         "session_setup",
         "session_resumed",
         "executor_key",
+        "child_task_ids",
+        "join_policy",
+        "children",
     ]
     .iter()
     .filter_map(|k| output.get(*k).map(|v| (k.to_string(), v.clone())))
     .collect();
     let mut mapped = apply_mappings(&transition.output_mappings, ctx, output)?;
-    if transition.handler_key == "raxor.agent_task" {
+    if matches!(
+        transition.handler_key.as_str(),
+        "raxor.agent_task" | "raxor.subagent_dispatch"
+    ) {
         if !mapped.is_object() {
             mapped = json!({"value": mapped});
         }
@@ -2083,6 +2101,395 @@ async fn capture_agent_artifacts(
     }
 }
 
+/// Wave R2: effective subagent tool policy for an agent task.
+/// `None` preserves legacy behavior (no profile/read-only/
+/// allowlist declared: every ACP permission request gates as
+/// before). When declared, the raxor-agent profile + allowlist
+/// are policy *inputs*; RAXOR approvals remain authoritative and
+/// read-only denial cannot be approved away. `read_only: false`
+/// cannot widen a read-only catalog profile.
+fn effective_tool_policy(
+    args: &AgentTaskArgs,
+) -> Result<Option<(raxor_agent::AgentProfile, Vec<String>)>, HandlerFailure> {
+    if args.subagent_profile.is_none() && args.read_only.is_none() && args.tool_allowlist.is_none()
+    {
+        return Ok(None);
+    }
+    let mut profile = match &args.subagent_profile {
+        Some(name) => raxor_agent::find_agent_profile(name).ok_or_else(|| {
+            agent_failure(
+                "validation",
+                format!("unknown subagent_profile `{name}`"),
+                false,
+            )
+        })?,
+        None => raxor_agent::AgentProfile {
+            name: "custom".into(),
+            aliases: Vec::new(),
+            purpose: "caller-declared tool policy".into(),
+            tools: vec![
+                "read".into(),
+                "glob".into(),
+                "grep".into(),
+                "skill".into(),
+                "bash".into(),
+                "write".into(),
+                "edit".into(),
+                "task".into(),
+                "webfetch".into(),
+            ],
+            model_preference: String::new(),
+            read_only: false,
+            system_rules: Vec::new(),
+            output_format: Vec::new(),
+        },
+    };
+    if args.read_only == Some(true) {
+        profile.read_only = true;
+    }
+    let allowed = raxor_agent::allowed_tools_for(&profile, None, args.tool_allowlist.as_deref());
+    Ok(Some((profile, allowed)))
+}
+
+/// Wave R2: `raxor.subagent_dispatch` — bounded concurrent
+/// children through the raxor-agent dispatcher over the ACP
+/// executor adapter. Each child is a normalized agent_task record
+/// (parent_task_id = this claim's task, own session/provider run/
+/// tool calls/gates), with its profile allowlist/read-only
+/// boundary enforced in `execute_agent_task`. Join policy decides
+/// the parent outcome; child failures are preserved in the join
+/// record and parent task output either way.
+async fn execute_subagent_dispatch(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    ctx: &EvalContext<'_>,
+) -> Result<Value, HandlerFailure> {
+    let args = &claim.transition.args;
+    let run = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_runs WHERE id = ?",
+        &[json!(run_id)],
+    )
+    .await
+    .map_err(|e| agent_failure("internal", e.to_string(), false))?
+    .ok_or_else(|| agent_failure("internal", "workflow run vanished", false))?;
+    let conversation_id = run["conversation_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let workspace_id = run["workspace_id"].as_str().map(|s| s.to_string());
+    let worktree_id = run["worktree_id"].as_str().map(|s| s.to_string());
+    let join_policy =
+        raxor_agent::JoinPolicy::parse(args["join_policy"].as_str().unwrap_or("all_or_nothing"))
+            .ok_or_else(|| agent_failure("validation", "unknown join_policy", false))?;
+    let parent_depth = args["_depth"].as_u64().unwrap_or(0) as usize;
+    let limits = raxor_agent::DispatchLimits {
+        task: raxor_agent::TaskLimits {
+            max_depth: args["max_depth"].as_u64().unwrap_or(2) as usize,
+            max_children_per_parent: args["max_children"].as_u64().unwrap_or(4) as usize,
+            max_total_tasks: 64,
+        },
+        max_concurrent: args["max_concurrent"].as_u64().unwrap_or(4) as usize,
+    };
+    let children_json = args["children"].as_array().cloned().unwrap_or_default();
+    if children_json.is_empty() {
+        return Err(agent_failure(
+            "validation",
+            "subagent_dispatch requires children",
+            false,
+        ));
+    }
+    // Child claims keyed by task id for the bound driver.
+    type ChildWork = (
+        Claim,
+        Value, // params
+        std::collections::HashMap<String, Value>,
+    );
+    let work: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ChildWork>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut specs: Vec<raxor_agent::ChildSpec> = Vec::new();
+    let now = now_rfc3339();
+    for (i, child) in children_json.iter().enumerate() {
+        let child_task_id = new_id();
+        let profile_name = child["subagent_profile"]
+            .as_str()
+            .unwrap_or("explore")
+            .to_string();
+        let instruction = child["instruction"].as_str().unwrap_or("").to_string();
+        let timeout_ms = child["timeout_ms"]
+            .as_u64()
+            .or(claim.transition.timeout_ms)
+            .unwrap_or(120_000);
+        let mut child_transition = claim.transition.clone();
+        child_transition.handler_key = "raxor.agent_task".into();
+        child_transition.timeout_ms = Some(timeout_ms);
+        child_transition.args = json!({
+            "profile_id": child["profile_id"].as_str()
+                .or_else(|| args["profile_id"].as_str())
+                .unwrap_or("default"),
+            "profile_revision": child["profile_revision"].clone(),
+            "instruction": instruction,
+            "context_policy": child.get("context_policy")
+                .cloned()
+                .unwrap_or_else(|| args["context_policy"].clone()),
+            "subagent_profile": profile_name,
+            "read_only": child["read_only"].clone(),
+            "tool_allowlist": child["tool_allowlist"].clone(),
+            "_depth": parent_depth + 1,
+        });
+        if child_transition.args["profile_revision"].is_null() {
+            child_transition
+                .args
+                .as_object_mut()
+                .unwrap()
+                .remove("profile_revision");
+        }
+        if child_transition.args["read_only"].is_null() {
+            child_transition
+                .args
+                .as_object_mut()
+                .unwrap()
+                .remove("read_only");
+        }
+        if child_transition.args["tool_allowlist"].is_null() {
+            child_transition
+                .args
+                .as_object_mut()
+                .unwrap()
+                .remove("tool_allowlist");
+        }
+        if child_transition.args["context_policy"].is_null() {
+            child_transition
+                .args
+                .as_object_mut()
+                .unwrap()
+                .remove("context_policy");
+        }
+        let child_claim = Claim {
+            execution_id: claim.execution_id.clone(),
+            task_id: child_task_id.clone(),
+            transition: child_transition,
+            consumed: Vec::new(),
+            failed_inputs: Vec::new(),
+            inputs: claim.inputs.clone(),
+            read_inputs: claim.read_inputs.clone(),
+            attempt: claim.attempt,
+        };
+        // Normalized child task record before any effect (§15.14).
+        crate::db::execute(
+            &st.pool,
+            "INSERT INTO tasks (id, workflow_run_id, transition_execution_id, \
+             parent_task_id, kind, status, executor_key, input_json, \
+             created_at, started_at) \
+             VALUES (?,?,?,?,'agent_task','running',?,?,?,?)",
+            &[
+                json!(child_task_id),
+                json!(run_id),
+                json!(claim.execution_id),
+                json!(claim.task_id),
+                json!(crate::acp_executor::ACP_EXECUTOR_KEY),
+                json!(json!({
+                    "child_index": i,
+                    "key": child["key"],
+                    "subagent_profile": profile_name,
+                    "instruction": instruction,
+                    "join_policy": join_policy.as_str(),
+                })
+                .to_string()),
+                json!(now.clone()),
+                json!(now.clone()),
+            ],
+        )
+        .await
+        .map_err(|e| agent_failure("internal", e.to_string(), false))?;
+        work.lock().unwrap().insert(
+            child_task_id.clone(),
+            (child_claim, ctx.params.clone(), ctx.tokens.clone()),
+        );
+        let mut request =
+            raxor_execution::TaskRequest::new(child_task_id.clone(), conversation_id.clone());
+        request.workflow_run_id = Some(run_id.to_string());
+        request.transition_execution_id = Some(claim.execution_id.clone());
+        request.workspace_id = workspace_id.clone();
+        request.worktree_id = worktree_id.clone();
+        request.profile_id = child["profile_id"]
+            .as_str()
+            .or_else(|| args["profile_id"].as_str())
+            .unwrap_or("default")
+            .to_string();
+        request.idempotency_key = format!(
+            "workflow-subagent:{}:{}:{}",
+            run_id, claim.execution_id, child_task_id
+        );
+        specs.push(raxor_agent::ChildSpec {
+            task_id: child_task_id,
+            profile: profile_name,
+            instruction,
+            workspace_id: workspace_id.clone(),
+            worktree_id: worktree_id.clone(),
+            tool_allowlist: child["tool_allowlist"].as_array().map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            }),
+            // Adapter deadline backstop beyond driver timeout.
+            timeout_ms: Some(timeout_ms.saturating_add(15_000)),
+            request,
+        });
+    }
+    let _ = append_event_standalone(
+        st,
+        run_id,
+        "SubagentDispatchStarted",
+        json!({
+            "transition_key": claim.transition.key,
+            "attempt": claim.attempt,
+            "join_policy": join_policy.as_str(),
+            "max_concurrent": limits.max_concurrent,
+            "max_depth": limits.task.max_depth,
+            "child_task_ids": specs.iter().map(|s| s.task_id.clone()).collect::<Vec<_>>(),
+        }),
+        Some(&claim.execution_id),
+        Some(&claim.task_id),
+    )
+    .await;
+    // Bound driver: children share the server executor registry
+    // (gate resume/cancel routes address them directly).
+    let driver_st = st.clone();
+    let driver_run = run_id.to_string();
+    let driver_work = work.clone();
+    let driver: crate::acp_executor::AcpDriverFn = std::sync::Arc::new(move |driver_ctx| {
+        let st = driver_st.clone();
+        let run_id = driver_run.clone();
+        let work = driver_work.clone();
+        Box::pin(async move {
+            let task_id = driver_ctx.request.task_id.clone();
+            let item = work.lock().unwrap().remove(&task_id);
+            let Some((child_claim, params, tokens)) = item else {
+                return Err(crate::acp_executor::DriverFailure::new(
+                    "internal",
+                    format!("no child work registered for {task_id}"),
+                    false,
+                ));
+            };
+            let eval = EvalContext {
+                params: &params,
+                tokens: &tokens,
+            };
+            execute_agent_task(&st, &run_id, &child_claim, &eval, Some(&driver_ctx))
+                .await
+                .map_err(|f| {
+                    crate::acp_executor::DriverFailure::new(f.error_class, f.message, f.retryable)
+                })
+        })
+    });
+    let executor = std::sync::Arc::new(st.acp_executor.with_bound_driver(driver));
+    let dispatcher = std::sync::Arc::new(raxor_agent::SubagentDispatcher::new(executor, limits));
+    let (cancel, handle) =
+        dispatcher.dispatch_cancellable(claim.task_id.clone(), parent_depth, specs, join_policy);
+    // Durable workflow cancellation propagates to all children.
+    let watcher_st = st.clone();
+    let watcher_run = run_id.to_string();
+    let watcher_cancel = cancel.clone();
+    let watcher = tokio::spawn(async move {
+        loop {
+            if is_cancel_requested(&watcher_st, &watcher_run).await {
+                watcher_cancel.cancel();
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let joined = handle.await;
+    watcher.abort();
+    let (outcome, _records) = joined
+        .map_err(|e| agent_failure("internal", format!("dispatch task lost: {e}"), false))?
+        .map_err(|message| agent_failure("subagent_dispatch_invalid", message, false))?;
+    // Settle normalized child records from the join outcome.
+    for child in &outcome.children {
+        let status = match child.status {
+            raxor_agent::TaskState::Completed => "completed",
+            raxor_agent::TaskState::Cancelled => "cancelled",
+            _ => "failed",
+        };
+        let _ = crate::db::execute(
+            &st.pool,
+            "UPDATE tasks SET status = ?, output_json = ?, error_json = ?, \
+             completed_at = ? WHERE id = ?",
+            &[
+                json!(status),
+                child
+                    .output
+                    .as_ref()
+                    .map(|o| json!(o.to_string()))
+                    .unwrap_or(Value::Null),
+                child
+                    .error
+                    .as_ref()
+                    .map(|e| json!(json!({"message": e}).to_string()))
+                    .unwrap_or(Value::Null),
+                json!(now_rfc3339()),
+                json!(child.task_id),
+            ],
+        )
+        .await;
+    }
+    let mut output = outcome.to_json();
+    output["child_task_ids"] = json!(outcome
+        .children
+        .iter()
+        .map(|c| c.task_id.clone())
+        .collect::<Vec<_>>());
+    let _ = append_event_standalone(
+        st,
+        run_id,
+        "SubagentDispatchCompleted",
+        json!({
+            "transition_key": claim.transition.key,
+            "join_policy": join_policy.as_str(),
+            "ok": outcome.ok,
+            "succeeded": outcome.succeeded,
+            "failed": outcome.failed,
+            "cancelled": outcome.cancelled,
+            "child_task_ids": output["child_task_ids"],
+        }),
+        Some(&claim.execution_id),
+        Some(&claim.task_id),
+    )
+    .await;
+    // Preserve the join record on the parent task even when the
+    // join policy fails the transition.
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE tasks SET output_json = ? WHERE id = ?",
+        &[json!(output.to_string()), json!(claim.task_id)],
+    )
+    .await;
+    if outcome.ok {
+        Ok(output)
+    } else if outcome.cancelled > 0 && is_cancel_requested(st, run_id).await {
+        Err(agent_failure(
+            "cancelled",
+            "subagent dispatch cancelled",
+            false,
+        ))
+    } else {
+        Err(agent_failure(
+            "subagent_join_failed",
+            format!(
+                "join policy {} not satisfied: {} succeeded, {} failed, {} cancelled",
+                join_policy.as_str(),
+                outcome.succeeded,
+                outcome.failed,
+                outcome.cancelled
+            ),
+            false,
+        ))
+    }
+}
+
 /// Wave R1: route one `raxor.agent_task` claim through the ACP
 /// executor adapter. The adapter owns lifecycle (start idempotency,
 /// cursor attach, inspect, cancel, gate parking, deadline); the
@@ -2124,6 +2531,19 @@ async fn execute_agent_task_via_executor(
     request.workspace_id = run["workspace_id"].as_str().map(|s| s.to_string());
     request.worktree_id = run["worktree_id"].as_str().map(|s| s.to_string());
     request.instruction = args.instruction.clone();
+    if let Some((profile, allowed)) = effective_tool_policy(&args)? {
+        request.capabilities = allowed
+            .iter()
+            .map(|tool| {
+                format!(
+                    "{}:{}",
+                    raxor_agent::ToolRisk::for_tool(tool).capability(),
+                    tool
+                )
+            })
+            .collect();
+        let _ = profile;
+    }
     request.context_package = json!({
         "workspace_id": request.workspace_id,
         "worktree_id": request.worktree_id,
@@ -2134,8 +2554,8 @@ async fn execute_agent_task_via_executor(
     // timeout classification (unknown-effect vs confirmed cancel).
     request.deadline_ms = Some(timeout_ms.saturating_add(15_000));
     request.idempotency_key = format!(
-        "workflow-agent-task:{}:{}:{}",
-        run_id, claim.execution_id, claim.attempt
+        "workflow-agent-task:{}:{}:{}:{}",
+        run_id, claim.execution_id, claim.task_id, claim.attempt
     );
     let driver_st = st.clone();
     let driver_run = run_id.to_string();
@@ -2191,6 +2611,7 @@ async fn execute_agent_task(
 ) -> Result<Value, HandlerFailure> {
     let transition = &claim.transition;
     let args = parse_agent_args(&transition.args)?;
+    let tool_policy = effective_tool_policy(&args)?;
     let run = fetch_one(
         &st.pool,
         "SELECT * FROM workflow_runs WHERE id = ?",
@@ -2520,6 +2941,9 @@ async fn execute_agent_task(
             "session_resumed": session_label.is_resume(),
             "expand": args.expand,
             "depth": args.depth,
+            "subagent_profile": tool_policy.as_ref().map(|(p, _)| p.name.clone()),
+            "read_only": tool_policy.as_ref().map(|(p, _)| p.read_only),
+            "tool_allowlist": tool_policy.as_ref().map(|(_, a)| a.clone()),
         }),
         Some(&claim.execution_id),
         Some(&claim.task_id),
@@ -2645,6 +3069,43 @@ async fn execute_agent_task(
                                 st, run_id, &conversation_id, claim,
                                 &provider_run_id, &session_record_id, &upd,
                                 &mut artifact_ids).await;
+                            // R2: a mutating tool that completed
+                            // without a permission gate under a
+                            // denying policy is a violation: record
+                            // it and cancel the session. (Pending
+                            // calls are denied at the gate below.)
+                            if upd["status"] == "completed"
+                                && upd["kind"].as_str().map(|k| !k.is_empty()).unwrap_or(false)
+                            {
+                                if let Some((profile, allowed)) = &tool_policy {
+                                    let tool_name = raxor_agent::tool_name_for_acp(
+                                        upd["kind"].as_str().unwrap_or(""),
+                                        upd["title"].as_str().unwrap_or(""),
+                                    );
+                                    if let Err(message) = raxor_agent::authorize_tool(
+                                        profile,
+                                        allowed,
+                                        &tool_name,
+                                        &raxor_agent::ToolPolicy::default(),
+                                        None,
+                                    ) {
+                                        if !message.starts_with("approval required") {
+                                            gate_denied = true;
+                                            let _ = append_event_standalone(
+                                                st, run_id, "ToolPolicyViolation",
+                                                json!({"tool_call_id": tool_id,
+                                                    "tool_name": tool_name,
+                                                    "profile": profile.name,
+                                                    "message": message,
+                                                    "provider_run_id": provider_run_id}),
+                                                Some(&claim.execution_id),
+                                                Some(&claim.task_id)).await;
+                                            handle.notify("session/cancel",
+                                                json!({"sessionId": acp_session_id})).await;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -2665,6 +3126,70 @@ async fn execute_agent_task(
                             .as_bytes())[..32]);
                     let approval_id = new_id();
                     approval_ids.push(approval_id.clone());
+                    // R2 policy denial (read-only mutation / not
+                    // allowlisted / unknown on read-only): denied
+                    // by policy before any grant or user gate —
+                    // approval cannot override it. Approval-
+                    // required mutation falls through to the gate.
+                    if let Some((profile, allowed)) = &tool_policy {
+                        let tool_name = raxor_agent::tool_name_for_acp(
+                            params["toolCall"]["kind"].as_str().unwrap_or(""),
+                            params["toolCall"]["title"].as_str().unwrap_or(""),
+                        );
+                        if let Err(message) = raxor_agent::authorize_tool(
+                            profile,
+                            allowed,
+                            &tool_name,
+                            &raxor_agent::ToolPolicy::default(),
+                            None,
+                        ) {
+                            if !message.starts_with("approval required") {
+                                gate_denied = true;
+                                let _ = crate::db::execute(&st.pool,
+                                    "INSERT INTO approvals (id, conversation_id, session_id, \
+                                     run_id, workflow_run_id, task_id, \
+                                     transition_execution_id, tool_call_id, capability, \
+                                     target_json, workspace_id, worktree_id, status, scope, \
+                                     policy_revision, created_at, decided_at, decided_by) \
+                                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'denied','policy',1,?,?, 'policy')",
+                                    &[json!(approval_id), json!(conversation_id),
+                                      json!(session_record_id), json!(provider_run_id),
+                                      json!(run_id), json!(claim.task_id),
+                                      json!(claim.execution_id), json!(external_tool),
+                                      json!(capability),
+                                      json!(json!({"toolCall": params["toolCall"],
+                                          "tool_name": tool_name,
+                                          "profile": profile.name,
+                                          "message": message}).to_string()),
+                                      workspace_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
+                                      worktree_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
+                                      json!(now_rfc3339()), json!(now_rfc3339())]).await;
+                                let _ = crate::db::execute(&st.pool,
+                                    "UPDATE tool_calls SET approval_id = ? WHERE id = ?",
+                                    &[json!(approval_id), json!(tool_row_id)]).await;
+                                responded.insert(request_key);
+                                let option = crate::bridge::choose_permission_option(
+                                    &params["options"], "deny");
+                                match option {
+                                    Some(option) => handle.respond(&msg["id"],
+                                        json!({"outcome": {"outcome": "selected",
+                                            "optionId": option}})).await,
+                                    None => handle.respond(&msg["id"],
+                                        json!({"outcome": {"outcome": "cancelled"}})).await,
+                                }
+                                let _ = append_event_standalone(st, run_id,
+                                    "GateDeniedByPolicy",
+                                    json!({"kind": "approval", "gate_id": approval_id,
+                                        "tool_name": tool_name,
+                                        "profile": profile.name,
+                                        "read_only": profile.read_only,
+                                        "message": message,
+                                        "provider_run_id": provider_run_id}),
+                                    Some(&claim.execution_id), Some(&claim.task_id)).await;
+                                continue 'prompt;
+                            }
+                        }
+                    }
                     // Scoped grant auto-approves with a durable row so
                     // the anchor exists either way (§15.9).
                     let grant = crate::bridge::find_grant(
@@ -3056,6 +3581,9 @@ async fn execute_agent_task(
         "session_setup": session_label.as_str(),
         "session_resumed": session_label.is_resume(),
         "gate_denied": gate_denied,
+        "subagent_profile": tool_policy.as_ref().map(|(p, _)| p.name.clone()),
+        "read_only": tool_policy.as_ref().map(|(p, _)| p.read_only),
+        "tool_allowlist": tool_policy.as_ref().map(|(_, a)| a.clone()),
     });
     if let Some(first) = artifact_ids.first() {
         output["artifact_id"] = json!(first);
@@ -4291,10 +4819,16 @@ async fn claim_next_txn(
                             })
                             .collect()
                     };
-                let task_kind = if transition.handler_key == "raxor.agent_task" {
-                    "agent_task"
-                } else {
-                    "deterministic_handler"
+                let task_kind = match transition.handler_key.as_str() {
+                    "raxor.agent_task" => "agent_task",
+                    "raxor.subagent_dispatch" => "subagent_dispatch",
+                    _ => "deterministic_handler",
+                };
+                let executor_key = match transition.handler_key.as_str() {
+                    "raxor.agent_task" | "raxor.subagent_dispatch" => {
+                        crate::acp_executor::ACP_EXECUTOR_KEY.to_string()
+                    }
+                    other => other.to_string(),
                 };
                 exec_conn(
                     st,
@@ -4308,7 +4842,7 @@ async fn claim_next_txn(
                         json!(run_id),
                         json!(execution_id),
                         json!(task_kind),
-                        json!(transition.handler_key),
+                        json!(executor_key),
                         json!(json!({
                             "transition_key": transition.key,
                             "inputs": handler_inputs.iter()

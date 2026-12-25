@@ -1,0 +1,18 @@
+[package]
+name="raxor-agent"
+version.workspace=true
+edition.workspace=true
+license.workspace=true
+repository.workspace=true
+description="RAXOR subagent dispatch + tool policy (WORKFLOW-ADR Wave R2; adapted from RIGA, MIT Haymant — see module provenance headers)"
+
+[dependencies]
+raxor-execution={version="0.1.0", path="../raxor-execution"}
+serde.workspace=true
+serde_json.workspace=true
+thiserror.workspace=true
+tokio.workspace=true
+
+[dev-dependencies]
+tokio.workspace=true
+serde_json.workspace=true

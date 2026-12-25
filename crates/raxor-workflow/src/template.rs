@@ -413,13 +413,26 @@ pub fn handler_registry() -> Vec<HandlerSpec> {
             handler_key: "raxor.agent_task".into(),
             schema_version: 1,
             input_schema: obj.clone(),
-            output_schema: obj,
+            output_schema: obj.clone(),
             effect_class: EffectClass::ExternalNonIdempotent,
             supports_cancel: true,
             retryable_error_classes: vec![
                 "agent_error".into(),
                 "transport_closed_before_dispatch".into(),
             ],
+        },
+        HandlerSpec {
+            // Wave R2: bounded concurrent subagent dispatch
+            // (raxor-agent dispatcher over the ACP executor).
+            // Children are external effects; unknown outcomes
+            // reconcile, never blindly replay.
+            handler_key: "raxor.subagent_dispatch".into(),
+            schema_version: 1,
+            input_schema: obj.clone(),
+            output_schema: obj,
+            effect_class: EffectClass::ExternalNonIdempotent,
+            supports_cancel: true,
+            retryable_error_classes: vec![],
         },
     ]
 }
@@ -931,6 +944,12 @@ pub fn execute_builtin(
             message: "raxor.agent_task is dispatched by the server ACP executor".into(),
             retryable: false,
         }),
+        "raxor.subagent_dispatch" => Err(HandlerFailure {
+            error_class: "internal".into(),
+            message: "raxor.subagent_dispatch is dispatched by the server subagent dispatcher"
+                .into(),
+            retryable: false,
+        }),
         other => Err(HandlerFailure {
             error_class: "unknown_handler".into(),
             message: format!("handler {other} is not registered"),
@@ -1002,6 +1021,15 @@ pub struct AgentTaskArgs {
     pub on_denial: String,
     /// Expansion depth injected by the overlay builder (0 = pinned).
     pub depth: u32,
+    /// Wave R2 subagent profile (explore/plan/build/review or
+    /// alias) whose tool allowlist/read-only boundary the server
+    /// enforces as RAXOR policy input.
+    pub subagent_profile: Option<String>,
+    /// Explicit read-only override (wins over the profile default;
+    /// `false` cannot widen a read-only profile — see server).
+    pub read_only: Option<bool>,
+    /// Caller tool allowlist, intersected with the profile's.
+    pub tool_allowlist: Option<Vec<String>>,
 }
 
 pub fn parse_agent_args(args: &Value) -> Result<AgentTaskArgs, HandlerFailure> {
@@ -1031,6 +1059,14 @@ pub fn parse_agent_args(args: &Value) -> Result<AgentTaskArgs, HandlerFailure> {
         expand: obj["expand"].as_bool().unwrap_or(false),
         on_denial: obj["on_denial"].as_str().unwrap_or("branch").to_string(),
         depth: obj["_depth"].as_u64().unwrap_or(0) as u32,
+        subagent_profile: obj["subagent_profile"].as_str().map(|s| s.to_string()),
+        read_only: obj["read_only"].as_bool(),
+        tool_allowlist: obj["tool_allowlist"].as_array().map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        }),
     })
 }
 
@@ -1055,6 +1091,9 @@ fn validate_agent_args(
         "context_policy",
         "expand",
         "on_denial",
+        "subagent_profile",
+        "read_only",
+        "tool_allowlist",
     ];
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
@@ -1092,6 +1131,51 @@ fn validate_agent_args(
                 "invalid_agent_arg",
                 &format!("{path}/args/instruction"),
                 "instruction must be a string of at most 8192 bytes",
+            ));
+        }
+    }
+    // R2 policy args. Profile names mirror the raxor-agent
+    // catalog (explore/plan/build/review + aliases).
+    if let Some(v) = obj.get("subagent_profile") {
+        const PROFILES: &[&str] = &[
+            "explore", "scout", "explorer", "plan", "planner", "build", "executor", "worker",
+            "review", "reviewer",
+        ];
+        if !v
+            .as_str()
+            .map(|s| PROFILES.contains(&s.to_ascii_lowercase().as_str()))
+            .unwrap_or(false)
+        {
+            errors.push(TemplateError::new(
+                "invalid_agent_arg",
+                &format!("{path}/args/subagent_profile"),
+                "subagent_profile must be explore|plan|build|review (or alias)",
+            ));
+        }
+    }
+    if let Some(v) = obj.get("read_only") {
+        if !v.is_boolean() {
+            errors.push(TemplateError::new(
+                "invalid_agent_arg",
+                &format!("{path}/args/read_only"),
+                "read_only must be a boolean",
+            ));
+        }
+    }
+    if let Some(v) = obj.get("tool_allowlist") {
+        let ok = v.as_array().map(|items| {
+            items.len() <= 64
+                && items.iter().all(|i| {
+                    i.as_str()
+                        .map(|s| !s.is_empty() && s.len() <= 64)
+                        .unwrap_or(false)
+                })
+        }) == Some(true);
+        if !ok {
+            errors.push(TemplateError::new(
+                "invalid_agent_arg",
+                &format!("{path}/args/tool_allowlist"),
+                "tool_allowlist must be an array of at most 64 tool names",
             ));
         }
     }
@@ -1193,6 +1277,169 @@ fn validate_agent_args(
 /// Fails typed when the package exceeds the declared byte bound —
 /// context is never silently truncated or silently widened.
 #[allow(clippy::too_many_arguments)]
+/// Wave R2 `raxor.subagent_dispatch` args: bounded children, each
+/// an agent-task-shaped spec with a subagent profile; explicit
+/// join policy and concurrency/depth/count bounds. The server
+/// dispatcher enforces the same bounds again at runtime.
+fn validate_subagent_args(
+    t: &TemplateTransition,
+    def: &TemplateDefinition,
+    path: &str,
+    errors: &mut Vec<TemplateError>,
+) {
+    let args = if t.args.is_null() {
+        json!({})
+    } else {
+        t.args.clone()
+    };
+    let Some(obj) = args.as_object() else {
+        return;
+    };
+    let allowed = [
+        "children",
+        "join_policy",
+        "max_concurrent",
+        "max_depth",
+        "max_children",
+        "profile_id",
+        "profile_revision",
+        "context_policy",
+    ];
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            errors.push(TemplateError::new(
+                "unknown_subagent_arg",
+                &format!("{path}/args/{key}"),
+                format!("raxor.subagent_dispatch arg {key} is not declared"),
+            ));
+        }
+    }
+    if let Some(v) = obj.get("join_policy") {
+        if !matches!(
+            v.as_str(),
+            Some("all_or_nothing") | Some("collect_all") | Some("first_success")
+        ) {
+            errors.push(TemplateError::new(
+                "invalid_subagent_arg",
+                &format!("{path}/args/join_policy"),
+                "join_policy must be all_or_nothing|collect_all|first_success",
+            ));
+        }
+    }
+    for (key, max) in [
+        ("max_concurrent", 8u64),
+        ("max_depth", 4),
+        ("max_children", 16),
+    ] {
+        if let Some(v) = obj.get(key) {
+            if v.as_u64().map(|n| n == 0 || n > max).unwrap_or(true) {
+                errors.push(TemplateError::new(
+                    "invalid_subagent_arg",
+                    &format!("{path}/args/{key}"),
+                    format!("{key} must be an integer 1..={max}"),
+                ));
+            }
+        }
+    }
+    let max_children = obj
+        .get("max_children")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(4) as usize;
+    match obj.get("children").and_then(|v| v.as_array()) {
+        None => errors.push(TemplateError::new(
+            "invalid_subagent_arg",
+            &format!("{path}/args/children"),
+            "children must be a non-empty array of child specs",
+        )),
+        Some(children) => {
+            if children.is_empty() || children.len() > 16 {
+                errors.push(TemplateError::new(
+                    "invalid_subagent_arg",
+                    &format!("{path}/args/children"),
+                    "children must contain 1..=16 child specs",
+                ));
+            }
+            if children.len() > max_children {
+                errors.push(TemplateError::new(
+                    "invalid_subagent_arg",
+                    &format!("{path}/args/children"),
+                    format!(
+                        "children count {} exceeds max_children {max_children}",
+                        children.len()
+                    ),
+                ));
+            }
+            for (i, child) in children.iter().enumerate() {
+                let cpath = format!("{path}/args/children/{i}");
+                let Some(child_obj) = child.as_object() else {
+                    errors.push(TemplateError::new(
+                        "invalid_subagent_arg",
+                        &cpath,
+                        "child spec must be an object",
+                    ));
+                    continue;
+                };
+                let child_allowed = [
+                    "key",
+                    "profile_id",
+                    "profile_revision",
+                    "instruction",
+                    "subagent_profile",
+                    "read_only",
+                    "tool_allowlist",
+                    "context_policy",
+                    "timeout_ms",
+                ];
+                for key in child_obj.keys() {
+                    if !child_allowed.contains(&key.as_str()) {
+                        errors.push(TemplateError::new(
+                            "unknown_subagent_arg",
+                            &format!("{cpath}/{key}"),
+                            format!("subagent child arg {key} is not declared"),
+                        ));
+                    }
+                }
+                if child_obj
+                    .get("instruction")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().is_empty() || s.len() > 8192)
+                    .unwrap_or(true)
+                {
+                    errors.push(TemplateError::new(
+                        "invalid_subagent_arg",
+                        &format!("{cpath}/instruction"),
+                        "child instruction is required (at most 8192 bytes)",
+                    ));
+                }
+                // Reuse agent-arg validation (profile names,
+                // allowlist shape, context policy) on a synthetic
+                // agent_task transition carrying the child args.
+                let mut synthetic_args = child.clone();
+                if let Some(map) = synthetic_args.as_object_mut() {
+                    map.remove("key");
+                    map.remove("timeout_ms");
+                }
+                let synthetic: TemplateTransition = serde_json::from_value(json!({
+                    "key": format!("child-{i}"),
+                    "handler_key": "raxor.agent_task",
+                    "args": synthetic_args,
+                }))
+                .unwrap();
+                validate_agent_args(&synthetic, def, &cpath, errors);
+                if let Some(v) = child_obj.get("timeout_ms") {
+                    if v.as_u64().map(|n| n == 0 || n > 3_600_000).unwrap_or(true) {
+                        errors.push(TemplateError::new(
+                            "invalid_subagent_arg",
+                            &format!("{cpath}/timeout_ms"),
+                            "child timeout_ms must be 1..=3600000",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn build_context_package(
     workflow_run_id: &str,
     transition_key: &str,
@@ -1587,7 +1834,7 @@ pub fn classify_reconciliation(
     if provider_completed_with_output {
         return ReconciliationClass::Queryable;
     }
-    if handler_key != "raxor.agent_task" {
+    if handler_key != "raxor.agent_task" && handler_key != "raxor.subagent_dispatch" {
         // Deterministic handlers are pure or local-idempotent
         // (copy_artifact uses a deterministic copy id).
         return ReconciliationClass::SafelyRetryable;
@@ -2155,6 +2402,9 @@ pub fn validate_template(def: &TemplateDefinition) -> Result<(), Vec<TemplateErr
         scan_secret_plaintext(&t.args, &format!("{path}/args"), &mut errors);
         if t.handler_key == "raxor.agent_task" {
             validate_agent_args(t, def, &path, &mut errors);
+        }
+        if t.handler_key == "raxor.subagent_dispatch" {
+            validate_subagent_args(t, def, &path, &mut errors);
         }
         if let Some(tmo) = t.timeout_ms {
             if tmo == 0 || tmo > 3_600_000 {

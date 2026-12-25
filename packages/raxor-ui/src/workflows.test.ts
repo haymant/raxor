@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   SAMPLE_TEMPLATE, agentTasks, buildConversionScope, buildExecutableNet,
   cancelState, classificationSummary, coerceParams, formatWorkflowError,
-  parseTemplateImport, pendingGates, proposalReviewFlags,
+  childTasks, parseTemplateImport, pendingGates, proposalReviewFlags,
+  workflowAnchorId, workflowAnchors,
   proposalScopeSummary, unknownExecutions,
 } from "./workflows.js";
 
@@ -86,6 +87,44 @@ describe("executable workflow UI helpers", () => {
       cancel_requested_at: "2026-12-25T00:00:00Z",
       cancel_confirmed_at: "2026-12-25T00:00:01Z",
     })).toBe("confirmed");
+  });
+
+  it("anchors cross-link task, tool call, transition, gate (§15.15)", () => {
+    const snapshot = {
+      tasks: [
+        { id: "parent", kind: "subagent_dispatch", status: "completed",
+          transition_execution_id: "e1" },
+        { id: "child/1", kind: "agent_task", status: "completed",
+          parent_task_id: "parent", transition_execution_id: "e1" },
+      ],
+      tool_calls: [
+        { id: "tc1", task_id: "child/1", transition_execution_id: "e1",
+          tool_name: "write", status: "completed", approval_id: "g1" },
+      ],
+      transition_executions: [
+        { id: "e1", transition_key: "fanout", attempt: 1, status: "completed" },
+      ],
+      pending_gates: [
+        { kind: "approval", id: "g1", task_id: "child/1",
+          transition_execution_id: "e1" },
+      ],
+      artifacts: [{ id: "a1", name: "out.txt", task_id: "child/1",
+                    transition_execution_id: "e1" }],
+    };
+    const anchors = workflowAnchors(snapshot);
+    expect(anchors.map((a) => a.kind)).toEqual(
+      ["task", "task", "tool_call", "transition", "gate", "artifact"]);
+    const tool = anchors.find((a) => a.kind === "tool_call")!;
+    expect(tool.anchor_id).toBe("workflow-tool-call-tc1");
+    expect(tool.task_id).toBe("child/1");
+    expect(tool.transition_key).toBe("fanout");
+    expect(workflowAnchorId("task", "child/1")).toBe("workflow-task-child-1");
+    expect(childTasks(snapshot, "parent").map((t: any) => t.id))
+      .toEqual(["child/1"]);
+    // Server-provided anchors win over client derivation.
+    const server = { anchors: [{ kind: "task", id: "x",
+      anchor_id: "workflow-task-x", label: "task x" }] };
+    expect(workflowAnchors(server)).toHaveLength(1);
   });
 
   it("colors waiting_gate and unknown executions in the net", () => {
