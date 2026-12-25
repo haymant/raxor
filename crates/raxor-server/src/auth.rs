@@ -23,6 +23,10 @@ pub struct AuthIdentity {
 fn required_scope(method: &Method, path: &str) -> &'static str {
     if path.starts_with("/api/v1/api-keys") {
         "admin"
+    } else if *method != Method::GET && path.starts_with("/api/v1/workflow-templates") {
+        // WORKFLOW-ADR §13: authoring/publishing a template is a
+        // separate authorization from running one (run scope below).
+        "approve"
     } else if *method != Method::GET && path.starts_with("/api/v1/approval-policies") {
         // D6: editing approval policy is an approve-scope action;
         // profile edits stay run-scope (non-GET default below).

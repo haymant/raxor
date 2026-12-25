@@ -1,10 +1,13 @@
-//! Canonical Petri-net workflow: schema, reducer, deterministic-node
-//! handler, effect ledger, leases with fencing. Semantic execution stays
-//! in the ACP agent; this crate records it. Per LI decision 2026-12-24
-//! (E6 deferred, E7 projection-only permanently) the shipped Petri layer
-//! is observability-only: this reducer/handler is tested library code and
-//! does not drive run execution; there is no hosted stateless world or
-//! external durable queue until a hosted deployment is actually wanted.
+//! Canonical Petri-net workflow: projection schema/reducer (below) plus
+//! the typed executable template schema in `template` (WORKFLOW-ADR
+//! Slice 1, LI reversal of E7 projection-only 2026-12-25). The
+//! projection remains observability-only for ACP runs; executable
+//! templates are a separate, flag-gated (`RAXOR_WORKFLOWS=1`),
+//! deterministic path driven by the server worker. Semantic
+//! execution stays in ACP agents (Pilot); no hosted stateless world
+//! or external durable queue (E6 still deferred).
+pub mod template;
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 

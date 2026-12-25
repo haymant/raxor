@@ -34,3 +34,8 @@ export {
 } from "./dataparts.js";
 export type { RaxorFrontendTool } from "./frontendTools.js";
 export { EffectsLeasesPanel, RunInspector, TraceWaterfall, buildTraceSpans, replayEvents } from "./ops.js";
+export {
+  WorkflowLaunchPanel, ExecutableWorkflowView, buildExecutableNet,
+  coerceParams, parseTemplateImport, SAMPLE_TEMPLATE,
+  type WorkflowTemplate, type WorkflowParamSpec,
+} from "./workflows.js";

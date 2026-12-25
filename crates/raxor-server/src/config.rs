@@ -12,6 +12,10 @@ pub struct Config {
     pub acp_tunnel_token: Option<String>,
     pub remote_acp_url: Option<String>,
     pub max_artifact_bytes: usize,
+    /// WORKFLOW-ADR Slice 1: executable workflows are opt-in
+    /// (`RAXOR_WORKFLOWS=1`). Off: template/run endpoints 404 and
+    /// the UI hides Run/Create workflow; projection stays.
+    pub workflows_enabled: bool,
 }
 
 impl Config {
@@ -44,6 +48,9 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(100 * 1024 * 1024),
+            workflows_enabled: std::env::var("RAXOR_WORKFLOWS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
         }
     }
     /// ACP requires absolute cwd; never hand an agent a relative path.

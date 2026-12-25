@@ -68,7 +68,10 @@ Vercel) remain, each gated on LI auth/Mac/accounts — see
   transitions from the UI, no full execution semantics, no engine
   bloat. The `raxor-workflow` schema/reducer exist and are tested
   but do not drive run execution. Revisit only on explicit LI
-  reversal.
+  reversal. **[REVERSED — LI, 2026-12-25: `docs/WORKFLOW-ADR.md`
+  accepted; deterministic executable workflows (Slice 1) ship
+  behind opt-in `RAXOR_WORKFLOWS=1`, separate from the ACP-run
+  projection, which remains observability-only.]**
 
 
 ## 1. Executive decision

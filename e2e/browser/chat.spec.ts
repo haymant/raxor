@@ -2499,3 +2499,14 @@ test("real-agent shapes: mermaid + GFM/inline tables render, effort fallback pil
     path: "../../your_files/raxor-real-agent-2026-12-25.png",
   });
 });
+
+test("workflow flag off: palette hides Run/Create workflow", async ({ page }) => {
+  // This spec's server runs without RAXOR_WORKFLOWS (§14.5).
+  await login(page);
+  await page.keyboard.press("Control+k");
+  await expect(page.getByLabel("Command search")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Run workflow…", exact: true }))
+    .toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Create workflow…", exact: true }))
+    .toHaveCount(0);
+});

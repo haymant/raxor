@@ -3610,6 +3610,10 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
           e.target.value = "";
           if (file) void importFile(file);
         }} />
+      <p className="hint" data-slot="workflow-kind-projection">
+        Projection (observability) — Petri net inferred from conversation
+        history; executable workflow runs live in Run workflow… when enabled.
+      </p>
       {imported ? (
         <div className="rx-wf-import-banner" role="status"
           data-slot="workflow-import-banner">

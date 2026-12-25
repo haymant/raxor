@@ -62,6 +62,7 @@ import {
   SavedPromptsPanel, insertPromptText, type SavedPrompt,
 } from "./prompts.js";
 import { ProfilePolicyPanel } from "./profile.js";
+import { WorkflowLaunchPanel } from "./workflows.js";
 import { GenerativeView, SourcesView } from "./dataparts.js";
 import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
@@ -1276,6 +1277,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   // B7 prompt library: list for palette insert actions; composer
   // setter registered by the mounted Chat.
   const [savedPrompts, setSavedPrompts] = useState<SavedPrompt[]>([]);
+  // WORKFLOW-ADR Slice 1: executable workflows are server-flagged
+  // (RAXOR_WORKFLOWS=1, reported by /health). Off: palette and
+  // header hide Run/Create workflow entirely.
+  const [workflowsEnabled, setWorkflowsEnabled] = useState(false);
+  const [workflowTab, setWorkflowTab] = useState<"run" | "create">("run");
   const composerSetRef = useRef<((text: string) => void) | null>(null);
   const registerComposer = useCallback(
     (setText: ((text: string) => void) | null) => {
@@ -1360,6 +1366,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     try {
       const health = await fetch(`${base}/api/v1/health`);
       if (!health.ok) throw new Error(`server answered ${health.status} on /api/v1/health`);
+      const healthBody = await health.json().catch(() => null);
+      setWorkflowsEnabled(healthBody?.workflows_enabled === true);
     } catch (e: any) {
       setStatus("error");
       setError(`Cannot reach raxor-server at ${base} — is it running? (${e?.message ?? e})`);
@@ -1610,6 +1618,10 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "grants", title: "Capability grants", icon: <ShieldCheck size={15} />, w: 400, h: 360 },
     { id: "runs", title: "Runs", icon: <History size={15} />, w: 380, h: 360 },
     { id: "workflow", title: "Workflow", icon: <WorkflowIcon size={15} />, w: 780, h: 600 },
+    ...(workflowsEnabled
+      ? [{ id: "workflows" as RaxorDialogId, title: "Run workflow",
+           icon: <WorkflowIcon size={15} />, w: 720, h: 680 }]
+      : []),
     { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
     { id: "ops", title: "Effects & leases", icon: <Wrench size={15} />, w: 460, h: 520 },
@@ -1863,6 +1875,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           onMetaChange={setWorkflowMeta}
           onPromptOptionsChange={setWorkflowPrompts} />
       : notConnected,
+    workflows: status === "connected" && workflowsEnabled
+      ? <WorkflowLaunchPanel key={workflowTab} rest={rest}
+          conversationId={conversationId}
+          workspaceId={workspaceId || undefined}
+          initialTab={workflowTab} />
+      : notConnected,
     artifacts: status === "connected"
       ? <ArtifactsPanel rest={rest} conversationId={conversationId} bare />
       : notConnected,
@@ -1912,6 +1930,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         { id: "dlg-conversations", label: "Open conversations dialog", run: () => openDialog("conversations") },
         { id: "dlg-workspace", label: "Open workspace dialog", run: () => openDialog("workspace") },
         { id: "dlg-workflow", label: "Open workflow dialog", run: () => openDialog("workflow") },
+        ...(workflowsEnabled && status === "connected" ? [
+          { id: "run-workflow", label: "Run workflow…",
+            run: () => { setWorkflowTab("run"); openDialog("workflows"); } },
+          { id: "create-workflow", label: "Create workflow…",
+            run: () => { setWorkflowTab("create"); openDialog("workflows"); } },
+        ] : []),
         { id: "dlg-prompts", label: "Open prompt library", run: () => openDialog("prompts") },
         // B7: insert a saved prompt into the composer via ⌘K
         // (search matches title + body snippet).

@@ -29,6 +29,7 @@ async fn setup() -> (axum::Router, String, std::path::PathBuf) {
         acp_tunnel_token: None,
         remote_acp_url: None,
         max_artifact_bytes: 1024 * 1024,
+        workflows_enabled: false,
     };
     let state = build_state(cfg).await.unwrap();
     let token = std::fs::read_to_string(dir.join("lake/bootstrap-api-key.txt"))
@@ -216,6 +217,7 @@ async fn relative_lake_dir_yields_absolute_acp_cwd() {
         acp_tunnel_token: None,
         remote_acp_url: None,
         max_artifact_bytes: 1024 * 1024,
+        workflows_enabled: false,
     };
     let state = build_state(cfg).await.unwrap();
     assert!(state.cfg.lake_dir.is_absolute(), "lake_dir must absolutize");

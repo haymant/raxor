@@ -1,5 +1,19 @@
 # Decisions log
 
+- 2026-12-25 WORKFLOW-ADR accepted (LI) — E7 REVERSED: Petri/workflow
+  is no longer projection-only permanently. Deterministic executable
+  workflows land as Slice 1 (docs/WORKFLOW-ADR.md §15.1-7) behind
+  opt-in `RAXOR_WORKFLOWS=1` (off: endpoints 404, UI hides
+  Run/Create workflow, projection intact). Defaults: JSON import +
+  form publish, readonly xyflow viewer distinct from projection,
+  per-owner templates/runs (no sharing), secrets as references only,
+  separate palette launch (profiles do not dispatch workflows),
+  handlers builtin.validate/map/join/copy_artifact +
+  raxor.agent_task registered (typed stub failure until Pilot).
+  The ACP-run Petri projection remains observability-only; E6
+  hosted world remains deferred. Pilot (ACP task, gates, conversion)
+  and RIGA waves R2/R4/R5 are not claimed.
+
 - 2026-12-24 Workspace model: reusable registered workspaces (host-scoped
   canonical root, UNIQUE(host_id, root_path)); conversations.primary_workspace_id
   + primary_worktree_id; per-conversation worktree under

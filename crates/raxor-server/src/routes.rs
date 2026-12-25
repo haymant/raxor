@@ -1612,8 +1612,10 @@ pub async fn release_lease(
     Ok(Json(row.unwrap_or(json!({}))).into_response())
 }
 
-pub async fn health() -> Response {
-    Json(json!({"status": "ok", "service": "raxor-server"})).into_response()
+pub async fn health(State(st): State<AppState>) -> Response {
+    Json(json!({"status": "ok", "service": "raxor-server",
+                "workflows_enabled": st.cfg.workflows_enabled}))
+    .into_response()
 }
 
 pub async fn readiness(State(st): State<AppState>) -> ApiResult {

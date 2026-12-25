@@ -9,6 +9,7 @@ pub mod openapi;
 pub use raxor_protocol as protocol;
 pub mod remote;
 pub mod routes;
+pub mod workflows;
 
 use axum::http::{header, HeaderValue, Method};
 use axum::{
@@ -75,7 +76,12 @@ pub fn cors_layer(public_origin: Option<&str>) -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            axum::http::HeaderName::from_static("idempotency-key"),
+        ])
         .max_age(std::time::Duration::from_secs(3600))
 }
 
@@ -95,6 +101,9 @@ pub struct AppState {
             std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>,
         >,
     >,
+    /// Workflow runs with a live in-process worker (spawn dedup;
+    /// claim safety itself is transactional, see workflows.rs).
+    pub workflow_workers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
@@ -108,6 +117,7 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         acp: crate::bridge::AcpRegistry::default(),
         frontend_mcp: frontend_mcp::FrontendMcpState::default(),
         git_status_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        workflow_workers: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
     })
 }
 
@@ -129,6 +139,39 @@ pub fn router(state: AppState) -> Router {
             post(frontend_mcp::post_call_result),
         )
         .route("/api/v1/health", get(routes::health))
+        // WORKFLOW-ADR Slice 1: executable templates/runs (404 when
+        // RAXOR_WORKFLOWS is off). Registered before the generic
+        // {entity} routes so static segments win.
+        .route("/api/v1/workflow-handlers", get(workflows::list_handlers))
+        .route(
+            "/api/v1/workflow-templates",
+            get(workflows::list_templates).post(workflows::create_template),
+        )
+        .route(
+            "/api/v1/workflow-templates/{id}",
+            get(workflows::get_template),
+        )
+        .route(
+            "/api/v1/workflow-templates/{id}/revisions",
+            post(workflows::create_revision),
+        )
+        .route(
+            "/api/v1/workflow-templates/{id}/revisions/{revision_id}/publish",
+            post(workflows::publish_revision),
+        )
+        .route(
+            "/api/v1/workflow-runs",
+            get(workflows::list_runs).post(workflows::create_run),
+        )
+        .route("/api/v1/workflow-runs/{id}", get(workflows::get_run))
+        .route(
+            "/api/v1/workflow-runs/{id}/events",
+            get(workflows::run_events_sse),
+        )
+        .route(
+            "/api/v1/workflow-runs/{id}/cancel",
+            post(workflows::cancel_run),
+        )
         .route("/api/v1/readiness", get(routes::readiness))
         .route("/api/v1/openapi.json", get(routes::openapi))
         .route(
@@ -260,6 +303,7 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     let bind = cfg.bind.clone();
     let state = build_state(cfg).await?;
     spawn_maintenance(state.clone());
+    workflows::resume_workflow_runs(&state).await;
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("raxor-server listening on {bind}");

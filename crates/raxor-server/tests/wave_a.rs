@@ -38,6 +38,7 @@ async fn setup_with_origin(
         acp_tunnel_token: None,
         remote_acp_url: None,
         max_artifact_bytes: 1024 * 1024,
+        workflows_enabled: false,
     };
     let state = build_state(cfg).await.unwrap();
     let token = std::fs::read_to_string(dir.join("lake/bootstrap-api-key.txt"))
