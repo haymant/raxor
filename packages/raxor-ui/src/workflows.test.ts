@@ -11,7 +11,8 @@ import {
   editorAddPlace, editorAddTransition, editorConnect,
   editorDeleteSelection, editorRenameNode, editorRenameColorSet,
   colorSetsOf, colorSetHue, workflowVariables, handlerIconKind,
-  splitHandlerKey, emptyDefinition,
+  splitHandlerKey, emptyDefinition, editedLlmDraft, isPrefilledDraftText, truncateNodeLabel,
+  transitionInstructionText,
 } from "./workflows.js";
 
 describe("executable workflow UI helpers", () => {
@@ -405,5 +406,62 @@ describe("diagram-centric editor helpers", () => {
       namespace: "com.example.text", name: "word_count",
     });
     expect(splitHandlerKey("nodot")).toBeNull();
+  });
+});
+
+describe("conversion proposal mode helpers", () => {
+  it("revise/propose sends llm_draft only when the user edited it", () => {
+    // Prefilled converted JSON, unedited: re-propose
+    // deterministically, never send the server its own proposal
+    // back as an llm_draft (self-rejection, silent no-op revise).
+    const prefilled = proposalDraftJson({
+      definition: { places: [], transitions: [{ key: "a" }] },
+      classifications: [],
+    });
+    expect(editedLlmDraft(false, prefilled)).toEqual({ ok: true });
+    expect(editedLlmDraft(false, "")).toEqual({ ok: true });
+    expect(editedLlmDraft(true, "  ")).toEqual({ ok: true });
+    const edited = editedLlmDraft(true, '{"definition":{"places":[]}}');
+    expect(edited.ok && edited.draft.definition.places).toEqual([]);
+    // CodeMirror prefill sync fires onChange with exactly the
+    // prefilled text: that is not a user edit.
+    const proposal = {
+      definition: { places: [], transitions: [{ key: "a" }] },
+      classifications: [],
+    };
+    expect(isPrefilledDraftText(proposal, prefilled)).toBe(true);
+    expect(isPrefilledDraftText(proposal, prefilled + " ")).toBe(false);
+    expect(isPrefilledDraftText(null, "")).toBe(false);
+    const bad = editedLlmDraft(true, "{nope");
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.error).toContain("LLM draft JSON");
+  });
+
+  it("node labels ellipsize; instruction text surfaces for inspector", () => {
+    const script = "find the smallest file ".repeat(20);
+    expect(truncateNodeLabel(script, 28)).toHaveLength(28);
+    expect(truncateNodeLabel(script, 28).endsWith("…")).toBe(true);
+    expect(truncateNodeLabel("  a\n b  ")).toBe("a b");
+    expect(transitionInstructionText({
+      key: "t", handler_key: "raxor.agent_task",
+      args: { profile_id: "default", instruction: "do the thing" },
+    })).toBe("do the thing");
+    expect(transitionInstructionText({
+      key: "t", handler_key: "demo.echo", label: script, args: {},
+    })).toBe(script.trim());
+    expect(transitionInstructionText({
+      key: "t", handler_key: "builtin.map", label: "Map", args: {},
+    })).toBe("");
+    // buildExecutableNet boxes are key + handler only, truncated.
+    const { nodes } = buildExecutableNet({
+      places: [{ key: "start", is_start: true }],
+      transitions: [{ key: "step", handler_key: "raxor.agent_task",
+        label: script, args: { instruction: script } }],
+      arcs: [{ from: "start", to: "step" }],
+    });
+    const label = String(nodes.find((n) => n.id === "step")?.data.label);
+    expect(label).toContain("step");
+    expect(label).toContain("raxor.agent_task");
+    expect(label).not.toContain("smallest");
   });
 });

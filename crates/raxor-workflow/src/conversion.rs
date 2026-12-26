@@ -28,8 +28,16 @@
 //! Every transition gets a side-effect classification
 //! (`pure` / `local_idempotent` / `external_non_idempotent`) shown
 //! before publish, with a retry/idempotency policy or an explicit
-//! `requires_user_review` flag. Unknown tools classify as
-//! `external_non_idempotent` + review-required.
+//! `requires_user_review` flag. A classification is
+//! `max(source-tool effect, registered handler effect)` — never a
+//! downgrade of the handler that will run — so tool transitions
+//! compiled to `raxor.agent_task` are always
+//! `external_non_idempotent`, max 1 attempt, no blind retry, even
+//! when the source tool looked read-only (that signal is kept as
+//! an annotation). Unknown tools additionally require review.
+//! Shell/python/node scripts recovered from tool calls are carried
+//! as `script_draft` annotations for the handler-registry draft
+//! flow (see [`ScriptDraft`]); labels stay short and script-free.
 use crate::template::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -234,9 +242,14 @@ fn sanitize_args(v: &Value, depth: usize, redacted: &mut bool) -> Value {
 }
 
 /// Classify a source tool by name. Read-only-looking tools are
-/// `local_idempotent` (safe to retry); mutating or unknown tools are
+/// `local_idempotent`; mutating or unknown tools are
 /// `external_non_idempotent`, unknown ones also review-required:
 /// a displayed tool call is never inferred safe to repeat (§6.2).
+/// This is only the *tool* signal: a transition's classification is
+/// `max(tool effect, registered handler effect)` and must never
+/// claim to be safer than the handler that will actually run (a
+/// read-looking tool compiled to `raxor.agent_task` is still
+/// `external_non_idempotent`, max 1 attempt, no blind retry).
 pub fn classify_tool_name(name: &str) -> (EffectClass, bool, Option<String>) {
     let n = name.to_lowercase();
     let seg: Vec<&str> = n
@@ -267,10 +280,312 @@ pub fn classify_tool_name(name: &str) -> (EffectClass, bool, Option<String>) {
         (
             EffectClass::LocalIdempotent,
             false,
-            Some("read-only: idempotent, retry up to 2 attempts".into()),
+            Some(
+                "source tool looked read-only (local_idempotent as a tool); \
+                 the executing handler's class still governs retries"
+                    .into(),
+            ),
         )
     } else {
         (EffectClass::ExternalNonIdempotent, true, None)
+    }
+}
+
+pub fn effect_class_name(effect: EffectClass) -> &'static str {
+    match effect {
+        EffectClass::Pure => "pure",
+        EffectClass::LocalIdempotent => "local_idempotent",
+        EffectClass::ExternalNonIdempotent => "external_non_idempotent",
+    }
+}
+
+/// The more conservative of two effect classes. Classifications are
+/// built with this so they can upgrade but never downgrade the
+/// registered handler's class (the invariant `validate_llm_draft`
+/// enforces on untrusted drafts — the compiler must satisfy it too,
+/// since the UI round-trips its own output back as an `llm_draft`).
+pub fn max_effect_class(a: EffectClass, b: EffectClass) -> EffectClass {
+    if effect_rank(a) >= effect_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
+/// A script recovered from a shell/python/node tool call (heredoc
+/// or `-c`/`-e`), carried as a `script_draft` classification
+/// annotation so it can be turned into a real script handler via
+/// the handler-registry draft flow. It is deliberately NOT wired
+/// to a pinned handler here: registry drafts are uncommitted
+/// worktree branches with no pin/current registration (the user
+/// reviews, commits, and syncs them), and a recovered script does
+/// not yet speak the handler stdin-envelope/JSON-stdout contract,
+/// so auto-registering it during proposal compilation would both
+/// side-effect git on every propose/revise and pin something that
+/// cannot run as-is. Until then the transition stays an agent task.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptDraft {
+    /// `python` | `bash` | `typescript` (the registry's
+    /// `ScriptLanguage` names; node sources map to `typescript`,
+    /// which is what the registry runs under node).
+    pub language: &'static str,
+    /// Interpreter as invoked in the source (`python3`, `bash`,
+    /// `node`, ...), for labels.
+    pub interpreter: String,
+    pub source: String,
+    /// True when the recovered source may be incomplete (no
+    /// closing heredoc delimiter / size cap hit).
+    pub truncated: bool,
+}
+
+const MAX_SCRIPT_DRAFT_CHARS: usize = 8000;
+/// Transition labels are diagram box text: first line only, capped.
+const MAX_LABEL_CHARS: usize = 48;
+
+fn interpreter_language(token: &str) -> Option<(&'static str, String)> {
+    let base = token.rsplit('/').next().unwrap_or(token);
+    let base = base.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ';' | '('));
+    let language = if base == "python" || base.starts_with("python3") || base.starts_with("python2")
+    {
+        "python"
+    } else if matches!(base, "bash" | "sh" | "zsh" | "dash") {
+        "bash"
+    } else if matches!(base, "node" | "tsx" | "ts-node" | "deno" | "bun") {
+        "typescript"
+    } else {
+        return None;
+    };
+    Some((language, base.to_string()))
+}
+
+/// Interpreter heading a command in a prefix, skipping env
+/// assignments and `sudo`/`env` wrappers. Compound commands
+/// (`cd x && python3 - <<'PY'`) check each `&&`/`;`/`|` segment's
+/// head token, last segment first (the heredoc/inline payload
+/// attaches to the final command); a mere mention of an
+/// interpreter as another command's argument does not count.
+fn command_interpreter(prefix: &str) -> Option<(&'static str, String)> {
+    let segments: Vec<&str> = prefix
+        .split([';', '|', '&'])
+        .collect();
+    for segment in segments.iter().rev() {
+        for token in segment.split_whitespace() {
+            if token.contains('=') && !token.starts_with('-') {
+                continue; // VAR=value assignment
+            }
+            if matches!(token, "sudo" | "env" | "command" | "time") {
+                continue;
+            }
+            if let Some(found) = interpreter_language(token) {
+                return Some(found);
+            }
+            break; // head token is some other command
+        }
+    }
+    None
+}
+
+fn heredoc_script(text: &str) -> Option<ScriptDraft> {
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some(at) = line.find("<<") else { continue };
+        // `<<<` herestring is not a heredoc body.
+        if line[at..].starts_with("<<<") {
+            continue;
+        }
+        let Some((language, interpreter)) = command_interpreter(&line[..at]) else {
+            continue;
+        };
+        let rest = line[at + 2..].trim_start_matches('-').trim_start();
+        let rest = rest.strip_prefix(['\'', '"']).unwrap_or(rest);
+        let delim: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if delim.is_empty() {
+            continue;
+        }
+        let mut body: Vec<&str> = Vec::new();
+        let mut closed = false;
+        for next in lines.by_ref() {
+            if next.trim() == delim {
+                closed = true;
+                break;
+            }
+            body.push(next);
+        }
+        let source = body.join("\n");
+        if source.trim().is_empty() {
+            continue;
+        }
+        let truncated = !closed || source.chars().count() > MAX_SCRIPT_DRAFT_CHARS;
+        return Some(ScriptDraft {
+            language,
+            interpreter,
+            source: truncate_chars(&source, MAX_SCRIPT_DRAFT_CHARS),
+            truncated,
+        });
+    }
+    None
+}
+
+/// `python3 -c '...'`, `bash -c "..."`, `node -e '...'` (also
+/// `--eval`). The quoted payload is the script source.
+fn inline_script(text: &str) -> Option<ScriptDraft> {
+    let first_line = text.lines().next().unwrap_or("");
+    let (language, interpreter) = command_interpreter(first_line)?;
+    let flag = match language {
+        "typescript" => ["-e", "--eval"].as_slice(),
+        "bash" => ["-c", "-lc"].as_slice(),
+        _ => ["-c"].as_slice(),
+    };
+    // Find the flag as a standalone token before the first quote
+    // (so a `-c` inside some other argument's payload does not
+    // count), then take the quoted remainder of the whole text
+    // (payloads may span lines).
+    let search_limit = text.find(['\'', '"']).unwrap_or(text.len());
+    let mut search_from = 0usize;
+    loop {
+        if search_from >= search_limit {
+            return None;
+        }
+        let rest = &text[search_from..search_limit];
+        let mut found: Option<(usize, usize)> = None; // (flag end, _)
+        for f in flag {
+            if let Some(at) = rest.find(f) {
+                let before_ok = at == 0 || rest[..at].ends_with(|c: char| c.is_whitespace());
+                let after = &rest[at + f.len()..];
+                let after_ok = after.starts_with(|c: char| c.is_whitespace());
+                if before_ok && after_ok {
+                    let end = search_from + at + f.len();
+                    if found.is_none_or(|(e, _)| end < e) {
+                        found = Some((end, 0));
+                    }
+                }
+            }
+        }
+        let (flag_end, _) = found?;
+        let payload = text[flag_end..].trim_start();
+        let mut chars = payload.chars();
+        let quote = chars.next()?;
+        if quote != '\'' && quote != '"' {
+            search_from = flag_end;
+            continue;
+        }
+        let inner = &payload[quote.len_utf8()..];
+        // Closing quote: for double quotes honour backslash escapes;
+        // single-quoted shell payloads have no escapes.
+        let mut end = None;
+        let mut escaped = false;
+        for (i, c) in inner.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' && quote == '"' {
+                escaped = true;
+            } else if c == quote {
+                end = Some(i);
+                break;
+            }
+        }
+        let (raw, closed) = match end {
+            Some(i) => (&inner[..i], true),
+            None => (inner, false),
+        };
+        let source = if quote == '"' {
+            raw.replace("\\\"", "\"")
+                .replace("\\$", "$")
+                .replace("\\\\", "\\")
+        } else {
+            raw.to_string()
+        };
+        if source.trim().is_empty() {
+            return None;
+        }
+        let truncated = !closed || source.chars().count() > MAX_SCRIPT_DRAFT_CHARS;
+        return Some(ScriptDraft {
+            language,
+            interpreter,
+            source: truncate_chars(&source, MAX_SCRIPT_DRAFT_CHARS),
+            truncated,
+        });
+    }
+}
+
+fn collect_arg_strings(v: &Value, depth: usize, out: &mut Vec<String>) {
+    if depth > 4 || out.len() >= 32 {
+        return;
+    }
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => {
+            for i in items {
+                collect_arg_strings(i, depth + 1, out);
+            }
+        }
+        Value::Object(map) => {
+            // Command-shaped keys first: they are where scripts live.
+            for key in ["command", "cmd", "script", "code", "input"] {
+                if let Some(val) = map.get(key) {
+                    collect_arg_strings(val, depth + 1, out);
+                }
+            }
+            for (k, val) in map {
+                if !matches!(k.as_str(), "command" | "cmd" | "script" | "code" | "input") {
+                    collect_arg_strings(val, depth + 1, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Detect a shell/python/node script inside a tool call. The tool
+/// name itself is a candidate: some agents surface the whole
+/// command (heredoc included) as the tool title. `args` should be
+/// the sanitized args so secret-shaped values stay redacted.
+pub fn detect_script_draft(tool_name: &str, args: &Value) -> Option<ScriptDraft> {
+    let mut candidates = vec![tool_name.to_string()];
+    collect_arg_strings(args, 0, &mut candidates);
+    for cand in &candidates {
+        if let Some(draft) = heredoc_script(cand) {
+            return Some(draft);
+        }
+    }
+    for cand in &candidates {
+        if let Some(draft) = inline_script(cand) {
+            return Some(draft);
+        }
+    }
+    None
+}
+
+/// Short diagram label for a tool transition: `Tool: python3
+/// script` for a recovered script, else the tool name's first line
+/// collapsed and capped at [`MAX_LABEL_CHARS`]. Script/command
+/// text never lands in the label; it stays in the transition's
+/// instruction args and the classification provenance.
+pub fn short_tool_label(tool_name: &str, draft: Option<&ScriptDraft>) -> String {
+    if let Some(draft) = draft {
+        return format!("Tool: {} script", draft.interpreter);
+    }
+    let first = tool_name.lines().next().unwrap_or("").trim();
+    let collapsed: String = first
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let name = if collapsed.is_empty() {
+        "unknown_tool".to_string()
+    } else {
+        collapsed
+    };
+    let budget = MAX_LABEL_CHARS - "Tool: ".len();
+    if name.chars().count() <= budget {
+        format!("Tool: {name}")
+    } else {
+        format!("Tool: {}…", truncate_chars(&name, budget - 1))
     }
 }
 
@@ -553,12 +868,21 @@ fn script_classification(
     source_refs: Vec<Value>,
     annotations: Vec<Value>,
 ) -> TransitionClassification {
+    // Classification is the registered handler's own class (the
+    // handler that will actually run), so it can never downgrade it.
     let effect = handler.spec.effect_class;
-    let review = handler.mutating || effect == EffectClass::ExternalNonIdempotent;
+    let review = handler.requires_approval();
     let mut reasons = Vec::new();
     if handler.mutating {
         reasons.push(format!(
             "script handler {} is mutating; durable approval gate applies at execution",
+            handler.spec.handler_key
+        ));
+    }
+    if handler.workspace_permission == "write" {
+        reasons.push(format!(
+            "script handler {} has workspace write permission; durable \
+             approval gate applies at execution",
             handler.spec.handler_key
         ));
     }
@@ -589,17 +913,26 @@ fn script_classification(
 }
 
 fn script_transition(key: String, handler: &RegisteredHandler, args: Value) -> TemplateTransition {
+    // Short diagram label: first line only, capped (handler names
+    // come from registry metadata and are not trusted to be short).
+    let raw_label = format!(
+        "{} ({})",
+        if handler.name.is_empty() {
+            handler.spec.handler_key.clone()
+        } else {
+            handler.name.clone()
+        },
+        handler.spec.handler_key
+    );
+    let first_line = raw_label.lines().next().unwrap_or("").trim();
+    let label = if first_line.chars().count() <= MAX_LABEL_CHARS {
+        first_line.to_string()
+    } else {
+        format!("{}…", truncate_chars(first_line, MAX_LABEL_CHARS - 1))
+    };
     TemplateTransition {
         key,
-        label: Some(format!(
-            "{} ({})",
-            if handler.name.is_empty() {
-                handler.spec.handler_key.clone()
-            } else {
-                handler.name.clone()
-            },
-            handler.spec.handler_key
-        )),
+        label: Some(label),
         handler_key: handler.spec.handler_key.clone(),
         handler_schema_version: handler.spec.schema_version,
         args,
@@ -768,11 +1101,16 @@ pub fn compile_deterministic_with_handlers(
                     ann["excerpt"] = json!(truncate_chars(final_answer, 280));
                     annotations.push(ann);
                 }
-                let classification =
-                    |key: &str, handler: &str, ann: Vec<Value>| TransitionClassification {
+                let classification = |key: &str, handler: &str, ann: Vec<Value>| {
+                    // Derived from the registered handler, never
+                    // hardcoded below it.
+                    let effect = lookup_handler(handler, 1)
+                        .map(|s| s.effect_class)
+                        .unwrap_or(EffectClass::ExternalNonIdempotent);
+                    TransitionClassification {
                         transition_key: key.into(),
                         handler_key: handler.into(),
-                        effect_class: EffectClass::LocalIdempotent,
+                        effect_class: max_effect_class(EffectClass::LocalIdempotent, effect),
                         idempotency_policy: Some(
                             "read-only workspace access; the run's workspace/worktree \
                              binding is the authorization grant; idempotent, \
@@ -786,7 +1124,8 @@ pub fn compile_deterministic_with_handlers(
                             "message_id": msg.id, "part_type": "user_message",
                         })],
                         annotations: ann,
-                    };
+                    }
+                };
                 validate_template(&definition)?;
                 return Ok(CompiledProposal {
                     executors: executors_for(&definition),
@@ -951,11 +1290,42 @@ pub fn compile_deterministic_with_handlers(
                     let mut redacted = false;
                     let args = sanitize_args(&p.part["args"], 0, &mut redacted);
                     let args_text = truncate_chars(&args.to_string(), MAX_INSTRUCTION_ARGS_CHARS);
-                    let (effect, mut review, policy) = classify_tool_name(&tool_name);
+                    // A shell/python/node script hiding in the tool
+                    // name/args: recovered as a script_draft
+                    // annotation (see ScriptDraft) and kept out of
+                    // the diagram label.
+                    let script_draft = detect_script_draft(&tool_name, &args);
+                    let label = short_tool_label(&tool_name, script_draft.as_ref());
+                    let display = label.strip_prefix("Tool: ").unwrap_or(&label).to_string();
+                    let (tool_effect, mut review, _tool_policy) = classify_tool_name(&tool_name);
+                    // Classification is max(tool, handler), never a
+                    // downgrade: this transition executes via
+                    // raxor.agent_task (external_non_idempotent), so
+                    // a read-looking source tool still gets external
+                    // / 1 attempt / no blind retry. The tool signal
+                    // is preserved as an annotation below.
+                    let handler_effect = lookup_handler("raxor.agent_task", 1)
+                        .map(|s| s.effect_class)
+                        .unwrap_or(EffectClass::ExternalNonIdempotent);
+                    let effect = max_effect_class(tool_effect, handler_effect);
+                    let policy = Some(if effect_rank(tool_effect) < effect_rank(handler_effect) {
+                        format!(
+                            "no blind retry: executes via raxor.agent_task ({}) \
+                             even though the source tool looked {}; unknown \
+                             external effects require reconciliation before \
+                             any re-attempt",
+                            effect_class_name(handler_effect),
+                            effect_class_name(tool_effect),
+                        )
+                    } else {
+                        "no blind retry: unknown external effects require \
+                         reconciliation before any re-attempt"
+                            .into()
+                    });
                     let mut reasons: Vec<String> = Vec::new();
                     if review {
                         reasons.push(format!(
-                            "tool {tool_name} is not recognized as read-only or \
+                            "tool {display} is not recognized as read-only or \
                              mutating; side effects unknown"
                         ));
                     }
@@ -967,7 +1337,7 @@ pub fn compile_deterministic_with_handlers(
                                 .into(),
                         );
                         warnings.push(format!(
-                            "tool {tool_name}: secret-shaped arguments redacted in proposal"
+                            "tool {display}: secret-shaped arguments redacted in proposal"
                         ));
                     }
                     if p.part["isError"].as_bool() == Some(true) {
@@ -979,8 +1349,8 @@ pub fn compile_deterministic_with_handlers(
                         );
                     }
                     let max_attempts = match effect {
-                        EffectClass::LocalIdempotent => 2,
-                        _ => 1,
+                        EffectClass::ExternalNonIdempotent => 1,
+                        _ => 2,
                     };
                     let key = format!("tool_{tool_count}");
                     if let Some((handler, score, matched)) =
@@ -994,7 +1364,7 @@ pub fn compile_deterministic_with_handlers(
                             }));
                         }
                         warnings.push(format!(
-                            "tool {tool_name} matched existing script handler {};                              compiled to the pinned handler instead of an agent task",
+                            "tool {display} matched existing script handler {};                              compiled to the pinned handler instead of an agent task",
                             handler.spec.handler_key
                         ));
                         let script_args = if args.is_object() {
@@ -1017,12 +1387,27 @@ pub fn compile_deterministic_with_handlers(
                         });
                         continue;
                     }
+                    // Script/command text lives in the instruction
+                    // (and the script_draft annotation), never in
+                    // the label.
+                    let script_section = match &script_draft {
+                        Some(draft) => format!(
+                            "The source tool ran this {} script:\n{}\n",
+                            draft.language, draft.source
+                        ),
+                        None if tool_name != display => format!(
+                            "Source tool name/command (truncated): {}\n",
+                            truncate_chars(&tool_name, 512)
+                        ),
+                        None => String::new(),
+                    };
                     let mut t = agent_transition(
                         key.clone(),
-                        format!("Tool: {tool_name}"),
+                        label,
                         format!(
                             "Perform the step the source conversation performed with \
-                             tool \"{tool_name}\" and arguments {args_text}. \
+                             tool \"{display}\" and arguments {args_text}. \
+                             {script_section}\
                              The prompt parameter carries the original request; \
                              adapt paths/values to the current workspace instead of \
                              replaying blindly, and report what you did."
@@ -1030,6 +1415,52 @@ pub fn compile_deterministic_with_handlers(
                         vec!["prompt".into()],
                     );
                     t.retry.max_attempts = max_attempts;
+                    let mut ann = std::mem::take(&mut annotations);
+                    if effect_rank(tool_effect) < effect_rank(handler_effect) {
+                        ann.push(json!({
+                            "note": format!(
+                                "source tool looked {} but the transition executes \
+                                 via raxor.agent_task ({}); classification is the \
+                                 max of the two and is never downgraded",
+                                effect_class_name(tool_effect),
+                                effect_class_name(handler_effect),
+                            ),
+                            "tool_effect_class": effect_class_name(tool_effect),
+                            "handler_effect_class": effect_class_name(handler_effect),
+                        }));
+                    }
+                    if let Some(draft) = &script_draft {
+                        ann.push(json!({
+                            "note": format!(
+                                "detected a {} script in the source tool call; \
+                                 carried as script_draft for the handler-registry \
+                                 draft flow (review, adapt to the handler \
+                                 stdin-envelope/JSON-stdout contract, commit and \
+                                 sync, then revise this proposal to pin it). \
+                                 Until then this transition executes via \
+                                 raxor.agent_task, not as a script handler",
+                                draft.language
+                            ),
+                            "script_draft": {
+                                "language": draft.language,
+                                "interpreter": draft.interpreter,
+                                "source": draft.source,
+                                "truncated": draft.truncated,
+                            },
+                        }));
+                        warnings.push(format!(
+                            "tool {display}: detected {} script in source tool \
+                             call; carried as a script_draft annotation — create \
+                             a script-handler draft from it to make this step \
+                             deterministic, otherwise it runs as an agent task{}",
+                            draft.language,
+                            if draft.truncated {
+                                " (recovered source may be truncated)"
+                            } else {
+                                ""
+                            },
+                        ));
+                    }
                     pending.push(Pending {
                         classification: TransitionClassification {
                             transition_key: key,
@@ -1040,7 +1471,7 @@ pub fn compile_deterministic_with_handlers(
                             requires_user_review: review,
                             review_reasons: reasons,
                             source_refs: vec![part_ref(m, p)],
-                            annotations: std::mem::take(&mut annotations),
+                            annotations: ann,
                         },
                         transition: t,
                     });
@@ -1546,9 +1977,20 @@ pub fn validate_llm_draft_with_handlers(
                             "effect_class_downgrade",
                             &format!("/transition_provenance/{}", t.key),
                             format!(
-                                "claimed effect class {claimed_effect} downgrades \
-                                 registered handler {} class; not accepted",
-                                t.handler_key
+                                "transition {} is claimed as {claimed_effect}, but \
+                                 its handler {} is registered as {} — a \
+                                 classification may not claim to be safer than \
+                                 the handler that will actually run, so this \
+                                 draft is rejected. To fix it, set \
+                                 transition_provenance effect_class for {} to \
+                                 {} (or remove effect_class to use the handler's \
+                                 class), or switch the transition to a handler \
+                                 registered as {claimed_effect}",
+                                t.key,
+                                t.handler_key,
+                                effect_class_name(handler_effect),
+                                t.key,
+                                effect_class_name(handler_effect),
                             ),
                         ));
                     }
@@ -1705,8 +2147,9 @@ mod tests {
         assert_eq!(def.params[0].default, Some(json!("Fix the failing test")));
         let keys: Vec<&str> = def.transitions.iter().map(|t| t.key.as_str()).collect();
         assert_eq!(keys, ["tool_1", "tool_2", "tool_3", "final_answer"]);
-        // Reasoning folded as annotation on first tool transition.
-        assert_eq!(compiled.classifications[0].annotations.len(), 1);
+        // Reasoning folded as annotation on first tool transition
+        // (plus the tool-vs-handler effect annotation below).
+        assert_eq!(compiled.classifications[0].annotations.len(), 2);
         assert_eq!(
             compiled.classifications[0].annotations[0]["part_type"],
             json!("reasoning")
@@ -1716,20 +2159,39 @@ mod tests {
         assert_eq!(r["message_id"], json!("m2"));
         assert_eq!(r["part_index"], json!(1));
         assert_eq!(r["tool_call_id"], json!("tc1"));
-        // Classifications: read=local_idempotent, shell=external,
-        // unknown=external+review with no policy.
+        // Classifications are max(tool, handler): every tool step
+        // runs via raxor.agent_task (external_non_idempotent), so
+        // even the read-looking tool is external / 1 attempt / no
+        // blind retry — never a downgrade of the handler. The
+        // read-only tool signal survives as an annotation.
         assert_eq!(
             compiled.classifications[0].effect_class,
-            EffectClass::LocalIdempotent
+            EffectClass::ExternalNonIdempotent
         );
-        assert_eq!(compiled.classifications[0].max_attempts, 2);
+        assert_eq!(compiled.classifications[0].max_attempts, 1);
+        assert_eq!(def.transitions[0].retry.max_attempts, 1);
+        assert!(compiled.classifications[0]
+            .idempotency_policy
+            .as_deref()
+            .is_some_and(|p| p.contains("no blind retry") && p.contains("local_idempotent")));
+        assert_eq!(
+            compiled.classifications[0].annotations[1]["tool_effect_class"],
+            json!("local_idempotent")
+        );
+        assert_eq!(
+            compiled.classifications[0].annotations[1]["handler_effect_class"],
+            json!("external_non_idempotent")
+        );
         assert_eq!(
             compiled.classifications[1].effect_class,
             EffectClass::ExternalNonIdempotent
         );
         assert!(compiled.classifications[1].requires_user_review); // redacted secret
         assert!(compiled.classifications[2].requires_user_review);
-        assert!(compiled.classifications[2].idempotency_policy.is_none());
+        assert!(compiled.classifications[2]
+            .idempotency_policy
+            .as_deref()
+            .is_some_and(|p| p.contains("no blind retry")));
         assert_eq!(compiled.classifications[3].effect_class, EffectClass::Pure);
         // Secret never embedded.
         let text = serde_json::to_string(def).unwrap();
@@ -1747,6 +2209,167 @@ mod tests {
         let mut changed = src.clone();
         changed.messages[0].text = "other".into();
         assert_ne!(changed.content_hash(), src.content_hash());
+    }
+
+    #[test]
+    fn smallest_file_heredoc_tool_compiles_without_downgrade() {
+        // LI scenario: "find smallest file in workspace and print
+        // first row", executed by the agent as a python3 heredoc
+        // whose whole command surfaced as the tool name. The
+        // script reads as read-only (find/read), but the compiled
+        // transition runs via raxor.agent_task, so classification
+        // must be external — the compiler's own output must
+        // survive the UI round-tripping it back as an llm_draft.
+        let command = "python3 - <<'PY'\n\
+            # find smallest file in workspace, read its first row\n\
+            import os\n\
+            files = [os.path.join(r, f) for r, _, fs in os.walk('.') for f in fs]\n\
+            smallest = min(files, key=os.path.getsize)\n\
+            print(open(smallest).readline())\n\
+            PY";
+        let src = ResolvedSource {
+            conversation_id: "conv-li".into(),
+            branch_id: Some("main".into()),
+            scope_kind: "prompt_unit".into(),
+            messages: vec![
+                SourceMessage {
+                    id: "m1".into(),
+                    role: "user".into(),
+                    branch_id: Some("main".into()),
+                    run_id: None,
+                    sequence: 1,
+                    text: "find smallest file in workspace and print first row".into(),
+                    parts: vec![],
+                },
+                SourceMessage {
+                    id: "m2".into(),
+                    role: "assistant".into(),
+                    branch_id: Some("main".into()),
+                    run_id: Some("r1".into()),
+                    sequence: 2,
+                    text: "a,b,c".into(),
+                    parts: vec![
+                        SourcePart {
+                            index: 0,
+                            part: json!({"type":"tool-call","toolCallId":"tc1",
+                                "toolName": command,
+                                "args":{"command": command}}),
+                        },
+                        SourcePart {
+                            index: 1,
+                            part: json!({"type":"text","text":"a,b,c"}),
+                        },
+                    ],
+                },
+            ],
+        };
+        // The tool alone looks read-only — that was the bug input.
+        assert_eq!(classify_tool_name(command).0, EffectClass::LocalIdempotent);
+        let compiled = compile_deterministic(&src, None).unwrap();
+        let def = &compiled.definition;
+        let keys: Vec<&str> = def.transitions.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["tool_1", "final_answer"]);
+        let tool = &def.transitions[0];
+        assert_eq!(tool.handler_key, "raxor.agent_task");
+        // Short, script-free label; script stays in instruction.
+        assert_eq!(tool.label.as_deref(), Some("Tool: python3 script"));
+        assert!(tool.label.as_ref().unwrap().chars().count() <= 48);
+        assert!(!tool.label.as_ref().unwrap().contains("import"));
+        assert!(tool.args["instruction"]
+            .as_str()
+            .unwrap()
+            .contains("smallest = min(files"));
+        assert_eq!(tool.retry.max_attempts, 1);
+        // Classification: external, 1 attempt, no blind retry, with
+        // the recovered script as a script_draft annotation.
+        let class = &compiled.classifications[0];
+        assert_eq!(class.effect_class, EffectClass::ExternalNonIdempotent);
+        assert_eq!(class.max_attempts, 1);
+        assert!(class
+            .idempotency_policy
+            .as_deref()
+            .is_some_and(|p| p.contains("no blind retry")));
+        let draft = class
+            .annotations
+            .iter()
+            .find_map(|a| a.get("script_draft"))
+            .expect("script_draft annotation");
+        assert_eq!(draft["language"], json!("python"));
+        assert!(draft["source"].as_str().unwrap().contains("import os"));
+        assert!(!draft["source"].as_str().unwrap().contains("<<'PY'"));
+        assert!(compiled.warnings.iter().any(|w| w.contains("script_draft")));
+        // Round-trip: the exact proposalDraftJson shape the UI
+        // sends back on revise/propose must validate.
+        let round_trip = json!({
+            "definition": serde_json::to_value(def).unwrap(),
+            "transition_provenance": compiled.classifications.iter().map(|c| json!({
+                "transition_key": c.transition_key,
+                "effect_class": effect_class_name(c.effect_class),
+                "source_refs": c.source_refs,
+            })).collect::<Vec<_>>(),
+        });
+        let validated = validate_llm_draft(&src, &round_trip).unwrap();
+        assert_eq!(
+            validated.classifications[0].effect_class,
+            EffectClass::ExternalNonIdempotent
+        );
+        // A genuine downgrade claim is still rejected, with a
+        // human-readable explanation of claimed vs handler.
+        let mut downgraded = round_trip.clone();
+        downgraded["transition_provenance"][0]["effect_class"] = json!("local_idempotent");
+        let errors = validate_llm_draft(&src, &downgraded).unwrap_err();
+        let downgrade = errors
+            .iter()
+            .find(|e| e.code == "effect_class_downgrade")
+            .expect("downgrade error");
+        assert_eq!(downgrade.path, "/transition_provenance/tool_1");
+        assert!(downgrade.message.contains("claimed as local_idempotent"));
+        assert!(downgrade.message.contains("raxor.agent_task"));
+        assert!(downgrade
+            .message
+            .contains("registered as external_non_idempotent"));
+        assert!(downgrade.message.contains("To fix it"));
+    }
+
+    #[test]
+    fn script_detection_and_label_sanitizing() {
+        let bash =
+            detect_script_draft("shell", &json!({"command": "bash -c 'ls -la | head'"})).unwrap();
+        assert_eq!(bash.language, "bash");
+        assert_eq!(bash.source, "ls -la | head");
+        assert_eq!(short_tool_label("shell", Some(&bash)), "Tool: bash script");
+        let node = detect_script_draft("shell", &json!({"command": "node -e \"console.log(1)\""}))
+            .unwrap();
+        assert_eq!(node.language, "typescript");
+        assert_eq!(node.interpreter, "node");
+        assert_eq!(node.source, "console.log(1)");
+        let heredoc =
+            detect_script_draft("shell", &json!({"command": "bash <<'EOS'\necho hi\nEOS"}))
+                .unwrap();
+        assert_eq!(heredoc.language, "bash");
+        assert_eq!(heredoc.source, "echo hi");
+        let compound = detect_script_draft(
+            "shell",
+            &json!({"command": "cd workspace && python3 - <<'PY'\nprint(1)\nPY"}),
+        )
+        .unwrap();
+        assert_eq!(compound.language, "python");
+        assert_eq!(compound.source, "print(1)");
+        // Plain commands and file-writing heredocs are not scripts.
+        assert!(detect_script_draft("shell", &json!({"command": "ls -la"})).is_none());
+        assert!(detect_script_draft(
+            "shell",
+            &json!({"command": "cat > out.txt <<'EOF'\nhi\nEOF"})
+        )
+        .is_none());
+        // Long / multi-line tool names collapse to a short label.
+        let label = short_tool_label(
+            "some_extremely_long_tool_name_that_goes_on_and_on_and_on\nsecond line",
+            None,
+        );
+        assert!(label.chars().count() <= 48, "{label}");
+        assert!(!label.contains("second"));
+        assert_eq!(short_tool_label("read_file", None), "Tool: read_file");
     }
 
     #[test]

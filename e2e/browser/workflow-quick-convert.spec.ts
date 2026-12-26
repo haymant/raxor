@@ -136,8 +136,20 @@ test("quick convert: latest prompt -> publish -> run now -> first line",
     await expect(review).toBeVisible({ timeout: 10_000 });
     await expect(dialog.locator('[data-slot="workflow-proposal-status"]'))
       .toContainText("validated");
+    // Proposal mode: graph in the MAIN canvas, Conversion panel in
+    // the inspector, no overlay card / second diagram.
+    await expect(dialog.getByRole("dialog",
+      { name: "From conversation" })).toHaveCount(0);
+    await expect(dialog.locator('[data-slot="workflow-overlay"]'))
+      .toHaveCount(0);
+    await expect(dialog.locator('[data-slot="workflow-proposal-banner"]'))
+      .toContainText("Proposal — readonly review, not executable");
+    await expect(dialog.locator('[data-slot="workflow-editor-canvas"]'))
+      .toContainText("builtin.latest_file");
+    await expect(dialog.locator('[data-slot="workflow-editor-canvas"]'))
+      .toContainText("builtin.read_first_line");
     await expect(dialog.locator('[data-slot="executable-workflow-viewer"]'))
-      .toBeVisible();
+      .toHaveCount(0);
     await expect(dialog.locator('[data-slot="workflow-proposal-params"]'))
       .toContainText("directory");
     await expect(dialog.locator('[data-slot="workflow-proposal-params"]'))

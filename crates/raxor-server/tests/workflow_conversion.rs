@@ -262,8 +262,22 @@ async fn prompt_unit_proposal_review_publish_never_executable() {
     assert!(!def.to_string().contains("sk-secret"));
     assert!(!def.to_string().contains("delete_file"));
     // Classifications shown pre-publish with policies/review flags.
+    // Tool steps run via raxor.agent_task (external_non_idempotent):
+    // classification is max(tool, handler), so the read-looking
+    // tool is external / 1 attempt / no blind retry, with the
+    // read-only tool signal kept as an annotation — the proposal
+    // round-trips through llm_draft validation without a
+    // self-inflicted effect_class_downgrade.
     let classes = proposal["classifications"].as_array().unwrap();
-    assert_eq!(classes[0]["effect_class"], json!("local_idempotent"));
+    assert_eq!(classes[0]["effect_class"], json!("external_non_idempotent"));
+    assert_eq!(classes[0]["max_attempts"], json!(1));
+    assert!(classes[0]["idempotency_policy"]
+        .as_str()
+        .is_some_and(|p| p.contains("no blind retry")));
+    assert_eq!(
+        classes[0]["annotations"][1]["tool_effect_class"],
+        json!("local_idempotent")
+    );
     assert_eq!(classes[0]["source_refs"][0]["tool_call_id"], json!("tc1"));
     assert_eq!(
         classes[0]["annotations"][0]["part_type"],
@@ -272,7 +286,9 @@ async fn prompt_unit_proposal_review_publish_never_executable() {
     assert_eq!(classes[1]["effect_class"], json!("external_non_idempotent"));
     assert!(classes[1]["idempotency_policy"].is_string());
     assert_eq!(classes[2]["requires_user_review"], json!(true));
-    assert!(classes[2]["idempotency_policy"].is_null());
+    assert!(classes[2]["idempotency_policy"]
+        .as_str()
+        .is_some_and(|p| p.contains("no blind retry")));
     assert_eq!(classes[3]["effect_class"], json!("pure"));
     assert!(proposal["executors"]
         .as_array()

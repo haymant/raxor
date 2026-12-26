@@ -270,6 +270,36 @@ export interface ExecutableNet {
   edges: Edge[];
 }
 
+/** Ellipsize a node label to a fixed budget (canvas boxes are
+ *  key + handler only; full text belongs in the inspector). */
+export function truncateNodeLabel(text: unknown, max = 44): string {
+  const flat = String(text ?? "").replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, Math.max(1, max - 1))}…` : flat;
+}
+
+/** Readable instruction/script text for a transition, for the
+ *  inspector selection panel: agent_task instruction/prompt, script
+ *  source/command args, and a long label (conversion sometimes
+ *  parks the whole instruction there). Empty when none. */
+export function transitionInstructionText(transition: any): string {
+  if (!transition) return "";
+  const args = transition.args ?? {};
+  const parts: string[] = [];
+  const push = (value: unknown) => {
+    if (typeof value === "string" && value.trim()
+        && !parts.includes(value.trim())) parts.push(value.trim());
+  };
+  push(args.instruction);
+  push(args.prompt);
+  push(args.script);
+  push(args.script_source);
+  push(args.code);
+  push(args.command);
+  if (typeof transition.label === "string"
+      && transition.label.trim().length > 60) push(transition.label);
+  return parts.join("\n\n");
+}
+
 /** Build the readonly xyflow graph for a pinned template + run
  * marking. Places are circles with token counts; transitions are
  * rectangles colored by their latest execution status. */
@@ -320,7 +350,7 @@ export function buildExecutableNet(
         id: place.key,
         position: position(place.key),
         data: {
-          label: `${place.label ?? place.key}${active ? ` ●${active}` : ""}${failed ? ` ✕${failed}` : ""}`,
+          label: `${truncateNodeLabel(place.label ?? place.key, 24)}${active ? ` ●${active}` : ""}${failed ? ` ✕${failed}` : ""}`,
         },
         style: {
           borderRadius: 999,
@@ -349,7 +379,10 @@ export function buildExecutableNet(
         id: transition.key,
         position: position(transition.key),
         data: {
-          label: `${transition.label ?? transition.key}\n${transition.handler_key} · ${status}`,
+          // Key + handler only: a long label (often the full
+          // instruction/script) must never blow up the box; the
+          // full text lives in the inspector selection panel.
+          label: `${truncateNodeLabel(transition.key, 28)}\n${truncateNodeLabel(transition.handler_key, 28)} · ${status}`,
         },
         style: {
           borderRadius: 6,
@@ -362,6 +395,7 @@ export function buildExecutableNet(
               : "transparent",
           fontSize: 12,
           whiteSpace: "pre-line" as const,
+          overflow: "hidden",
           textAlign: "center" as const,
         },
       } satisfies Node;
@@ -882,10 +916,11 @@ export function ProposalReview({ proposal }: { proposal: any }) {
         <p key={i} className="hint" role="note">Warning: {w}</p>
       ))}
       {proposal.definition ? (
-        <ExecutableWorkflowView
-          definition={proposal.definition}
-          status={`proposal ${proposal.status} — readonly review, not executable`}
-        />
+        <p className="hint" data-slot="workflow-proposal-canvas-note">
+          Graph shown in the main canvas — readonly review, not
+          executable. Click a transition there to inspect its
+          instruction/script here.
+        </p>
       ) : null}
       {(proposal.definition?.params ?? []).length ? (
         <p className="hint" data-slot="workflow-proposal-params">
@@ -957,7 +992,7 @@ export function ProposalReview({ proposal }: { proposal: any }) {
           {shortId(proposal.workflow_template_revision_id)} of template{" "}
           {shortId(proposal.workflow_template_id)} (hash{" "}
           {String(proposal.definition_hash ?? "").slice(0, 12)}…) — run it
-          now below, or later from the Run workflow tab.
+          now below, or later from the editor toolbar.
         </p>
       ) : null}
     </div>
@@ -979,8 +1014,33 @@ export function proposalDraftJson(proposal: any): string {
   }, null, 2);
 }
 
+/** The llm_draft to send with propose/revise, if any. Only a
+ *  user-EDITED draft is sent: the advanced editor is prefilled
+ *  with the converted proposal JSON, and sending that back as an
+ *  llm_draft makes the server reject its own proposal (the old
+ *  "Revise proposal does nothing" bug — the error rendered below
+ *  the fold). Unedited revise re-proposes deterministically from
+ *  the edited name/scope instead. */
+/** True when the advanced editor text is exactly the prefilled
+ *  converted JSON. CodeMirror's controlled-value sync fires
+ *  onChange for the prefill itself, so without this guard the
+ *  dirty flag flips on every proposal and revise sends the
+ *  server its own JSON back as an llm_draft. */
+export function isPrefilledDraftText(proposal: any, text: string): boolean {
+  return text !== "" && text === proposalDraftJson(proposal);
+}
+
+export function editedLlmDraft(
+  dirty: boolean, text: string,
+): { ok: true; draft?: any } | { ok: false; error: string } {
+  if (!dirty || !text.trim()) return { ok: true };
+  const parsed = parseTemplateImport(text);
+  if (!parsed.ok) return { ok: false, error: `LLM draft JSON: ${parsed.error}` };
+  return { ok: true, draft: parsed.value };
+}
+
 export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
-  quick = false, onPublished, onRunLaunched }: {
+  quick = false, onPublished, onRunLaunched, onProposalChange }: {
   rest: RestFn;
   conversationId: string;
   /** Bound workspace for Run-now (conversation binding is the
@@ -992,6 +1052,9 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
   quick?: boolean;
   onPublished?: () => void;
   onRunLaunched?: (workflowRunId: string) => void;
+  /** Proposal lifted to the editor: its definition renders in the
+   *  MAIN diagram canvas (readonly review), not in this panel. */
+  onProposalChange?: (proposal: any) => void;
 }) {
   const [messages, setMessages] = useState<any[]>([]);
   const [kind, setKind] = useState<ConversionScopeKind>("prompt_unit");
@@ -1005,6 +1068,9 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
   const [proposal, setProposal] = useState<any>(null);
   const [ack, setAck] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<
+    "" | "propose" | "revise" | "publish">("");
+  const feedbackRef = useRef<HTMLDivElement | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   // Quick mode hides the scope picker until asked; manual mode is
@@ -1024,7 +1090,18 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
     if (proposal?.definition && !llmDraftDirtyRef.current) {
       setLlmDraftText(proposalDraftJson(proposal));
     }
+    if (proposal) onProposalChange?.(proposal);
+    // onProposalChange is a stable parent setter wrapper.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [proposal]);
+  // Errors/notices render in the feedback block beside the
+  // propose/revise buttons; scroll it into view so a failure is
+  // never a silent no-op below the fold.
+  useEffect(() => {
+    if (error || notice) {
+      feedbackRef.current?.scrollIntoView({ block: "nearest" });
+    }
+  }, [error, notice]);
 
   useEffect(() => {
     let live = true;
@@ -1073,17 +1150,19 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
     scope: any, nameOverride?: string, revise = false,
   ) => {
     let llmDraft: any;
-    if (!nameOverride && llmDraftText.trim()) {
-      const parsed = parseTemplateImport(llmDraftText);
-      if (!parsed.ok) {
-        setError(`LLM draft JSON: ${parsed.error}`);
+    if (!nameOverride) {
+      const edited = editedLlmDraft(llmDraftDirtyRef.current, llmDraftText);
+      if (!edited.ok) {
+        setNotice("");
+        setError(edited.error);
         return;
       }
-      llmDraft = parsed.value;
+      llmDraft = edited.draft;
     }
     setBusy(true);
+    setBusyAction(revise ? "revise" : "propose");
     setError("");
-    setNotice("");
+    setNotice(revise ? "Revising proposal…" : "Proposing workflow…");
     setAck(false);
     setRun(null);
     try {
@@ -1107,13 +1186,21 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
       }
       llmDraftDirtyRef.current = false;
       setProposal(body);
+      // Keep the name field in sync (quick convert proposed with
+      // an auto name) so a later manual revise sends it back
+      // instead of silently renaming to the server default.
+      setName((prev) => prev || body.name || nameOverride || prev);
       setNotice(body.status === "validated"
-        ? "Proposal validated — review classifications, then publish explicitly."
+        ? `${revise ? "Proposal revised" : "Proposal validated"}`
+          + `${body.name ? ` — “${body.name}”` : ""}`
+          + " — review the graph in the main canvas and the"
+          + " classifications below, then publish explicitly."
         : "Proposal rejected — validation errors are listed below.");
     } catch (e: any) {
       setError(`Proposal failed: ${e?.message ?? e}`);
     } finally {
       setBusy(false);
+      setBusyAction("");
     }
   }, [llmDraftText, name, conversationId, proposal, rest]);
 
@@ -1128,6 +1215,7 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
       }),
     });
     if (!built.ok) {
+      setNotice("");
       setError(built.error);
       return;
     }
@@ -1138,7 +1226,9 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
   const publish = useCallback(async () => {
     if (!proposal?.id) return;
     setBusy(true);
+    setBusyAction("publish");
     setError("");
+    setNotice("Publishing immutable revision…");
     try {
       const res = await rest(`/workflow-proposals/${proposal.id}/publish`, {
         method: "POST",
@@ -1152,12 +1242,14 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
       setProposal(body);
       setRunParamValues(paramDefaultValues(body.definition?.params ?? []));
       setNotice("Published immutable revision — the proposal itself never ran. "
-        + "Run it now below, or later from the Run workflow tab.");
+        + "Run it now below, or exit proposal mode and run it from "
+        + "the editor toolbar.");
       onPublished?.();
     } catch (e: any) {
       setError(`Publish failed: ${e?.message ?? e}`);
     } finally {
       setBusy(false);
+      setBusyAction("");
     }
   }, [proposal, ack, rest, onPublished]);
 
@@ -1232,8 +1324,36 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
   const flags = proposalReviewFlags(proposal);
   const runSpecs: WorkflowParamSpec[] = proposal?.definition?.params ?? [];
   const resultText = workflowRunResultText(run);
+  // Busy/notice/error feedback beside the action buttons (never
+  // only at the panel bottom, below the fold).
+  const feedback = (
+    <div ref={feedbackRef} data-slot="workflow-convert-feedback"
+      aria-live="polite">
+      {busy ? (
+        <p className="hint" role="status" data-slot="workflow-convert-busy">
+          {busyAction === "revise" ? "Revising proposal…"
+            : busyAction === "publish" ? "Publishing…"
+            : "Proposing workflow…"}
+        </p>
+      ) : null}
+      {notice && !busy ? (
+        <p className="hint" role="status"
+          data-slot="workflow-convert-notice">{notice}</p>
+      ) : null}
+      {error ? (
+        <p className="rx-error" role="alert"
+          data-slot="workflow-convert-error">{error}</p>
+      ) : null}
+    </div>
+  );
   return (
-    <div data-slot="workflow-convert" aria-label="Create workflow from this conversation">
+    <div className="rx-wf-convert-panel" data-slot="workflow-convert"
+      aria-label="Create workflow from this conversation">
+      <p className="rx-wf-convert-head">
+        <WandSparkles size={14} /> <strong>Conversion</strong>
+        <span className="hint"> proposal mode — graph in the main
+          canvas, readonly until published</span>
+      </p>
       {quick && !manual ? (
         <div data-slot="workflow-quick-convert">
           <p className="hint">
@@ -1244,13 +1364,11 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
             classifications, then Publish and Run now. Nothing runs
             until you publish.
           </p>
-          {busy && !proposal ? (
-            <p className="hint" role="status">Proposing workflow…</p>
-          ) : null}
           <button type="button" className="btn btn-ghost"
             onClick={() => setManual(true)}>
             Choose scope manually…
           </button>
+          {feedback}
         </div>
       ) : (
         <p className="hint">
@@ -1331,18 +1449,21 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
           onChange={(e) => setName(e.target.value)}
           placeholder="Workflow from conversation" />
       </label>
-      <div style={{ display: "flex", gap: 8 }}>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
         <button type="button" className="btn btn-primary" disabled={busy}
+          aria-busy={busyAction === "propose"}
           onClick={() => void propose(false)}>
-          Propose workflow
+          {busyAction === "propose" ? "Proposing…" : "Propose workflow"}
         </button>
         {proposal && proposal.status !== "published" ? (
           <button type="button" className="btn btn-ghost" disabled={busy}
+            aria-busy={busyAction === "revise"}
             onClick={() => void propose(true)}>
-            Revise proposal
+            {busyAction === "revise" ? "Revising…" : "Revise proposal"}
           </button>
         ) : null}
       </div>
+      {feedback}
       </>) : null}
       <ProposalReview proposal={proposal} />
       <details className="rx-advanced" data-slot="workflow-llm-draft">
@@ -1359,12 +1480,14 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
           ariaLabel="LLM draft JSON"
           placeholder='{"definition": {...}, "transition_provenance": [...]}'
           onChange={(v) => {
-            llmDraftDirtyRef.current = true;
+            // Prefill sync is not a user edit (see
+            // isPrefilledDraftText); only real edits mark dirty.
+            llmDraftDirtyRef.current = !isPrefilledDraftText(proposal, v);
             setLlmDraftText(v);
           }} />
         <button type="button" className="btn btn-ghost" disabled={busy}
           onClick={() => void propose(!!proposal?.id)}>
-          Re-validate edited JSON
+          {busy ? "Validating…" : "Re-validate edited JSON"}
         </button>
       </details>
       {proposal?.status === "validated" ? (
@@ -1379,8 +1502,10 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
           ) : null}
           <button type="button" className="btn btn-primary"
             disabled={busy || (flags.length > 0 && !ack)}
+            aria-busy={busyAction === "publish"}
             onClick={() => void publish()}>
-            {quick && !manual ? "Publish" : "Publish immutable revision"}
+            {busyAction === "publish" ? "Publishing…"
+              : quick && !manual ? "Publish" : "Publish immutable revision"}
           </button>
         </>
       ) : null}
@@ -1419,12 +1544,6 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
           </button>
           {run ? (
             <>
-              <ExecutableWorkflowView
-                definition={run.definition ?? proposal.definition}
-                tokens={run.tokens}
-                executions={run.transition_executions}
-                status={run.status}
-              />
               <p className="hint" role="status"
                 data-slot="workflow-run-now-status">
                 Run {run.workflow_run_id} · {run.status}
@@ -1439,8 +1558,6 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
           ) : null}
         </div>
       ) : null}
-      {notice ? <p className="hint" role="status">{notice}</p> : null}
-      {error ? <p className="rx-error" role="alert">{error}</p> : null}
     </div>
   );
 }
@@ -1606,8 +1723,10 @@ export function WorkflowTelemetryPanel({ rest, run, onChanged }: {
  * textual — handler args, guard, script source, parameters,
  * variables, color sets — lives in a collapsible inspector side
  * panel. A transition box shows only its key, an icon, and the
- * handler key; never script/args. Run / publish / import / convert
- * are small overlay dialogs over the canvas.
+ * handler key; never script/args. Run / publish / import are
+ * small overlay dialogs over the canvas; conversion is a
+ * proposal mode: Conversion panel in the inspector, proposal
+ * graph in this same canvas as a readonly review.
  *
  * The draft is a plain template definition (server re-validates on
  * publish). Color sets are the distinct `color_set` values on
@@ -1852,7 +1971,7 @@ function JsonField({ label, value, rows = 4, onApply }: {
   );
 }
 
-type EditorOverlay = "run" | "publish" | "import" | "convert" | null;
+type EditorOverlay = "run" | "publish" | "import" | null;
 
 export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   initialTab = "run", quickConvert = false, onRunLaunched }: {
@@ -1860,7 +1979,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   conversationId: string;
   workspaceId?: string;
   initialTab?: "run" | "create" | "convert";
-  /** Open the convert overlay in one-click quick mode. */
+  /** Open in proposal mode, one-click quick convert. */
   quickConvert?: boolean;
   /** Run launched: host presents it in the chat body and may
    *  close this dialog (diagram/inspector only). */
@@ -1873,8 +1992,16 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   const [dirty, setDirty] = useState(false);
   const [selection, setSelection] = useState<EditorSelection>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [overlay, setOverlay] = useState<EditorOverlay>(
-    initialTab === "convert" ? "convert" : null);
+  const [overlay, setOverlay] = useState<EditorOverlay>(null);
+  // Proposal mode (conversion redesign): the inspector switches to
+  // the Conversion panel and the proposal definition renders in
+  // the MAIN canvas as a readonly review — no separate overlay
+  // card with its own diagram. The template draft underneath is
+  // untouched; exiting returns to it.
+  const [proposalMode, setProposalMode] = useState(initialTab === "convert");
+  const [convertMounted, setConvertMounted] =
+    useState(initialTab === "convert");
+  const [proposal, setProposal] = useState<any>(null);
   const [positions, setPositions] =
     useState<Record<string, { x: number; y: number }>>({});
   const [loadNonce, setLoadNonce] = useState(0);
@@ -1912,6 +2039,22 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
     setDraft(next);
     setDirty(true);
   }, []);
+
+  const enterProposalMode = useCallback(() => {
+    setConvertMounted(true);
+    setProposalMode(true);
+    setInspectorOpen(true);
+    setOverlay(null);
+    setSelection(null);
+  }, []);
+  const exitProposalMode = useCallback(() => {
+    setProposalMode(false);
+    setSelection(null);
+  }, []);
+  /** What the main canvas shows: the proposal definition in
+   *  proposal mode (once proposed), else the template draft. */
+  const canvasDef = proposalMode && proposal?.definition
+    ? proposal.definition : draft;
 
   const refreshTemplates = useCallback(async () => {
     try {
@@ -2192,21 +2335,24 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
 
   // ---- canvas graph: key + handler icon/key only on transitions ----
   const { nodes, edges } = useMemo(() => {
-    const base = buildExecutableNet(draft, run?.tokens ?? [],
-      run?.transition_executions ?? []);
+    const base = buildExecutableNet(canvasDef,
+      proposalMode ? [] : run?.tokens ?? [],
+      proposalMode ? [] : run?.transition_executions ?? []);
     const basePos = new Map(base.nodes.map((n) => [n.id, n.position]));
-    const tokenCount = (key: string) => (run?.tokens ?? [])
+    const tokenCount = (key: string) => (proposalMode ? [] : run?.tokens ?? [])
       .filter((t: any) => t.place_key === key && t.state === "active").length;
-    const execStatus = (key: string) => [...(run?.transition_executions ?? [])]
-      .reverse().find((e: any) => e.transition_key === key)?.status;
+    const execStatus = (key: string) => (proposalMode
+      ? undefined
+      : [...(run?.transition_executions ?? [])]
+        .reverse().find((e: any) => e.transition_key === key)?.status);
     const editorNodes: Node[] = [
-      ...(draft.places ?? []).map((place: any) => {
+      ...(canvasDef.places ?? []).map((place: any) => {
         const tokens = tokenCount(place.key);
         const hue = place.color_set ? colorSetHue(place.color_set) : null;
         return {
           id: place.key,
-          position: positions[place.key] ?? basePos.get(place.key)
-            ?? { x: 0, y: 0 },
+          position: (proposalMode ? undefined : positions[place.key])
+            ?? basePos.get(place.key) ?? { x: 0, y: 0 },
           selected: selection?.kind === "place" && selection.key === place.key,
           sourcePosition: Position.Right, targetPosition: Position.Left,
           data: {
@@ -2218,7 +2364,9 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
                   <span className="rx-wf-token-dot" aria-hidden
                     style={{ background: `hsl(${hue} 70% 55%)` }} />
                 ) : null}
-                {place.label ?? place.key}
+                <span className="rx-wf-place-key-text">
+                  {place.label ?? place.key}
+                </span>
                 {tokens ? ` ●${tokens}` : ""}
               </span>
             ),
@@ -2233,7 +2381,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
           },
         } satisfies Node;
       }),
-      ...(draft.transitions ?? []).map((transition: any) => {
+      ...(canvasDef.transitions ?? []).map((transition: any) => {
         const kind = handlerIconKind(transition.handler_key);
         const status = execStatus(transition.key);
         const color = status === "completed" ? "#2e7d32"
@@ -2242,20 +2390,24 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
           : "var(--rx-muted, #888)";
         return {
           id: transition.key,
-          position: positions[transition.key] ?? basePos.get(transition.key)
-            ?? { x: 0, y: 0 },
+          position: (proposalMode ? undefined : positions[transition.key])
+            ?? basePos.get(transition.key) ?? { x: 0, y: 0 },
           selected: selection?.kind === "transition"
             && selection.key === transition.key,
           sourcePosition: Position.Right, targetPosition: Position.Left,
           data: {
             label: (
               <span className="rx-wf-transition-label"
-                title={`${transition.key} · ${transition.handler_key}`}>
+                title={`${transition.key} · ${transition.handler_key}`
+                  + (transition.label && transition.label !== transition.key
+                    ? ` · ${truncateNodeLabel(transition.label, 120)}` : "")}>
                 <span className="rx-wf-transition-key">
                   {kind === "script" ? <CodeXml size={13} />
                     : kind === "agent" ? <Bot size={13} />
                     : <Wrench size={13} />}
-                  {transition.label ?? transition.key}
+                  <span className="rx-wf-transition-key-text">
+                    {transition.key}
+                  </span>
                 </span>
                 <span className="rx-wf-transition-handler">
                   {transition.handler_key}
@@ -2274,7 +2426,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
         } satisfies Node;
       }),
     ];
-    const editorEdges: Edge[] = (draft.arcs ?? []).map((arc: any, i: number) => ({
+    const editorEdges: Edge[] = (canvasDef.arcs ?? []).map((arc: any, i: number) => ({
       id: `arc-${i}-${arc.from}-${arc.to}`,
       source: arc.from,
       target: arc.to,
@@ -2285,15 +2437,15 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       markerEnd: { type: MarkerType.ArrowClosed },
     }));
     return { nodes: editorNodes, edges: editorEdges };
-  }, [draft, positions, selection, run]);
+  }, [canvasDef, positions, selection, run, proposalMode]);
 
   const selectedPlace = selection?.kind === "place"
-    ? (draft.places ?? []).find((p: any) => p.key === selection.key) : null;
+    ? (canvasDef.places ?? []).find((p: any) => p.key === selection.key) : null;
   const selectedTransition = selection?.kind === "transition"
-    ? (draft.transitions ?? []).find((t: any) => t.key === selection.key)
+    ? (canvasDef.transitions ?? []).find((t: any) => t.key === selection.key)
     : null;
   const selectedArc = selection?.kind === "arc"
-    ? (draft.arcs ?? []).find(
+    ? (canvasDef.arcs ?? []).find(
       (a: any) => a.from === selection.from && a.to === selection.to) : null;
   const colorSets = useMemo(
     () => colorSetsOf(draft, extraColorSets), [draft, extraColorSets]);
@@ -2335,11 +2487,12 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   );
 
   return (
-    <div className="rx-wf-editor" aria-label="Run workflow"
-      data-slot="workflow-editor">
+    <div className={`rx-wf-editor${proposalMode ? " rx-wf-editor-proposal" : ""}`}
+      aria-label="Run workflow" data-slot="workflow-editor">
       <div className="rx-wf-toolbar" role="toolbar"
         aria-label="Workflow editor toolbar">
         <select className="rx-wf-template-select" value={selected?.id ?? ""}
+          disabled={proposalMode}
           aria-label="Workflow template" title="Published template"
           onChange={(e) => {
             const template = templates.find((t) => t.id === e.target.value);
@@ -2363,53 +2516,60 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
           title={requiredParamSpecs(paramSpecs).length
             ? "Run workflow (parameters required)"
             : "Run workflow now (all parameters have defaults)"}
-          disabled={busy || !published}
+          disabled={busy || !published || proposalMode}
           onClick={() => {
             if (requiredParamSpecs(paramSpecs).length) setOverlay("run");
             else void startRun();
           }}>
           <Play size={14} /> Run
         </button>
-        <span className="rx-wf-draft-name" title={draftName || "Untitled draft"}>
-          {draftName || "Untitled"}{dirty ? " ●" : ""}
+        <span className="rx-wf-draft-name"
+          title={proposalMode
+            ? `Proposal: ${proposal?.name ?? "from conversation"}`
+            : draftName || "Untitled draft"}>
+          {proposalMode
+            ? `Proposal: ${proposal?.name ?? "from conversation"}`
+            : <>{draftName || "Untitled"}{dirty ? " ●" : ""}</>}
         </span>
         <span className="rx-wf-toolbar-sep" aria-hidden />
-        <IconBtn label="Add place" onClick={() => {
+        <IconBtn label="Add place" disabled={proposalMode} onClick={() => {
           const added = editorAddPlace(draft);
           editDraft(added.def);
           setSelection({ kind: "place", key: added.key });
           setInspectorOpen(true);
         }}><CirclePlus size={15} /></IconBtn>
-        <IconBtn label="Add transition" onClick={() => {
+        <IconBtn label="Add transition" disabled={proposalMode} onClick={() => {
           const added = editorAddTransition(draft);
           editDraft(added.def);
           setSelection({ kind: "transition", key: added.key });
           setInspectorOpen(true);
         }}><SquarePlus size={15} /></IconBtn>
-        <IconBtn label="Delete selected" disabled={!selection}
+        <IconBtn label="Delete selected" disabled={!selection || proposalMode}
           onClick={() => {
             editDraft(editorDeleteSelection(draft, selection));
             setSelection(null);
           }}><Trash2 size={15} /></IconBtn>
         <span className="rx-wf-toolbar-sep" aria-hidden />
-        <IconBtn label="Parameters and variables"
+        <IconBtn label="Parameters and variables" disabled={proposalMode}
           onClick={() => setInspectorOpen(true)}>
           <SlidersHorizontal size={15} /></IconBtn>
-        <IconBtn label="Color sets" onClick={() => setInspectorOpen(true)}>
+        <IconBtn label="Color sets" disabled={proposalMode}
+          onClick={() => setInspectorOpen(true)}>
           <Palette size={15} /></IconBtn>
         <IconBtn label={inspectorOpen ? "Collapse inspector" : "Expand inspector"}
-          pressed={inspectorOpen}
+          pressed={inspectorOpen} disabled={proposalMode}
           onClick={() => setInspectorOpen((open) => !open)}>
           {inspectorOpen ? <PanelRightClose size={15} />
             : <PanelRight size={15} />}</IconBtn>
         <span className="rx-wf-toolbar-spacer" />
-        <IconBtn label="Create from conversation"
-          onClick={() => setOverlay("convert")}>
+        <IconBtn label="Create from conversation" pressed={proposalMode}
+          onClick={() => (proposalMode
+            ? exitProposalMode() : enterProposalMode())}>
           <WandSparkles size={15} /></IconBtn>
-        <IconBtn label="Import workflow JSON"
+        <IconBtn label="Import workflow JSON" disabled={proposalMode}
           onClick={() => setOverlay("import")}>
           <Import size={15} /></IconBtn>
-        <IconBtn label="Publish workflow"
+        <IconBtn label="Publish workflow" disabled={proposalMode}
           onClick={() => setOverlay("publish")}>
           <Rocket size={15} /></IconBtn>
       </div>
@@ -2418,14 +2578,18 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
         <div className="rx-wf-canvas" aria-label="Executable workflow diagram"
           data-slot="workflow-editor-canvas">
           <ReactFlow
-            key={loadNonce}
+            key={proposalMode
+              ? `proposal-${proposal?.id ?? "pending"}`
+              : `draft-${loadNonce}`}
             nodes={nodes}
             edges={edges}
             fitView
+            nodesDraggable={!proposalMode}
+            nodesConnectable={!proposalMode}
             deleteKeyCode={null}
             proOptions={{ hideAttribution: true }}
             onNodeClick={(_, node) => {
-              const isPlace = (draft.places ?? [])
+              const isPlace = (canvasDef.places ?? [])
                 .some((p: any) => p.key === node.id);
               setSelection({
                 kind: isPlace ? "place" : "transition", key: node.id,
@@ -2441,6 +2605,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
               ...prev, [node.id]: node.position,
             }))}
             onConnect={(connection) => {
+              if (proposalMode) return;
               if (!connection.source || !connection.target) return;
               const result = editorConnect(
                 draft, connection.source, connection.target);
@@ -2452,13 +2617,28 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
             <Background />
             <Controls showInteractive={false} />
           </ReactFlow>
-          {!templates.length ? (
+          {proposalMode ? (
+            <div className="rx-wf-proposal-banner" role="status"
+              data-slot="workflow-proposal-banner">
+              <span className="rx-wf-proposal-badge">
+                {proposal?.definition
+                  ? "Proposal — readonly review, not executable"
+                  : "Conversion — pick a scope to propose a workflow"}
+              </span>
+              <button type="button" className="btn btn-ghost"
+                data-slot="workflow-exit-proposal"
+                onClick={exitProposalMode}>
+                Exit proposal mode
+              </button>
+            </div>
+          ) : null}
+          {!templates.length && !proposalMode ? (
             <p className="hint rx-wf-canvas-hint">
               No published templates yet — edit the net, then publish
               (rocket) or import JSON.
             </p>
           ) : null}
-          {run ? (
+          {run && !proposalMode ? (
             <p className="hint rx-wf-canvas-hint" role="status">
               Run {run.status} · revision {run.template_revision}
             </p>
@@ -2554,17 +2734,71 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
             </div>
           </>), true) : null}
 
-          {overlay === "convert" ? overlayCard("From conversation", (
-            <WorkflowConvertPanel rest={rest} conversationId={conversationId}
-              workspaceId={workspaceId} quick={quickConvert}
-              onPublished={() => void refreshTemplates()}
-              onRunLaunched={onRunLaunched} />
-          ), true) : null}
         </div>
 
         {inspectorOpen ? (
           <aside className="rx-wf-inspector" aria-label="Workflow inspector"
             data-slot="workflow-inspector">
+            {convertMounted ? (
+              <div hidden={!proposalMode} className="rx-wf-convert-wrap">
+                <WorkflowConvertPanel rest={rest}
+                  conversationId={conversationId}
+                  workspaceId={workspaceId} quick={quickConvert}
+                  onPublished={() => void refreshTemplates()}
+                  onRunLaunched={onRunLaunched}
+                  onProposalChange={setProposal} />
+                {proposalMode ? (
+                  <details open className="rx-wf-inspector-section"
+                    data-slot="workflow-proposal-selection">
+                    <summary>Selection (readonly)</summary>
+                    {!selection ? (
+                      <p className="hint">
+                        Click a place or transition in the canvas to
+                        inspect it. Editing, connecting and deleting
+                        are disabled in proposal mode.
+                      </p>
+                    ) : null}
+                    {selectedPlace ? (
+                      <p className="hint">
+                        Place <code>{selectedPlace.key}</code>
+                        {selectedPlace.label
+                          ? <> · {selectedPlace.label}</> : null}
+                        {selectedPlace.is_start ? " · start" : ""}
+                        {selectedPlace.is_end ? " · end" : ""}
+                        {selectedPlace.color_set
+                          ? ` · color set ${selectedPlace.color_set}` : ""}
+                      </p>
+                    ) : null}
+                    {selectedTransition ? (<>
+                      <p className="hint">
+                        Transition <code>{selectedTransition.key}</code>
+                        {" · "}<code>{selectedTransition.handler_key}</code>
+                        {selectedTransition.label
+                            && selectedTransition.label !== selectedTransition.key
+                          ? <> · {selectedTransition.label}</> : null}
+                      </p>
+                      {transitionInstructionText(selectedTransition) ? (
+                        <pre className="rx-wf-instruction" role="note"
+                          data-slot="workflow-transition-instruction">
+                          {transitionInstructionText(selectedTransition)}
+                        </pre>
+                      ) : null}
+                      <pre className="rx-wf-readonly-args"
+                        data-slot="workflow-transition-args">
+                        {JSON.stringify(selectedTransition.args ?? {}, null, 2)}
+                      </pre>
+                    </>) : null}
+                    {selectedArc ? (
+                      <p className="hint">
+                        Arc <code>{selectedArc.from} → {selectedArc.to}</code>
+                        {selectedArc.read ? " · read arc" : ""}
+                      </p>
+                    ) : null}
+                  </details>
+                ) : null}
+              </div>
+            ) : null}
+            {!proposalMode ? (<>
             <details open className="rx-wf-inspector-section">
               <summary>Selection</summary>
               {!selection ? (
@@ -2649,6 +2883,15 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
                       : "Builtin handler — no script; configure via args."}
                   </p>
                 )}
+                {transitionInstructionText(selectedTransition) ? (
+                  <div>
+                    <span className="hint">Instruction / script</span>
+                    <pre className="rx-wf-instruction" role="note"
+                      data-slot="workflow-transition-instruction">
+                      {transitionInstructionText(selectedTransition)}
+                    </pre>
+                  </div>
+                ) : null}
                 <JsonField key={`${selectedTransition.key}-args`}
                   label="Args JSON" value={selectedTransition.args ?? {}}
                   onApply={(value) => patchTransition(
@@ -2872,6 +3115,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
               ) : null}
             </details>
             ) : null}
+            </>) : null}
           </aside>
         ) : null}
       </div>
