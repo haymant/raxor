@@ -719,3 +719,35 @@ Automated: Playwright `e2e/browser/workflow-unwired-fixes.spec.ts`
 | R1 | Slash workflows | `/r[Latest file · first row] show the first row` | slash menu entries; steps + output in chat; human errors | no |
 | 13 | Quick convert + workflow profile | `find last file in the workspace and show first row of it`, then header Convert-to-workflow icon; or Add workflow profile + send | Run-workflow dialog review → Publish → Run now result; composer Workflow hint | no |
 | — | Publish-as-revision + rename/archive; LLM usage/Petri | publish same draft twice; pencil/archive icons; direct-LLM prompt → Activity + Workflow dialogs | one template rev 2, `/r` once; request-delta usage; Petri `p:done` | no |
+
+## Evidence checklist for LI (TEST-PROFILE.md)
+
+Paste back one block per item (format in docs/TEST-PROFILE.md).
+Until then the corresponding waves are VM-green / awaiting LI
+evidence, not green.
+
+- [ ] L1 Copilot live: connect, prompt with tool+approval,
+  elicitation question, queue while streaming, Mode/Model/Effort
+  pills (N/A where unexposed), frontend-tools MCP call.
+  Expected: each renders/answers in-thread; approval resumes the
+  same prompt. Evidence: screenshot + any error text verbatim.
+- [ ] L2 OpenCode live: Model pill shows model, prompt/tool/
+  approval round-trip. Expected: as L1 minus Copilot-only shapes.
+- [ ] L3 Real model (oMLX/MLX-LM/Ollama/LM Studio): health check,
+  streaming chat, tool loop read+edit-with-approval, workflow
+  agent_task, autonomous Verify & publish judge verdict.
+  Command: `curl http://127.0.0.1:8000/v1/models` (port per
+  server) + steps in Direct LLM / Wave A / Wave C sections.
+  Expected: usage recorded (or unknown, never zero), edit gated.
+- [ ] L4 Mac build: `cargo run -p raxor-server` warning-free;
+  Tauri app launches if built; traffic-light window controls.
+- [ ] L5 Real history: convert one real prompt unit, dry-run,
+  publish, `/r[...]` run; effects/leases panel populated.
+  Expected: 2+ succeeded effects, released leases, output in chat.
+- [ ] L6 Postgres live (if/when used): server against real PG,
+  migrations apply, workflow run completes.
+- [ ] L7 UX acceptance: ribbon tooltips fully visible, workflow
+  editor diagram+inspector, chat run view, conversion proposal
+  in main diagram — at your normal window width. Screenshot any
+  busy/clipped surface.
+- [ ] X1–X5 external: RELEASE-SETUP.md E1–E5 checklists.

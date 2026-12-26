@@ -79,19 +79,29 @@ unreviewed code. Every wave below preserves it.
   revision proposal; recurring-sequence mining with stats; outcome
   feedback into repair. Gate: equivalence evidence required same as new
   workflows; mining proposals are opt-in, never auto-published.
+  Test split (TEST-PROFILE.md): V build/test on VM; green requires
+  L5 real-history calibration evidence from LI.
 - **R4 — Sandboxed executor backend.** Container/micro-VM execution for
   bash/MCP/script handlers behind existing handler interface; quotas,
   network policy. Gate: escape tests (symlink, path traversal, network
-  egress) pass; core tools unchanged.
+  egress) pass; core tools unchanged. Test split: backend/policy
+  V on VM, escape gate is L4 blocked-on-Mac (sandbox-exec) — VM
+  cannot run bwrap/Docker, gate must not be waived or faked.
 - **R5 — Package format + install UX.** Bundle workflow+handlers+skills+
   prompts, capability manifest, signed content hashes, install = grant
   review. Gate: third-party package cannot exceed declared effects in
-  tests. Depends on R4.
+  tests. Depends on R4. Test split: format/signing/install V;
+  enforcement evidence inherits R4 L4 gate; X6 signing-key
+  custody is LI's decision.
 - **R6 — Service workflows.** Long-running instances, health/logs/ports,
-  artifact preview. Gate: lifecycle e2e; resource quotas enforced.
+  artifact preview. Gate: lifecycle e2e; resource quotas enforced. Test split:
+  lifecycle V; quotas partial until R4; L4 Mac port/process
+  evidence for green.
 - **R7 — Marketplace/discovery.** Index over git/npm-style sources with
   provenance display. Gate: R5 trust model proven locally first; no
   central hosting required initially (federated git registries).
+  Test split: federated index V over local git repos; green
+  requires L5 one real external package; X7 only if centralised.
 - **Research track (parallel, uncommitted):** contract language for
   transitions, state-space verification of bounded colored nets,
   rattle-like verified subset. Gate: scoped, checkable claims only.
@@ -105,3 +115,9 @@ marketplace and self-improvement demand, and honest scoping of proof
 claims. RAXOR's advantage over pi is precisely the permissioned,
 provenance-carrying core; the RSI loop is safe exactly to the extent that
 core stays small, trusted, and outside the recursion.
+
+## Test responsibility
+
+Per docs/TEST-PROFILE.md: VM-green is not green. R1/R2 are
+VM-green / awaiting LI evidence (L7); R3–R7 gates above name
+their V vs L/X evidence explicitly.
