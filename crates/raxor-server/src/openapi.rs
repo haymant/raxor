@@ -93,6 +93,13 @@ pub fn document() -> Value {
         "/api/v1/services/{id}/artifacts",
         "/api/v1/services/{id}/preview",
         "/api/v1/services/{id}/preview/{path}",
+        "/api/v1/marketplace/sources",
+        "/api/v1/marketplace/sources/{id}",
+        "/api/v1/marketplace/sources/{id}/refresh",
+        "/api/v1/marketplace/refresh",
+        "/api/v1/marketplace/entries",
+        "/api/v1/marketplace/entries/{id}",
+        "/api/v1/marketplace/entries/{id}/preview",
         "/api/v1/workflow-patterns/mine",
         "/api/v1/workflow-patterns",
         "/api/v1/workflow-patterns/{id}/dismiss",
@@ -290,6 +297,62 @@ pub fn document() -> Value {
                 "400": {"description": "Invalid source/health/port"},
                 "403": {"description": "package_grant_denied for package handlers"},
                 "409": {"description": "port_conflict or unpublished template"}
+            }
+        }));
+    }
+    // RSI R7 marketplace (docs/MARKETPLACE.md): federated
+    // discovery sources + cached entries. Non-GET marketplace
+    // endpoints need the approve scope; install itself is the
+    // R5 POST /api/v1/packages/install grant review.
+    if let Some(entry) = map
+        .get_mut("/api/v1/marketplace/sources")
+        .and_then(|v| v.as_object_mut())
+    {
+        entry.insert("post".into(), json!({
+            "summary": "Add a federated discovery source (git repo / local index file / http(s) index URL) and refresh it; no central hosting",
+            "requestBody": {"required": true, "content": {
+                "application/json": {"schema": {
+                    "type": "object", "required": ["kind", "location"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "kind": {"enum": ["git", "file", "http"]},
+                        "location": {"type": "string",
+                            "description": "git: local path/bare repo/file:// or remote URL; file: index file or directory path; http: index URL"},
+                        "ref": {"type": "string",
+                            "description": "git branch/tag/commit (default HEAD)"},
+                        "index_path": {"type": "string", "default": "raxor-index.json"},
+                        "refresh": {"type": "boolean", "default": true}
+                    }}}}},
+            "responses": {
+                "201": {"description": "Source with refresh status (error status keeps the source for retry)"},
+                "400": {"description": "Invalid kind/location/ref/index_path"},
+                "409": {"description": "Source already added"}
+            }
+        }));
+        entry.insert("get".into(), json!({
+            "summary": "List discovery sources with refresh status, commit, entry count, stale flag",
+            "responses": {"200": {"description": "Sources"}}
+        }));
+    }
+    if let Some(entry) = map
+        .get_mut("/api/v1/marketplace/entries")
+        .and_then(|v| v.as_object_mut())
+    {
+        entry.insert("get".into(), json!({
+            "summary": "Discovery search/filter over the refreshed cache (q, tag, effect, network, workspace, trust, installable, source_id, sort) with signer/digest/declared-effects provenance and install relation; reads only, never installs",
+            "responses": {"200": {"description": "Cached entries with trust labels"}}
+        }));
+    }
+    if let Some(entry) = map
+        .get_mut("/api/v1/marketplace/entries/{id}/preview")
+        .and_then(|v| v.as_object_mut())
+    {
+        entry.insert("post".into(), json!({
+            "summary": "Install handoff: cached bundle + exact R5 grant-review preview + source provenance (no writes, never auto-installs; approve via POST /api/v1/packages/install)",
+            "responses": {
+                "200": {"description": "Entry, R5 preview, bundle, handoff instructions"},
+                "404": {"description": "No such entry"},
+                "409": {"description": "Bundle was not fetched at refresh"}
             }
         }));
     }

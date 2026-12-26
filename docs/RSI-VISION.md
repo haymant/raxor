@@ -25,7 +25,7 @@ unreviewed code. Every wave below preserves it.
 | # | Vision point | Practicality | Distance | Evidence / gap |
 |---|---|---|---|---|
 | 1 | Core loop + core tools like pi | High — done in substance | **Have (partial polish)** | Wave A `3072391`: function-calling loop, builtin read/write/edit/grep/glob/bash under grants/approvals (`crates/raxor-server/src/llm.rs`, `llm_tools.rs`), stdio MCP client, compaction, usage. Vs pi: RAXOR core is heavier (server+DB+UI) but permissioned — a feature, not a gap. Missing vs pi: hot-reloadable in-process extensions (by design — see 5), multi-provider breadth (OpenAI-compatible only; pi-ai has 20+), TUI. |
-| 2 | Workflow registry → marketplace like pi packages | High for registry; marketplace is a trust problem, not a tech problem | **Partial** | Have: git handler registry, local repo auto-init, namespace dirs, per-handler `handler.toml`, pinned commit+hash, merge strategy (`handler_registry.rs`, `docs/HANDLER-REGISTRY.md`), workflow export/import, immutable revisions, and R5 packages (`docs/PACKAGES.md`): signed bundle of templates+handlers+skills+prompts, capability manifest, install grant review, update/remove, provenance. Missing: discovery index (R7), signer trust store / Sigstore custody (X6). Pi's model (npm/git, full permissions, "review before installing") is exactly what RAXOR must improve on: install = grant review against declared effect classes. |
+| 2 | Workflow registry → marketplace like pi packages | High for registry; marketplace is a trust problem, not a tech problem | **Partial** | Have: git handler registry, local repo auto-init, namespace dirs, per-handler `handler.toml`, pinned commit+hash, merge strategy (`handler_registry.rs`, `docs/HANDLER-REGISTRY.md`), workflow export/import, immutable revisions, and R5 packages (`docs/PACKAGES.md`): signed bundle of templates+handlers+skills+prompts, capability manifest, install grant review, update/remove, provenance. Discovery index landed as R7 federated marketplace (`docs/MARKETPLACE.md`); missing: signer trust store / Sigstore custody (X6). Pi's model (npm/git, full permissions, "review before installing") is exactly what RAXOR must improve on: install = grant review against declared effect classes. |
 | 3 | Learn/convert history → new or enhanced workflows | High for conversion; "enhance existing" and proactive learning are the frontier | **Partial, closest to done** | Have: deterministic conversion compiler with provenance (`crates/raxor-workflow/src/conversion.rs`), LLM-draft validation, dry-run equivalence + bounded repair + publish-on-pass (`autonomous.rs`, `docs/WORKFLOW-AUTONOMOUS.md`), and R3 (VM-green/awaiting L5, `docs/WORKFLOW-R3.md`): (a) enhancement diff → revision proposal bound to the target, equivalence + held-out variant evidence required to publish; (b) pattern mining across conversations/runs with frequency/success stats, opt-in proposals, never auto-published, Improve-workflows UI panel; (c) outcome feedback — failed/cancelled/edited runs distilled into repair signals feeding autonomous repair; (d) heredoc/inline scripts adapted to the stdin/JSON contract as tested drafts in the local handler repo, commit/pin only on explicit user action, never pushed. Remaining: L5 real-history calibration of mining/enhancement; held-out expectations are user-supplied. |
 | 4 | Static Petri validation / dynamic testing / future proof (rattle-like) | Static: high. Dynamic: have. Proof: research-grade, scoped claims only | **Partial** | Have: structural validation (`validate_template*`), effect-class invariants, guard AST, dry-run dynamic testing with pinned input + equivalence. Missing static analyses that are cheap and valuable: reachability/dead transitions, unbounded token accumulation, join-policy liveness (can this net deadlock?), guard satisfiability, effect-class dataflow (does a readonly claim hold transitively?). Colored-net state-space exploration is feasible for bounded nets; unbounded/agent_task transitions make full verification undecidable in general — the honest claim is "verified properties over the deterministic skeleton, agent steps as opaque transitions with contracts". A rattle-style verified language is a multi-year research bet; the practical path is contracts + property tests + state-space checks on the skeleton. |
 | 5 | Workflow as anything: web app, backend service, sandbox dev env; sandboxed bash/MCP as workflow, not core | High for service/sandbox shapes; "anything" needs lifecycle, not just execution | **Partial** | Have: deterministic + agent_task transitions, script handlers (py/ts/bash), dry-run sandbox (git worktree/copy), frontend-tools MCP, and R6 service workflows (`docs/SERVICE-WORKFLOWS.md`): long-running instances from a template's script transition or a pinned handler, durable lifecycle state machine, port allocation/conflicts, health checks, bounded logs, local-only artifact preview, restart policies. Missing: container/micro-VM executor backend, non-local hosting. R4 added the OS-sandbox executor backend (sandbox-exec/bwrap, quotas, network policy, fail-closed) behind handler/bash/MCP/service execution; default remains explicit `none` and the escape gate is L4 blocked-on-Mac, so enforcement is not yet proven. This is the correct place for sandboxing: an executor backend behind the handler interface, so core stays small like pi. |
@@ -146,11 +146,22 @@ unreviewed code. Every wave below preserves it.
   lifecycle e2e (Rust acceptance + Playwright fake service).
   Test split: lifecycle V done; L4 Mac port/process +
   sandbox-exec service evidence for green.
-- **R7 — Marketplace/discovery.** Index over git/npm-style sources with
-  provenance display. Gate: R5 trust model proven locally first; no
-  central hosting required initially (federated git registries).
-  Test split: federated index V over local git repos; green
-  requires L5 one real external package; X7 only if centralised.
+- **R7 — Marketplace/discovery. VM-green / awaiting L5**
+  (`docs/MARKETPLACE.md`): federated index
+  (`raxor.marketplace-index.v1`) over git (incl. local bare
+  repos), local-file, and http(s) sources — no central hosting;
+  refresh fetches + cross-checks every bundle against index
+  claims and caches bundle-verified provenance (signer, digest,
+  declared capabilities, trust label signed-local /
+  signed-unknown / unsigned / invalid); discovery search/filter
+  over the cache with stale labelling and refresh-failure cache
+  retention; install hands off to the R5 grant review and never
+  auto-installs or auto-updates. Gate held on VM: unsigned,
+  tampered, digest-mismatched, and path-escaping entries list
+  with errors and are not installable. Test split: federated
+  index V over local bare git/file/http fixtures (done); green
+  requires L5 one real external package; X7 only if a central
+  host is ever wanted.
 - **Research track (parallel, uncommitted):** contract language for
   transitions, state-space verification of bounded colored nets,
   rattle-like verified subset. Gate: scoped, checkable claims only.
@@ -171,5 +182,5 @@ Per docs/TEST-PROFILE.md: VM-green is not green. R1/R2 are
 VM-green / awaiting LI evidence (L7); R3 is VM-green / awaiting
 L5; R4 is VM-green code / escape gate BLOCKED-ON-MAC (L4);
 R5 is VM-green / awaiting R4 L4 + X6; R6 is VM-green /
-awaiting L4; R7 gate above names
-their V vs L/X evidence explicitly.
+awaiting L4; R7 is VM-green / awaiting L5 (X7 only if
+centralised).

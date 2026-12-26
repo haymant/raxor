@@ -75,7 +75,7 @@ Status vocabulary: **green** (all required evidence present) ·
 | RSI R4 sandboxed executor | pass (policy/profile/argv construction, fail-closed, quotas, status API/UI, Playwright sandbox-r4) | L4 escape-test gate (sandbox-exec symlink/traversal/egress, VERIFY.md R4); VM cannot prove Seatbelt behaviour | VM-green code / escape gate BLOCKED-ON-MAC (awaiting LI evidence) |
 | RSI R5 package/install | pass (format/signing/validation, export/preview/install/deny/update/remove, excess-grant + tamper rejection, subset-grant runtime denial, JS, Playwright packages-r5) | X6 signing-key custody confirmation (local-key default implemented), R4 L4 enforcement evidence | VM-green / awaiting R4 L4 + X6 |
 | RSI R6 service workflows | pass (state machine/health/port/preview unit, API service_r6 lifecycle+conflicts+bounded logs+reconcile, JS, Playwright services-r6) | L4 Mac port/process + sandbox-exec service evidence (VERIFY.md R6); quotas partial via R4 (rlimits sandboxed-only, wall/output not kill switches) | VM-green / awaiting L4 |
-| RSI R7 marketplace | not built | X7 only if centralised; L5 real package | not built |
+| RSI R7 marketplace | pass (index/trust/filter units, bare-git+file+http acceptance, JS, Playwright marketplace-r7 discovery→preview→install) | L5 one real external package; X7 only if centralised (federated needs none) | VM-green / awaiting L5 |
 
 Nothing above is claimed green today except closed items. That is
 the point of this profile: VM-green is real progress, and it is

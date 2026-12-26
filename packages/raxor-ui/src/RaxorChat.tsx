@@ -30,7 +30,7 @@ import {
   ChevronRight, Copy, Download, Ellipsis, FolderGit2, History, ListPlus,
   BookMarked, BrainCircuit, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Package, Paperclip, PlugZap, Plus, RefreshCw,
   PanelTopClose, PanelTopOpen, PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
-  Server, Workflow as WorkflowIcon, Wrench, X,
+  Server, Store, Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
 import {
@@ -80,6 +80,7 @@ import { R3Panel } from "./r3.js";
 import { SandboxPanel } from "./sandbox.js";
 import { PackagesPanel } from "./packages.js";
 import { ServicesPanel } from "./services.js";
+import { MarketplacePanel } from "./marketplace.js";
 import { GenerativeView, SourcesView } from "./dataparts.js";
 import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
@@ -2098,7 +2099,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
          { id: "packages" as RaxorDialogId, title: "Packages",
            icon: <Package size={15} />, w: 760, h: 720 },
          { id: "services" as RaxorDialogId, title: "Services",
-           icon: <Server size={15} />, w: 760, h: 720 }]
+           icon: <Server size={15} />, w: 760, h: 720 },
+         { id: "marketplace" as RaxorDialogId, title: "Marketplace",
+           icon: <Store size={15} />, w: 820, h: 740 }]
       : []),
     { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
@@ -2413,6 +2416,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     services: status === "connected" && workflowsEnabled
       ? <ServicesPanel rest={rest} />
       : notConnected,
+    marketplace: status === "connected" && workflowsEnabled
+      ? <MarketplacePanel rest={rest} />
+      : notConnected,
     artifacts: status === "connected"
       ? <ArtifactsPanel rest={rest} conversationId={conversationId} bare />
       : notConnected,
@@ -2495,6 +2501,10 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             hint: "Long-running service workflows: lifecycle, health, logs, ports, preview (RSI R6)",
             icon: <Server size={15} />,
             run: () => openDialog("services") },
+          { id: "marketplace", label: "Marketplace…",
+            hint: "Federated package discovery over git/file/http indexes, install via grant review (RSI R7)",
+            icon: <Store size={15} />,
+            run: () => openDialog("marketplace") },
         ] : []),
         { id: "dlg-prompts", label: "Open prompt library", run: () => openDialog("prompts") },
         // B7: insert a saved prompt into the composer via ⌘K
@@ -2547,6 +2557,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
               dialogAction("runs"), dialogAction("ops"),
             ].filter(Boolean) as any },
             { label: "Library", actions: [
+              dialogAction("improve"), dialogAction("packages"),
+              dialogAction("marketplace"), dialogAction("services"),
               dialogAction("prompts"), dialogAction("artifacts"),
             ].filter(Boolean) as any },
             { label: "View", actions: [{
@@ -2631,6 +2643,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
                               "Session activity": "Activity",
                               "Effects & leases": "Effects",
                               "Prompt library": "Prompts",
+                              "Improve workflows": "Improve",
                               "Toggle theme": "Theme",
                             } as Record<string, string>)[a.label] ?? a.label}
                           </span>

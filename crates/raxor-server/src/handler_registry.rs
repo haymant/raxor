@@ -69,7 +69,11 @@ pub struct GitOutput {
 
 /// Run git with terminal prompts disabled and dangerous transports
 /// (ext::/fd::) refused at the git level too. Never a shell.
-async fn git(dir: Option<&FsPath>, args: &[&str], timeout: Duration) -> Result<GitOutput, String> {
+pub(crate) async fn git(
+    dir: Option<&FsPath>,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<GitOutput, String> {
     let mut cmd = tokio::process::Command::new("git");
     cmd.arg("-c")
         .arg("protocol.ext.allow=never")

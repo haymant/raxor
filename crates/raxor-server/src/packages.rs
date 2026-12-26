@@ -227,7 +227,7 @@ fn version_tuple(v: &str) -> (u64, u64, u64) {
     )
 }
 
-async fn preview_value(
+pub(crate) async fn preview_value(
     st: &AppState,
     owner_id: &str,
     bundle: &PackageBundle,
@@ -290,6 +290,15 @@ async fn preview_value(
         "installable": errors.is_empty() && signature_status == "valid"
             && relation != "version_conflict",
     }))
+}
+
+/// This server's signer fingerprint, if a key exists (R7 trust
+/// labels compare bundle signers against it). Public half only.
+pub(crate) fn local_signer_fingerprint(st: &AppState) -> Option<String> {
+    load_seed(st, false)
+        .ok()
+        .flatten()
+        .map(|(seed, _)| public_key_of(&seed).1)
 }
 
 /// POST /api/v1/packages/preview {bundle} — grant-review data,

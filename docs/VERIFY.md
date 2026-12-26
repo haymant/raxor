@@ -881,6 +881,48 @@ Verdict: pass | fail | partial — <one line>
 Do not mark R6 green without this; quota enforcement under
 sandbox-exec also inherits the R4 L4 escape gate.
 
+## RSI R7 — federated marketplace: discovery, provenance, grant-review handoff
+
+VM-green / awaiting L5 (docs/MARKETPLACE.md). Automated:
+`cargo test -p raxor-workflow marketplace::`,
+`cargo test -p raxor-server --lib marketplace::`,
+`cargo test -p raxor-server --test marketplace_r7` (local bare
+git repo + local file index + local http index: refresh/cache,
+search/filter, trust labels, preview installs nothing,
+install/update via R5 grant review, unsigned/digest-mismatch/
+escape entries not installable, refresh-failure cache
+retention), JS `marketplace.test.ts`, Playwright
+`e2e/browser/marketplace-r7.spec.ts` (bare-git index → add
+source in the Marketplace dialog → search → preview → install;
+unsigned approve disabled).
+
+On the Mac (L5 evidence — one real external package): publish
+or pick a real index source outside this repo (a git repo you
+push somewhere, or an http(s) index), export/sign a package
+with a key that is not this server's if possible, then in the
+**Marketplace** dialog (⌘K → Marketplace… or ribbon Library →
+Marketplace) add the source, check the entry's signer
+fingerprint against the publisher's out-of-band value, search/
+filter, preview the grant review (declared effects, digest,
+source commit), approve with a chosen grant subset, and run
+the installed workflow. Also refresh after publishing a newer
+version and confirm `update available` with no auto-update.
+Paste back:
+
+```
+Evidence: L5 R7 real external package
+Commit: <git rev-parse --short HEAD on Mac>
+Command/steps: VERIFY.md R7 (add real source, fingerprint check, preview, approve subset, run; refresh for update)
+Expected: entry signed-unknown (or local) with matching fingerprint/digest, install only after approval, workflow runs, update flagged not auto-applied
+Observed: <source location, entry name/version, fingerprint, grants approved, run result verbatim>
+Verdict: pass | fail | partial — <one line>
+```
+
+Do not mark R7 green without this. X7 (central hosting) is
+only relevant if a central marketplace is ever wanted; the
+federated design needs no hosting or account.
+
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |
@@ -901,6 +943,7 @@ sandbox-exec also inherits the R4 L4 escape gate.
 | 13 | Quick convert + workflow profile | `find last file in the workspace and show first row of it`, then header Convert-to-workflow icon; or Add workflow profile + send | Run-workflow dialog review → Publish → Run now result; composer Workflow hint | no |
 | R3 | Enhancement/mining/signals/adaptation | ⌘K → Improve workflows…; mine, convert opt-in, collect signals, adapt heredoc | candidates with stats, proposal not published, signals listed, draft tested uncommitted until confirm | L5 calibration yes |
 | R5 | Packages | ⌘K → Packages; export, preview grant review, approve/deny, tamper a bundle | installed provenance (signer/fingerprint/digest/grants); tampered/unsigned/excess refused | **R4 L4 + X6 yes** |
+| R7 | Marketplace | ⌘K → Marketplace; add a git/file/http index source, search, preview, approve/deny | trust label + signer fingerprint + digest + declared effects; unsigned refused; update flagged, never auto-installed | **L5 real external package yes** |
 | R6 | Service workflows | ⌘K → Services; create/start a service handler, curl its port, preview artifact, restart/stop/delete | running/healthy, bounded logs, same-port restart, port freed on stop; sandboxed deny refused | **L4 port/process yes** |
 | R4 | Sandboxed executor | `RAXOR_SANDBOX_BACKEND=auto`, Workspace dialog → Sandbox executor; escape-probe adaptation test (R4 section) | resolved sandbox-exec, escapes blocked, controls pass, wrong backend refused | **L4 escape gate yes** |
 | — | Publish-as-revision + rename/archive; LLM usage/Petri | publish same draft twice; pencil/archive icons; direct-LLM prompt → Activity + Workflow dialogs | one template rev 2, `/r` once; request-delta usage; Petri `p:done` | no |
@@ -951,6 +994,11 @@ evidence, not green.
   stop/delete on a real handler, curl the allocated port,
   sandboxed `declared` healthy + `deny` refused controls.
   Paste-back format in the R6 section.
+- [ ] L5 R7 real external package (RSI R7): VERIFY.md R7
+  section — add a real external index source, verify signer
+  fingerprint out of band, install through the grant review,
+  run it, refresh for an update. X7 central hosting only if
+  ever wanted; federated needs none.
 - [ ] X6 signing-key custody (RSI R5): confirm local-key default
   (lake key file or env secret ref) or request Sigstore/keyless;
   export + reinstall one real package through the Packages

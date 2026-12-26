@@ -8,6 +8,7 @@
 //! or external durable queue (E6 still deferred).
 pub mod analysis;
 pub mod conversion;
+pub mod marketplace;
 pub mod package;
 pub mod r3;
 pub mod script_handler;

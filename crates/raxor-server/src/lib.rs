@@ -11,6 +11,7 @@ pub mod frontend_mcp;
 pub mod handler_registry;
 pub mod llm;
 pub mod llm_tools;
+pub mod marketplace;
 pub mod openapi;
 pub mod packages;
 pub mod r3;
@@ -250,6 +251,37 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/packages/{id}/export",
             get(packages::export_installed_package),
+        )
+        // RSI R7 federated marketplace (docs/MARKETPLACE.md):
+        // discovery over git/file/http index sources; install
+        // hands off to the R5 grant review, never auto-installs.
+        .route(
+            "/api/v1/marketplace/sources",
+            get(marketplace::list_sources).post(marketplace::create_source),
+        )
+        .route(
+            "/api/v1/marketplace/sources/{id}",
+            delete(marketplace::delete_source).patch(marketplace::patch_source),
+        )
+        .route(
+            "/api/v1/marketplace/sources/{id}/refresh",
+            post(marketplace::refresh_one_source),
+        )
+        .route(
+            "/api/v1/marketplace/refresh",
+            post(marketplace::refresh_all_sources),
+        )
+        .route(
+            "/api/v1/marketplace/entries",
+            get(marketplace::list_entries),
+        )
+        .route(
+            "/api/v1/marketplace/entries/{id}",
+            get(marketplace::get_entry),
+        )
+        .route(
+            "/api/v1/marketplace/entries/{id}/preview",
+            post(marketplace::preview_entry),
         )
         // WORKFLOW-ADR Slice 1: executable templates/runs (404 when
         // RAXOR_WORKFLOWS=0). Registered before the generic
