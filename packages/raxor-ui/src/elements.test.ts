@@ -114,3 +114,82 @@ describe("acp shape diagnostics", () => {
     expect(s).not.toContain("id=model");
   });
 });
+
+import { hasReportedUsage, requestUsageLines } from "./elements";
+describe("request-delta usage (direct LLM, no ACP events)", () => {
+  // Shape of GET /conversations/{id}/usage for an LLM-only
+  // conversation: zero ACP usage_events, request_usage populated
+  // (usage_summary_json over usage_records).
+  const llmOnly = {
+    events: 0, run_count: 0, runs: [], cost_totals: [],
+    latest: { used: null, size: null, cost: null },
+    request_usage: {
+      reconciles: true, discrepancies: [], by_task: {},
+      stats: {
+        request_count: 3, delta_request_count: 3, snapshot_count: 0,
+        input_tokens: 1200, output_tokens: 300, cached_tokens: 50,
+        input_complete: true, output_complete: false,
+        cached_complete: true, completeness: "partial",
+        provider_reported_requests: 2, tokenizer_counted_requests: 0,
+        estimated_requests: 1,
+        cost_delta_totals: [{ amount: 0.0123, currency: "USD" }],
+        latest_snapshot: null,
+        by_provider_model: [{
+          provider_id: "openai", model: "gpt-x", request_count: 3,
+          input_tokens: 1200, output_tokens: 300, cached_tokens: 50,
+        }],
+      },
+    },
+  };
+
+  it("LLM-only conversation has usage; lines label deltas", () => {
+    expect(hasReportedUsage(llmOnly)).toBe(true);
+    const lines = requestUsageLines(llmOnly.request_usage);
+    expect(lines[0]).toBe(
+      "Input 1,200 · output ≥300 · cached 50 tokens over "
+      + "3 requests (per-request deltas, summed)");
+    expect(lines).toContain("Reported cost delta: USD 0.0123");
+    expect(lines).toContain(
+      "Accounting: provider-reported 2 · estimated 1");
+    expect(lines).toContain(
+      "openai/gpt-x: 3 requests · in 1,200 · out 300");
+  });
+
+  it("snapshots are latest-only, never summed into deltas", () => {
+    const lines = requestUsageLines({
+      reconciles: true,
+      stats: {
+        request_count: 2, delta_request_count: 0, snapshot_count: 2,
+        input_tokens: null, output_tokens: null, cached_tokens: null,
+        cost_delta_totals: [], by_provider_model: [],
+        latest_snapshot: {
+          context_used_tokens: 900, context_size_tokens: 128000,
+          cost_amount: 2.5, cost_currency: "USD",
+        },
+      },
+    });
+    expect(lines).toEqual([
+      "2 snapshots (cumulative, latest only — not summed)"
+      + ": 900 / 128,000 tokens · USD 2.5000",
+    ]);
+  });
+
+  it("empty ledgers stay empty (panel shows 'no usage yet')", () => {
+    expect(hasReportedUsage({ events: 0 })).toBe(false);
+    expect(hasReportedUsage(null)).toBe(false);
+    expect(hasReportedUsage({ events: 2 })).toBe(true);
+    expect(requestUsageLines(undefined)).toEqual([]);
+    expect(requestUsageLines({ stats: { request_count: 0 } }))
+      .toEqual([]);
+    // Unknown token fields are unknown, never zero.
+    const lines = requestUsageLines({
+      stats: {
+        request_count: 1, delta_request_count: 1, snapshot_count: 0,
+        input_tokens: null, output_tokens: 10,
+        input_complete: false, output_complete: true,
+        cost_delta_totals: [], by_provider_model: [],
+      },
+    });
+    expect(lines[0]).toContain("Input unknown · output 10");
+  });
+});

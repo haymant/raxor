@@ -305,3 +305,108 @@ async fn export_import_roundtrip_redacted_and_idempotent() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
+
+/// Structurally valid, statically deadlocked (same shape as the
+/// workflow_analysis publish-gate test): error findings.
+fn deadlock_def() -> Value {
+    json!({
+        "schema_version": "raxor.workflow-template.v1",
+        "params": [],
+        "places": [
+            {"key": "start", "is_start": true},
+            {"key": "a"}, {"key": "b"},
+            {"key": "done", "is_end": true}
+        ],
+        "transitions": [
+            {"key": "make_a", "handler_key": "builtin.map"},
+            {"key": "make_b", "handler_key": "builtin.map"},
+            {"key": "join", "handler_key": "builtin.join"}
+        ],
+        "arcs": [
+            {"from": "start", "to": "make_a"},
+            {"from": "make_a", "to": "a"},
+            {"from": "a", "to": "make_b"},
+            {"from": "make_b", "to": "b"},
+            {"from": "a", "to": "join"},
+            {"from": "b", "to": "join"},
+            {"from": "join", "to": "done"}
+        ]
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_run_analysis_gate_blocks_deadlocked_template() {
+    let (app, token, state) = setup(true).await;
+    let conv = conversation(&app, &token).await;
+    // A run export whose template definition has error findings:
+    // import must not insert it as a published, /r-runnable
+    // revision (the R2 gate applies to this publish path too).
+    let export = json!({
+        "schema": "raxor.workflow-run-export/v1",
+        "exported_at": "2026-12-26T00:00:00Z",
+        "template": {"id": "src-tpl", "name": "deadlocked-import",
+                     "description": null},
+        "revision": {"id": "src-rev", "revision": 1,
+                     "definition": deadlock_def()},
+        "run": {"status": "completed", "params": {}, "events": [],
+                "tokens": [], "transition_executions": [], "tasks": []},
+        "provenance": {"source_run_id": "src-run"},
+    });
+    let (s, body) = call(
+        &app,
+        "POST",
+        "/api/v1/workflow-runs/import",
+        Some(&token),
+        Some(json!({"export": export, "conversation_id": conv})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("static analysis failed"),
+        "{body}"
+    );
+    // Findings ride in the error message (same shape as publish).
+    assert!(
+        body["error"].as_str().unwrap_or("").contains("deadlock")
+            || body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("no_path_to_end"),
+        "{body}"
+    );
+    // Nothing was inserted: no template, no revision, no run.
+    for (table, cond) in [
+        ("workflow_templates", "name = 'deadlocked-import'"),
+        ("workflow_template_revisions", "status = 'published'"),
+        ("workflow_runs", "1 = 1"),
+    ] {
+        let rows = raxor_server::db::fetch_all(
+            &state.pool,
+            &format!("SELECT COUNT(*) AS n FROM {table} WHERE {cond}"),
+            &[],
+        )
+        .await
+        .unwrap();
+        // Seeded system template revision is published; exclude it.
+        let n = rows[0]["n"].as_i64().unwrap();
+        if table == "workflow_template_revisions" {
+            assert_eq!(n, 1, "only the seeded system revision: {rows:?}");
+        } else {
+            assert_eq!(n, 0, "{table} must stay empty: {rows:?}");
+        }
+    }
+    // template_only mode is gated the same way.
+    let (s, body) = call(
+        &app,
+        "POST",
+        "/api/v1/workflow-runs/import",
+        Some(&token),
+        Some(json!({"export": export, "conversation_id": conv,
+                    "mode": "template_only"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+}

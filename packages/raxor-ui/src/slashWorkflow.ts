@@ -20,6 +20,11 @@ export interface SlashWorkflowTemplate {
   id: string;
   name: string;
   description?: string | null;
+  /** `"system"` for seeded templates; anything else is the
+   *  caller's own. */
+  owner_id?: string | null;
+  /** Archived templates never appear in the `/r` menu. */
+  archived_at?: string | null;
   latest_published_revision?: {
     id: string;
     revision: number;
@@ -28,12 +33,20 @@ export interface SlashWorkflowTemplate {
 }
 
 /** Templates that can actually run via `/r`: latest published
- *  revision present. Sorted by name for a stable menu. */
+ *  revision present, not archived. When the caller owns a copy of
+ *  a system template under the same name, only theirs is listed —
+ *  `/r` resolution prefers the owner's, so showing both would be
+ *  two identical entries for one resolution. Sorted by name for a
+ *  stable menu. */
 export function publishedSlashWorkflows(
   items: SlashWorkflowTemplate[],
 ): SlashWorkflowTemplate[] {
-  return items
-    .filter((t) => t?.name && t.latest_published_revision)
+  const runnable = items.filter(
+    (t) => t?.name && t.latest_published_revision && !t.archived_at);
+  const ownedNames = new Set(
+    runnable.filter((t) => t.owner_id !== "system").map((t) => t.name));
+  return runnable
+    .filter((t) => t.owner_id !== "system" || !ownedNames.has(t.name))
     .slice()
     .sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -70,7 +83,9 @@ export function slashWorkflowDescription(
 ): string {
   const rev = t.latest_published_revision?.revision;
   const params = slashWorkflowParams(t);
-  const head = `workflow${rev !== undefined ? ` rev ${rev}` : ""}`;
+  const ownerTag = t.owner_id === "system" ? " · system"
+    : t.owner_id ? " · yours" : "";
+  const head = `workflow${rev !== undefined ? ` rev ${rev}` : ""}${ownerTag}`;
   if (!params.length) return `${head} · no parameters`;
   return `${head} · params: ${params.map(paramHint).join(", ")}`;
 }

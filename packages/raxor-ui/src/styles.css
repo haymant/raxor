@@ -1448,6 +1448,12 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   justify-content: space-between; padding: 10px 12px 4px; font-size: 13px; }
 .rx-wf-overlay-body { overflow-y: auto; padding: 6px 14px 14px;
   display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+.rx-wf-archived-list { margin: 0; padding: 0; list-style: none;
+  display: grid; gap: 6px; font-size: 12.5px; }
+.rx-wf-archived-list li { display: flex; align-items: center;
+  justify-content: space-between; gap: 8px; min-width: 0; }
+.rx-wf-archived-list li > span { overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
 .rx-wf-status { flex: none; }
 
 /* Excel-like ribbon: slim header (toggle + New + session + title),

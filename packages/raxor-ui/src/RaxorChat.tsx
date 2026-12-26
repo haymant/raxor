@@ -562,6 +562,10 @@ interface ChatContext {
   onSessionInfo: (title: string) => void;
   onNewConversation: () => void;
   onTheme: (t: Theme) => void;
+  /** Bumped when the workflow dialog publishes/renames/archives a
+   *  template, so the `/r` slash menu refetches instead of showing
+   *  stale names until the conversation/profile changes. */
+  templatesVersion?: number;
   liveAcp?: any;
   onLiveAcp: (acp: any) => void;
   /** A6: mounted runtime's approval decider, for the queue dialog. */
@@ -743,8 +747,9 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   // RSI R1 `/r` slash workflows: published templates for the slash
   // menu (server parses/validates on send; selecting only inserts
   // template text into the composer, never sends). Refetched when
-  // the conversation/profile changes so newly published workflows
-  // appear without a reload. Workflows disabled -> 404 -> no
+  // the conversation/profile changes and when the workflow dialog
+  // changes templates (templatesVersion), so newly published or
+  // renamed workflows appear without a reload. Workflows disabled -> 404 -> no
   // workflow entries, the generic /r entry still explains syntax.
   const [slashWorkflows, setSlashWorkflows] =
     useState<SlashWorkflowTemplate[]>([]);
@@ -758,7 +763,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
       } catch { /* menu keeps local + agent commands */ }
     })();
     return () => { live = false; };
-  }, [agent, ctx.conversationId, ctx.profileId]);
+  }, [agent, ctx.conversationId, ctx.profileId, ctx.templatesVersion]);
   const insertComposerText = (text: string) => {
     // removeOnExecute strips the typed trigger first; insert on the
     // next tick like agent-command prefill does.
@@ -1495,6 +1500,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   // re-proposes from the then-latest prompt, even if already open.
   const [quickConvert, setQuickConvert] = useState(false);
   const [quickConvertNonce, setQuickConvertNonce] = useState(0);
+  // Bumped by the workflow dialog after template changes; Chat
+  // refetches its `/r` slash menu on change.
+  const [templatesVersion, setTemplatesVersion] = useState(0);
+  const bumpTemplatesVersion = useCallback(
+    () => setTemplatesVersion((n) => n + 1), []);
   const openQuickConvert = useCallback(() => {
     setQuickConvert(true);
     setQuickConvertNonce((n) => n + 1);
@@ -2377,7 +2387,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           quickConvert={quickConvert}
           onRunLaunched={onWorkflowRunLaunched}
           onDryRunLaunched={onWorkflowDryRunLaunched}
-          onAutonomousLaunched={onAutonomousLaunched} />
+          onAutonomousLaunched={onAutonomousLaunched}
+          onTemplatesChanged={bumpTemplatesVersion} />
       : notConnected,
     handlers: status === "connected" && workflowsEnabled
       ? <HandlerRegistryPanel rest={rest} />
@@ -2647,6 +2658,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
                 });
               },
               onNewConversation: newConversation, onTheme: setTheme,
+              templatesVersion,
               liveAcp,
               onLiveAcp: (next: any) =>
                 setLiveAcp((prev: any) => mergeAcpState(prev ?? {}, next ?? {})),

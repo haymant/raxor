@@ -163,6 +163,56 @@ async fn create_template(app: &axum::Router, token: &str, name: &str, publish: b
     tpl
 }
 
+/// Petri projection stamped on the provider run: `runs.workflow_id`
+/// set, projection rows exist, main token at `place`, and every
+/// recorded run event carries the workflow id (the Workflow dialog
+/// filters runs to workflow_id, so this is what populates it).
+async fn assert_projection(state: &AppState, run_id: &str, place: &str) {
+    let runs = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT workflow_id FROM runs WHERE id = ?",
+        &[json!(run_id)],
+    )
+    .await
+    .unwrap();
+    let workflow_id = runs[0]["workflow_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("run {run_id} has no workflow_id: {runs:?}"))
+        .to_string();
+    let projections = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT id FROM workflows WHERE id = ? AND run_id = ?",
+        &[json!(workflow_id), json!(run_id)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(projections.len(), 1, "projection row for {run_id}");
+    let tokens = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT p.place_key AS place_key FROM workflow_tokens t \
+         JOIN workflow_places p ON p.id = t.place_id WHERE t.run_id = ?",
+        &[json!(run_id)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(tokens.len(), 1, "main token for {run_id}: {tokens:?}");
+    assert_eq!(tokens[0]["place_key"], json!(place), "token place {run_id}");
+    let events = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT workflow_id, kind FROM workflow_events WHERE run_id = ? ORDER BY sequence",
+        &[json!(run_id)],
+    )
+    .await
+    .unwrap();
+    assert!(!events.is_empty(), "events recorded for {run_id}");
+    assert!(
+        events
+            .iter()
+            .all(|e| e["workflow_id"] == json!(workflow_id)),
+        "all events carry workflow_id for {run_id}: {events:?}"
+    );
+}
+
 async fn workflow_run_count(state: &AppState) -> i64 {
     let rows =
         raxor_server::db::fetch_all(&state.pool, "SELECT COUNT(*) AS n FROM workflow_runs", &[])
@@ -257,6 +307,8 @@ async fn slash_runs_seeded_template_from_default_profile() {
     assert_eq!(events["status"], json!("completed"));
     assert_eq!(events["params"]["recursive"], json!(false));
     assert_eq!(events["params"]["directory"], json!("."));
+    // Petri projection stamped (dialog populates for /r runs).
+    assert_projection(&state, "run-slash-1", "done").await;
 }
 
 #[tokio::test]
@@ -356,6 +408,9 @@ async fn slash_errors_are_human_and_launch_nothing() {
         before,
         "errors must never launch a workflow run"
     );
+    // Slash-error runs still get a Petri projection (token failed),
+    // so the Workflow dialog shows the failed run.
+    assert_projection(&state, "run-slash-err-1", "failed").await;
     // Errors persist as assistant messages (visible after reload).
     let rows = raxor_server::db::fetch_all(
         &state.pool,
@@ -387,4 +442,115 @@ async fn slash_escape_sends_literal_to_agent() {
         "{raw}"
     );
     assert_eq!(workflow_run_count(&state).await, before);
+}
+
+#[tokio::test]
+async fn slash_prefers_owner_copy_over_system_template() {
+    let (app, token, state, _dir) = setup().await;
+    // Publishing an edited copy of the seeded system template
+    // (same name) must shadow it, not make /r ambiguous.
+    let tpl = create_template(&app, &token, "Latest file · first row", true).await;
+    let conv = conversation(&app, &token, None).await;
+    let raw = send(
+        &app,
+        &token,
+        &conv,
+        "run-slash-owner-copy",
+        "default",
+        None,
+        "/r[Latest file · first row](count=1) hello owner copy",
+    )
+    .await;
+    assert!(!raw.contains("is ambiguous"), "{raw}");
+    assert!(raw.contains("hello owner copy"), "{raw}");
+    assert!(raw.contains("RUN_FINISHED"), "{raw}");
+    // The launched workflow run is the owner's template, not system.
+    let runs = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT workflow_template_id FROM workflow_runs \
+         WHERE id = (SELECT workflow_run_id FROM runs WHERE id = 'run-slash-owner-copy')",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(runs[0]["workflow_template_id"], tpl["id"]);
+    assert_projection(&state, "run-slash-owner-copy", "done").await;
+
+    // Archiving the owner copy un-shadows the system template:
+    // /r resolves again (and now fails on the system template's
+    // own params, proving which tier was picked).
+    let (s, patched) = call(
+        &app,
+        "PATCH",
+        &format!("/api/v1/workflow-templates/{}", tpl["id"].as_str().unwrap()),
+        &token,
+        Some(json!({"archived": true})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{patched}");
+    let raw = send(
+        &app,
+        &token,
+        &conv,
+        "run-slash-unshadowed",
+        "default",
+        None,
+        "/r[Latest file · first row](count=1) hello again",
+    )
+    .await;
+    assert!(raw.contains("Unknown parameter `count`"), "{raw}");
+    assert!(!raw.contains("is ambiguous"), "{raw}");
+}
+
+#[tokio::test]
+async fn workflow_profile_run_gets_petri_projection() {
+    let (app, token, state, _dir) = setup().await;
+    // Prompt-only template so a bare chat prompt launches it.
+    let def = json!({
+        "schema_version": "raxor.workflow-template.v1",
+        "params": [{"name": "prompt", "type": "string", "required": true}],
+        "places": [{"key": "start", "is_start": true}, {"key": "done", "is_end": true}],
+        "transitions": [{"key": "map", "handler_key": "builtin.map",
+            "output_mappings": [{"to": "/echo", "from": "/params/prompt"}]}],
+        "arcs": [{"from": "start", "to": "map"}, {"from": "map", "to": "done"}]
+    });
+    let (s, tpl) = call(
+        &app,
+        "POST",
+        "/api/v1/workflow-templates",
+        &token,
+        Some(json!({"name": "EchoProfile", "definition": def, "publish": true})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{tpl}");
+    let (s, profile) = call(
+        &app,
+        "POST",
+        "/api/v1/profiles",
+        &token,
+        Some(json!({
+            "id": "echo-wf-profile", "name": "Echo workflow profile",
+            "executor_kind": "workflow",
+            "workflow_template_id": tpl["id"],
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{profile}");
+    let conv = conversation(&app, &token, None).await;
+    let raw = send(
+        &app,
+        &token,
+        &conv,
+        "run-wf-profile-1",
+        "echo-wf-profile",
+        None,
+        "hello profile",
+    )
+    .await;
+    assert!(raw.contains("hello profile"), "{raw}");
+    assert!(raw.contains("RUN_FINISHED"), "{raw}");
+    assert!(!raw.contains("RUN_ERROR"), "{raw}");
+    // Petri projection stamped (dialog populates for
+    // workflow-profile conversations).
+    assert_projection(&state, "run-wf-profile-1", "done").await;
 }

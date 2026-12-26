@@ -547,6 +547,14 @@ async fn chat_ag_ui_stream_persist_usage_and_no_acp_session() {
     ] {
         assert!(raw.contains(needle), "missing {needle} in {raw}");
     }
+    // RUN_FINISHED must carry threadId (AG-UI schema); without it
+    // the client renders a validation error under the reply.
+    assert!(
+        raw.contains(&format!(
+            "\"type\":\"RUN_FINISHED\",\"threadId\":\"{conv}\""
+        )),
+        "RUN_FINISHED missing threadId in {raw}"
+    );
     assert!(!raw.contains("chat-key-789"), "key leaked into stream");
 
     // Provider saw system instructions + prompt, stream + usage
@@ -580,6 +588,45 @@ async fn chat_ag_ui_stream_persist_usage_and_no_acp_session() {
     assert_eq!(run["status"], json!("completed"));
     assert_eq!(run["acp_session_id"], Value::Null);
     assert_eq!(run["profile_id"], json!("chat-llm"));
+    // Petri projection stamped like an ACP run, so the Workflow
+    // dialog populates for LLM conversations and the run's events
+    // carry the workflow id; main token settled at done.
+    let workflow_id = run["workflow_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("LLM run has no workflow_id: {run}"))
+        .to_string();
+    let projections = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT id FROM workflows WHERE id = ? AND run_id = ?",
+        &[json!(workflow_id), json!("llm-chat-run-1")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(projections.len(), 1, "projection row for LLM run");
+    let tokens = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT p.place_key AS place_key FROM workflow_tokens t \
+         JOIN workflow_places p ON p.id = t.place_id WHERE t.run_id = ?",
+        &[json!("llm-chat-run-1")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(tokens.len(), 1, "{tokens:?}");
+    assert_eq!(tokens[0]["place_key"], json!("done"));
+    let events = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT workflow_id FROM workflow_events WHERE run_id = ? ORDER BY sequence",
+        &[json!("llm-chat-run-1")],
+    )
+    .await
+    .unwrap();
+    assert!(!events.is_empty(), "LLM run events recorded");
+    assert!(
+        events
+            .iter()
+            .all(|e| e["workflow_id"] == json!(workflow_id)),
+        "all LLM events carry workflow_id: {events:?}"
+    );
     let messages = raxor_server::db::fetch_all(
         &state.pool,
         "SELECT role, content_json FROM messages WHERE conversation_id = ? ORDER BY sequence",

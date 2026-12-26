@@ -1341,6 +1341,44 @@ async fn move_token(st: &AppState, run_id: &str, place_key: &str, state: &str) {
     .await;
 }
 
+/// Stamp the Petri run projection on a non-ACP run row (LLM,
+/// workflow-profile, `/r`, slash-error): create the projection,
+/// set `runs.workflow_id`, and move the main token to `place_key`.
+/// Without this the Petri Workflow dialog (which filters runs to
+/// `workflow_id`) never populates for those conversations, and the
+/// run's `workflow_events` rows carry no workflow. Idempotent per
+/// run: a run that already has a projection (duplicate runId
+/// submission — those inserts are ON CONFLICT DO NOTHING) keeps
+/// it, token untouched, so events never split across projections.
+/// Returns the workflow id for the run's `RunEmitter`.
+async fn stamp_run_projection(
+    st: &AppState,
+    run_id: &str,
+    place_key: &str,
+    state: &str,
+) -> anyhow::Result<String> {
+    if let Some(existing) = fetch_one(
+        &st.pool,
+        "SELECT workflow_id FROM runs WHERE id=?",
+        &[json!(run_id)],
+    )
+    .await?
+    .and_then(|r| r["workflow_id"].as_str().map(str::to_string))
+    .filter(|w| !w.is_empty())
+    {
+        return Ok(existing);
+    }
+    let workflow_id = create_projection(st, run_id).await?;
+    execute(
+        &st.pool,
+        "UPDATE runs SET workflow_id=? WHERE id=? AND workflow_id IS NULL",
+        &[json!(workflow_id), json!(run_id)],
+    )
+    .await?;
+    move_token(st, run_id, place_key, state).await;
+    Ok(workflow_id)
+}
+
 pub(crate) fn capability_for_tool(params: &Value) -> String {
     match params["toolCall"]["kind"].as_str().unwrap_or("") {
         "execute" => "shell.exec".into(),
@@ -3120,12 +3158,15 @@ async fn stream_workflow_run_ag_ui(
           profile["id"].clone(), profile["revision"].clone(),
           run["workspace_id"].clone(), run["worktree_id"].clone(),
           json!("running"), json!(workflow_run_id), json!(now), json!(now)]).await?;
+    // Petri projection like an ACP run, so the Workflow dialog
+    // populates and emitted events carry the workflow id.
+    let workflow_id = stamp_run_projection(&st, &run_id, "running", "active").await?;
     let user_msg_id = persist_user_prompt(&st, &conversation_id, &run_id, &prompt, &now).await?;
     let (tx, rx) = mpsc::channel::<Event>(256);
     let emitter = RunEmitter {
         st: st.clone(),
         run_id: run_id.clone(),
-        workflow_id: None,
+        workflow_id: Some(workflow_id),
         tx,
         sequence: Arc::new(AtomicI64::new(0)),
     };
@@ -3259,6 +3300,14 @@ async fn stream_workflow_run_ag_ui(
                 &[json!(run_status), json!(now_rfc3339()), json!(run_id)],
             )
             .await;
+            // Settle the Petri token with the run (still-running
+            // background runs keep the token at `running`).
+            let (place, state) = match run_status {
+                "completed" => ("done", "completed"),
+                "cancelled" => ("cancelled", "cancelled"),
+                _ => ("failed", "failed"),
+            };
+            move_token(&st, &run_id, place, state).await;
         }
         for part in parts.iter().filter(|p| p["type"] == "tool-call") {
             let tc = part["toolCallId"].as_str().unwrap_or_default();
@@ -3359,6 +3408,10 @@ async fn slash_error_ag_ui(
           conv["primary_workspace_id"].clone(),
           conv["primary_worktree_id"].clone(),
           json!("failed"), json!(now), json!(now), json!(now)]).await?;
+    // Petri projection (token already at `failed`: nothing ran),
+    // so the Workflow dialog shows this run instead of "no
+    // workflow yet" and its events carry the workflow id.
+    let workflow_id = stamp_run_projection(&st, &run_id, "failed", "failed").await?;
     let user_msg_id = persist_user_prompt(&st, &conversation_id, &run_id, &prompt, &now).await?;
     let message_id = format!("{run_id}-assistant");
     let branch = BranchContext {
@@ -3380,7 +3433,7 @@ async fn slash_error_ag_ui(
     let emitter = RunEmitter {
         st: st.clone(),
         run_id: run_id.clone(),
-        workflow_id: None,
+        workflow_id: Some(workflow_id),
         tx,
         sequence: Arc::new(AtomicI64::new(0)),
     };
@@ -3413,7 +3466,8 @@ async fn slash_error_ag_ui(
 }
 
 /// `/r[workflow](params) free text` (RSI R1): resolve the template
-/// by exact name (owner or system, not archived), take its latest
+/// by exact name (owner preferred over system, not archived;
+/// ambiguity only among same-tier duplicates), take its latest
 /// published revision, coerce params against the declared schema,
 /// and launch through the shared `create_run_inner` path, streaming
 /// steps+output exactly like a workflow-profile run. Every
@@ -3465,8 +3519,18 @@ async fn run_slash_workflow_ag_ui(
         &[json!(inv.name), json!(owner_id)],
     )
     .await?;
-    let template = match matches.len() {
-        1 => matches.into_iter().next().unwrap(),
+    // Owner-preferred resolution: publishing your own copy of a
+    // system template (same name) shadows the system one instead
+    // of making the name ambiguous. Ambiguity is only among
+    // same-tier duplicates (two of yours, or two system ones),
+    // resolvable by rename/archive (PATCH workflow-templates).
+    let (own, system): (Vec<Value>, Vec<Value>) = matches
+        .into_iter()
+        .partition(|t| t["owner_id"].as_str() == Some(owner_id.as_str()));
+    let shadows_system = !own.is_empty() && !system.is_empty();
+    let tier = if own.is_empty() { system } else { own };
+    let template = match tier.len() {
+        1 => tier.into_iter().next().unwrap(),
         0 => {
             let archived = fetch_all(
                 &st.pool,
@@ -3494,10 +3558,15 @@ async fn run_slash_workflow_ag_ui(
             )
             .await
             .unwrap_or_default();
-            let mut names: Vec<String> = available
-                .iter()
-                .filter_map(|r| r["name"].as_str().map(str::to_string))
-                .collect();
+            let mut names: Vec<String> = Vec::new();
+            for r in &available {
+                if let Some(name) = r["name"].as_str() {
+                    // Owner + system copies share a name; list once.
+                    if !names.iter().any(|n| n == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
             let more = names.len() > 50;
             names.truncate(50);
             fail!(if names.is_empty() {
@@ -3518,7 +3587,7 @@ async fn run_slash_workflow_ag_ui(
             });
         }
         _ => {
-            let listed: Vec<String> = matches
+            let listed: Vec<String> = tier
                 .iter()
                 .map(|t| {
                     format!(
@@ -3531,9 +3600,10 @@ async fn run_slash_workflow_ag_ui(
                 .collect();
             fail!(format!(
                 "Workflow name \"{}\" is ambiguous: {} templates match \
-                 ({}). Rename one of them so `/r` can pick exactly one.",
+                 ({}). Rename or archive one of them so `/r` can pick \
+                 exactly one.",
                 inv.name,
-                matches.len(),
+                tier.len(),
                 listed.join(", ")
             ));
         }
@@ -3550,8 +3620,14 @@ async fn run_slash_workflow_ag_ui(
     let Some(revision) = revision else {
         fail!(format!(
             "Workflow \"{}\" has no published revision yet, so there \
-             is nothing to run. Publish a revision first.",
-            inv.name
+             is nothing to run. Publish a revision first.{}",
+            inv.name,
+            if shadows_system {
+                " (Your copy shadows the system template of the same \
+                 name; archive or rename your copy to run the system one.)"
+            } else {
+                ""
+            }
         ));
     };
     let def: raxor_workflow::template::TemplateDefinition =
@@ -3816,6 +3892,9 @@ async fn run_llm_profile_ag_ui(
           json!(json!({"text": prompt.text}).to_string()),
           json!(Value::Array(prompt.parts.clone()).to_string()),
           json!(conversation_id), json!(now)]).await?;
+    // Petri projection like an ACP run, so the Workflow dialog
+    // populates and emitted events carry the workflow id.
+    let workflow_id = stamp_run_projection(&st, &run_id, "running", "active").await?;
 
     let workspace_id = conv["primary_workspace_id"].as_str().map(str::to_string);
     let worktree_id = conv["primary_worktree_id"].as_str().map(str::to_string);
@@ -3823,13 +3902,13 @@ async fn run_llm_profile_ag_ui(
     let emitter = RunEmitter {
         st: st.clone(),
         run_id: run_id.clone(),
-        workflow_id: None,
+        workflow_id: Some(workflow_id),
         tx,
         sequence: Arc::new(AtomicI64::new(0)),
     };
     tokio::spawn(async move {
         emitter
-            .emit(json!({"type":"RUN_STARTED","threadId":thread_id,"runId":run_id}))
+            .emit(json!({"type":"RUN_STARTED","threadId":thread_id.clone(),"runId":run_id}))
             .await;
         let message_id = format!("{run_id}-assistant");
         // Prepare the toolset (spawns MCP servers) before the
@@ -3855,6 +3934,7 @@ async fn run_llm_profile_ag_ui(
                     &emitter,
                     &conversation_id,
                     &run_id,
+                    &thread_id,
                     &message_id,
                     &user_msg_id,
                     "",
@@ -4042,6 +4122,7 @@ async fn run_llm_profile_ag_ui(
                     &emitter,
                     &conversation_id,
                     &run_id,
+                    &thread_id,
                     &message_id,
                     &user_msg_id,
                     &text,
@@ -4088,6 +4169,7 @@ async fn run_llm_profile_ag_ui(
                     &emitter,
                     &conversation_id,
                     &run_id,
+                    &thread_id,
                     &message_id,
                     &user_msg_id,
                     &text,
@@ -4111,6 +4193,7 @@ async fn finish_llm_run(
     emitter: &RunEmitter,
     conversation_id: &str,
     run_id: &str,
+    thread_id: &str,
     message_id: &str,
     user_msg_id: &str,
     text: &str,
@@ -4153,6 +4236,12 @@ async fn finish_llm_run(
         ],
     )
     .await;
+    // Settle the Petri token with the run.
+    if error.is_some() {
+        move_token(st, run_id, "failed", "failed").await;
+    } else {
+        move_token(st, run_id, "done", "completed").await;
+    }
     emitter
         .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
         .await;
@@ -4164,7 +4253,11 @@ async fn finish_llm_run(
         }
         None => {
             emitter
-                .emit(json!({"type":"RUN_FINISHED","runId":run_id,
+                // threadId is required by the AG-UI RUN_FINISHED
+                // schema; omitting it renders a client validation
+                // error card under every direct-LLM reply.
+                .emit(json!({"type":"RUN_FINISHED","threadId":thread_id,
+                                "runId":run_id,
                                 "outcome":{"type":"success"}}))
                 .await;
         }

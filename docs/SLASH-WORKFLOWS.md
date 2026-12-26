@@ -47,8 +47,12 @@ Rules:
 
 - The name must match a workflow template name **exactly**
   (owner-owned or system templates; archived templates are
-  excluded). If two visible templates share the name, the error
-  lists both (owner + id) and nothing runs — rename one.
+  excluded). Your own template shadows a system template of the
+  same name. If two same-tier templates share the name (two of
+  yours, or two system ones), the error lists them (owner + id)
+  and nothing runs — rename or archive one
+  (`PATCH /api/v1/workflow-templates/{id}` `{name?, archived?}`,
+  owner templates only; system templates return 403).
 - Parameters are comma-separated `name=value` pairs in parentheses
   immediately after the name/bracket. A spaced `(` starts the
   free text instead.

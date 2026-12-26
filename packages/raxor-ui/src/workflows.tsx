@@ -10,9 +10,10 @@ import {
   WorkflowAnalysisPanel, type AnalysisReport,
 } from "./analysis.js";
 import {
-  Bot, CirclePlus, CodeXml, FlaskConical, Import, Palette, PanelRight,
-  PanelRightClose, Play, Rocket, SlidersHorizontal, SquarePlus, Trash2,
-  ShieldCheck, Variable, WandSparkles, Wrench, X,
+  Archive, ArchiveRestore, Bot, CirclePlus, CodeXml, FlaskConical,
+  Import, Palette, PanelRight, PanelRightClose, Pencil, Play, Rocket,
+  SlidersHorizontal, SquarePlus, Trash2, ShieldCheck, Variable,
+  WandSparkles, Wrench, X,
 } from "lucide-react";
 import {
   buildDraftPayload, handlerPinLabel, isScriptHandlerKey,
@@ -44,6 +45,12 @@ export interface WorkflowTemplate {
   id: string;
   name: string;
   description?: string | null;
+  /** `"system"` for seeded templates (readable/launchable by every
+   *  owner, mutable by none); anything else is the caller's own. */
+  owner_id?: string | null;
+  /** Set when archived: hidden from the dropdown and `/r`, runs and
+   *  revisions kept, unarchivable via PATCH `{archived: false}`. */
+  archived_at?: string | null;
   latest_published_revision?: {
     id: string;
     revision: number;
@@ -51,6 +58,91 @@ export interface WorkflowTemplate {
     definition_json?: any;
   } | null;
   revisions?: any[];
+}
+
+/** Seeded system template: publish creates the caller's own copy
+ *  (same name is fine — `/r` resolution prefers the owner's). */
+export function isSystemTemplate(
+  t: Pick<WorkflowTemplate, "owner_id"> | null | undefined,
+): boolean {
+  return t?.owner_id === "system";
+}
+
+export function isArchivedTemplate(
+  t: Pick<WorkflowTemplate, "archived_at"> | null | undefined,
+): boolean {
+  return !!t?.archived_at;
+}
+
+/** Templates shown in the dropdown: archived ones are hidden. */
+export function visibleTemplates<T extends WorkflowTemplate>(
+  items: T[],
+): T[] {
+  return items.filter((t) => !isArchivedTemplate(t));
+}
+
+/** Where the editor draft came from. Publishing a draft that came
+ *  from the caller's own template must add a revision to that
+ *  template — creating a second same-name template breaks `/r`
+ *  resolution as ambiguous. A draft from a system template
+ *  publishes as the caller's own copy. No origin (import, sample,
+ *  scratch) publishes as a new template unless the name already
+ *  belongs to one of the caller's templates. */
+export interface DraftOrigin {
+  templateId: string;
+  ownerId: string | null;
+  name: string;
+}
+
+export function draftOriginOf(t: WorkflowTemplate): DraftOrigin {
+  return { templateId: t.id, ownerId: t.owner_id ?? null, name: t.name };
+}
+
+export type PublishPlan =
+  | { kind: "revision"; templateId: string; templateName: string;
+      ownerId: string | null;
+      /** Name changed in the publish dialog: PATCH-rename the
+       *  template after the revision lands. */
+      renameTo?: string }
+  | { kind: "create"; copyOfSystemName?: string };
+
+/** Decide publish target for a draft. Pure; `templates` is the
+ *  full list (archived entries are ignored — an archived same-name
+ *  template does not block a fresh one). */
+export function publishPlan(
+  origin: DraftOrigin | null,
+  draftName: string,
+  templates: WorkflowTemplate[],
+): PublishPlan {
+  const name = draftName.trim();
+  if (origin && origin.ownerId !== "system") {
+    return {
+      kind: "revision",
+      templateId: origin.templateId,
+      templateName: origin.name,
+      ownerId: origin.ownerId,
+      ...(name && name !== origin.name ? { renameTo: name } : {}),
+    };
+  }
+  // No owner origin: if the name already belongs to a visible
+  // template of the caller's, publish as its next revision instead
+  // of a same-name duplicate that `/r` would reject as ambiguous.
+  // (System origin + an existing owner copy of the same name lands
+  // here too: re-publishing the system draft revises the copy.)
+  const existing = visibleTemplates(templates).find(
+    (t) => !isSystemTemplate(t) && t.name === name);
+  if (existing) {
+    return {
+      kind: "revision",
+      templateId: existing.id,
+      templateName: existing.name,
+      ownerId: existing.owner_id ?? null,
+    };
+  }
+  return {
+    kind: "create",
+    ...(origin ? { copyOfSystemName: origin.name } : {}),
+  };
 }
 
 export const SAMPLE_TEMPLATE = {
@@ -2518,11 +2610,12 @@ function JsonField({ label, value, rows = 4, onApply }: {
   );
 }
 
-type EditorOverlay = "run" | "dry-run" | "publish" | "import" | null;
+type EditorOverlay = "run" | "dry-run" | "publish" | "import"
+  | "rename" | "archive" | "archived" | null;
 
 export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   initialTab = "run", quickConvert = false, onRunLaunched,
-  onDryRunLaunched, onAutonomousLaunched }: {
+  onDryRunLaunched, onAutonomousLaunched, onTemplatesChanged }: {
   rest: RestFn;
   conversationId: string;
   workspaceId?: string;
@@ -2536,11 +2629,27 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   onDryRunLaunched?: (workflowRunId: string) => void;
   /** Autonomous conversion launched: refresh chat steps. */
   onAutonomousLaunched?: (autonomousId: string) => void;
+  /** Template list refreshed after publish/rename/archive/import:
+   *  host refetches the `/r` slash menu so it never shows a stale
+   *  name or misses a just-published workflow. */
+  onTemplatesChanged?: () => void;
 }) {
+  // Ref-held so an inline host callback cannot retrigger the
+  // refresh effect (refresh -> notify -> host render -> refresh).
+  const onTemplatesChangedRef = useRef(onTemplatesChanged);
+  onTemplatesChangedRef.current = onTemplatesChanged;
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
+  // Templates archived in this session, kept locally so the
+  // unarchive path survives even if the list endpoint does not
+  // return archived rows (it filters them out server-side unless
+  // `include_archived` is honoured).
+  const [archivedLocal, setArchivedLocal] =
+    useState<WorkflowTemplate[]>([]);
   const [selectedId, setSelectedId] = useState("");
   const [draft, setDraft] = useState<any>(() => cloneDef(SAMPLE_TEMPLATE));
   const [draftName, setDraftName] = useState("");
+  const [draftOrigin, setDraftOrigin] = useState<DraftOrigin | null>(null);
+  const [renameName, setRenameName] = useState("");
   const [dirty, setDirty] = useState(false);
   const [selection, setSelection] = useState<EditorSelection>(null);
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -2580,16 +2689,34 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   const [analysisBusy, setAnalysisBusy] = useState(false);
   const [highlighted, setHighlighted] = useState<ReadonlySet<string>>(
     new Set());
-  const selected = templates.find((t) => t.id === selectedId)
-    ?? templates.find((t) => t.latest_published_revision)
-    ?? templates[0];
+  // Archived templates never appear in the dropdown/selection;
+  // they are only listed in the archived overlay for unarchiving.
+  const allTemplates = useMemo(() => {
+    const byId = new Map(templates.map((t) => [t.id, t]));
+    for (const t of archivedLocal) {
+      if (!byId.has(t.id)) byId.set(t.id, t);
+    }
+    return [...byId.values()];
+  }, [templates, archivedLocal]);
+  const visible = useMemo(
+    () => visibleTemplates(allTemplates), [allTemplates]);
+  const archivedTemplates = useMemo(
+    () => allTemplates.filter(
+      (t) => isArchivedTemplate(t) && !isSystemTemplate(t)),
+    [allTemplates]);
+  const selected = visible.find((t) => t.id === selectedId)
+    ?? visible.find((t) => t.latest_published_revision)
+    ?? visible[0];
   const published = selected?.latest_published_revision ?? null;
   const publishedDef = published?.definition_json ?? null;
   const paramSpecs: WorkflowParamSpec[] = publishedDef?.params ?? [];
 
-  const loadDefinition = useCallback((def: any, name: string) => {
+  const loadDefinition = useCallback((
+    def: any, name: string, origin: DraftOrigin | null = null,
+  ) => {
     setDraft(cloneDef(def));
     setDraftName(name);
+    setDraftOrigin(origin);
     setDirty(false);
     setSelection(null);
     setPositions({});
@@ -2653,7 +2780,11 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
 
   const refreshTemplates = useCallback(async () => {
     try {
-      const res = await rest("/workflow-templates");
+      // include_archived so the unarchive list survives a reload;
+      // archived rows are filtered out of the dropdown client-side
+      // either way, and a server that ignores the parameter simply
+      // returns the visible list (archivedLocal covers the session).
+      const res = await rest("/workflow-templates?include_archived=true");
       if (!res.ok) {
         setError(formatWorkflowError(await res.json().catch(() => null),
           `Template list failed (${res.status})`));
@@ -2662,11 +2793,13 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       const body = await res.json();
       const items: WorkflowTemplate[] = body.items ?? [];
       setTemplates(items);
+      onTemplatesChangedRef.current?.();
+      const shown = visibleTemplates(items);
       setSelectedId((current) =>
-        items.some((t) => t.id === current)
+        shown.some((t) => t.id === current)
           ? current
-          : (items.find((t) => t.latest_published_revision)?.id
-            ?? items[0]?.id ?? ""));
+          : (shown.find((t) => t.latest_published_revision)?.id
+            ?? shown[0]?.id ?? ""));
     } catch (e: any) {
       setError(`Template list failed: ${e?.message ?? e}`);
     }
@@ -2693,11 +2826,12 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   // Run launch: open on the first published template's net.
   useEffect(() => {
     if (initialLoadRef.current || initialTab !== "run") return;
-    const first = templates.find((t) => t.latest_published_revision);
+    const first = visible.find((t) => t.latest_published_revision);
     if (!first?.latest_published_revision?.definition_json) return;
     initialLoadRef.current = true;
-    loadDefinition(first.latest_published_revision.definition_json, first.name);
-  }, [templates, initialTab, loadDefinition]);
+    loadDefinition(first.latest_published_revision.definition_json,
+      first.name, draftOriginOf(first));
+  }, [visible, initialTab, loadDefinition]);
 
   const watchRun = useCallback(async (runId: string) => {
     const generation = ++watchRef.current;
@@ -2904,10 +3038,61 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
 
   const publishDraft = useCallback(async () => {
     if (!draftName.trim()) { setError("Template name is required"); return; }
+    const plan = publishPlan(draftOrigin, draftName, allTemplates);
     setBusy(true);
     setError("");
     setNotice("");
     try {
+      if (plan.kind === "revision") {
+        // Draft came from the caller's own template (or the name is
+        // already theirs): new immutable revision of that template,
+        // never a same-name duplicate that breaks `/r`.
+        const res = await rest(
+          `/workflow-templates/${encodeURIComponent(plan.templateId)}`
+          + "/revisions", {
+            method: "POST",
+            body: JSON.stringify({ definition: draft, publish: true }),
+          });
+        const body = await res.json().catch(() => null);
+        if (!res.ok) {
+          setError(formatWorkflowError(body,
+            `Publish failed (${res.status})`));
+          return;
+        }
+        let name = plan.templateName;
+        if (plan.renameTo) {
+          const renamed = await rest(
+            `/workflow-templates/${encodeURIComponent(plan.templateId)}`, {
+              method: "PATCH",
+              body: JSON.stringify({ name: plan.renameTo }),
+            });
+          if (renamed.ok) {
+            name = plan.renameTo;
+          } else {
+            setError(formatWorkflowError(
+              await renamed.json().catch(() => null),
+              `Published revision ${body.revision}, but rename to `
+              + `“${plan.renameTo}” failed (${renamed.status})`));
+          }
+        }
+        setNotice(`Published ${name} revision ${body.revision} `
+          + `(hash ${String(body.content_hash ?? "").slice(0, 12)}…)`
+          + " — press Run beside the workflow dropdown.");
+        setDirty(false);
+        setDraftName(name);
+        setDraftOrigin({
+          templateId: plan.templateId,
+          ownerId: plan.ownerId,
+          name,
+        });
+        setSelectedId(plan.templateId);
+        setParamValues(paramDefaultValues(draft.params ?? []));
+        await refreshTemplates();
+        setOverlay(null);
+        return;
+      }
+      // New template — including the caller's own copy of a system
+      // template (same name is fine; `/r` prefers the owner's).
       const res = await rest("/workflow-templates", {
         method: "POST",
         body: JSON.stringify({
@@ -2920,19 +3105,123 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
         return;
       }
       setNotice(`Published ${body.name} revision ${body.revision?.revision} `
-        + `(hash ${String(body.revision?.content_hash ?? "").slice(0, 12)}…)`);
+        + `(hash ${String(body.revision?.content_hash ?? "").slice(0, 12)}…)`
+        + (plan.copyOfSystemName
+          ? ` as your copy of the system template`
+            + ` “${plan.copyOfSystemName}” (/r prefers yours)`
+          : "")
+        + " — press Run beside the workflow dropdown.");
       setDirty(false);
+      setDraftOrigin({
+        templateId: body.id,
+        ownerId: body.owner_id ?? null,
+        name: body.name,
+      });
       setSelectedId(body.id);
       setParamValues(paramDefaultValues(draft.params ?? []));
       await refreshTemplates();
       setOverlay(null);
-      setNotice((n) => `${n} — press Run beside the workflow dropdown.`);
     } catch (e: any) {
       setError(`Publish failed: ${e?.message ?? e}`);
     } finally {
       setBusy(false);
     }
-  }, [draft, draftName, rest, refreshTemplates]);
+  }, [draft, draftName, draftOrigin, allTemplates, rest, refreshTemplates]);
+
+  // Rename / archive / unarchive the selected owner template
+  // (PATCH, owner-only server-side; system templates get no
+  // controls). Archive is the escape hatch for same-name
+  // duplicates: hidden from dropdown + `/r`, nothing deleted.
+  const patchTemplate = useCallback(async (
+    template: WorkflowTemplate, patch: { name?: string; archived?: boolean },
+  ): Promise<any | null> => {
+    const res = await rest(
+      `/workflow-templates/${encodeURIComponent(template.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify(patch),
+      });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) {
+      setError(formatWorkflowError(body,
+        `Template update failed (${res.status})`));
+      return null;
+    }
+    return body ?? {};
+  }, [rest]);
+
+  const renameSelected = useCallback(async () => {
+    if (!selected || isSystemTemplate(selected)) return;
+    const name = renameName.trim();
+    if (!name) { setError("Template name is required"); return; }
+    if (name === selected.name) { setOverlay(null); return; }
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const body = await patchTemplate(selected, { name });
+      if (!body) return;
+      setNotice(`Renamed workflow to “${name}” — /r[${name}] now `
+        + "resolves to it.");
+      if (draftOrigin?.templateId === selected.id) {
+        setDraftOrigin({ ...draftOrigin, name });
+        setDraftName(name);
+      }
+      await refreshTemplates();
+      setOverlay(null);
+    } finally {
+      setBusy(false);
+    }
+  }, [selected, renameName, draftOrigin, patchTemplate, refreshTemplates]);
+
+  const archiveSelected = useCallback(async () => {
+    if (!selected || isSystemTemplate(selected)) return;
+    const template = selected;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const body = await patchTemplate(template, { archived: true });
+      if (!body) return;
+      setArchivedLocal((prev) => [
+        ...prev.filter((t) => t.id !== template.id),
+        { ...template, archived_at: body.archived_at
+          ?? new Date().toISOString() },
+      ]);
+      if (draftOrigin?.templateId === template.id) {
+        // The draft stays editable; publishing it now creates a
+        // fresh template instead of revising the archived one.
+        setDraftOrigin(null);
+      }
+      setNotice(`Archived “${template.name}” — hidden from the `
+        + "dropdown and /r; runs and revisions are kept. "
+        + "Unarchive from the archive-restore button in the toolbar.");
+      setSelectedId("");
+      setOverlay(null);
+      await refreshTemplates();
+    } finally {
+      setBusy(false);
+    }
+  }, [selected, draftOrigin, patchTemplate, refreshTemplates]);
+
+  const unarchiveTemplate = useCallback(async (
+    template: WorkflowTemplate,
+  ) => {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const body = await patchTemplate(template, { archived: false });
+      if (!body) return;
+      setArchivedLocal((prev) => prev.filter((t) => t.id !== template.id));
+      setNotice(`Unarchived “${template.name}” — back in the `
+        + "dropdown and /r.");
+      setSelectedId(template.id);
+      await refreshTemplates();
+      setOverlay(null);
+    } finally {
+      setBusy(false);
+    }
+  }, [patchTemplate, refreshTemplates]);
 
   const importAndPublish = useCallback(async () => {
     const parsed = parseTemplateImport(importText);
@@ -2943,6 +3232,11 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       setError("Template name is required");
       return;
     }
+    // Plain-JSON import under a name the caller already owns
+    // publishes as that template's next revision, not a same-name
+    // duplicate that `/r` would reject as ambiguous.
+    const plan = exportSchema
+      ? null : publishPlan(null, importName, allTemplates);
     setBusy(true);
     setError("");
     setNotice("");
@@ -2959,14 +3253,23 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
               method: "POST",
               body: JSON.stringify({ export: parsed.value }),
             })
-          : await rest("/workflow-templates", {
-              method: "POST",
-              body: JSON.stringify({
-                name: importName.trim(),
-                definition: parsed.value,
-                publish: true,
-              }),
-            });
+          : plan?.kind === "revision"
+            ? await rest(
+                `/workflow-templates/${encodeURIComponent(plan.templateId)}`
+                + "/revisions", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    definition: parsed.value, publish: true,
+                  }),
+                })
+            : await rest("/workflow-templates", {
+                method: "POST",
+                body: JSON.stringify({
+                  name: importName.trim(),
+                  definition: parsed.value,
+                  publish: true,
+                }),
+              });
       const body = await res.json().catch(() => null);
       if (!res.ok) {
         setError(formatWorkflowError(body, `Publish failed (${res.status})`));
@@ -2977,11 +3280,25 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
           + `${body.import_outcome ?? "imported"}) as read-only history`);
         setRun(body);
         if (body.definition) loadDefinition(body.definition, importName);
+      } else if (plan?.kind === "revision") {
+        setNotice(`Published ${plan.templateName} revision ${body.revision} `
+          + `(hash ${String(body.content_hash ?? "").slice(0, 12)}…) `
+          + "as a new revision of your existing template");
+        setSelectedId(plan.templateId);
+        loadDefinition(parsed.value, plan.templateName, {
+          templateId: plan.templateId, ownerId: plan.ownerId,
+          name: plan.templateName,
+        });
       } else {
         setNotice(`Published ${body.name} revision ${body.revision?.revision} `
           + `(hash ${String(body.revision?.content_hash ?? "").slice(0, 12)}…)`);
         setSelectedId(body.id);
-        if (!exportSchema) loadDefinition(parsed.value, importName.trim());
+        if (!exportSchema) {
+          loadDefinition(parsed.value, importName.trim(), {
+            templateId: body.id, ownerId: body.owner_id ?? null,
+            name: body.name,
+          });
+        }
       }
       await refreshTemplates();
       setOverlay(null);
@@ -2990,8 +3307,8 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
     } finally {
       setBusy(false);
     }
-  }, [importText, importName, rest, refreshTemplates, conversationId,
-    loadDefinition]);
+  }, [importText, importName, allTemplates, rest, refreshTemplates,
+    conversationId, loadDefinition]);
 
   // ---- canvas graph: key + handler icon/key only on transitions ----
   const { nodes, edges } = useMemo(() => {
@@ -3136,6 +3453,9 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
     setSelection({ kind, key: to.trim() });
   };
 
+  const currentPublishPlan = publishPlan(
+    draftOrigin, draftName, allTemplates);
+
   const overlayCard = (label: string, children: React.ReactNode,
     wide = false) => (
     <div className={`rx-wf-overlay${wide ? " rx-wf-overlay-wide" : ""}`}
@@ -3159,22 +3479,44 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
           disabled={proposalMode}
           aria-label="Workflow template" title="Published template"
           onChange={(e) => {
-            const template = templates.find((t) => t.id === e.target.value);
+            const template = visible.find((t) => t.id === e.target.value);
             setSelectedId(e.target.value);
             setParamValues({});
             setRun(null);
             const def = template?.latest_published_revision?.definition_json;
-            if (template && def) loadDefinition(def, template.name);
+            if (template && def) {
+              loadDefinition(def, template.name, draftOriginOf(template));
+            }
           }}>
-          {templates.map((t) => (
+          {visible.map((t) => (
             <option key={t.id} value={t.id}>
               {t.name}
+              {isSystemTemplate(t) ? " · system" : ""}
               {t.latest_published_revision
                 ? ` · rev ${t.latest_published_revision.revision}`
                 : " · no published revision"}
             </option>
           ))}
         </select>
+        {selected && !isSystemTemplate(selected) ? (<>
+          <IconBtn label={`Rename workflow ${selected.name}`}
+            disabled={busy || proposalMode}
+            onClick={() => {
+              setRenameName(selected.name);
+              setOverlay("rename");
+            }}><Pencil size={14} /></IconBtn>
+          <IconBtn label={`Archive workflow ${selected.name}`}
+            disabled={busy || proposalMode}
+            onClick={() => setOverlay("archive")}>
+            <Archive size={14} /></IconBtn>
+        </>) : null}
+        {archivedTemplates.length ? (
+          <IconBtn
+            label={`Archived workflows (${archivedTemplates.length}) — unarchive`}
+            disabled={busy || proposalMode}
+            onClick={() => setOverlay("archived")}>
+            <ArchiveRestore size={14} /></IconBtn>
+        ) : null}
         <button type="button" className="rx-wf-run-btn"
           aria-label="Run workflow now" data-slot="workflow-run-now"
           title={requiredParamSpecs(paramSpecs).length
@@ -3316,7 +3658,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
               </button>
             </div>
           ) : null}
-          {!templates.length && !proposalMode ? (
+          {!visible.length && !proposalMode ? (
             <p className="hint rx-wf-canvas-hint">
               No published templates yet — edit the net, then publish
               (rocket) or import JSON.
@@ -3424,10 +3766,96 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
               creates an immutable revision; the server validates the
               net (bipartite arcs, registered handlers, bounds).
             </p>
+            <p className="hint" role="note"
+              data-slot="workflow-publish-target">
+              {currentPublishPlan.kind === "revision"
+                ? `Publishes as a new revision of your existing `
+                  + `workflow “${currentPublishPlan.templateName}”`
+                  + (currentPublishPlan.renameTo
+                    ? `, renamed to “${currentPublishPlan.renameTo}”.`
+                    : ".")
+                : currentPublishPlan.copyOfSystemName
+                  ? `Creates your own copy of the system workflow `
+                    + `“${currentPublishPlan.copyOfSystemName}” — `
+                    + "same name is fine, /r prefers yours."
+                  : "Creates a new workflow template."}
+            </p>
             <button type="button" className="btn btn-primary" disabled={busy}
               onClick={() => void publishDraft()}>
               Publish
             </button>
+          </>)) : null}
+
+          {overlay === "rename" && selected
+            ? overlayCard("Rename workflow", (<>
+            <label className="field">
+              <span>Workflow name</span>
+              <input value={renameName} aria-label="New workflow name"
+                onChange={(e) => setRenameName(e.target.value)}
+                placeholder="My workflow" />
+            </label>
+            <p className="hint">
+              Renames “{selected.name}”; /r[{renameName.trim() || "…"}]
+              will resolve to it. Revisions and runs are unchanged.
+            </p>
+            <button type="button" className="btn btn-primary"
+              disabled={busy || !renameName.trim()}
+              onClick={() => void renameSelected()}>
+              Rename
+            </button>
+          </>)) : null}
+
+          {overlay === "archive" && selected
+            ? overlayCard("Archive workflow", (<>
+            <p className="hint" role="note">
+              Archive “{selected.name}”? It disappears from the
+              workflow dropdown and the /r menu, so /r[{selected.name}]
+              no longer resolves to it. Nothing is deleted — runs and
+              revisions are kept, and you can unarchive it from the
+              archive-restore button in the toolbar.
+            </p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void archiveSelected()}>
+                Archive workflow
+              </button>
+              <button type="button" className="btn btn-ghost"
+                disabled={busy} onClick={() => setOverlay(null)}>
+                Cancel
+              </button>
+            </div>
+          </>)) : null}
+
+          {overlay === "archived"
+            ? overlayCard("Archived workflows", (<>
+            {archivedTemplates.length ? (
+              <ul className="rx-wf-archived-list">
+                {archivedTemplates.map((t) => (
+                  <li key={t.id}>
+                    <span>
+                      {t.name}
+                      {t.latest_published_revision
+                        ? ` · rev ${t.latest_published_revision.revision}`
+                        : " · no published revision"}
+                    </span>
+                    <button type="button" className="btn btn-ghost"
+                      disabled={busy}
+                      aria-label={`Unarchive workflow ${t.name}`}
+                      onClick={() => void unarchiveTemplate(t)}>
+                      Unarchive
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="hint">No archived workflows.</p>
+            )}
+            <p className="hint">
+              Archived workflows are hidden from the dropdown and /r.
+              Unarchiving brings them back; if another workflow now
+              uses the same name, rename one of them.
+            </p>
           </>)) : null}
 
           {overlay === "import" ? overlayCard("Import workflow", (<>

@@ -199,7 +199,11 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
       setLlm(exec.llm);
       setPolicyId(p.approval_policy_id ?? "default");
     }
-    if (tr?.ok) setTemplates(items(await tr.json()));
+    // Archived templates are hidden from pickers (a profile already
+    // pinned to one still shows its id via the fallback option).
+    if (tr?.ok) {
+      setTemplates(items(await tr.json()).filter((t: any) => !t.archived_at));
+    }
     if (polr?.ok) setPolicies(items(await polr.json()));
     if (kr?.ok) { setApiKeys(items(await kr.json())); setApiKeysForbidden(false); }
     else if (kr && (kr.status === 401 || kr.status === 403)) {

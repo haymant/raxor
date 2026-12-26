@@ -664,6 +664,42 @@ lease fencing), Playwright
 `e2e/browser/workflow-effects-leases.spec.ts` (empty state → `/r`
 run → 2 succeeded effects + 2 released leases, screenshot).
 
+## Unwired-audit fixes (2026-12-26): publish-as-revision, rename/archive, LLM usage + Petri
+
+1. Ribbon Workflow block → **Create** (or ⌘K → Create workflow…),
+   publish (rocket) as `Unwired demo` — notice says revision 1.
+   Publish again without changing the name: the publish overlay
+   says “Publishes as a new revision of your existing workflow”,
+   the notice says revision 2, and the dropdown still lists
+   `Unwired demo · rev 2` once (no same-name duplicate; `/` in the
+   composer lists `/r[Unwired demo]` once, rev 2). Publishing a
+   draft loaded from a system template instead creates your own
+   copy under the same name; `/r` prefers yours.
+2. With your template selected, the pencil renames it (the `/r`
+   menu follows immediately, no reload) and the archive icon
+   archives it after a confirm explaining it leaves the dropdown
+   and `/r` with runs/revisions kept; the archive-restore button
+   then lists it for unarchiving. System templates show neither
+   control. API: `PATCH /api/v1/workflow-templates/{id}`
+   `{name?, archived?}` (owner only; system → 403, other owner →
+   404), `GET …/workflow-templates?include_archived=true`.
+3. Direct-LLM profile (section above): send a prompt, then
+   **Activity** → Usage shows **Request deltas** (input/output/
+   cached summed over per-request records, provider-reported
+   count, per provider/model) even though an LLM conversation has
+   no ACP usage snapshots; ACP snapshots, when present, are a
+   separate block and never summed with deltas. **Workflow**
+   (Petri) dialog also populates for LLM, workflow-profile and
+   `/r` runs, token settled at `done`/`failed`. Importing a
+   workflow export whose net fails static analysis is now
+   rejected at the same publish gate (422, nothing inserted).
+
+Automated: Playwright `e2e/browser/workflow-unwired-fixes.spec.ts`
+(publish twice → one template rev 2, rename/archive/unarchive,
+`/r` listed once; LLM usage deltas + Petri `p:done`, screenshot),
+`cargo test -p raxor-server --test workflow_template_patch
+--test workflow_slash --test workflow_export --test llm_providers`.
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |
@@ -682,3 +718,4 @@ run → 2 succeeded effects + 2 released leases, screenshot).
 | R2 | Static Petri analysis | Run workflow inspector; load a deadlocked net | Static analysis findings + node highlight; publish blocked on errors | no |
 | R1 | Slash workflows | `/r[Latest file · first row] show the first row` | slash menu entries; steps + output in chat; human errors | no |
 | 13 | Quick convert + workflow profile | `find last file in the workspace and show first row of it`, then header Convert-to-workflow icon; or Add workflow profile + send | Run-workflow dialog review → Publish → Run now result; composer Workflow hint | no |
+| — | Publish-as-revision + rename/archive; LLM usage/Petri | publish same draft twice; pencil/archive icons; direct-LLM prompt → Activity + Workflow dialogs | one template rev 2, `/r` once; request-delta usage; Petri `p:done` | no |

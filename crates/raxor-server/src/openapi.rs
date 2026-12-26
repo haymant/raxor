@@ -108,6 +108,41 @@ pub fn document() -> Value {
             "post": {"summary": format!("POST {p}"), "responses": {"200": {"description": "OK"}, "201": {"description": "Created"}}}
         }));
     }
+    // Template rename/archive: the one PATCH with a documented
+    // body (owner-only; system templates 403). Response is the
+    // full template view, same shape as GET on the same path.
+    // GET /api/v1/workflow-templates accepts ?include_archived=true
+    // to list archived templates for unarchive.
+    if let Some(entry) = map
+        .get_mut("/api/v1/workflow-templates/{id}")
+        .and_then(|v| v.as_object_mut())
+    {
+        entry.insert(
+            "patch".into(),
+            json!({
+                "summary": "Rename and/or archive/unarchive an owner workflow template",
+                "requestBody": {
+                    "required": true,
+                    "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "minLength": 1, "maxLength": 200,
+                                     "description": "New template name (trimmed, non-empty)"},
+                            "archived": {"type": "boolean",
+                                         "description": "true archives (sets archived_at, leaves list and /r resolution); false unarchives"}
+                        },
+                        "anyOf": [{"required": ["name"]}, {"required": ["archived"]}]
+                    }}}
+                },
+                "responses": {
+                    "200": {"description": "Updated template view (same shape as GET)"},
+                    "400": {"description": "Empty/oversized name, non-boolean archived, or neither field given"},
+                    "403": {"description": "System templates cannot be renamed or archived"},
+                    "404": {"description": "No such template for this owner"}
+                }
+            }),
+        );
+    }
     json!({
         "openapi": "3.1.0",
         "info": {"title": "RAXOR API", "version": "0.1.0",

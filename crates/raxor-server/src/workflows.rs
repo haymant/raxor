@@ -940,14 +940,27 @@ pub async fn create_template(
 pub async fn list_templates(
     State(st): State<AppState>,
     identity: Option<Extension<AuthIdentity>>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     gate(&st)?;
     let owner_id = owner(&identity)?;
+    // Archived templates are hidden by default; `include_archived`
+    // lets the UI offer unarchive (PATCH {archived: false}).
+    let include_archived = matches!(
+        q.get("include_archived").map(String::as_str),
+        Some("true" | "1")
+    );
     let rows = fetch_all(
         &st.pool,
-        "SELECT * FROM workflow_templates \
-         WHERE (owner_id = ? OR owner_id = 'system') \
-         AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 500",
+        if include_archived {
+            "SELECT * FROM workflow_templates \
+             WHERE (owner_id = ? OR owner_id = 'system') \
+             ORDER BY updated_at DESC LIMIT 500"
+        } else {
+            "SELECT * FROM workflow_templates \
+             WHERE (owner_id = ? OR owner_id = 'system') \
+             AND archived_at IS NULL ORDER BY updated_at DESC LIMIT 500"
+        },
         &[json!(owner_id)],
     )
     .await?;
@@ -965,6 +978,95 @@ pub async fn get_template(
 ) -> ApiResult {
     gate(&st)?;
     let owner_id = owner(&identity)?;
+    let template = owned_template(&st, &owner_id, &id).await?;
+    Ok(Json(template_view(&st, template).await?).into_response())
+}
+
+/// PATCH /api/v1/workflow-templates/{id} {name?, archived?} —
+/// rename and/or archive/unarchive an owner template. This is the
+/// escape hatch for duplicate names (`/r` ambiguity): rename one
+/// copy, or archive it (archived templates leave the list and
+/// `/r` resolution; unarchive with `{archived: false}`).
+/// System templates are readable/launchable by everyone but never
+/// mutable: mutating one is a 403 with guidance, not a silent
+/// per-owner shadow row. Another owner's template is a 404 (no
+/// existence leak), matching the other template endpoints.
+/// Response: the full template view, same shape as GET.
+pub async fn patch_template(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let Some(obj) = body.as_object() else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "body must be a JSON object {name?, archived?}",
+        ));
+    };
+    let name = match obj.get("name") {
+        None => None,
+        Some(v) => {
+            let name = v.as_str().map(str::trim).unwrap_or("");
+            if name.is_empty() || name.chars().count() > 200 {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "name must be a non-empty string (max 200 chars)",
+                ));
+            }
+            Some(name.to_string())
+        }
+    };
+    let archived = match obj.get("archived") {
+        None => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or_else(|| err(StatusCode::BAD_REQUEST, "archived must be a boolean"))?,
+        ),
+    };
+    if name.is_none() && archived.is_none() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "nothing to update: provide name and/or archived",
+        ));
+    }
+    // Owner-or-system lookup first so a system template gets the
+    // human 403 below instead of the mutable-check 404.
+    let template = owned_template(&st, &owner_id, &id).await?;
+    if template["owner_id"].as_str() != Some(owner_id.as_str()) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "system workflow templates cannot be renamed or archived; \
+             publish your own copy and rename or archive that instead \
+             (`/r` prefers your copy over the system template)",
+        ));
+    }
+    let now = now_rfc3339();
+    let new_name =
+        name.unwrap_or_else(|| template["name"].as_str().unwrap_or_default().to_string());
+    // Archiving an already-archived template keeps the original
+    // archived_at (idempotent); unarchiving clears it.
+    let new_archived_at = match archived {
+        None => template["archived_at"].clone(),
+        Some(true) if !template["archived_at"].is_null() => template["archived_at"].clone(),
+        Some(true) => json!(now.clone()),
+        Some(false) => Value::Null,
+    };
+    crate::db::execute(
+        &st.pool,
+        "UPDATE workflow_templates SET name = ?, archived_at = ?, \
+         updated_at = ? WHERE id = ? AND owner_id = ?",
+        &[
+            json!(new_name),
+            new_archived_at,
+            json!(now),
+            json!(id.clone()),
+            json!(owner_id.clone()),
+        ],
+    )
+    .await?;
     let template = owned_template(&st, &owner_id, &id).await?;
     Ok(Json(template_view(&st, template).await?).into_response())
 }
@@ -10739,6 +10841,12 @@ pub async fn import_run(
         }
         return Ok(Json(snapshot).into_response());
     }
+    // RSI R2 publish gate: the imported revision is inserted as
+    // published (and so `/r`-runnable), so it must clear the same
+    // static-analysis gate as every other publish path. Gate
+    // before any row is inserted: error findings -> 422 with the
+    // findings, nothing published (no template/revision/run rows).
+    analysis_gate(&st, &owner_id, &def).await?;
 
     let source_run = &export["run"];
     let template_id = new_id();

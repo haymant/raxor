@@ -14,6 +14,8 @@ import {
   splitHandlerKey, emptyDefinition, editedLlmDraft, isPrefilledDraftText, truncateNodeLabel,
   transitionInstructionText, dryRunSummary, mockedTransitionKeys,
   autonomousSummary,
+  draftOriginOf, isArchivedTemplate, isSystemTemplate, publishPlan,
+  visibleTemplates, type WorkflowTemplate,
 } from "./workflows.js";
 
 describe("executable workflow UI helpers", () => {
@@ -508,5 +510,71 @@ describe("conversion proposal mode helpers", () => {
     });
     expect(published).toContain("published only on equivalence pass");
     expect(autonomousSummary(null)).toBe("");
+  });
+});
+
+describe("publish-as-revision + rename/archive helpers", () => {
+  const mine: WorkflowTemplate = {
+    id: "tpl-mine", name: "Greet", owner_id: "owner-1",
+    latest_published_revision: {
+      id: "rev-2", revision: 2, content_hash: "abc" },
+  };
+  const system: WorkflowTemplate = {
+    id: "tpl-system", name: "Latest file · first row",
+    owner_id: "system",
+    latest_published_revision: {
+      id: "rev-1", revision: 1, content_hash: "def" },
+  };
+  const archived: WorkflowTemplate = {
+    id: "tpl-old", name: "Old greet", owner_id: "owner-1",
+    archived_at: "2026-12-26T00:00:00Z",
+    latest_published_revision: {
+      id: "rev-9", revision: 9, content_hash: "ghi" },
+  };
+
+  it("owner draft publishes as a revision, never a duplicate", () => {
+    expect(publishPlan(draftOriginOf(mine), "Greet", [mine, system]))
+      .toEqual({
+        kind: "revision", templateId: "tpl-mine",
+        templateName: "Greet", ownerId: "owner-1",
+      });
+    // Name edited in the publish dialog: revision + rename.
+    expect(publishPlan(draftOriginOf(mine), "Greet v2", [mine]))
+      .toMatchObject({ kind: "revision", renameTo: "Greet v2" });
+  });
+
+  it("system draft publishes as the owner's copy (same name ok)", () => {
+    expect(publishPlan(
+      draftOriginOf(system), "Latest file · first row", [system]))
+      .toEqual({
+        kind: "create",
+        copyOfSystemName: "Latest file · first row",
+      });
+    // Once the owner copy exists, re-publishing revises the copy.
+    const copy: WorkflowTemplate = {
+      ...system, id: "tpl-copy", owner_id: "owner-1",
+    };
+    expect(publishPlan(
+      draftOriginOf(system), system.name, [system, copy]))
+      .toMatchObject({ kind: "revision", templateId: "tpl-copy" });
+  });
+
+  it("no-origin draft under an owned name revises that template", () => {
+    expect(publishPlan(null, "Greet", [mine, system]))
+      .toMatchObject({ kind: "revision", templateId: "tpl-mine" });
+    expect(publishPlan(null, "Brand new", [mine, system]))
+      .toEqual({ kind: "create" });
+    // An archived same-name template does not block a fresh one.
+    expect(publishPlan(null, "Old greet", [archived]))
+      .toEqual({ kind: "create" });
+  });
+
+  it("archived templates are hidden; system is not the caller's", () => {
+    expect(visibleTemplates([mine, system, archived])
+      .map((t) => t.id)).toEqual(["tpl-mine", "tpl-system"]);
+    expect(isArchivedTemplate(archived)).toBe(true);
+    expect(isArchivedTemplate(mine)).toBe(false);
+    expect(isSystemTemplate(system)).toBe(true);
+    expect(isSystemTemplate(mine)).toBe(false);
   });
 });

@@ -76,3 +76,29 @@ describe("slash workflow menu helpers", () => {
     expect(slashWorkflowDescription(odd)).toBe("workflow rev 1 · no parameters");
   });
 });
+
+describe("archived + owner-copy slash filtering", () => {
+  it("hides archived; owner copy shadows the system template", () => {
+    const system: SlashWorkflowTemplate = {
+      ...seeded, owner_id: "system",
+    };
+    const copy: SlashWorkflowTemplate = {
+      ...seeded, id: "my-copy", owner_id: "owner-1",
+      latest_published_revision: {
+        id: "my-copy-rev3", revision: 3,
+        definition_json: { params: [] },
+      },
+    };
+    const archived: SlashWorkflowTemplate = {
+      ...greet, owner_id: "owner-1",
+      archived_at: "2026-12-26T00:00:00Z",
+    };
+    // System alone is listed; with an owner copy only the copy is.
+    expect(publishedSlashWorkflows([system]).map((t) => t.id))
+      .toEqual(["latest-file-first-row"]);
+    expect(publishedSlashWorkflows([system, copy, archived])
+      .map((t) => t.id)).toEqual(["my-copy"]);
+    expect(slashWorkflowDescription(copy)).toContain("rev 3 · yours");
+    expect(slashWorkflowDescription(system)).toContain("· system");
+  });
+});

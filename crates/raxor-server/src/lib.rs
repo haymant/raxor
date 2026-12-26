@@ -241,7 +241,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/workflow-templates/{id}",
-            get(workflows::get_template),
+            get(workflows::get_template).patch(workflows::patch_template),
         )
         .route(
             "/api/v1/workflow-templates/analyze",

@@ -678,10 +678,107 @@ export function SessionActivityView({ log }: { log: any[] }) {
 /** B6 usage ledger totals for the session dialog: run + conversation
  *  totals exactly as the agent reported them (record-only; RAXOR has
  *  no pricing table). Latest used/size is context occupancy, cost
- *  total is the sum of per-run reported-cost deltas. */
+ *  total is the sum of per-run reported-cost deltas.
+ *
+ *  Two ledgers, never summed together:
+ *  - ACP `usage_events`: cumulative snapshots from the agent; the
+ *    latest used/size is context occupancy, not consumption.
+ *  - `request_usage` (usage_records): per-request deltas written by
+ *    the direct-LLM loop, autonomous conversion and workflow
+ *    agent_task transitions. Token totals sum delta records only;
+ *    snapshot records contribute `latest_snapshot` only. An
+ *    LLM-only conversation has no ACP events, so gating the panel
+ *    on `events` alone hid its usage forever. */
 export function formatCost(cost: any): string {
   if (!cost || typeof cost.amount !== "number") return "";
   return `${cost.currency ?? ""} ${cost.amount.toFixed(4)}`.trim();
+}
+
+/** True when either ledger has anything to show. */
+export function hasReportedUsage(totals: any): boolean {
+  if (!totals) return false;
+  if (typeof totals.events === "number" && totals.events > 0) return true;
+  const stats = totals.request_usage?.stats;
+  return !!stats && typeof stats.request_count === "number"
+    && stats.request_count > 0;
+}
+
+function tokenField(value: any, complete: any): string {
+  if (typeof value !== "number") return "unknown";
+  // Incomplete = some delta records did not report the field, so
+  // the sum is a floor, not the total.
+  return `${complete === false ? "≥" : ""}${value.toLocaleString()}`;
+}
+
+/** Human lines for `totals.request_usage` (the
+ *  `usage_summary_json` shape: `{stats, by_task, reconciles,
+ *  discrepancies}`; stats is raxor-execution `UsageStats`).
+ *  Empty when there are no request records. */
+export function requestUsageLines(requestUsage: any): string[] {
+  const stats = requestUsage?.stats;
+  if (!stats || typeof stats.request_count !== "number"
+      || stats.request_count === 0) return [];
+  const lines: string[] = [];
+  const deltas = typeof stats.delta_request_count === "number"
+    ? stats.delta_request_count : 0;
+  const snapshots = typeof stats.snapshot_count === "number"
+    ? stats.snapshot_count : 0;
+  if (deltas > 0) {
+    const cached = typeof stats.cached_tokens === "number"
+      ? ` · cached ${tokenField(stats.cached_tokens, stats.cached_complete)}`
+      : "";
+    lines.push(
+      `Input ${tokenField(stats.input_tokens, stats.input_complete)}`
+      + ` · output ${tokenField(stats.output_tokens, stats.output_complete)}`
+      + `${cached} tokens over ${deltas} request`
+      + `${deltas === 1 ? "" : "s"} (per-request deltas, summed)`);
+    const costs: any[] = Array.isArray(stats.cost_delta_totals)
+      ? stats.cost_delta_totals : [];
+    const costText = costs.map(formatCost).filter(Boolean).join(" + ");
+    if (costText) lines.push(`Reported cost delta: ${costText}`);
+    const sources = [
+      ["provider-reported", stats.provider_reported_requests],
+      ["tokenizer-counted", stats.tokenizer_counted_requests],
+      ["estimated", stats.estimated_requests],
+    ].filter(([, n]) => typeof n === "number" && n > 0)
+      .map(([label, n]) => `${label} ${n}`);
+    if (sources.length) lines.push(`Accounting: ${sources.join(" · ")}`);
+    const byModel: any[] = Array.isArray(stats.by_provider_model)
+      ? stats.by_provider_model : [];
+    for (const entry of byModel.slice(0, 5)) {
+      const who = [entry.provider_id, entry.model].filter(Boolean)
+        .join("/") || "unknown provider/model";
+      lines.push(
+        `${who}: ${entry.request_count} request`
+        + `${entry.request_count === 1 ? "" : "s"}`
+        + ` · in ${tokenField(entry.input_tokens, true)}`
+        + ` · out ${tokenField(entry.output_tokens, true)}`);
+    }
+    if (byModel.length > 5) {
+      lines.push(`…and ${byModel.length - 5} more provider/model(s)`);
+    }
+  }
+  if (snapshots > 0) {
+    const snap = stats.latest_snapshot;
+    const occupancy = snap && typeof snap.context_used_tokens === "number"
+      ? `: ${snap.context_used_tokens.toLocaleString()}`
+        + (typeof snap.context_size_tokens === "number"
+          ? ` / ${snap.context_size_tokens.toLocaleString()}` : "")
+        + " tokens"
+      : "";
+    const snapCost = snap && typeof snap.cost_amount === "number"
+      ? ` · ${formatCost({
+          amount: snap.cost_amount, currency: snap.cost_currency })}`
+      : "";
+    lines.push(
+      `${snapshots} snapshot${snapshots === 1 ? "" : "s"}`
+      + ` (cumulative, latest only — not summed)${occupancy}${snapCost}`);
+  }
+  if (requestUsage.reconciles === false) {
+    lines.push("Per-task totals do not reconcile with the "
+      + "conversation total (see usage records).");
+  }
+  return lines;
 }
 export function UsageTotalsPanel({ rest, conversationId }: {
   rest: RestFn; conversationId: string;
@@ -696,12 +793,29 @@ export function UsageTotalsPanel({ rest, conversationId }: {
   const runs: any[] = Array.isArray(totals.runs) ? totals.runs : [];
   const costTotals: any[] = Array.isArray(totals.cost_totals)
     ? totals.cost_totals : [];
+  const requestLines = requestUsageLines(totals.request_usage);
   return (
     <section className="rx-usage-totals" data-slot="usage-totals"
       aria-label="Usage totals">
-      <h3>Usage (as reported by agent)</h3>
+      <h3>Usage (as reported)</h3>
+      {requestLines.length ? (
+        <div data-slot="usage-request-deltas">
+          <p className="rx-usage-line">
+            <strong>Request deltas</strong>{" "}
+            <span className="muted">(direct LLM / workflow requests)</span>
+          </p>
+          <ul className="rx-usage-runs">
+            {requestLines.map((line, i) => <li key={i}>{line}</li>)}
+          </ul>
+        </div>
+      ) : null}
       {totals.events ? (
-        <>
+        <div data-slot="usage-acp-snapshots">
+          <p className="rx-usage-line">
+            <strong>ACP snapshots</strong>{" "}
+            <span className="muted">(agent-reported context occupancy,
+              latest only)</span>
+          </p>
           <p className="rx-usage-line">
             Conversation:{" "}
             {typeof latest.used === "number" ? (
@@ -729,10 +843,11 @@ export function UsageTotalsPanel({ rest, conversationId }: {
               </li>
             ))}
           </ul>
-        </>
-      ) : (
+        </div>
+      ) : null}
+      {!hasReportedUsage(totals) ? (
         <p className="hint">No usage reported yet for this conversation.</p>
-      )}
+      ) : null}
     </section>
   );
 }
