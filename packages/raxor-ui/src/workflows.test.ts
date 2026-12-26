@@ -12,7 +12,7 @@ import {
   editorDeleteSelection, editorRenameNode, editorRenameColorSet,
   colorSetsOf, colorSetHue, workflowVariables, handlerIconKind,
   splitHandlerKey, emptyDefinition, editedLlmDraft, isPrefilledDraftText, truncateNodeLabel,
-  transitionInstructionText,
+  transitionInstructionText, dryRunSummary, mockedTransitionKeys,
 } from "./workflows.js";
 
 describe("executable workflow UI helpers", () => {
@@ -463,5 +463,32 @@ describe("conversion proposal mode helpers", () => {
     expect(label).toContain("step");
     expect(label).toContain("raxor.agent_task");
     expect(label).not.toContain("smallest");
+  });
+
+  it("dry-run summary names mocks, approval, policy and diff", () => {
+    const dry = {
+      status: "completed",
+      agent_task_policy: "mock",
+      mocked_transitions: ["send", "agent"],
+      transitions: [
+        { transition_key: "send", mocked: true },
+        { transition_key: "read", mocked: false },
+      ],
+      diff: { counts: { added: 1, modified: 2, deleted: 0 } },
+    };
+    expect(mockedTransitionKeys(dry)).toEqual(["send", "agent"]);
+    expect(mockedTransitionKeys({ transitions: dry.transitions }))
+      .toEqual(["send"]);
+    const summary = dryRunSummary(dry);
+    expect(summary).toContain("Dry run completed");
+    expect(summary).toContain("agent policy mock");
+    expect(summary).toContain("2 mocked/recorded (send, agent)");
+    expect(summary).toContain("approval needed");
+    expect(summary).toContain("sandbox diff +1 ~2 -0");
+    expect(dryRunSummary({
+      status: "running", agent_task_policy: "readonly",
+      mocked_transitions: [], transitions: [],
+    })).toContain("nothing mocked");
+    expect(dryRunSummary(null)).toBe("");
   });
 });

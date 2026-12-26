@@ -39,11 +39,11 @@ use std::time::{Duration, Instant};
 const EVENT_SCHEMA: &str = "raxor.event.v1";
 const COMMAND_KIND: &str = "workflow_run_create";
 
-fn process_epoch() -> &'static str {
+pub(crate) fn process_epoch() -> &'static str {
     static EPOCH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     EPOCH.get_or_init(new_id)
 }
-fn monotonic_nanos() -> String {
+pub(crate) fn monotonic_nanos() -> String {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START
         .get_or_init(Instant::now)
@@ -375,7 +375,7 @@ pub(crate) fn owner(identity: &Option<Extension<AuthIdentity>>) -> Result<String
         .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "authenticated identity required"))
 }
 
-fn typed_errors(errors: Vec<TemplateError>) -> ApiError {
+pub(crate) fn typed_errors(errors: Vec<TemplateError>) -> ApiError {
     // ApiError carries a message string; embed the typed details as
     // JSON after a stable prefix the UI/tests can parse.
     let details = serde_json::to_string(&errors).unwrap_or_default();
@@ -387,7 +387,7 @@ fn typed_errors(errors: Vec<TemplateError>) -> ApiError {
 
 // ---------- transaction helpers ----------
 
-async fn begin_txn(st: &AppState) -> anyhow::Result<AnyConnection> {
+pub(crate) async fn begin_txn(st: &AppState) -> anyhow::Result<AnyConnection> {
     let mut conn = st.pool.acquire().await?;
     let sql = if is_postgres(&st.pool) {
         "BEGIN"
@@ -424,15 +424,15 @@ async fn begin_run_txn(st: &AppState, run_id: &str) -> anyhow::Result<AnyConnect
     Ok(conn)
 }
 
-async fn commit(conn: &mut AnyConnection) -> anyhow::Result<()> {
+pub(crate) async fn commit(conn: &mut AnyConnection) -> anyhow::Result<()> {
     sqlx::query("COMMIT").execute(&mut **conn).await?;
     Ok(())
 }
-async fn rollback(conn: &mut AnyConnection) {
+pub(crate) async fn rollback(conn: &mut AnyConnection) {
     let _ = sqlx::query("ROLLBACK").execute(&mut **conn).await;
 }
 
-async fn exec_conn(
+pub(crate) async fn exec_conn(
     st: &AppState,
     conn: &mut AnyConnection,
     sql: &str,
@@ -446,7 +446,7 @@ async fn exec_conn(
     Ok(q.execute(&mut **conn).await?.rows_affected())
 }
 
-async fn fetch_conn(
+pub(crate) async fn fetch_conn(
     st: &AppState,
     conn: &mut AnyConnection,
     sql: &str,
@@ -461,7 +461,7 @@ async fn fetch_conn(
     Ok(rows.iter().map(row_to_json).collect())
 }
 
-async fn fetch_one_conn(
+pub(crate) async fn fetch_one_conn(
     st: &AppState,
     conn: &mut AnyConnection,
     sql: &str,
@@ -473,7 +473,7 @@ async fn fetch_one_conn(
 /// Append an event inside the caller's run transaction, allocating
 /// sequence by incrementing the run counter (never MAX(sequence)+1).
 #[allow(clippy::too_many_arguments)]
-async fn append_event(
+pub(crate) async fn append_event(
     st: &AppState,
     conn: &mut AnyConnection,
     run: &Value,
@@ -564,7 +564,7 @@ async fn load_union_def_conn(
 
 /// Append one event in its own run transaction (agent executor
 /// anchors/gates observed outside the claim/complete transactions).
-async fn append_event_standalone(
+pub(crate) async fn append_event_standalone(
     st: &AppState,
     run_id: &str,
     kind: &str,
@@ -616,7 +616,11 @@ async fn append_event_standalone(
 /// creation/publishing still require exact ownership.
 pub const SYSTEM_OWNER: &str = "system";
 
-async fn owned_template(st: &AppState, owner_id: &str, id: &str) -> Result<Value, ApiError> {
+pub(crate) async fn owned_template(
+    st: &AppState,
+    owner_id: &str,
+    id: &str,
+) -> Result<Value, ApiError> {
     fetch_one(
         &st.pool,
         "SELECT * FROM workflow_templates WHERE id = ? \
@@ -685,7 +689,7 @@ async fn parse_definition(
     Ok(def)
 }
 
-async fn insert_revision(
+pub(crate) async fn insert_revision(
     st: &AppState,
     template_id: &str,
     owner_id: &str,
@@ -934,7 +938,7 @@ pub async fn publish_revision(
 
 // ---------- runs ----------
 
-fn run_response(run: &Value) -> Value {
+pub(crate) fn run_response(run: &Value) -> Value {
     json!({
         "id": run["id"],
         "workflow_run_id": run["id"],
@@ -947,6 +951,10 @@ fn run_response(run: &Value) -> Value {
         "template_revision": run["template_revision"],
         "template_hash": run["template_hash"],
         "status": run["status"],
+        // Wave B: 'live' | 'dry_run' (migration 0021). Older rows /
+        // imported history default to live.
+        "mode": run["mode"].as_str().unwrap_or("live"),
+        "proposal_id": run["proposal_id"],
         "params": run["params_json"],
         "workspace_id": run["workspace_id"],
         "worktree_id": run["worktree_id"],
@@ -981,7 +989,7 @@ fn run_response(run: &Value) -> Value {
     })
 }
 
-async fn owned_run(st: &AppState, owner_id: &str, id: &str) -> Result<Value, ApiError> {
+pub(crate) async fn owned_run(st: &AppState, owner_id: &str, id: &str) -> Result<Value, ApiError> {
     fetch_one(
         &st.pool,
         "SELECT * FROM workflow_runs WHERE id = ? AND owner_id = ?",
@@ -2156,6 +2164,14 @@ async fn run_snapshot_txn(
         obj.insert("resource_samples".into(), json!(resource_samples));
         obj.insert("resource_rollups".into(), json!(resource_rollups));
         obj.insert("admission_decisions".into(), json!(admission_decisions));
+        // Wave B: dry-run record (pinned input, sandbox, per-
+        // transition mock flags, diff, result) or null for live runs.
+        obj.insert(
+            "dry_run".into(),
+            crate::dry_run::dry_view_for_run(st, run_id.as_str().unwrap_or_default())
+                .await
+                .unwrap_or(Value::Null),
+        );
     }
     // R2 (§15.15): navigation anchors projected from the
     // normalized records above — task/tool/transition/gate/
@@ -2445,7 +2461,7 @@ pub(crate) fn workflow_chat_assistant_id(run_id: &str) -> String {
     format!("wf-{run_id}-assistant")
 }
 
-async fn create_workflow_chat_projection(st: &AppState, run: &Value) {
+pub(crate) async fn create_workflow_chat_projection(st: &AppState, run: &Value) {
     let Some(run_id) = run["id"].as_str() else {
         return;
     };
@@ -2462,7 +2478,15 @@ async fn create_workflow_chat_projection(st: &AppState, run: &Value) {
         .as_ref()
         .and_then(|t| t["name"].as_str())
         .unwrap_or("workflow");
-    let user_text = format!("Run workflow: {name} (rev {})", run["template_revision"]);
+    let dry = run["mode"].as_str() == Some("dry_run");
+    let user_text = if dry {
+        format!(
+            "Dry run workflow: {name} (rev {})",
+            run["template_revision"]
+        )
+    } else {
+        format!("Run workflow: {name} (rev {})", run["template_revision"])
+    };
     let now = now_rfc3339();
     let _ = crate::db::execute(&st.pool,
         "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,branch_id,created_at) \
@@ -2472,7 +2496,11 @@ async fn create_workflow_chat_projection(st: &AppState, run: &Value) {
           json!(run_id), json!(json!({"text": user_text}).to_string()),
           json!(json!([{"type":"text","text":user_text}]).to_string()),
           conversation_id.clone(), json!(now.clone())]).await;
-    let text = format!("Running workflow {name}…");
+    let text = if dry {
+        format!("Dry-running workflow {name} in a sandbox…")
+    } else {
+        format!("Running workflow {name}…")
+    };
     let _ = crate::db::execute(&st.pool,
         "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,branch_id,created_at) \
          VALUES (?,?,?,'assistant',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),'main',?) \
@@ -2538,6 +2566,12 @@ pub(crate) async fn workflow_chat_parts(
             "argsText": format!("{} ({})", label_of(key),
                 e["handler_key"].as_str().unwrap_or("")),
         });
+        let dry_anchor = &e["output_json"]["_dry_run"];
+        if dry_anchor["mocked"] == json!(true) {
+            part["args"]["title"] = json!(format!("{} (dry-run mock)", label_of(key)));
+            part["args"]["dry_run_mocked"] = json!(true);
+            part["args"]["approval_needed"] = dry_anchor["approval_needed"].clone();
+        }
         if status == "completed" && !e["output_json"].is_null() {
             part["result"] = e["output_json"].clone();
         } else if matches!(status, "failed" | "unknown" | "skipped") {
@@ -2549,6 +2583,7 @@ pub(crate) async fn workflow_chat_parts(
         parts.push(part);
     }
     let status = run["status"].as_str().unwrap_or("");
+    let dry = run["mode"].as_str() == Some("dry_run");
     let text = match status {
         "completed" => {
             let output = executions
@@ -2557,7 +2592,20 @@ pub(crate) async fn workflow_chat_parts(
                 .find(|e| e["status"] == "completed" && !e["output_json"].is_null())
                 .map(|e| e["output_json"].clone())
                 .unwrap_or_else(|| json!({}));
-            crate::bridge::format_workflow_output(&output)
+            let formatted = crate::bridge::format_workflow_output(&output);
+            if dry {
+                let mocked = executions
+                    .iter()
+                    .filter(|e| e["output_json"]["_dry_run"]["mocked"] == json!(true))
+                    .count();
+                format!(
+                    "Dry run completed in a sandbox (original workspace untouched; \
+                     {mocked} transition(s) mocked/recorded, approval needed before \
+                     a live run performs those effects).\n{formatted}"
+                )
+            } else {
+                formatted
+            }
         }
         "failed" | "cancelled" => {
             let failure = &run["failure_json"];
@@ -2574,7 +2622,11 @@ pub(crate) async fn workflow_chat_parts(
                 .as_str()
                 .map(|k| format!(" at step “{}”", label_of(k)))
                 .unwrap_or_default();
-            format!("Workflow {status}{step}: {message}")
+            if dry {
+                format!("Dry run {status}{step}: {message}")
+            } else {
+                format!("Workflow {status}{step}: {message}")
+            }
         }
         "waiting_gate" => "Workflow is waiting for your approval — \
             decide in the approval card / Approvals queue."
@@ -2583,6 +2635,7 @@ pub(crate) async fn workflow_chat_parts(
             external effect outcome is unknown — resolve it in the \
             workflow inspector."
             .to_string(),
+        other if dry => format!("Dry-running workflow in a sandbox… ({other})"),
         other => format!("Running workflow… ({other})"),
     };
     parts.push(json!({"type": "text", "text": text}));
@@ -2670,6 +2723,15 @@ pub async fn resume_workflow_runs(st: &AppState) {
 /// claims serialize on the run transaction and claimed executions are
 /// observed, never double-fired.
 pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<()> {
+    let result = drive_workflow_run_inner(st, run_id).await;
+    // Wave B: once a dry run reaches a terminal state, capture the
+    // sandbox diff + assembled result and clean up / retain the
+    // sandbox per policy. No-op for live and non-terminal runs.
+    crate::dry_run::finalize_if_terminal(st, run_id).await;
+    result
+}
+
+async fn drive_workflow_run_inner(st: &AppState, run_id: &str) -> anyhow::Result<()> {
     for _ in 0..10_000 {
         match claim_next(st, run_id).await? {
             Step::Terminal => return Ok(()),
@@ -2746,7 +2808,16 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                     params: &params,
                     tokens: &token_map,
                 };
-                match admission_gate(st, run_id, &claim).await {
+                // Wave B: dry runs skip admission parking (mocked
+                // effects consume no provider capacity; a parked
+                // dry run would never settle). Recorded in the
+                // pinned input.
+                let admission = if crate::dry_run::is_dry_run(st, run_id).await {
+                    AdmissionGate::Proceed
+                } else {
+                    admission_gate(st, run_id, &claim).await
+                };
+                match admission {
                     AdmissionGate::Proceed => {}
                     AdmissionGate::Cancelled => {
                         st.workflow_live_claims
@@ -3168,6 +3239,50 @@ async fn execute_handler(
     ctx: &EvalContext<'_>,
 ) -> Result<Value, HandlerFailure> {
     let transition = &claim.transition;
+    // Wave B side-effect gating: in a dry run, external /
+    // non-idempotent / network / agent effects are mocked or
+    // recorded (never executed against real systems); pure and
+    // local-idempotent handlers execute inside the sandbox.
+    let dry_gate = crate::dry_run::gate_transition(st, run_id, claim).await;
+    let dry_anchor = match &dry_gate {
+        Some(Ok(crate::dry_run::Gate::Mock { anchor, .. })) => Some(anchor.clone()),
+        Some(Ok(crate::dry_run::Gate::Execute { anchor })) => Some(anchor.clone()),
+        _ => None,
+    };
+    let output = if let Some(gate) = dry_gate {
+        match gate? {
+            crate::dry_run::Gate::Mock { output, .. } => output,
+            crate::dry_run::Gate::Execute { .. } => {
+                execute_handler_live(st, run_id, claim, ctx).await?
+            }
+        }
+    } else {
+        execute_handler_live(st, run_id, claim, ctx).await?
+    };
+    let output = match dry_anchor {
+        Some(anchor) => {
+            let mut output = if output.is_object() {
+                output
+            } else {
+                json!({ "value": output })
+            };
+            if let Some(obj) = output.as_object_mut() {
+                obj.insert("_dry_run".into(), anchor);
+            }
+            output
+        }
+        None => output,
+    };
+    finish_handler_output(transition, ctx, output)
+}
+
+async fn execute_handler_live(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    ctx: &EvalContext<'_>,
+) -> Result<Value, HandlerFailure> {
+    let transition = &claim.transition;
     let output = if transition.handler_key == "raxor.agent_task" {
         // Wave R1: agent tasks route through the ACP executor
         // adapter (TaskExecutor start/attach/cancel/inspect/
@@ -3194,6 +3309,16 @@ async fn execute_handler(
             ctx,
         )?
     };
+    Ok(output)
+}
+
+/// Output mappings + anchor preservation (agent/script/dry-run
+/// anchors survive mappings so provenance is never mapped away).
+fn finish_handler_output(
+    transition: &TemplateTransition,
+    ctx: &EvalContext<'_>,
+    output: Value,
+) -> Result<Value, HandlerFailure> {
     let anchors: Vec<(String, Value)> = [
         "_expansion",
         "provider_run_id",
@@ -3213,6 +3338,7 @@ async fn execute_handler(
         "join_policy",
         "children",
         "_script_handler",
+        "_dry_run",
     ]
     .iter()
     .filter_map(|k| output.get(*k).map(|v| (k.to_string(), v.clone())))
@@ -3222,6 +3348,7 @@ async fn execute_handler(
         transition.handler_key.as_str(),
         "raxor.agent_task" | "raxor.subagent_dispatch"
     ) || transition.handler_pin.is_some()
+        || anchors.iter().any(|(k, _)| k == "_dry_run")
     {
         if !mapped.is_object() {
             mapped = json!({"value": mapped});
@@ -3355,6 +3482,19 @@ pub(crate) async fn workspace_root_for_run(
     st: &AppState,
     run_id: &str,
 ) -> Result<std::path::PathBuf, HandlerFailure> {
+    // Wave B: a dry run's workspace handlers execute against the
+    // isolated sandbox snapshot, never the bound original workspace.
+    if let Some(ctx) = crate::dry_run::context_for_run(st, run_id).await {
+        let root = ctx.sandbox_root.clone();
+        if !root.is_dir() {
+            return Err(file_validation(format!(
+                "dry-run sandbox {} is missing (cleaned up or removed); \
+                 start a new dry run",
+                root.display()
+            )));
+        }
+        return Ok(root);
+    }
     let run = fetch_one(
         &st.pool,
         "SELECT workspace_id, worktree_id, conversation_id \
@@ -4908,9 +5048,25 @@ async fn execute_llm_agent_task(
     // MCP servers from the profile, durable approval gate via
     // wait_for_gate. The transition timeout is execution time;
     // approval waits are excluded (like script handlers).
-    let tools_cfg = crate::llm_tools::tools_config_from_profile(profile)
+    let mut tools_cfg = crate::llm_tools::tools_config_from_profile(profile)
         .map_err(|e| agent_failure("llm_config", e, false))?;
-    let root = {
+    // Wave B readonly dry-run policy (direct LLM only; ACP agent
+    // tasks are mocked by the dry-run gate because an external
+    // agent's tools cannot be constrained): builtin tools shrink
+    // to read/grep/glob, MCP servers are dropped entirely (a
+    // mutating MCP tool must never fire), and the tool root is
+    // the sandbox snapshot.
+    let dry_ctx = crate::dry_run::context_for_run(st, run_id).await;
+    if let Some(ctx) = &dry_ctx {
+        tools_cfg
+            .builtin
+            .retain(|t| matches!(t.as_str(), "read" | "grep" | "glob"));
+        tools_cfg.mcp_servers.clear();
+        let _ = ctx;
+    }
+    let root = if let Some(ctx) = &dry_ctx {
+        Some(ctx.sandbox_root.clone())
+    } else {
         let mut root =
             crate::llm_tools::bound_root(st, workspace_id.as_deref(), worktree_id.as_deref()).await;
         if root.is_none() {
@@ -4951,7 +5107,15 @@ async fn execute_llm_agent_task(
             return Err(agent_failure("llm_config", message, false));
         }
     };
-    let rules = crate::llm_tools::load_approval_rules(st, profile).await;
+    let rules = if dry_ctx.is_some() {
+        // Belt and braces beside the shrunk tool list: any
+        // mutating/shell/network call that somehow appears is
+        // denied, never approval-parked, in a dry run.
+        json!({"readOnly": "allow", "mutating": "deny", "shell": "deny",
+               "network": "deny", "extraDir": "deny"})
+    } else {
+        crate::llm_tools::load_approval_rules(st, profile).await
+    };
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<crate::llm_tools::LoopEvent>(256);
     let loop_ctx = crate::llm_tools::LoopContext {
@@ -5234,8 +5398,12 @@ async fn execute_agent_task(
 
     // Pin the exact profile revision (§15.8): declared revision, or
     // latest at claim time, recorded on task + provider run so a
-    // later profile edit never moves this attempt.
-    let profile = match args.profile_revision {
+    // later profile edit never moves this attempt. Wave B: a dry
+    // run's pinned input already resolved the revision at capture
+    // time; that pin wins over "latest at claim time".
+    let dry_profile_revision =
+        crate::dry_run::pinned_profile_revision(st, run_id, &transition.key).await;
+    let profile = match args.profile_revision.or(dry_profile_revision) {
         Some(rev) => {
             fetch_one(
                 &st.pool,
@@ -8529,7 +8697,7 @@ use raxor_workflow::conversion::{
     ResolvedSource, SourceMessage, SourcePart,
 };
 
-fn proposal_view(row: &Value) -> Value {
+pub(crate) fn proposal_view(row: &Value) -> Value {
     json!({
         "id": row["id"],
         "proposal_id": row["id"],
@@ -8559,7 +8727,11 @@ fn proposal_view(row: &Value) -> Value {
     })
 }
 
-async fn owned_proposal(st: &AppState, owner_id: &str, id: &str) -> Result<Value, ApiError> {
+pub(crate) async fn owned_proposal(
+    st: &AppState,
+    owner_id: &str,
+    id: &str,
+) -> Result<Value, ApiError> {
     fetch_one(
         &st.pool,
         "SELECT * FROM workflow_proposals WHERE id = ? AND owner_id = ?",
@@ -8625,7 +8797,7 @@ async fn append_definition_event(
     Ok(sequence)
 }
 
-fn message_text(row: &Value) -> String {
+pub(crate) fn message_text(row: &Value) -> String {
     let content = &row["content_json"];
     if let Some(t) = content["text"].as_str() {
         return t.to_string();

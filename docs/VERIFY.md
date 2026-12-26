@@ -465,6 +465,34 @@ containment escape, MCP namespace/gate/secret-ref env, iteration
 cap, compaction label, per-turn usage, workflow gate). A real
 model emitting tool calls is the producer-dependent part.
 
+### Workflow dry run (Wave B sandbox)
+
+Full reference: `docs/WORKFLOW-DRY-RUN.md`. With workflows on
+and a workspace bound:
+
+1. Convert a prompt unit (above) but do **not** publish. Click
+   **Dry run** beside Publish (agent policy `mock / recorded`).
+   Expected: a dry-run panel in the inspector — status, sandbox
+   kind + git HEAD/dirty state, pinned-input hash, per-transition
+   executed vs mocked/recorded + approval-needed flags, workspace
+   diff (sandbox only), final output; chat shows `Dry run
+   workflow: …` steps with `(dry-run mock)` labels. The proposal
+   still says NOT executable and your workspace files are
+   unchanged (`git status` identical).
+2. Publish, exit proposal mode, select the template, click
+   **Dry run** beside Run in the toolbar. Expected: Run details
+   shows "Dry run completed" + the same dry-run panel.
+3. Unbind the workspace and dry-run a template that reads the
+   workspace (e.g. latest-file). Expected: a visible error that
+   a bound workspace is needed; nothing is created.
+4. Note the honest limits: script handlers are not OS-sandboxed
+   (declared `network=false` trusted, env stripped, cwd/HOME in
+   sandbox), ignored files are not copied into the sandbox, and
+   ACP agent tasks are mocked even under the readonly policy.
+
+Automated: `cargo test -p raxor-server --test workflow_dry_run`
++ Playwright `e2e/browser/workflow-dry-run.spec.ts`.
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |

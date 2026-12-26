@@ -401,6 +401,34 @@ fn entry_spec(row: &Value) -> Option<ScriptHandlerSpec> {
     serde_json::from_value(row["spec_json"].clone()).ok()
 }
 
+/// Stored spec for a transition's exact handler pin (Wave B dry-run
+/// gating reads effect/mutating/network/workspace from the pinned
+/// entry, never from whatever a later registry sync made current).
+pub(crate) async fn pinned_script_spec(
+    st: &AppState,
+    owner_id: &str,
+    transition: &TemplateTransition,
+) -> Option<ScriptHandlerSpec> {
+    let pin = transition.handler_pin.as_ref()?;
+    let entry = fetch_one(
+        &st.pool,
+        "SELECT * FROM handler_entries WHERE repo_id = ? AND handler_key = ? \
+         AND commit_sha = ? AND source_hash = ? \
+         AND (owner_id = ? OR owner_id = 'system')",
+        &[
+            json!(pin.registry_id),
+            json!(transition.handler_key),
+            json!(pin.commit_sha),
+            json!(pin.source_hash),
+            json!(owner_id),
+        ],
+    )
+    .await
+    .ok()
+    .flatten()?;
+    entry_spec(&entry)
+}
+
 fn entry_item_json(row: &Value, repo_name: &str) -> Value {
     match entry_spec(row) {
         Some(spec) => handler_item_json(
@@ -2920,8 +2948,14 @@ pub(crate) async fn execute_script_handler(
     };
 
     // Durable approval gate for mutating/workspace-write/external.
+    // Wave B: a dry run executes only local effects inside the
+    // sandbox snapshot (external/network handlers were mocked by
+    // the dry-run gate before reaching here), and launching the
+    // dry run is the user's approval for those sandbox writes —
+    // parking on a second approval would never settle the run.
+    let dry_run = crate::dry_run::is_dry_run(st, run_id).await;
     let mut approval_id: Option<String> = None;
-    if spec.requires_approval() {
+    if spec.requires_approval() && !dry_run {
         let existing = fetch_one(
             &st.pool,
             "SELECT * FROM approvals WHERE transition_execution_id = ? \
@@ -3056,6 +3090,7 @@ pub(crate) async fn execute_script_handler(
             "attempt": claim.attempt,
             "handler_key": spec.handler_key,
             "workspace_root": workspace_root.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "dry_run": dry_run,
         },
     });
 
@@ -3074,6 +3109,7 @@ pub(crate) async fn execute_script_handler(
         &pin,
         claim,
         workspace_root.as_deref(),
+        dry_run,
     )
     .await;
     let _ = std::fs::remove_dir_all(&temp_dir);
@@ -3134,6 +3170,7 @@ async fn run_script_process(
     pin: &HandlerPin,
     claim: &Claim,
     workspace_root: Option<&FsPath>,
+    dry_run: bool,
 ) -> Result<Value, HandlerFailure> {
     let mut cmd = tokio::process::Command::new(spec.language.interpreter());
     cmd.arg(script_path)
@@ -3155,9 +3192,13 @@ async fn run_script_process(
     if std::env::var_os("PATH").is_none() {
         cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
     }
-    for name in &spec.permissions.env {
-        if let Ok(value) = std::env::var(name) {
-            cmd.env(name, value);
+    // Wave B: declared env vars (often credential-bearing) are
+    // never copied into a dry-run sandbox process.
+    if !dry_run {
+        for name in &spec.permissions.env {
+            if let Ok(value) = std::env::var(name) {
+                cmd.env(name, value);
+            }
         }
     }
     cmd.env("HOME", home_dir)
@@ -3167,7 +3208,8 @@ async fn run_script_process(
         .env("RAXOR_ATTEMPT", claim.attempt.to_string())
         .env("RAXOR_HANDLER_KEY", &spec.handler_key)
         .env("RAXOR_HANDLER_COMMIT", &pin.commit_sha)
-        .env("RAXOR_HANDLER_SOURCE_HASH", &pin.source_hash);
+        .env("RAXOR_HANDLER_SOURCE_HASH", &pin.source_hash)
+        .env("RAXOR_DRY_RUN", if dry_run { "1" } else { "0" });
     if let Some(root) = workspace_root {
         cmd.env("RAXOR_WORKSPACE_ROOT", root);
     }

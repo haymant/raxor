@@ -5,6 +5,7 @@ pub mod bridge;
 pub mod config;
 pub mod dataparts;
 pub mod db;
+pub mod dry_run;
 pub mod frontend_mcp;
 pub mod handler_registry;
 pub mod llm;
@@ -270,6 +271,23 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/workflow-proposals/{id}/publish",
             post(workflows::publish_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/dry-run",
+            post(dry_run::dry_run_proposal),
+        )
+        .route(
+            "/api/v1/workflow-templates/{id}/dry-run",
+            post(dry_run::dry_run_template),
+        )
+        .route(
+            "/api/v1/workflow-dry-runs",
+            get(dry_run::list_dry_runs).post(dry_run::create_dry_run),
+        )
+        .route("/api/v1/workflow-dry-runs/{id}", get(dry_run::get_dry_run))
+        .route(
+            "/api/v1/workflow-dry-runs/{id}/sandbox",
+            delete(dry_run::delete_dry_sandbox),
         )
         .route(
             "/api/v1/workflow-runs",

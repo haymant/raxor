@@ -7,7 +7,7 @@ import "@xyflow/react/dist/style.css";
 import { type RestFn } from "./elements.js";
 import { CodeEditor } from "./codeEditor.js";
 import {
-  Bot, CirclePlus, CodeXml, Import, Palette, PanelRight,
+  Bot, CirclePlus, CodeXml, FlaskConical, Import, Palette, PanelRight,
   PanelRightClose, Play, Rocket, SlidersHorizontal, SquarePlus, Trash2,
   Variable, WandSparkles, Wrench, X,
 } from "lucide-react";
@@ -234,6 +234,127 @@ export function workflowRunFailureText(run: any): string | null {
     ?? "workflow run did not complete";
   const step = failure.transition_key ?? failed?.transition_key;
   return `Workflow ${run.status}${step ? ` at step “${step}”` : ""}: ${message}`;
+}
+
+/** Wave B dry-run helpers: mocked/recorded transition keys from a
+ *  dry-run record (or a run snapshot's embedded `dry_run`). */
+export function mockedTransitionKeys(dry: any): string[] {
+  if (Array.isArray(dry?.mocked_transitions)) return dry.mocked_transitions;
+  return (dry?.transitions ?? [])
+    .filter((t: any) => t.mocked)
+    .map((t: any) => t.transition_key);
+}
+
+/** One-line dry-run summary for status lines (never claims a mock
+ *  executed, and names approval-needed effects). */
+export function dryRunSummary(dry: any): string {
+  if (!dry) return "";
+  const mocked = mockedTransitionKeys(dry);
+  const counts = dry.diff?.counts;
+  const diff = counts
+    ? ` · sandbox diff +${counts.added ?? 0} ~${counts.modified ?? 0}`
+      + ` -${counts.deleted ?? 0}`
+    : "";
+  return `Dry run ${dry.status ?? "running"}`
+    + ` · agent policy ${dry.agent_task_policy ?? "mock"}`
+    + (mocked.length
+      ? ` · ${mocked.length} mocked/recorded (${mocked.join(", ")})`
+        + " — approval needed before a live run performs those effects"
+      : " · nothing mocked")
+    + diff;
+}
+
+/**
+ * Dry-run result panel (Wave B): pinned input, sandbox snapshot,
+ * per-transition status/output with mock/recorded/approval flags,
+ * workspace diff summary, final output, timing/usage. Rendered in
+ * the inspector Run details and beside proposal actions.
+ */
+export function DryRunPanel({ dry }: { dry: any }) {
+  if (!dry) return null;
+  const sandbox = dry.sandbox ?? {};
+  const git = sandbox.git ?? {};
+  const diff = dry.diff ?? null;
+  const finalText = dry.final_output == null ? null
+    : typeof dry.final_output === "string" ? dry.final_output
+    : typeof dry.final_output.text === "string" && dry.final_output.text
+      ? dry.final_output.text
+      : JSON.stringify(dry.final_output, null, 2);
+  const pathList = (items: any[] | undefined) =>
+    (items ?? []).map((i) => i.path).filter(Boolean).join(", ");
+  return (
+    <section aria-label="Dry run result" data-slot="workflow-dry-run-panel"
+      style={{ display: "grid", gap: 6, fontSize: 13 }}>
+      <h4 style={{ margin: 0 }}>
+        <FlaskConical size={13} /> Dry run (sandbox)
+      </h4>
+      <p className="hint" role="status" data-slot="workflow-dry-run-summary"
+        style={{ margin: 0 }}>
+        {dryRunSummary(dry)}
+      </p>
+      <p className="hint" data-slot="workflow-dry-run-sandbox"
+        style={{ margin: 0 }}>
+        Sandbox: {sandbox.kind ?? "unknown"}
+        {git.is_repo
+          ? ` · git ${String(git.head ?? "").slice(0, 12)}`
+            + `${git.branch ? ` (${git.branch})` : ""}`
+            + `${git.dirty ? " · dirty state included" : " · clean"}`
+          : ""}
+        {dry.sandbox_cleaned_at
+          ? " · sandbox removed after diff"
+          : dry.retain_sandbox ? " · sandbox retained" : ""}
+        {" · "}original workspace untouched
+        {" · "}pinned input {String(dry.pinned_input_hash ?? "").slice(0, 12)}…
+      </p>
+      {(dry.transitions ?? []).length ? (
+        <ul data-slot="workflow-dry-run-transitions"
+          style={{ margin: 0, paddingLeft: 18 }}>
+          {(dry.transitions as any[]).map((t, i) => (
+            <li key={`${t.transition_key}-${t.attempt}-${i}`}>
+              <code>{t.transition_key}</code> ({t.handler_key}) · {t.status}
+              {t.mocked
+                ? ` · ${t.recorded ? "recorded output replayed" : "mocked"}`
+                  + " · approval needed"
+                : t.executed_in_sandbox ? " · executed in sandbox" : ""}
+              {t.effect_class ? ` · ${t.effect_class}` : ""}
+              {t.error?.message ? ` · ${t.error.message}` : ""}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {diff ? (
+        <p className="hint" data-slot="workflow-dry-run-diff"
+          style={{ margin: 0 }}>
+          Workspace diff (sandbox only): +{diff.counts?.added ?? 0}
+          {" "}~{diff.counts?.modified ?? 0} -{diff.counts?.deleted ?? 0}
+          {pathList(diff.added) ? ` · added: ${pathList(diff.added)}` : ""}
+          {pathList(diff.modified)
+            ? ` · modified: ${pathList(diff.modified)}` : ""}
+          {pathList(diff.deleted)
+            ? ` · deleted: ${pathList(diff.deleted)}` : ""}
+          {diff.truncated ? " · (truncated)" : ""}
+        </p>
+      ) : null}
+      {dry.failure?.message ? (
+        <p className="rx-error" role="alert"
+          data-slot="workflow-dry-run-failure" style={{ margin: 0 }}>
+          Dry run failed: {dry.failure.message}
+        </p>
+      ) : null}
+      {finalText ? (
+        <pre className="rx-workflow-result" role="status"
+          data-slot="workflow-dry-run-result">{finalText}</pre>
+      ) : null}
+      <p className="hint" data-slot="workflow-dry-run-timing"
+        style={{ margin: 0 }}>
+        Timing: wall {fmtMs(dry.timing?.total_elapsed_ms)}
+        {" "}· usage input {fmtUnknown(dry.usage?.stats?.input_tokens
+          ?? dry.usage?.input_tokens)}
+        {" "}· output {fmtUnknown(dry.usage?.stats?.output_tokens
+          ?? dry.usage?.output_tokens)}
+      </p>
+    </section>
+  );
 }
 
 /** Latest user prompt message (quick convert's source: the most
@@ -1040,7 +1161,8 @@ export function editedLlmDraft(
 }
 
 export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
-  quick = false, onPublished, onRunLaunched, onProposalChange }: {
+  quick = false, onPublished, onRunLaunched, onDryRunLaunched,
+  onProposalChange }: {
   rest: RestFn;
   conversationId: string;
   /** Bound workspace for Run-now (conversation binding is the
@@ -1052,6 +1174,9 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
   quick?: boolean;
   onPublished?: () => void;
   onRunLaunched?: (workflowRunId: string) => void;
+  /** Dry run launched: host refreshes chat steps but keeps this
+   *  dialog open so the dry-run panel stays visible. */
+  onDryRunLaunched?: (workflowRunId: string) => void;
   /** Proposal lifted to the editor: its definition renders in the
    *  MAIN diagram canvas (readonly review), not in this panel. */
   onProposalChange?: (proposal: any) => void;
@@ -1081,6 +1206,9 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
     useState<Record<string, string>>({});
   const [run, setRun] = useState<any>(null);
   const [runBusy, setRunBusy] = useState(false);
+  const [dry, setDry] = useState<any>(null);
+  const [dryBusy, setDryBusy] = useState(false);
+  const [agentPolicy, setAgentPolicy] = useState<"mock" | "readonly">("mock");
   const watchRef = useRef(0);
   useEffect(() => () => { watchRef.current += 1; }, []);
   // Prefill advanced editor with converted proposal JSON (not
@@ -1186,6 +1314,10 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
       }
       llmDraftDirtyRef.current = false;
       setProposal(body);
+      setDry(null);
+      if (body.definition?.params) {
+        setRunParamValues(paramDefaultValues(body.definition.params));
+      }
       // Keep the name field in sync (quick convert proposed with
       // an auto name) so a later manual revise sends it back
       // instead of silently renaming to the server default.
@@ -1320,6 +1452,61 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
       setRunBusy(false);
     }
   }, [proposal, runParamValues, rest, conversationId, workspaceId, onRunLaunched]);
+
+  // Dry run (Wave B): execute the proposal (validated or
+  // published) in an isolated sandbox snapshot; external/agent
+  // effects are mocked/recorded, never executed. Works before
+  // publish — publishing is not required and never happens here.
+  const dryRunProposal = useCallback(async () => {
+    if (!proposal?.id) return;
+    const specs: WorkflowParamSpec[] = proposal.definition?.params ?? [];
+    const coerced = coerceParams(specs, runParamValues);
+    if (!coerced.ok) {
+      setError(coerced.error);
+      return;
+    }
+    setDryBusy(true);
+    setError("");
+    try {
+      const res = await rest(`/workflow-proposals/${proposal.id}/dry-run`, {
+        method: "POST",
+        headers: { "idempotency-key": crypto.randomUUID() },
+        body: JSON.stringify({
+          params: coerced.params,
+          agent_task_policy: agentPolicy,
+          ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError(formatWorkflowError(body,
+          `Dry run failed (${res.status})`));
+        return;
+      }
+      setDry(body);
+      if (body.workflow_run_id) {
+        (onDryRunLaunched ?? onRunLaunched)?.(body.workflow_run_id);
+      }
+      setNotice("Dry-running in a sandbox — steps and output appear "
+        + "in the chat; the original workspace is untouched.");
+      for (;;) {
+        const snapRes = await rest(`/workflow-dry-runs/${body.id}`)
+          .catch(() => null);
+        if (!snapRes?.ok) return;
+        const snapshot = await snapRes.json();
+        setDry(snapshot);
+        if (["completed", "failed", "cancelled"].includes(snapshot.status)) {
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 400));
+      }
+    } catch (e: any) {
+      setError(`Dry run failed: ${e?.message ?? e}`);
+    } finally {
+      setDryBusy(false);
+    }
+  }, [proposal, runParamValues, agentPolicy, rest, workspaceId,
+    onRunLaunched, onDryRunLaunched]);
 
   const flags = proposalReviewFlags(proposal);
   const runSpecs: WorkflowParamSpec[] = proposal?.definition?.params ?? [];
@@ -1500,15 +1687,43 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
               side-effect classifications
             </label>
           ) : null}
-          <button type="button" className="btn btn-primary"
-            disabled={busy || (flags.length > 0 && !ack)}
-            aria-busy={busyAction === "publish"}
-            onClick={() => void publish()}>
-            {busyAction === "publish" ? "Publishing…"
-              : quick && !manual ? "Publish" : "Publish immutable revision"}
-          </button>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap",
+            alignItems: "center" }}>
+            <button type="button" className="btn btn-primary"
+              disabled={busy || (flags.length > 0 && !ack)}
+              aria-busy={busyAction === "publish"}
+              onClick={() => void publish()}>
+              {busyAction === "publish" ? "Publishing…"
+                : quick && !manual ? "Publish" : "Publish immutable revision"}
+            </button>
+            <button type="button" className="btn btn-ghost"
+              data-slot="workflow-proposal-dry-run"
+              disabled={dryBusy}
+              title="Execute in an isolated sandbox snapshot; external and agent effects are mocked/recorded, never executed"
+              onClick={() => void dryRunProposal()}>
+              <FlaskConical size={14} />
+              {dryBusy ? "Dry-running…" : "Dry run"}
+            </button>
+            <label className="hint">
+              Agent tasks{" "}
+              <select aria-label="Dry run agent task policy"
+                value={agentPolicy}
+                onChange={(e) => setAgentPolicy(
+                  e.target.value as "mock" | "readonly")}>
+                <option value="mock">mock / recorded</option>
+                <option value="readonly">readonly tools only</option>
+              </select>
+            </label>
+          </div>
+          <p className="hint">
+            Dry run executes this proposal in a sandbox snapshot of the
+            bound workspace before you publish — writes land in the
+            sandbox, external/agent effects are mocked or replayed
+            from the source chat.
+          </p>
         </>
       ) : null}
+      {dry ? <DryRunPanel dry={dry} /> : null}
       {proposal?.status === "published" ? (
         <div data-slot="workflow-run-now">
           <p className="hint">
@@ -1538,10 +1753,31 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
               />
             </label>
           ))}
-          <button type="button" className="btn btn-primary"
-            disabled={runBusy} onClick={() => void runNow()}>
-            {runBusy ? "Running…" : "Run now"}
-          </button>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap",
+            alignItems: "center" }}>
+            <button type="button" className="btn btn-primary"
+              disabled={runBusy} onClick={() => void runNow()}>
+              {runBusy ? "Running…" : "Run now"}
+            </button>
+            <button type="button" className="btn btn-ghost"
+              data-slot="workflow-proposal-dry-run"
+              disabled={dryBusy}
+              title="Execute in an isolated sandbox snapshot; external and agent effects are mocked/recorded, never executed"
+              onClick={() => void dryRunProposal()}>
+              <FlaskConical size={14} />
+              {dryBusy ? "Dry-running…" : "Dry run"}
+            </button>
+            <label className="hint">
+              Agent tasks{" "}
+              <select aria-label="Dry run agent task policy"
+                value={agentPolicy}
+                onChange={(e) => setAgentPolicy(
+                  e.target.value as "mock" | "readonly")}>
+                <option value="mock">mock / recorded</option>
+                <option value="readonly">readonly tools only</option>
+              </select>
+            </label>
+          </div>
           {run ? (
             <>
               <p className="hint" role="status"
@@ -1971,10 +2207,11 @@ function JsonField({ label, value, rows = 4, onApply }: {
   );
 }
 
-type EditorOverlay = "run" | "publish" | "import" | null;
+type EditorOverlay = "run" | "dry-run" | "publish" | "import" | null;
 
 export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
-  initialTab = "run", quickConvert = false, onRunLaunched }: {
+  initialTab = "run", quickConvert = false, onRunLaunched,
+  onDryRunLaunched }: {
   rest: RestFn;
   conversationId: string;
   workspaceId?: string;
@@ -1984,6 +2221,8 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   /** Run launched: host presents it in the chat body and may
    *  close this dialog (diagram/inspector only). */
   onRunLaunched?: (workflowRunId: string) => void;
+  /** Dry run launched: keep dialog open (inspector panel). */
+  onDryRunLaunched?: (workflowRunId: string) => void;
 }) {
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
   const [selectedId, setSelectedId] = useState("");
@@ -2019,6 +2258,8 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   const watchRef = useRef(0);
   const initialLoadRef = useRef(false);
 
+  const [dryPolicy, setDryPolicy] =
+    useState<"mock" | "readonly">("mock");
   const selected = templates.find((t) => t.id === selectedId)
     ?? templates.find((t) => t.latest_published_revision)
     ?? templates[0];
@@ -2228,6 +2469,71 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
     }
   }, [selected, published, paramSpecs, paramValues, rest, conversationId,
     workspaceId, watchRun, onRunLaunched]);
+
+  // Dry run (Wave B): same launch shape as Run, but the server
+  // executes in an isolated sandbox snapshot and mocks/records
+  // external + agent effects. In proposal mode it dry-runs the
+  // proposal itself (no publish needed); otherwise the selected
+  // template's published revision. Steps/output land in the chat
+  // and the inspector Run details dry-run panel.
+  const startDryRun = useCallback(async () => {
+    const specs: WorkflowParamSpec[] = proposalMode
+      ? (proposal?.definition?.params ?? [])
+      : paramSpecs;
+    const values = proposalMode
+      ? paramDefaultValues(specs)
+      : paramValues;
+    const coerced = coerceParams(specs, values);
+    if (!coerced.ok) { setError(coerced.error); return; }
+    if (proposalMode && !proposal?.id) {
+      setError("Propose a workflow first, then dry-run it");
+      return;
+    }
+    if (!proposalMode && (!selected || !published)) {
+      setError("Select a template with a published revision first");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const path = proposalMode
+        ? `/workflow-proposals/${proposal.id}/dry-run`
+        : "/workflow-dry-runs";
+      const res = await rest(path, {
+        method: "POST",
+        headers: { "idempotency-key": crypto.randomUUID() },
+        body: JSON.stringify({
+          ...(proposalMode ? {} : {
+            conversation_id: conversationId,
+            template_id: selected!.id,
+            template_revision_id: published!.id,
+          }),
+          params: coerced.params,
+          agent_task_policy: dryPolicy,
+          ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError(formatWorkflowError(body,
+          `Dry run failed (${res.status})`));
+        return;
+      }
+      setNotice("Dry-running in a sandbox — steps and output appear "
+        + "in the chat; the original workspace is untouched.");
+      setOverlay(null);
+      setInspectorOpen(true);
+      (onDryRunLaunched ?? onRunLaunched)?.(body.workflow_run_id);
+      await watchRun(body.workflow_run_id);
+    } catch (e: any) {
+      setError(`Dry run failed: ${e?.message ?? e}`);
+    } finally {
+      setBusy(false);
+    }
+  }, [proposalMode, proposal, selected, published, paramSpecs,
+    paramValues, dryPolicy, rest, conversationId, workspaceId,
+    watchRun, onRunLaunched, onDryRunLaunched]);
 
   const cancelRun = useCallback(async () => {
     if (!run?.workflow_run_id) return;
@@ -2523,6 +2829,26 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
           }}>
           <Play size={14} /> Run
         </button>
+        <button type="button" className="rx-wf-run-btn"
+          aria-label="Dry run workflow in sandbox"
+          data-slot="workflow-dry-run"
+          title={proposalMode
+            ? "Dry run this proposal in a sandbox snapshot "
+              + "(external/agent effects mocked or recorded)"
+            : "Dry run in a sandbox snapshot (external/agent "
+              + "effects mocked or recorded; original untouched)"}
+          disabled={busy
+            || (proposalMode ? !proposal?.definition : !published)}
+          onClick={() => {
+            if (!proposalMode
+                && requiredParamSpecs(paramSpecs).length) {
+              setOverlay("dry-run");
+            } else {
+              void startDryRun();
+            }
+          }}>
+          <FlaskConical size={14} /> Dry run
+        </button>
         <span className="rx-wf-draft-name"
           title={proposalMode
             ? `Proposal: ${proposal?.name ?? "from conversation"}`
@@ -2680,6 +3006,51 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
             </button>
           </>)) : null}
 
+          {overlay === "dry-run" ? overlayCard("Dry run parameters", (<>
+            <p className="hint">
+              Executes in an isolated sandbox snapshot of the bound
+              workspace. External and agent effects are mocked or
+              recorded, never executed; the original workspace is
+              untouched. Steps and output appear in the chat.
+            </p>
+            {paramSpecs.map((spec) => (
+              <label className="field" key={spec.name}>
+                <span>
+                  {spec.name} ({spec.type}{spec.required ? ", required" : ""})
+                  {spec.description ? ` — ${spec.description}` : ""}
+                </span>
+                <input
+                  value={paramValues[spec.name] ?? ""}
+                  aria-label={`Parameter ${spec.name}`}
+                  placeholder={spec.type === "secret_ref"
+                    ? "secret reference (never plaintext)"
+                    : spec.default !== undefined
+                      ? `default: ${JSON.stringify(spec.default)}` : ""}
+                  onChange={(e) => setParamValues((prev) => ({
+                    ...prev, [spec.name]: e.target.value,
+                  }))}
+                />
+              </label>
+            ))}
+            <label className="field">
+              <span>Agent tasks</span>
+              <select aria-label="Dry run agent task policy"
+                value={dryPolicy}
+                onChange={(e) => setDryPolicy(
+                  e.target.value as "mock" | "readonly")}>
+                <option value="mock">mock / recorded</option>
+                <option value="readonly">
+                  readonly tools only (direct LLM)
+                </option>
+              </select>
+            </label>
+            <button type="button" className="btn btn-primary"
+              disabled={busy || !published}
+              onClick={() => void startDryRun()}>
+              Start dry run
+            </button>
+          </>)) : null}
+
           {overlay === "publish" ? overlayCard("Publish workflow", (<>
             <label className="field">
               <span>Template name</span>
@@ -2746,7 +3117,11 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
                   workspaceId={workspaceId} quick={quickConvert}
                   onPublished={() => void refreshTemplates()}
                   onRunLaunched={onRunLaunched}
+                  onDryRunLaunched={onDryRunLaunched}
                   onProposalChange={setProposal} />
+                {proposalMode && run?.dry_run ? (
+                  <DryRunPanel dry={run.dry_run} />
+                ) : null}
                 {proposalMode ? (
                   <details open className="rx-wf-inspector-section"
                     data-slot="workflow-proposal-selection">
@@ -3082,7 +3457,8 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
               data-slot="workflow-run-details">
               <summary>Run details</summary>
               <p className="hint" role="status" data-slot="workflow-run-status">
-                Run {run.status} · revision {run.template_revision}
+                {run.mode === "dry_run" ? "Dry run" : "Run"} {run.status}
+                {" "}· revision {run.template_revision}
                 {cancelState(run) !== "none"
                   ? ` · cancellation ${cancelState(run)}` : ""}
               </p>
@@ -3104,6 +3480,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
                   Cancel run
                 </button>
               ) : null}
+              {run.dry_run ? <DryRunPanel dry={run.dry_run} /> : null}
               <AgentTaskPanel rest={rest} run={run}
                 onChanged={() => void watchRun(run.workflow_run_id)} />
               <WorkflowTelemetryPanel rest={rest} run={run}

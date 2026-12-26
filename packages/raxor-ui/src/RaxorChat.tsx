@@ -1469,8 +1469,10 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       setWorkflowTab(tab);
       openDialog("workflows");
     }, [openDialog]);
-  const onWorkflowRunLaunched = useCallback((workflowRunId: string) => {
-    closeDialog("workflows");
+  // Dry runs keep the workflow dialog open: the inspector dry-run
+  // panel is the result surface; chat steps still refresh behind
+  // it via this same polling. Live runs close the dialog first.
+  const onWorkflowDryRunLaunched = useCallback((workflowRunId: string) => {
     setHistoryNonce((n) => n + 1);
     void (async () => {
       let lastSignature = "";
@@ -1500,7 +1502,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         } catch { /* keep polling */ }
       }
     })();
-  }, [closeDialog]);
+  }, []);
+  const onWorkflowRunLaunched = useCallback((workflowRunId: string) => {
+    closeDialog("workflows");
+    onWorkflowDryRunLaunched(workflowRunId);
+  }, [closeDialog, onWorkflowDryRunLaunched]);
   const composerSetRef = useRef<((text: string) => void) | null>(null);
   const registerComposer = useCallback(
     (setText: ((text: string) => void) | null) => {
@@ -2312,7 +2318,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           workspaceId={workspaceId || undefined}
           initialTab={workflowTab}
           quickConvert={quickConvert}
-          onRunLaunched={onWorkflowRunLaunched} />
+          onRunLaunched={onWorkflowRunLaunched}
+          onDryRunLaunched={onWorkflowDryRunLaunched} />
       : notConnected,
     handlers: status === "connected" && workflowsEnabled
       ? <HandlerRegistryPanel rest={rest} />
