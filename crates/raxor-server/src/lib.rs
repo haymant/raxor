@@ -1,6 +1,7 @@
 //! raxor-server: authoritative backend + ACP client + AG-UI bridge.
 pub mod acp_executor;
 pub mod auth;
+pub mod autonomous;
 pub mod bridge;
 pub mod config;
 pub mod dataparts;
@@ -275,6 +276,18 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/workflow-proposals/{id}/dry-run",
             post(dry_run::dry_run_proposal),
+        )
+        .route(
+            "/api/v1/workflow-proposals/{id}/autonomous-convert",
+            post(autonomous::autonomous_convert),
+        )
+        .route(
+            "/api/v1/workflow-autonomous-conversions",
+            get(autonomous::list_autonomous),
+        )
+        .route(
+            "/api/v1/workflow-autonomous-conversions/{id}",
+            get(autonomous::get_autonomous),
         )
         .route(
             "/api/v1/workflow-templates/{id}/dry-run",

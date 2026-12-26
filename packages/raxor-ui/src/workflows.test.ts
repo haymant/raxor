@@ -13,6 +13,7 @@ import {
   colorSetsOf, colorSetHue, workflowVariables, handlerIconKind,
   splitHandlerKey, emptyDefinition, editedLlmDraft, isPrefilledDraftText, truncateNodeLabel,
   transitionInstructionText, dryRunSummary, mockedTransitionKeys,
+  autonomousSummary,
 } from "./workflows.js";
 
 describe("executable workflow UI helpers", () => {
@@ -490,5 +491,22 @@ describe("conversion proposal mode helpers", () => {
       mocked_transitions: [], transitions: [],
     })).toContain("nothing mocked");
     expect(dryRunSummary(null)).toBe("");
+  });
+
+  it("autonomous summary never claims mocks proven or fail published", () => {
+    const inconclusive = autonomousSummary({
+      status: "inconclusive",
+      iterations: [{ compare: { verdict: "inconclusive",
+        not_proven: ["tool_1"] } }],
+    });
+    expect(inconclusive).toContain("equivalence inconclusive");
+    expect(inconclusive).toContain("not proven: tool_1 (mocked/recorded)");
+    expect(inconclusive).toContain("proposal NOT published");
+    const published = autonomousSummary({
+      status: "published",
+      iterations: [{ compare: { verdict: "pass", not_proven: [] } }],
+    });
+    expect(published).toContain("published only on equivalence pass");
+    expect(autonomousSummary(null)).toBe("");
   });
 });

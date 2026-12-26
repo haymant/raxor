@@ -1503,6 +1503,25 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       }
     })();
   }, []);
+  // Autonomous conversion steps land in the chat as an assistant
+  // message updated server-side; refresh history while it runs.
+  const onAutonomousLaunched = useCallback((autonomousId: string) => {
+    setHistoryNonce((n) => n + 1);
+    void (async () => {
+      for (let i = 0; i < 600; i++) {
+        await new Promise((r) => setTimeout(r, 700));
+        try {
+          const res = await restRef.current?.(
+            `/workflow-autonomous-conversions/${autonomousId}`);
+          if (!res?.ok) continue;
+          const record = await res.json();
+          setHistoryNonce((n) => n + 1);
+          if (["published", "verified", "failed", "inconclusive"]
+              .includes(record.status)) return;
+        } catch { /* transient; keep watching */ }
+      }
+    })();
+  }, []);
   const onWorkflowRunLaunched = useCallback((workflowRunId: string) => {
     closeDialog("workflows");
     onWorkflowDryRunLaunched(workflowRunId);
@@ -2319,7 +2338,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           initialTab={workflowTab}
           quickConvert={quickConvert}
           onRunLaunched={onWorkflowRunLaunched}
-          onDryRunLaunched={onWorkflowDryRunLaunched} />
+          onDryRunLaunched={onWorkflowDryRunLaunched}
+          onAutonomousLaunched={onAutonomousLaunched} />
       : notConnected,
     handlers: status === "connected" && workflowsEnabled
       ? <HandlerRegistryPanel rest={rest} />

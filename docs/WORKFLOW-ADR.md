@@ -686,3 +686,44 @@ The following files and areas are the initial change map, not a requirement to r
 ## 19. Decision summary for maintainers
 
 Adopt Raxor as both the coding-agent workspace and the deterministic workflow harness. Keep its conversation, graph, and workflow-run models distinct but linked through typed IDs and events. Convert conversation history through a validated draft/publish boundary. Start workflows through a palette-backed UI command that the server validates and records. Execute deterministic Petri transitions in Raxor, call ACP agents only for semantic transitions, and reuse RIGA selectively behind an executor boundary. Add honest task timing and resource telemetry before using historical measurements to plan work.
+
+## 20. Autonomous conversion: agent loop + publish-on-equivalence (Wave C, implemented)
+
+Decision (LI, 2026-12-26): a converted workflow should not need
+manual trial-and-error to trust. The autonomous loop is
+convert -> dry-run the same pinned input in the sandbox (Wave B)
+-> compare the output with the source chat -> repair within a
+bound -> publish **only** on an equivalence pass, with evidence.
+
+- Deterministic outputs compare **exact** (normalized text /
+  canonical JSON, documented whitespace policy); `agent_task` /
+  semantic output compares **fuzzy** via a designated direct-LLM
+  judge profile (strict-JSON score + rationale, configurable
+  threshold). Judge failure is inconclusive, never a pass. An
+  ACP judge/reviser is not wired into the loop.
+- Mocked/recorded dry-run steps are labelled **not proven** and
+  block autonomous publish: replay proves wiring, not execution.
+  External/non-idempotent steps therefore stay manual-publish
+  until they can execute safely in a sandbox.
+- Repairs are bounded (default 3, cap 5), deterministic first
+  (param defaults, agent-profile repointing, effect-class
+  downgrade correction), then a designated-profile reviser
+  (Wave A tool loop restricted to readonly tools where
+  available) whose revised template JSON is validated through
+  the same untrusted-draft path as a manual revise. A proposed
+  script handler is created as an uncommitted draft only; a
+  revision referencing an unpinned handler is not applied — the
+  blocker is reported for human review/commit/pin. No autonomous
+  commit/pin/push of handlers, ever.
+- Every iteration (dry-run id, pinned-input hash, compare
+  scores, repair diffs) is recorded durably
+  (`workflow_autonomous_conversions`, migration 0022) and the
+  evidence is copied into the published revision provenance.
+  Fail/inconclusive leaves the proposal unpublished with reasons
+  and next actions; manual publish remains and warns without an
+  equivalence pass.
+- Progress is chat-mapped (convert/dry-run/compare/repair/
+  publish tool steps) with an inspector evidence panel, beside
+  the existing Publish / Dry run actions in the conversion
+  inspector. Full reference: `docs/WORKFLOW-AUTONOMOUS.md`;
+  verification: `docs/VERIFY.md` (Wave C section).

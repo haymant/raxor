@@ -1786,6 +1786,20 @@ pub async fn create_draft_default(
 }
 
 async fn create_draft_inner(st: &AppState, owner_id: &str, id: &str, body: &Value) -> ApiResult {
+    let (status, view) = create_draft_value(st, owner_id, id, body).await?;
+    Ok((status, Json(view)).into_response())
+}
+
+/// Draft creation core shared with Wave C autonomous repair: a
+/// draft is files on a draft branch only — no commit, no pin, no
+/// push — so a template revision may not reference it until the
+/// user reviews/commits it and the registry confirms the pin.
+pub(crate) async fn create_draft_value(
+    st: &AppState,
+    owner_id: &str,
+    id: &str,
+    body: &Value,
+) -> Result<(StatusCode, Value), ApiError> {
     let repo = owned_repo(st, owner_id, id).await?;
     if repo["status"].as_str() == Some("archived") {
         return Err(err(StatusCode::CONFLICT, "repo is archived"));
@@ -1979,7 +1993,7 @@ async fn create_draft_inner(st: &AppState, owner_id: &str, id: &str, body: &Valu
         .unwrap_or_default();
     Ok((
         StatusCode::CREATED,
-        Json(json!({
+        json!({
             "repo_id": id,
             "handler_key": handler_key,
             "branch": branch,
@@ -1989,9 +2003,8 @@ async fn create_draft_inner(st: &AppState, owner_id: &str, id: &str, body: &Valu
             "git_status": git_status,
             "pushed": false,
             "committed": false,
-        })),
-    )
-        .into_response())
+        }),
+    ))
 }
 
 // ---------- local <-> remote: remote/push/commit/merge ----------

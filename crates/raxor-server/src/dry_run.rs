@@ -1346,7 +1346,7 @@ async fn resolve_source(
     })
 }
 
-async fn create_dry_run_inner(
+pub(crate) async fn create_dry_run_inner(
     st: AppState,
     owner_id: String,
     body: Value,

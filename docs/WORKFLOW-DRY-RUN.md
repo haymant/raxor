@@ -7,8 +7,10 @@ executed, what was mocked/recorded, and what changed in the
 sandbox. The original workspace is never mutated. Dry runs are
 the execution half of autonomous-conversion equivalence checking:
 the result record (`raxor.workflow-dry-run-result.v1`) is the
-data a later equivalence/repair wave compares against the source
-chat — that comparison is **not** part of Wave B.
+data Wave C autonomous conversion compares against the source
+chat (`docs/WORKFLOW-AUTONOMOUS.md`): exact compare for
+deterministic output, LLM-judge for agent output, mocked steps
+labelled not proven and blocking autonomous publish.
 
 A dry run is a normal workflow run with `mode = 'dry_run'`
 (same scheduler, tokens, transition executions, events, SSE,

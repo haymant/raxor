@@ -90,6 +90,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0021_workflow_dry_run",
         include_str!("../../../migrations/sqlite/0021_workflow_dry_run.sql"),
     ),
+    (
+        "0022_workflow_autonomous_conversion",
+        include_str!("../../../migrations/sqlite/0022_workflow_autonomous_conversion.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -175,6 +179,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0021_workflow_dry_run",
         include_str!("../../../migrations/postgres/0021_workflow_dry_run.sql"),
+    ),
+    (
+        "0022_workflow_autonomous_conversion",
+        include_str!("../../../migrations/postgres/0022_workflow_autonomous_conversion.sql"),
     ),
 ];
 

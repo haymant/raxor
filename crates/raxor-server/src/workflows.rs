@@ -8853,7 +8853,7 @@ fn source_message(row: &Value, selected_parts: Option<&HashSet<usize>>) -> Sourc
 ///   "parts":[{"message_id":..,"part_index":..}]} — exactly those
 ///   messages; when `parts` is present, only those parts of the
 ///   named messages (messages without listed parts keep text only).
-async fn resolve_source_scope(
+pub(crate) async fn resolve_source_scope(
     st: &AppState,
     conversation_id: &str,
     scope: &Value,
@@ -9291,6 +9291,33 @@ pub async fn get_proposal(
     Ok(Json(view).into_response())
 }
 
+/// Rebuild a scope command from a proposal's persisted scope
+/// record (ids only), so the exact source scope can be
+/// re-resolved against current persisted messages. Used by
+/// revise and by Wave C autonomous conversion (expected-output
+/// capture must read the same scope the proposal was built from).
+pub(crate) fn scope_command_from_record(record: &Value) -> Value {
+    match record["kind"].as_str().unwrap_or("") {
+        "prompt_unit" => json!({
+            "kind": "prompt_unit",
+            "message_id": record["message_ids"][0],
+        }),
+        "branch" => json!({
+            "kind": "branch", "branch_id": record["branch_id"],
+        }),
+        _ => json!({
+            "kind": "selected",
+            "message_ids": record["message_ids"],
+            "parts": record["part_refs"].as_array().map(|refs| {
+                refs.iter().map(|r| json!({
+                    "message_id": r["message_id"],
+                    "part_index": r["part_index"],
+                })).collect::<Vec<_>>()
+            }),
+        }),
+    }
+}
+
 /// POST /api/v1/workflow-proposals/{id}/revise {scope?,
 /// profile_id?, llm_draft?, name?} — re-resolve the scope (default:
 /// the persisted scope record) against current persisted messages,
@@ -9306,6 +9333,23 @@ pub async fn revise_proposal(
 ) -> ApiResult {
     gate(&st)?;
     let owner_id = owner(&identity)?;
+    let view = revise_proposal_inner(&st, &owner_id, &id, &body).await?;
+    Ok(Json(view).into_response())
+}
+
+/// Revise core shared with Wave C autonomous repair (the reviser
+/// proposes an `llm_draft`; it is validated exactly like a manual
+/// revise, never executed as-is).
+pub(crate) async fn revise_proposal_inner(
+    st: &AppState,
+    owner_id: &str,
+    id: &str,
+    body: &Value,
+) -> Result<Value, ApiError> {
+    let st = st.clone();
+    let owner_id = owner_id.to_string();
+    let id = id.to_string();
+    let body = body.clone();
     let existing = owned_proposal(&st, &owner_id, &id).await?;
     if existing["status"] == "published" {
         return Err(err(
@@ -9319,29 +9363,7 @@ pub async fn revise_proposal(
         .to_string();
     let scope = match body.get("scope").filter(|v| !v.is_null()) {
         Some(s) => s.clone(),
-        None => {
-            // Rebuild the scope command from the persisted record.
-            let record = &existing["source_scope_json"];
-            match record["kind"].as_str().unwrap_or("") {
-                "prompt_unit" => json!({
-                    "kind": "prompt_unit",
-                    "message_id": record["message_ids"][0],
-                }),
-                "branch" => json!({
-                    "kind": "branch", "branch_id": record["branch_id"],
-                }),
-                _ => json!({
-                    "kind": "selected",
-                    "message_ids": record["message_ids"],
-                    "parts": record["part_refs"].as_array().map(|refs| {
-                        refs.iter().map(|r| json!({
-                            "message_id": r["message_id"],
-                            "part_index": r["part_index"],
-                        })).collect::<Vec<_>>()
-                    }),
-                }),
-            }
-        }
+        None => scope_command_from_record(&existing["source_scope_json"]),
     };
     let source = resolve_source_scope(&st, &conversation_id, &scope).await?;
     let draft = compile_proposal(&st, &owner_id, &source, &body).await?;
@@ -9463,7 +9485,7 @@ pub async fn revise_proposal(
     match result {
         Ok(Some(row)) => {
             commit(&mut conn).await?;
-            Ok(Json(proposal_view(&row)).into_response())
+            Ok(proposal_view(&row))
         }
         Ok(None) => {
             rollback(&mut conn).await;
@@ -9491,10 +9513,30 @@ pub async fn publish_proposal(
 ) -> ApiResult {
     gate(&st)?;
     let owner_id = owner(&identity)?;
+    let view = publish_proposal_inner(&st, &owner_id, &id, &body, None).await?;
+    Ok(Json(view).into_response())
+}
+
+/// Publish core shared with Wave C autonomous conversion. Manual
+/// publish stays available without an equivalence pass, but the
+/// response then carries `equivalence_warning` (Wave C: autonomous
+/// publish happens only on a pass, with the evidence merged into
+/// the revision provenance via `extra_provenance`).
+pub(crate) async fn publish_proposal_inner(
+    st: &AppState,
+    owner_id: &str,
+    id: &str,
+    body: &Value,
+    extra_provenance: Option<Value>,
+) -> Result<Value, ApiError> {
+    let st = st.clone();
+    let owner_id = owner_id.to_string();
+    let id = id.to_string();
+    let body = body.clone();
     let proposal = owned_proposal(&st, &owner_id, &id).await?;
     if proposal["status"] == "published" {
         // Idempotent re-publish returns the pinned revision.
-        return Ok(Json(proposal_view(&proposal)).into_response());
+        return Ok(proposal_view(&proposal));
     }
     if proposal["status"] != "validated" {
         return Err(err(
@@ -9540,7 +9582,7 @@ pub async fn publish_proposal(
     // rejected by the parse above.
     crate::handler_registry::auto_pin(&mut def, &current)?;
     validate_template_with_handlers(&def, &current).map_err(typed_errors)?;
-    let provenance = json!({
+    let mut provenance = json!({
         "source": "conversation_conversion",
         "proposal_id": id,
         "source_kind": proposal["source_kind"],
@@ -9549,6 +9591,9 @@ pub async fn publish_proposal(
         "classifications": proposal["classifications_json"],
         "review_flags_acknowledged": !review_flags.is_empty(),
     });
+    if let Some(extra) = &extra_provenance {
+        provenance["autonomous_conversion"] = extra.clone();
+    }
     let template_id = match body["template_id"].as_str() {
         Some(tid) => {
             owned_template_mutable(&st, &owner_id, tid).await?;
@@ -9627,7 +9672,29 @@ pub async fn publish_proposal(
             commit(&mut conn).await?;
             let mut view = proposal_view(&row);
             view["revision"] = revision;
-            Ok(Json(view).into_response())
+            if extra_provenance.is_none() {
+                // Manual publish without a Wave C equivalence pass
+                // for this exact definition: allowed, never silent.
+                let pass = fetch_one(
+                    &st.pool,
+                    "SELECT id FROM workflow_autonomous_conversions \
+                     WHERE proposal_id = ? AND status = 'published' \
+                     LIMIT 1",
+                    &[json!(id)],
+                )
+                .await
+                .ok()
+                .flatten();
+                if pass.is_none() {
+                    view["equivalence_warning"] = json!(
+                        "published manually without an autonomous-conversion \
+                         equivalence pass (dry-run + compare against the source \
+                         chat); the converted workflow was not proven to \
+                         reproduce the chat output"
+                    );
+                }
+            }
+            Ok(view)
         }
         Ok(None) => {
             rollback(&mut conn).await;

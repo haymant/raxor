@@ -9,7 +9,7 @@ import { CodeEditor } from "./codeEditor.js";
 import {
   Bot, CirclePlus, CodeXml, FlaskConical, Import, Palette, PanelRight,
   PanelRightClose, Play, Rocket, SlidersHorizontal, SquarePlus, Trash2,
-  Variable, WandSparkles, Wrench, X,
+  ShieldCheck, Variable, WandSparkles, Wrench, X,
 } from "lucide-react";
 import {
   buildDraftPayload, handlerPinLabel, isScriptHandlerKey,
@@ -353,6 +353,138 @@ export function DryRunPanel({ dry }: { dry: any }) {
         {" "}· output {fmtUnknown(dry.usage?.stats?.output_tokens
           ?? dry.usage?.output_tokens)}
       </p>
+    </section>
+  );
+}
+
+
+/** Wave C autonomous-conversion helpers: one-line summary that
+ *  never claims a mocked step was proven. */
+export function autonomousSummary(record: any): string {
+  if (!record) return "";
+  const iterations = record.iterations ?? [];
+  const last = iterations[iterations.length - 1];
+  const verdict = last?.compare?.verdict ?? record.evidence?.verdict;
+  const notProven: string[] = last?.compare?.not_proven ?? [];
+  return `Autonomous conversion ${record.status ?? "running"}`
+    + (verdict ? ` · equivalence ${verdict}` : "")
+    + ` · ${iterations.length} attempt(s)`
+    + (notProven.length
+      ? ` · not proven: ${notProven.join(", ")} (mocked/recorded)`
+      : "")
+    + (record.status === "published"
+      ? " · published only on equivalence pass"
+      : record.status === "failed" || record.status === "inconclusive"
+        ? " · proposal NOT published"
+        : "");
+}
+
+/**
+ * Autonomous conversion evidence panel (Wave C): loop steps,
+ * per-attempt dry-run/compare verdicts with exact/fuzzy detail,
+ * repair diffs, mocked-not-proven caveat, and the publish gate
+ * outcome. Rendered in the conversion inspector; the same steps
+ * land in the chat as tool-call parts.
+ */
+export function AutonomousPanel({ record }: { record: any }) {
+  if (!record) return null;
+  const evidence = record.evidence ?? {};
+  return (
+    <section aria-label="Autonomous conversion evidence"
+      data-slot="workflow-autonomous-panel"
+      style={{ display: "grid", gap: 6, fontSize: 13 }}>
+      <h4 style={{ margin: 0 }}>
+        <ShieldCheck size={13} /> Autonomous conversion evidence
+      </h4>
+      <p className="hint" role="status"
+        data-slot="workflow-autonomous-summary" style={{ margin: 0 }}>
+        {autonomousSummary(record)}
+      </p>
+      {(record.steps ?? []).length ? (
+        <ol data-slot="workflow-autonomous-steps"
+          style={{ margin: 0, paddingLeft: 18 }}>
+          {(record.steps as any[]).map((step, i) => (
+            <li key={`${step.step}-${i}`}>
+              {step.title} · {step.status}
+            </li>
+          ))}
+        </ol>
+      ) : null}
+      {(record.iterations ?? []).map((iteration: any) => {
+        const compare = iteration.compare ?? {};
+        const final = compare.final ?? {};
+        return (
+          <div key={iteration.attempt}
+            data-slot="workflow-autonomous-iteration">
+            <p className="hint" style={{ margin: 0 }}>
+              Attempt {(iteration.attempt ?? 0) + 1}
+              {iteration.dry_run_id
+                ? ` · dry run ${shortId(iteration.dry_run_id)}`
+                  + ` · pinned input ${String(iteration.pinned_input_hash ?? "").slice(0, 12)}…`
+                : iteration.dry_run_error
+                  ? ` · dry run could not start: ${iteration.dry_run_error}`
+                  : ""}
+              {` · compare ${compare.verdict ?? "?"}`}
+              {final.kind ? ` (${final.kind}` : ""}
+              {final.score != null
+                ? ` score ${Number(final.score).toFixed(2)}`
+                  + ` / threshold ${final.threshold ?? "?"}`
+                : ""}
+              {final.kind ? ")" : ""}
+            </p>
+            {final.detail || final.rationale ? (
+              <p className="hint" style={{ margin: 0 }}>
+                {final.detail ?? final.rationale}
+              </p>
+            ) : null}
+            {(compare.transitions ?? [])
+              .filter((t: any) => t.status === "mocked_not_proven")
+              .map((t: any) => (
+                <p className="hint" key={t.transition_key}
+                  data-slot="workflow-autonomous-not-proven"
+                  style={{ margin: 0 }}>
+                  {t.transition_key}: mocked/recorded — not proven
+                </p>
+              ))}
+            {iteration.repair ? (
+              <p className="hint" style={{ margin: 0 }}
+                data-slot="workflow-autonomous-repair">
+                Repair: {iteration.repair.method ?? "?"}
+                {" · "}{iteration.repair.outcome ?? "?"}
+                {iteration.repair.rationale
+                  ? ` — ${iteration.repair.rationale}` : ""}
+                {iteration.repair.blocker
+                  ? ` — ${iteration.repair.blocker}` : ""}
+                {iteration.repair.script_handler_draft
+                  ? ` · draft handler ${iteration.repair.script_handler_draft.handler_key}`
+                    + " (uncommitted, unpinned)"
+                  : ""}
+              </p>
+            ) : null}
+          </div>
+        );
+      })}
+      {record.failure?.message ? (
+        <p className="rx-error" role="alert"
+          data-slot="workflow-autonomous-failure" style={{ margin: 0 }}>
+          {record.failure.message}
+        </p>
+      ) : null}
+      {(record.failure?.next_actions ?? []).length ? (
+        <p className="hint" data-slot="workflow-autonomous-next"
+          style={{ margin: 0 }}>
+          Next: {(record.failure.next_actions as string[]).join(" ")}
+        </p>
+      ) : null}
+      {evidence.mocks_caveat ? (
+        <p className="hint" style={{ margin: 0 }}>
+          {evidence.mocks_caveat}
+          {evidence.judge?.profile_id
+            ? ` · judge ${evidence.judge.profile_id}`
+              + ` (threshold ${evidence.judge.threshold})`
+            : " · no judge profile (exact compare only)"}
+        </p>
+      ) : null}
     </section>
   );
 }
@@ -1162,7 +1294,7 @@ export function editedLlmDraft(
 
 export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
   quick = false, onPublished, onRunLaunched, onDryRunLaunched,
-  onProposalChange }: {
+  onAutonomousLaunched, onProposalChange }: {
   rest: RestFn;
   conversationId: string;
   /** Bound workspace for Run-now (conversation binding is the
@@ -1177,6 +1309,9 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
   /** Dry run launched: host refreshes chat steps but keeps this
    *  dialog open so the dry-run panel stays visible. */
   onDryRunLaunched?: (workflowRunId: string) => void;
+  /** Autonomous conversion launched: host refreshes chat steps
+   *  while the loop runs (dialog stays open for evidence). */
+  onAutonomousLaunched?: (autonomousId: string) => void;
   /** Proposal lifted to the editor: its definition renders in the
    *  MAIN diagram canvas (readonly review), not in this panel. */
   onProposalChange?: (proposal: any) => void;
@@ -1209,6 +1344,28 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
   const [dry, setDry] = useState<any>(null);
   const [dryBusy, setDryBusy] = useState(false);
   const [agentPolicy, setAgentPolicy] = useState<"mock" | "readonly">("mock");
+  // Wave C autonomous conversion controls + evidence record.
+  const [auto, setAuto] = useState<any>(null);
+  const [autoBusy, setAutoBusy] = useState(false);
+  const [llmProfiles, setLlmProfiles] = useState<any[]>([]);
+  const [autoProfile, setAutoProfile] = useState("");
+  const [autoIterations, setAutoIterations] = useState(3);
+  const [autoThreshold, setAutoThreshold] = useState(0.8);
+  const [autoAck, setAutoAck] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void (async () => {
+      try {
+        const res = await rest("/profiles");
+        if (!res.ok || !live) return;
+        const body = await res.json();
+        const items = (body.items ?? body ?? [])
+          .filter((profile: any) => profile.executor_kind === "llm");
+        if (live) setLlmProfiles(items);
+      } catch { /* exact-only autonomous conversion still works */ }
+    })();
+    return () => { live = false; };
+  }, [rest]);
   const watchRef = useRef(0);
   useEffect(() => () => { watchRef.current += 1; }, []);
   // Prefill advanced editor with converted proposal JSON (not
@@ -1315,6 +1472,7 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
       llmDraftDirtyRef.current = false;
       setProposal(body);
       setDry(null);
+      setAuto(null);
       if (body.definition?.params) {
         setRunParamValues(paramDefaultValues(body.definition.params));
       }
@@ -1375,7 +1533,9 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
       setRunParamValues(paramDefaultValues(body.definition?.params ?? []));
       setNotice("Published immutable revision — the proposal itself never ran. "
         + "Run it now below, or exit proposal mode and run it from "
-        + "the editor toolbar.");
+        + "the editor toolbar."
+        + (body.equivalence_warning
+          ? ` Warning: ${body.equivalence_warning}.` : ""));
       onPublished?.();
     } catch (e: any) {
       setError(`Publish failed: ${e?.message ?? e}`);
@@ -1507,6 +1667,73 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
     }
   }, [proposal, runParamValues, agentPolicy, rest, workspaceId,
     onRunLaunched, onDryRunLaunched]);
+
+  // Autonomous conversion (Wave C): convert -> dry-run same
+  // pinned input -> exact/fuzzy compare vs the source chat ->
+  // bounded repair -> publish ONLY on equivalence pass. Progress
+  // steps land in the chat; evidence renders below.
+  const autonomousConvert = useCallback(async () => {
+    if (!proposal?.id) return;
+    const specs: WorkflowParamSpec[] = proposal.definition?.params ?? [];
+    const coerced = coerceParams(specs, runParamValues);
+    if (!coerced.ok) {
+      setError(coerced.error);
+      return;
+    }
+    setAutoBusy(true);
+    setError("");
+    try {
+      const res = await rest(
+        `/workflow-proposals/${proposal.id}/autonomous-convert`, {
+          method: "POST",
+          body: JSON.stringify({
+            params: coerced.params,
+            agent_task_policy: agentPolicy,
+            max_iterations: autoIterations,
+            judge_threshold: autoThreshold,
+            acknowledge_review_flags: autoAck,
+            ...(autoProfile ? { profile_id: autoProfile } : {}),
+            ...(workspaceId ? { workspace_id: workspaceId } : {}),
+          }),
+        });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setError(formatWorkflowError(body,
+          `Autonomous conversion failed (${res.status})`));
+        return;
+      }
+      setAuto(body);
+      onAutonomousLaunched?.(body.id);
+      setNotice("Autonomous conversion running — convert, dry-run, "
+        + "compare, repair steps appear in the chat; publish happens "
+        + "only on an equivalence pass.");
+      for (;;) {
+        const snapRes = await rest(
+          `/workflow-autonomous-conversions/${body.id}`)
+          .catch(() => null);
+        if (!snapRes?.ok) return;
+        const snapshot = await snapRes.json();
+        setAuto(snapshot);
+        if (["published", "verified", "failed", "inconclusive"]
+            .includes(snapshot.status)) {
+          if (snapshot.status === "published"
+              && snapshot.result?.proposal) {
+            setProposal(snapshot.result.proposal);
+            onPublished?.();
+          }
+          setNotice(autonomousSummary(snapshot));
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    } catch (e: any) {
+      setError(`Autonomous conversion failed: ${e?.message ?? e}`);
+    } finally {
+      setAutoBusy(false);
+    }
+  }, [proposal, runParamValues, agentPolicy, autoIterations,
+      autoThreshold, autoAck, autoProfile, rest, workspaceId,
+      onPublished, onAutonomousLaunched]);
 
   const flags = proposalReviewFlags(proposal);
   const runSpecs: WorkflowParamSpec[] = proposal?.definition?.params ?? [];
@@ -1721,9 +1948,70 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
             sandbox, external/agent effects are mocked or replayed
             from the source chat.
           </p>
+          <div data-slot="workflow-autonomous-controls"
+            style={{ display: "flex", gap: 8, flexWrap: "wrap",
+              alignItems: "center" }}>
+            <button type="button" className="btn btn-primary"
+              data-slot="workflow-autonomous-convert"
+              disabled={autoBusy}
+              title="Dry-run the same input, compare with the source chat (exact for deterministic, LLM-judge for agent output), repair within bounds, publish only on equivalence pass"
+              onClick={() => void autonomousConvert()}>
+              <ShieldCheck size={14} />
+              {autoBusy ? "Verifying…" : "Verify & publish"}
+            </button>
+            <label className="hint">
+              Judge/reviser{" "}
+              <select aria-label="Autonomous judge profile"
+                value={autoProfile}
+                onChange={(e) => setAutoProfile(e.target.value)}>
+                <option value="">none (exact only)</option>
+                {llmProfiles.map((profile: any) => (
+                  <option key={profile.id} value={profile.id}>
+                    {profile.name ?? profile.id}
+                    {profile.llm_model ? ` (${profile.llm_model})` : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="hint">
+              Repairs{" "}
+              <input type="number" min={0} max={5} step={1}
+                aria-label="Max repair iterations"
+                style={{ width: 52 }}
+                value={autoIterations}
+                onChange={(e) => setAutoIterations(
+                  Math.max(0, Math.min(5, Number(e.target.value) || 0)))} />
+            </label>
+            <label className="hint">
+              Judge ≥{" "}
+              <input type="number" min={0} max={1} step={0.05}
+                aria-label="Judge threshold"
+                style={{ width: 64 }}
+                value={autoThreshold}
+                onChange={(e) => setAutoThreshold(
+                  Math.max(0, Math.min(1, Number(e.target.value) || 0)))} />
+            </label>
+            <label className="hint">
+              <input type="checkbox"
+                aria-label="Ack review flags on autonomous publish"
+                checked={autoAck}
+                onChange={(e) => setAutoAck(e.target.checked)} />
+              {" "}ack review flags on publish
+            </label>
+          </div>
+          <p className="hint" data-slot="workflow-autonomous-note">
+            Verify &amp; publish dry-runs this proposal on the same
+            input, compares the output with the source chat (exact
+            for deterministic steps, LLM-judge for agent output),
+            repairs within the bound, and publishes only on an
+            equivalence pass. Mocked steps are not proven and block
+            autonomous publish; manual Publish above remains
+            available but warns without an equivalence pass.
+          </p>
         </>
       ) : null}
       {dry ? <DryRunPanel dry={dry} /> : null}
+      {auto ? <AutonomousPanel record={auto} /> : null}
       {proposal?.status === "published" ? (
         <div data-slot="workflow-run-now">
           <p className="hint">
@@ -2211,7 +2499,7 @@ type EditorOverlay = "run" | "dry-run" | "publish" | "import" | null;
 
 export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   initialTab = "run", quickConvert = false, onRunLaunched,
-  onDryRunLaunched }: {
+  onDryRunLaunched, onAutonomousLaunched }: {
   rest: RestFn;
   conversationId: string;
   workspaceId?: string;
@@ -2223,6 +2511,8 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   onRunLaunched?: (workflowRunId: string) => void;
   /** Dry run launched: keep dialog open (inspector panel). */
   onDryRunLaunched?: (workflowRunId: string) => void;
+  /** Autonomous conversion launched: refresh chat steps. */
+  onAutonomousLaunched?: (autonomousId: string) => void;
 }) {
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
   const [selectedId, setSelectedId] = useState("");
@@ -3118,6 +3408,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
                   onPublished={() => void refreshTemplates()}
                   onRunLaunched={onRunLaunched}
                   onDryRunLaunched={onDryRunLaunched}
+                  onAutonomousLaunched={onAutonomousLaunched}
                   onProposalChange={setProposal} />
                 {proposalMode && run?.dry_run ? (
                   <DryRunPanel dry={run.dry_run} />

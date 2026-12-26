@@ -493,6 +493,45 @@ and a workspace bound:
 Automated: `cargo test -p raxor-server --test workflow_dry_run`
 + Playwright `e2e/browser/workflow-dry-run.spec.ts`.
 
+
+### Autonomous conversion (Wave C: verify, repair, publish on pass)
+
+Full reference: `docs/WORKFLOW-AUTONOMOUS.md`. With workflows on:
+
+1. Convert a prompt unit but do **not** publish. In the
+   conversion inspector click **Verify & publish** with judge
+   profile `none (exact only)` and agent policy
+   `mock / recorded`. Expected: chat steps
+   `autonomous_conversion.convert/dry_run/compare/...` appear,
+   the evidence panel shows per-attempt verdicts, and — if the
+   workflow has agent/external steps — the outcome is
+   inconclusive with those steps labelled mocked/not proven and
+   the proposal NOT published. That is the gate working, not a
+   failure.
+2. Configure a direct-LLM profile (above), select it as
+   Judge/reviser, set agent policy `readonly tools only`, tick
+   *ack review flags on publish*, and Verify & publish again.
+   Expected (model-dependent): agent steps execute in the
+   sandbox, the judge scores the final output against the source
+   chat answer at/above the threshold, repairs (if any) are
+   listed with diffs, and the proposal publishes only on a pass;
+   the evidence panel names dry-run ids, pinned-input hashes,
+   judge profile/threshold, and the mocks caveat.
+3. Publish a fresh proposal manually with **Publish** instead.
+   Expected: it publishes, and the notice carries the warning
+   that it was published without an autonomous-conversion
+   equivalence pass.
+4. Note the honest limits: judge quality is model-dependent, an
+   ACP judge/reviser is not wired in, mocked external effects
+   can never be proven by a dry run, and a reviser-proposed
+   script handler is created as an uncommitted draft that blocks
+   the loop until you review/commit/pin it.
+
+Automated: `cargo test -p raxor-server --test
+workflow_autonomous` (scripted fake provider) + Playwright
+`e2e/browser/workflow-autonomous.spec.ts`. A real model as
+judge/reviser and a Mac run are the producer-dependent parts.
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |

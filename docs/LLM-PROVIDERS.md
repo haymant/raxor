@@ -308,3 +308,16 @@ as a reference for endpoint normalization and
 `stream_options.include_usage`; no RIGA code is copied, and its
 tool loop/session ownership is not borrowed — RAXOR remains
 authoritative for conversations, workflow runs, and usage.
+
+## Judge / reviser profiles (Wave C autonomous conversion)
+
+A direct-LLM profile can be designated as the judge and/or
+reviser for autonomous conversion (`docs/WORKFLOW-AUTONOMOUS.md`):
+the judge scores dry-run output against the source chat answer
+(strict-JSON verdict, configurable threshold; judge failure is
+inconclusive, never a pass), and the reviser proposes repaired
+template JSON — with the Wave A tool loop restricted to readonly
+builtin tools (read/grep/glob, MCP dropped) when tools are
+enabled and a workspace is bound. ACP profiles cannot judge or
+revise in the loop. Judge/reviser usage is recorded in the usage
+ledger like any other direct-LLM request.
