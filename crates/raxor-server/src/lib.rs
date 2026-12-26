@@ -111,7 +111,8 @@ pub struct AppState {
     >,
     /// Workflow runs with a live in-process worker (spawn dedup;
     /// claim safety itself is transactional, see workflows.rs).
-    pub workflow_workers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// run_id -> redrive-requested flag (lost-wakeup guard).
+    pub workflow_workers: Arc<std::sync::Mutex<std::collections::HashMap<String, bool>>>,
     /// Transition executions with a live in-process driver; restart
     /// reconciliation (§12) only touches claims absent from this set
     /// (or left by a previous process epoch).
@@ -136,7 +137,7 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         acp: crate::bridge::AcpRegistry::default(),
         frontend_mcp: frontend_mcp::FrontendMcpState::default(),
         git_status_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-        workflow_workers: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        workflow_workers: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         workflow_live_claims: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         acp_executor: acp_executor::AcpTaskExecutor::new(),
         resource_monitor: std::sync::Arc::new(telemetry::OsResourceMonitor::new()),

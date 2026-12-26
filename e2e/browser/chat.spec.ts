@@ -1888,7 +1888,9 @@ test("D3: effects/leases ops panel resolves unknown effect", async ({ page }) =>
   });
   expect(lease.ok).toBeTruthy();
   const ops = await openDialog(page, "Effects & leases");
-  const row = ops.locator('[data-slot="effect-row"]', { hasText: `pw-${suffix}` });
+  // Row headline is the transition key; full idempotency key is the title.
+  const row = ops.locator('[data-slot="effect-row"]')
+    .filter({ has: page.locator(`code[title="pw-${suffix}"]`) });
   await expect(row).toContainText("unknown");
   await expect(ops.locator('[data-slot="lease-row"]', { hasText: `tok-${suffix}` }))
     .toContainText("pw-worker");

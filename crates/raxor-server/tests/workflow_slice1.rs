@@ -789,3 +789,86 @@ async fn events_sse_cursor_and_concurrent_workers() {
         "{body}"
     );
 }
+
+#[tokio::test]
+async fn normal_run_populates_effects_and_leases_ledger() {
+    // ADR §12: a normal workflow run (no ops-API writes) records an
+    // effect intent + lease per claimed transition, settled on
+    // completion — the Effects & leases panel must not stay empty.
+    let (app, token, _state) = setup(true).await;
+    let tpl = publish_template(&app, &token, linear_def()).await;
+    let template_id = tpl["id"].as_str().unwrap().to_string();
+    let conv = conversation(&app, &token).await;
+    let (s, run) = call_headers(
+        &app,
+        "POST",
+        "/api/v1/workflow-runs",
+        Some(&token),
+        Some(json!({
+            "conversation_id": conv, "template_id": template_id,
+            "params": {"name": "li"}
+        })),
+        &[("idempotency-key", "ledger-1")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    let run_id = run["workflow_run_id"].as_str().unwrap().to_string();
+    wait_status(&app, &token, &run_id, &["completed"]).await;
+
+    let (s, effects) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/workflow-effects?run_id={run_id}"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{effects}");
+    let items = effects["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{effects}");
+    for e in items {
+        assert_eq!(e["status"], json!("succeeded"), "{e}");
+        assert!(e["completed_at"].as_str().is_some(), "{e}");
+        assert!(
+            e["idempotency_key"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{run_id}:")),
+            "{e}"
+        );
+        assert_eq!(e["intent_json"]["effect_class"], json!("pure"), "{e}");
+        assert!(
+            e["intent_json"]["handler_key"]
+                .as_str()
+                .unwrap()
+                .starts_with("builtin."),
+            "{e}"
+        );
+    }
+    let transitions: Vec<&str> = items
+        .iter()
+        .map(|e| e["transition_id"].as_str().unwrap())
+        .collect();
+    assert!(transitions.contains(&"validate") && transitions.contains(&"map"));
+
+    let (s, leases) = call(&app, "GET", "/api/v1/workflow-leases", Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK, "{leases}");
+    let items = leases["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{leases}");
+    for l in items {
+        assert_eq!(l["status"], json!("released"), "{l}");
+        assert!(
+            l["token_id"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{run_id}:")),
+            "{l}"
+        );
+        assert!(
+            l["owner_id"].as_str().unwrap().starts_with("raxor-server:"),
+            "{l}"
+        );
+        assert!(l["fencing_epoch"].as_i64().unwrap() >= 1, "{l}");
+        assert!(l["lease_expires_at"].as_str().is_some(), "{l}");
+    }
+}

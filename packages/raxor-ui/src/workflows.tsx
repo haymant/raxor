@@ -853,6 +853,7 @@ export function AgentTaskPanel({ rest, run, onChanged }: {
 }) {
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [resolveNote, setResolveNote] = useState("");
   const tasks = [
     ...(run?.tasks ?? []).filter((t: any) => t.kind === "subagent_dispatch"),
     ...agentTasks(run),
@@ -1059,19 +1060,25 @@ export function AgentTaskPanel({ rest, run, onChanged }: {
             Unknown external effect on {exec.transition_key} attempt{" "}
             {exec.attempt} — not replayed automatically. Resolve explicitly:
           </p>
+          <label className="field">
+            <span>Resolution note</span>
+            <input aria-label="Resolution note" value={resolveNote}
+              onChange={(e) => setResolveNote(e.target.value)}
+              placeholder="why — audited in run provenance" />
+          </label>
           <div style={{ display: "flex", gap: 8 }}>
             <button type="button" className="btn btn-ghost"
               disabled={busy === exec.id}
               onClick={() => void act(exec.id,
                 `/workflow-runs/${run.workflow_run_id}/executions/${exec.id}/resolve`,
-                { resolution: "mark_failed" })}>
+                { resolution: "mark_failed", note: resolveNote })}>
               Mark failed
             </button>
             <button type="button" className="btn btn-ghost"
               disabled={busy === exec.id}
               onClick={() => void act(exec.id,
                 `/workflow-runs/${run.workflow_run_id}/executions/${exec.id}/resolve`,
-                { resolution: "retry" })}>
+                { resolution: "retry", note: resolveNote })}>
               Retry as new attempt
             </button>
           </div>

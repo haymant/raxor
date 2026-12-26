@@ -461,8 +461,8 @@ pub async fn template_analysis(
     )
     .await?
     .ok_or_else(|| not_found("workflow template revision"))?;
-    let def: TemplateDefinition =
-        serde_json::from_value(revision["definition_json"].clone()).map_err(|e| {
+    let def: TemplateDefinition = serde_json::from_value(revision["definition_json"].clone())
+        .map_err(|e| {
             err(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("stored definition does not parse: {e}"),
@@ -2551,6 +2551,146 @@ pub(crate) struct Claim {
     pub(crate) attempt: i64,
 }
 
+// ---------- effects/leases ledger wiring (ADR §12) ----------
+//
+// Every claimed transition records, in the claim transaction and
+// before the handler is invoked: a lease (this worker owns the
+// token binding for the transition, with fencing epoch) and — for
+// live runs — an effect intent keyed by an idempotency key derived
+// from run/transition/binding/attempt. The outcome settles both in
+// the completion/failure/unknown/cancel transaction, so the
+// Effects & leases ops panel reflects normal workflow execution,
+// not only rows created through the ops API. Dry runs record the
+// lease (a real scheduler claim) but no effect: mocked steps must
+// not masquerade as real effects; their record is the dry-run
+// anchor. An `unknown` effect is settled only by an explicit
+// operator resolution, never by inference.
+
+fn lease_owner() -> String {
+    format!("raxor-server:{}", process_epoch())
+}
+
+fn effect_idempotency_key(
+    run_id: &str,
+    transition_key: &str,
+    binding: &str,
+    attempt: i64,
+) -> String {
+    format!("{run_id}:{transition_key}:{binding}:attempt-{attempt}")
+}
+
+/// Lease rows have no run_id column and initial token keys
+/// (`initial:<place>`) repeat across runs, so the lease token_id
+/// is run-scoped.
+fn lease_token_id(run_id: &str, binding: &str) -> String {
+    format!("{run_id}:{binding}")
+}
+
+fn claim_binding(claim: &Claim) -> String {
+    let success: Vec<(String, Value)> = claim
+        .consumed
+        .iter()
+        .map(|t| (String::new(), t.clone()))
+        .collect();
+    binding_key(&success, &claim.failed_inputs)
+}
+
+fn effect_class_str(transition: &TemplateTransition) -> &'static str {
+    match lookup_handler(&transition.handler_key, transition.handler_schema_version) {
+        Some(spec) => match spec.effect_class {
+            EffectClass::Pure => "pure",
+            EffectClass::LocalIdempotent => "local_idempotent",
+            EffectClass::ExternalNonIdempotent => "external_non_idempotent",
+        },
+        // Script handlers (pinned) and anything unknown: classify
+        // conservatively, as the dry-run gate does.
+        None => "external_non_idempotent",
+    }
+}
+
+/// Settle the effect + lease recorded for one claim, inside the
+/// caller's transaction. `effect_status` is succeeded|failed|
+/// unknown; unknown keeps completed_at NULL until an operator
+/// resolves it. Updates only rows still intent/unknown (effect)
+/// or active (lease), so replays are no-ops.
+#[allow(clippy::too_many_arguments)]
+async fn settle_effect_lease_conn(
+    st: &AppState,
+    conn: &mut AnyConnection,
+    run_id: &str,
+    transition_key: &str,
+    binding: &str,
+    attempt: i64,
+    effect_status: &str,
+    result: Option<Value>,
+) -> anyhow::Result<()> {
+    let now = now_rfc3339();
+    exec_conn(
+        st,
+        conn,
+        "UPDATE workflow_effects SET status = ?, result_json = ?, \
+         completed_at = ?, \
+         resolved_by = CASE WHEN status = 'unknown' \
+           THEN 'operator' ELSE resolved_by END, \
+         resolved_at = CASE WHEN status = 'unknown' \
+           THEN ? ELSE resolved_at END \
+         WHERE idempotency_key = ? \
+         AND status IN ('intent', 'unknown')",
+        &[
+            json!(effect_status),
+            result.map(|v| json!(v.to_string())).unwrap_or(Value::Null),
+            if effect_status == "unknown" {
+                Value::Null
+            } else {
+                json!(now.clone())
+            },
+            json!(now),
+            json!(effect_idempotency_key(
+                run_id,
+                transition_key,
+                binding,
+                attempt
+            )),
+        ],
+    )
+    .await?;
+    exec_conn(
+        st,
+        conn,
+        "UPDATE workflow_leases SET status = 'released' \
+         WHERE token_id = ? AND transition_id = ? AND attempt = ? \
+         AND status = 'active'",
+        &[
+            json!(lease_token_id(run_id, binding)),
+            json!(transition_key),
+            json!(attempt),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn settle_claim_conn(
+    st: &AppState,
+    conn: &mut AnyConnection,
+    run_id: &str,
+    claim: &Claim,
+    effect_status: &str,
+    result: Option<Value>,
+) -> anyhow::Result<()> {
+    settle_effect_lease_conn(
+        st,
+        conn,
+        run_id,
+        &claim.transition.key,
+        &claim_binding(claim),
+        claim.attempt,
+        effect_status,
+        result,
+    )
+    .await
+}
+
 enum Step {
     Claimed(Box<Claim>),
     Continue,
@@ -2778,28 +2918,45 @@ pub fn spawn_workflow_worker(st: AppState, run_id: String) {
     }
     {
         let mut guard = st.workflow_workers.lock().unwrap();
-        if !guard.insert(run_id.clone()) {
+        if let Some(redrive) = guard.get_mut(&run_id) {
+            // A worker is already driving this run: mark dirty so it
+            // re-drives once before exiting. Dropping the spawn
+            // outright loses wakeups (e.g. a gate decision landing
+            // while the resume worker is still reconciling).
+            *redrive = true;
             return;
         }
+        guard.insert(run_id.clone(), false);
     }
     tokio::spawn(async move {
-        // Periodic chat-projection sync: agent_task/gate handlers
-        // block inside execute_handler, so outcome-only sync would
-        // leave chat at "Running…" while waiting for approval.
-        let sync_st = st.clone();
-        let sync_id = run_id.clone();
-        let sync_task = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                sync_workflow_chat_projection(&sync_st, &sync_id).await;
+        loop {
+            // Periodic chat-projection sync: agent_task/gate handlers
+            // block inside execute_handler, so outcome-only sync would
+            // leave chat at "Running…" while waiting for approval.
+            let sync_st = st.clone();
+            let sync_id = run_id.clone();
+            let sync_task = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    sync_workflow_chat_projection(&sync_st, &sync_id).await;
+                }
+            });
+            if let Err(e) = drive_workflow_run(&st, &run_id).await {
+                eprintln!("workflow worker {run_id} failed: {e:#}");
             }
-        });
-        if let Err(e) = drive_workflow_run(&st, &run_id).await {
-            eprintln!("workflow worker {run_id} failed: {e:#}");
+            sync_task.abort();
+            sync_workflow_chat_projection(&st, &run_id).await;
+            let mut guard = st.workflow_workers.lock().unwrap();
+            match guard.get_mut(&run_id) {
+                Some(redrive) if *redrive => {
+                    *redrive = false;
+                }
+                _ => {
+                    guard.remove(&run_id);
+                    break;
+                }
+            }
         }
-        sync_task.abort();
-        sync_workflow_chat_projection(&st, &run_id).await;
-        st.workflow_workers.lock().unwrap().remove(&run_id);
     });
 }
 
@@ -6606,6 +6763,20 @@ async fn mark_unknown_claim(
             &[json!(claim.task_id)],
         )
         .await?;
+        // Ledger: effect stays unknown (operator resolution
+        // required); the worker lease is released.
+        settle_claim_conn(
+            st,
+            &mut conn,
+            run_id,
+            claim,
+            "unknown",
+            Some(json!({
+                "error_class": failure.error_class,
+                "message": failure.message,
+            })),
+        )
+        .await?;
         if run["status"] != "cancel_requested" {
             exec_conn(
                 st,
@@ -6985,6 +7156,20 @@ pub async fn reconcile_stale_run(st: &AppState, run_id: &str) -> anyhow::Result<
                         &[json!(now_rfc3339()), json!(task_id)],
                     )
                     .await?;
+                    settle_effect_lease_conn(
+                        st,
+                        &mut conn,
+                        run_id,
+                        execution["transition_key"].as_str().unwrap_or_default(),
+                        execution["token_binding_key"].as_str().unwrap_or_default(),
+                        execution["attempt"].as_i64().unwrap_or(1),
+                        "failed",
+                        Some(json!({
+                            "error_class": "reconciled_safely_retryable",
+                            "message": "stale claim released; no external effect was dispatched",
+                        })),
+                    )
+                    .await?;
                     // Release claimed tokens for the next attempt;
                     // the prior attempt row is preserved.
                     let binding = execution["token_binding_key"].as_str().unwrap_or_default();
@@ -7198,6 +7383,20 @@ pub async fn resolve_execution(
                     "UPDATE tasks SET status = 'reconciled', completed_at = ? \
                      WHERE id = ?",
                     &[json!(now_rfc3339()), json!(claim.task_id)],
+                )
+                .await?;
+                settle_claim_conn(
+                    &st,
+                    &mut conn,
+                    &id,
+                    &claim,
+                    "failed",
+                    Some(json!({
+                        "error_class": "effect_resolved_retry",
+                        "message": format!(
+                            "unknown effect resolved by operator as retry: {note}"
+                        ),
+                    })),
                 )
                 .await?;
                 for token in &claim.consumed {
@@ -7773,6 +7972,99 @@ async fn claim_next_txn(
                     ],
                 )
                 .await?;
+                // Effects/leases ledger (ADR §12): lease + effect
+                // intent commit with the claim, before the handler
+                // is invoked outside this transaction.
+                {
+                    let prior = fetch_one_conn(
+                        st,
+                        conn,
+                        "SELECT COUNT(*) AS n FROM workflow_leases \
+                         WHERE token_id = ? AND transition_id = ?",
+                        &[
+                            json!(lease_token_id(run_id, &binding)),
+                            json!(transition.key),
+                        ],
+                    )
+                    .await?;
+                    let fencing = prior.and_then(|r| r["n"].as_i64()).unwrap_or(0) + 1;
+                    let ttl_secs = transition
+                        .timeout_ms
+                        .map(|ms| (ms / 1000).max(60) as i64)
+                        .unwrap_or(3600);
+                    exec_conn(
+                        st,
+                        conn,
+                        "INSERT INTO workflow_leases (id, token_id, \
+                         transition_id, owner_id, status, \
+                         lease_expires_at, heartbeat_at, attempt, \
+                         fencing_epoch, created_at) \
+                         VALUES (?,?,?,?,'active',?,?,?,?,?)",
+                        &[
+                            json!(new_id()),
+                            json!(lease_token_id(run_id, &binding)),
+                            json!(transition.key),
+                            json!(lease_owner()),
+                            json!(raxor_core::rfc3339_from_unix(
+                                raxor_core::unix_now() + ttl_secs
+                            )),
+                            json!(now.clone()),
+                            json!(attempt),
+                            json!(fencing),
+                            json!(now.clone()),
+                        ],
+                    )
+                    .await?;
+                    let dry = fetch_one_conn(
+                        st,
+                        conn,
+                        "SELECT id FROM workflow_dry_runs \
+                         WHERE workflow_run_id = ?",
+                        &[json!(run_id)],
+                    )
+                    .await?
+                    .is_some();
+                    if !dry {
+                        exec_conn(
+                            st,
+                            conn,
+                            "INSERT INTO workflow_effects (id, \
+                             idempotency_key, run_id, token_id, \
+                             transition_id, attempt, status, \
+                             intent_json, lease_owner, started_at, \
+                             created_at) \
+                             VALUES (?,?,?,?,?,?,'intent',?,?,?,?) \
+                             ON CONFLICT(idempotency_key) DO NOTHING",
+                            &[
+                                json!(new_id()),
+                                json!(effect_idempotency_key(
+                                    run_id,
+                                    &transition.key,
+                                    &binding,
+                                    attempt
+                                )),
+                                json!(run_id),
+                                json!(binding),
+                                json!(transition.key),
+                                json!(attempt),
+                                json!(json!({
+                                    "handler_key": transition.handler_key,
+                                    "handler_schema_version":
+                                        transition.handler_schema_version,
+                                    "effect_class":
+                                        effect_class_str(transition),
+                                    "execution_id": execution_id,
+                                    "task_id": task_id,
+                                })
+                                .to_string()),
+                                json!(lease_owner()),
+                                json!(now.clone()),
+                                json!(now.clone()),
+                            ],
+                        )
+                        .await?;
+                    }
+                }
                 for (_, token) in &consumed {
                     exec_conn(
                         st,
@@ -8254,6 +8546,15 @@ async fn complete_claim(
             &[json!(output.to_string()), json!(now), json!(claim.task_id)],
         )
         .await?;
+        settle_claim_conn(
+            st,
+            &mut conn,
+            run_id,
+            claim,
+            "succeeded",
+            Some(output.clone()),
+        )
+        .await?;
         for token in claim.consumed.iter().chain(claim.failed_inputs.iter()) {
             exec_conn(
                 st,
@@ -8481,6 +8782,19 @@ async fn fail_claim(
                 json!(now),
                 json!(claim.task_id),
             ],
+        )
+        .await?;
+        settle_claim_conn(
+            st,
+            &mut conn,
+            run_id,
+            claim,
+            "failed",
+            Some(json!({
+                "error_class": failure.error_class,
+                "message": failure.message,
+                "retryable": failure.retryable,
+            })),
         )
         .await?;
         append_event(
@@ -8728,6 +9042,34 @@ async fn finalize_cancel_txn(
         "UPDATE elicitations SET status = 'cancelled', action = 'cancel', \
          answered_at = ? WHERE workflow_run_id = ? AND status = 'pending'",
         &[json!(now.clone()), run["id"].clone()],
+    )
+    .await?;
+    // Ledger: in-flight intents settle as failed/cancelled and
+    // active leases release; already-unknown effects stay unknown
+    // for operator resolution (never assumed stopped).
+    exec_conn(
+        st,
+        conn,
+        "UPDATE workflow_effects SET status = 'failed', \
+         result_json = ?, completed_at = ? \
+         WHERE run_id = ? AND status = 'intent'",
+        &[
+            json!(json!({"error_class": "cancelled",
+                "message": "workflow run cancelled"})
+            .to_string()),
+            json!(now.clone()),
+            run["id"].clone(),
+        ],
+    )
+    .await?;
+    exec_conn(
+        st,
+        conn,
+        "UPDATE workflow_leases SET status = 'released' \
+         WHERE status = 'active' AND token_id IN \
+           (SELECT ? || ':' || token_binding_key \
+            FROM transition_executions WHERE workflow_run_id = ?)",
+        &[run["id"].clone(), run["id"].clone()],
     )
     .await?;
     exec_conn(

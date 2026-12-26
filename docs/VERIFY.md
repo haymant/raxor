@@ -586,6 +586,84 @@ API: `POST /api/v1/workflow-templates/analyze` `{definition}`,
 deterministic skeleton only — agent/script transitions are opaque
 (`docs/WORKFLOW-ANALYSIS.md`).
 
+
+### Effects & leases (ADR §12 ledger)
+
+What they are: every **live** workflow transition claim records, in
+the same transaction and before the handler runs, (1) an **effect**
+— the durable intent/outcome ledger row for that attempt
+(`intent` → `succeeded` / `failed` / `unknown`, with handler key,
+effect class, attempt, run id, and an idempotency key derived from
+run/transition/token-binding/attempt) — and (2) a **lease** — which
+worker (`owner raxor-server:<process-epoch>`) owns the claimed
+tokens for that transition, with expiry and a fencing epoch that
+increments when the same token binding is re-claimed. A lease is
+`active` while the handler runs and `released` when the attempt
+settles. This is the recovery record: after a restart, an effect
+left `intent`/`unknown` is reconciled, never silently assumed
+succeeded or blindly replayed. **Dry runs record leases only** —
+mocked steps are not real effects; their record is the dry-run
+anchor in Run details. (Before 2026-12-26 nothing in normal
+execution wrote these tables — only the ops API did — so the panel
+showed `0 recorded` forever. That wiring is now in the scheduler.)
+
+Produce records (any live workflow run works; seeded example):
+
+1. Register + bind a workspace with at least one file in its root
+   (Workspace dialog; Setup above), workflows on (default).
+2. In chat send `/r[Latest file · first row] show the first row`
+   (or ribbon Workflow block → **Run** → select
+   `Latest file · first row` → **Run** beside the dropdown).
+   Expected in chat: `Latest file: …` / `First line: …`.
+3. Ribbon Ops block → **Effects** (Effects & leases dialog).
+   Expected: **Effects 2 recorded** — `latest_file` and
+   `read_first_line`, both `Succeeded`,
+   `builtin.latest_file · local_idempotent · attempt 1 · run …`;
+   **Leases 2 recorded** — both `Released`,
+   `owner raxor-server:… · fencing 1 · expires …`. The panel
+   refreshes every 5s, so opening it mid-run shows the in-flight
+   lease `Active` and its effect settling.
+4. Failure variant: run the same workflow with no workspace bound
+   (or an empty root). Expected: the first effect settles `Failed`
+   with the human error in its result, its lease is `Released`,
+   and chat reports the failed step — no `unknown`, nothing to
+   resolve.
+5. API equivalent (API key as in Setup):
+   `GET /api/v1/workflow-effects?run_id=<run-id>`,
+   `GET /api/v1/workflow-effects?status=unknown`,
+   `GET /api/v1/workflow-leases?status=active`. Effect rows carry
+   `intent_json.handler_key` / `intent_json.effect_class` and
+   `result_json` (output on success, `{error_class, message}` on
+   failure).
+
+Unknown effects and the **Resolution note**: `unknown` means a
+handler (typically `raxor.agent_task`) may have produced an external
+effect but no result was persisted — e.g. the server died after
+dispatch. The run parks as `needs_reconciliation`; it is never
+auto-replayed. Resolve it where the run can resume: **Run workflow
+→ Run details → Unknown external effect**, type a Resolution note
+(why you believe it did/didn't happen — audited in run provenance
+and on the effect row), then **Mark failed** (failure branch) or
+**Retry as new attempt** (new attempt, new effect/lease rows; the
+unknown row settles `failed`/`effect_resolved_retry`). The Effects
+panel deliberately offers no Mark buttons for run-linked unknowns —
+resolving only the ledger row would leave the run parked. The
+panel's own Resolution note + Mark succeeded/failed apply only to
+ledger-only effects created through the ops API
+(`POST /api/v1/workflow-effects` with `status:"unknown"`, no
+`run_id`); resolution there is exactly-once and audited
+(`GET /api/v1/workflow-effects/{id}/resolutions`). Likewise
+**Release lease** in the panel is an operator escape hatch for a
+stuck `active` lease — releasing a lease a live worker still holds
+does not stop that worker, so prefer cancelling the run.
+
+Automated: `cargo test -p raxor-server --test workflow_slice1
+normal_run_populates_effects_and_leases_ledger`,
+`cargo test -p raxor-server --test wave_d` (ops-API resolution /
+lease fencing), Playwright
+`e2e/browser/workflow-effects-leases.spec.ts` (empty state → `/r`
+run → 2 succeeded effects + 2 released leases, screenshot).
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |
@@ -600,6 +678,7 @@ deterministic skeleton only — agent/script transitions are opaque
 | 8 | Git status | register a repo path | Workspace dialog status line | no |
 | 9 | Subagent substitution | `hi tool d5 probe` | Workflow → Tool level | subagent updates |
 | 10 | Profile/policy editor | any prompt, then Agent dialog | editor + read-only keys | no |
+| §12 | Effects & leases | `/r[Latest file · first row] show the first row`, then ribbon Ops → Effects | 2 succeeded effects + 2 released leases; unknown resolution in Run details with audited note | no |
 | R2 | Static Petri analysis | Run workflow inspector; load a deadlocked net | Static analysis findings + node highlight; publish blocked on errors | no |
 | R1 | Slash workflows | `/r[Latest file · first row] show the first row` | slash menu entries; steps + output in chat; human errors | no |
 | 13 | Quick convert + workflow profile | `find last file in the workspace and show first row of it`, then header Convert-to-workflow icon; or Add workflow profile + send | Run-workflow dialog review → Publish → Run now result; composer Workflow hint | no |

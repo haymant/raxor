@@ -402,23 +402,48 @@ export function EffectsLeasesPanel({ rest }: { rest: RestFn }) {
   };
   return (
     <div className="rx-dialog-content rx-ops-panel" aria-label="Effects and leases">
+      <p className="hint">
+        Every live workflow transition records an <strong>effect</strong>{" "}
+        (intent before the handler runs, then succeeded / failed /
+        unknown) and a <strong>lease</strong> (which worker owns the
+        claimed tokens, with a fencing epoch). Run any workflow —
+        e.g. Run workflow → Latest file · first row → Run, or{" "}
+        <code>/r[Latest file · first row]</code> in chat — then reopen
+        this panel. Dry runs record leases only; mocked steps are not
+        real effects.
+      </p>
       <div className="rx-inspector-head"><strong>Effects</strong>
         <span className="muted">{effects.length} recorded</span></div>
       <label className="field">
         <span>Resolution note</span>
         <input aria-label="Resolution note" value={note}
           onChange={(e) => setNote(e.target.value)}
-          placeholder="why (audited)" />
+          placeholder="why — audited with the resolution" />
       </label>
       {effects.length ? effects.map((e) => (
         <div key={e.id} className="rx-queue-row" data-slot="effect-row"
           data-status={e.status}>
           <div className="rx-queue-head">
-            <code>{e.idempotency_key}</code>
+            <code title={e.idempotency_key}>
+              {e.transition_id ?? e.idempotency_key}
+            </code>
             <span className={`rx-status-chip rx-status-${e.status}`}>{e.status}</span>
-            {e.transition_id ? <span className="muted">{e.transition_id}</span> : null}
           </div>
-          {e.status === "unknown" ? (
+          <div className="muted">
+            {e.intent_json?.handler_key ?? "handler unknown"}
+            {e.intent_json?.effect_class
+              ? ` · ${e.intent_json.effect_class}` : ""}
+            {` · attempt ${e.attempt ?? 1}`}
+            {e.run_id ? ` · run ${String(e.run_id).slice(0, 8)}…` : ""}
+          </div>
+          {e.status === "unknown" && e.run_id ? (
+            <p className="hint" role="alert">
+              Unknown effect on a parked workflow run — resolve it in
+              Run workflow → Run details (Mark failed / Retry, with a
+              resolution note) so the run resumes. Resolving only the
+              ledger row here would leave the run parked.
+            </p>
+          ) : e.status === "unknown" ? (
             <div className="rx-approval-actions">
               <span className="muted">Operator resolution:</span>
               <button disabled={busyId === e.id}
@@ -435,14 +460,21 @@ export function EffectsLeasesPanel({ rest }: { rest: RestFn }) {
             </div>
           ) : null}
         </div>
-      )) : <p className="hint">No workflow effects recorded.</p>}
+      )) : <p className="hint">
+        No workflow effects recorded yet — run a workflow (above) and
+        each transition will appear here as succeeded, failed, or
+        unknown.
+      </p>}
       <div className="rx-inspector-head"><strong>Leases</strong>
         <span className="muted">{leases.length} recorded</span></div>
       {leases.length ? leases.map((l) => (
         <div key={l.id} className="rx-queue-row" data-slot="lease-row"
           data-status={l.status}>
           <div className="rx-queue-head">
-            <code>{l.token_id} · {l.transition_id}</code>
+            <code title={l.token_id}>
+              {String(l.token_id ?? "").split(":").slice(1).join(":")
+                || l.token_id} · {l.transition_id}
+            </code>
             <span className={`rx-status-chip rx-status-${l.status}`}>{l.status}</span>
           </div>
           <div className="muted">
@@ -456,7 +488,10 @@ export function EffectsLeasesPanel({ rest }: { rest: RestFn }) {
             </div>
           ) : null}
         </div>
-      )) : <p className="hint">No workflow leases recorded.</p>}
+      )) : <p className="hint">
+        No workflow leases recorded yet — a lease appears (active,
+        then released) for every claimed workflow transition.
+      </p>}
       {error ? <p className="rx-error" role="alert">{error}</p> : null}
     </div>
   );
