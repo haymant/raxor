@@ -76,6 +76,7 @@ import {
   requiredParamSpecs, type WorkflowParamSpec,
 } from "./workflows.js";
 import { HandlerRegistryPanel } from "./handlers.js";
+import { R3Panel } from "./r3.js";
 import { GenerativeView, SourcesView } from "./dataparts.js";
 import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
@@ -2088,7 +2089,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       ? [{ id: "workflows" as RaxorDialogId, title: "Run workflow",
            icon: <FilePlay size={15} />, w: 980, h: 720 },
          { id: "handlers" as RaxorDialogId, title: "Handlers",
-           icon: <Blocks size={15} />, w: 880, h: 700 }]
+           icon: <Blocks size={15} />, w: 880, h: 700 },
+         { id: "improve" as RaxorDialogId, title: "Improve workflows",
+           icon: <WandSparkles size={15} />, w: 720, h: 680 }]
       : []),
     { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
@@ -2393,6 +2396,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     handlers: status === "connected" && workflowsEnabled
       ? <HandlerRegistryPanel rest={rest} />
       : notConnected,
+    improve: status === "connected" && workflowsEnabled
+      ? <R3Panel rest={rest} />
+      : notConnected,
     artifacts: status === "connected"
       ? <ArtifactsPanel rest={rest} conversationId={conversationId} bare />
       : notConnected,
@@ -2463,6 +2469,10 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             hint: "Git handler repositories, specs and drafts",
             icon: <Blocks size={15} />,
             run: () => openDialog("handlers") },
+          { id: "improve-workflows", label: "Improve workflows…",
+            hint: "Mined patterns, outcome signals, script adaptation (RSI R3)",
+            icon: <WandSparkles size={15} />,
+            run: () => openDialog("improve") },
         ] : []),
         { id: "dlg-prompts", label: "Open prompt library", run: () => openDialog("prompts") },
         // B7: insert a saved prompt into the composer via ⌘K

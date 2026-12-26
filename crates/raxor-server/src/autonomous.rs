@@ -1259,6 +1259,10 @@ struct LoopConfig {
     publish: bool,
     acknowledge_review_flags: bool,
     dry_run_timeout: Duration,
+    /// RSI R3 held-out variant inputs: dry-run + compared after
+    /// the primary pass; every variant must pass to publish.
+    /// Required (>= 1) for enhancement proposals.
+    held_out_variants: Vec<Value>,
 }
 
 fn parse_config(body: &Value) -> Result<LoopConfig, ApiError> {
@@ -1296,6 +1300,7 @@ fn parse_config(body: &Value) -> Result<LoopConfig, ApiError> {
         return Err(err(StatusCode::BAD_REQUEST, "params must be an object"));
     }
     let profile = body["profile_id"].as_str().map(str::to_string);
+    let held_out_variants = parse_held_out_variants(body)?;
     Ok(LoopConfig {
         max_repairs,
         judge: JudgeConfig {
@@ -1321,6 +1326,142 @@ fn parse_config(body: &Value) -> Result<LoopConfig, ApiError> {
                 .unwrap_or(300)
                 .clamp(10, 900),
         ),
+        held_out_variants,
+    })
+}
+
+/// Validate `held_out_variants`: [{name?, params (object),
+/// expected_output? | expected_text? | expected_transitions?}].
+/// A variant without an expected output proves nothing and is
+/// rejected; cap 5 so the loop stays bounded.
+fn parse_held_out_variants(body: &Value) -> Result<Vec<Value>, ApiError> {
+    let Some(raw) = body.get("held_out_variants").filter(|v| !v.is_null()) else {
+        return Ok(vec![]);
+    };
+    let items = raw.as_array().ok_or_else(|| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "held_out_variants must be an array",
+        )
+    })?;
+    if items.len() > 5 {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "held_out_variants is capped at 5 variant inputs",
+        ));
+    }
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let params = item.get("params").cloned().unwrap_or_else(|| json!({}));
+        if !params.is_object() {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("held_out_variants[{i}].params must be an object"),
+            ));
+        }
+        let has_expected = item.get("expected_output").is_some_and(|v| !v.is_null())
+            || item["expected_text"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty())
+            || item["expected_transitions"].is_object();
+        if !has_expected {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "held_out_variants[{i}] needs expected_output,                      expected_text, or expected_transitions — a variant                      without an expected output proves nothing"
+                ),
+            ));
+        }
+        out.push(json!({
+            "name": item["name"].as_str()
+                .filter(|n| !n.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("variant-{}", i + 1)),
+            "params": params,
+            "expected_output": item.get("expected_output").cloned().unwrap_or(Value::Null),
+            "expected_text": item.get("expected_text").cloned().unwrap_or(Value::Null),
+            "expected_transitions": item.get("expected_transitions")
+                .cloned().unwrap_or_else(|| json!({})),
+        }));
+    }
+    Ok(out)
+}
+
+/// Dry-run one held-out variant and compare it with the same
+/// equivalence checker as the primary input.
+#[allow(clippy::too_many_arguments)]
+async fn run_held_out_variant(
+    st: &AppState,
+    owner_id: &str,
+    conversation_id: &str,
+    proposal: &Value,
+    cfg: &LoopConfig,
+    variant: &Value,
+) -> Value {
+    let name = variant["name"].as_str().unwrap_or("variant").to_string();
+    let mut dry_body = json!({
+        "proposal_id": proposal["id"],
+        "params": variant["params"],
+        "agent_task_policy": cfg.agent_policy,
+    });
+    if let Some(ws) = &cfg.workspace_id {
+        dry_body["workspace_id"] = json!(ws);
+    }
+    if let Some(wt) = &cfg.worktree_id {
+        dry_body["worktree_id"] = json!(wt);
+    }
+    let dry_view = match crate::dry_run::create_dry_run_inner(
+        st.clone(),
+        owner_id.to_string(),
+        dry_body,
+        None,
+    )
+    .await
+    {
+        Ok((_, created)) => {
+            let dry_id = created["id"].as_str().unwrap_or_default().to_string();
+            wait_dry_terminal(st, &dry_id, cfg.dry_run_timeout).await
+        }
+        Err(e) => {
+            return json!({
+                "name": name, "verdict": "fail",
+                "reasons": [format!("held-out variant dry run could not start: {}", e.1)],
+            });
+        }
+    };
+    let Some(dry) = dry_view else {
+        return json!({
+            "name": name, "verdict": "inconclusive",
+            "reasons": ["held-out variant dry run record vanished"],
+        });
+    };
+    let mut expected = json!({
+        "schema_version": "raxor.workflow-expected-output.v1",
+        "source": "held_out_variant",
+        "final_text": variant["expected_text"],
+        "per_transition": variant["expected_transitions"],
+    });
+    if !variant["expected_output"].is_null() {
+        expected["final_output"] = variant["expected_output"].clone();
+    }
+    let report = compare_dry_run(
+        st,
+        owner_id,
+        conversation_id,
+        proposal,
+        &dry,
+        &expected,
+        &cfg.judge,
+    )
+    .await;
+    json!({
+        "name": name,
+        "params": variant["params"],
+        "dry_run_id": dry["id"],
+        "pinned_input_hash": dry["pinned_input_hash"],
+        "verdict": report["verdict"],
+        "compare": report,
+        "reasons": report["reasons"],
     })
 }
 
@@ -1458,6 +1599,7 @@ async fn run_loop(st: AppState, owner_id: String, autonomous_id: String, body: V
 
     let mut final_verdict = "inconclusive".to_string();
     let mut final_report = json!({});
+    let mut held_out_results: Vec<Value> = Vec::new();
     for attempt in 0..=cfg.max_repairs {
         // --- dry-run the same pinned input ---
         set_step(
@@ -1624,6 +1766,105 @@ async fn run_loop(st: AppState, owner_id: String, autonomous_id: String, body: V
         )
         .await;
 
+        if final_verdict == "pass" && !cfg.held_out_variants.is_empty() {
+            // RSI R3: held-out variant inputs must also pass —
+            // the repair loop cannot overfit the pinned input.
+            set_step(
+                &mut steps,
+                "held_out",
+                &format!(
+                    "Held-out variants ({} input(s))",
+                    cfg.held_out_variants.len()
+                ),
+                "running",
+                json!({"attempt": attempt}),
+            );
+            save_progress(
+                &st,
+                &autonomous_id,
+                "running",
+                &steps,
+                &iterations,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            held_out_results = Vec::new();
+            for variant in &cfg.held_out_variants {
+                held_out_results.push(
+                    run_held_out_variant(
+                        &st,
+                        &owner_id,
+                        &conversation_id,
+                        &proposal,
+                        &cfg,
+                        variant,
+                    )
+                    .await,
+                );
+            }
+            let all_pass = held_out_results.iter().all(|v| v["verdict"] == "pass");
+            set_step(
+                &mut steps,
+                "held_out",
+                &format!(
+                    "Held-out variants: {}",
+                    if all_pass { "all pass" } else { "not all pass" }
+                ),
+                if all_pass { "completed" } else { "failed" },
+                json!({"variants": held_out_results}),
+            );
+            if let Some(last) = iterations.last_mut() {
+                last["held_out_variants"] = json!(held_out_results);
+            }
+            save_progress(
+                &st,
+                &autonomous_id,
+                "running",
+                &steps,
+                &iterations,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+            if !all_pass {
+                let any_fail = held_out_results.iter().any(|v| v["verdict"] == "fail");
+                final_verdict = if any_fail { "fail" } else { "inconclusive" }.into();
+                let reasons: Vec<Value> = held_out_results
+                    .iter()
+                    .filter(|v| v["verdict"] != "pass")
+                    .flat_map(|v| {
+                        v["reasons"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|r| {
+                                json!(format!(
+                                    "held-out variant {}: {}",
+                                    v["name"].as_str().unwrap_or("?"),
+                                    r.as_str().unwrap_or("")
+                                ))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                final_report = json!({
+                    "schema_version": EQUIVALENCE_SCHEMA,
+                    "verdict": final_verdict,
+                    "held_out_variants": held_out_results,
+                    "reasons": reasons,
+                    "next_actions": [
+                        "repair so held-out inputs also reproduce their                          expected output, or revise the variant expectations"],
+                });
+            }
+        }
         if final_verdict == "pass" {
             break;
         }
@@ -1793,6 +2034,11 @@ async fn run_loop(st: AppState, owner_id: String, autonomous_id: String, body: V
         "repairs": iterations.iter()
             .filter_map(|i| i.get("repair").cloned())
             .collect::<Vec<_>>(),
+        "held_out_variants": held_out_results,
+        "held_out_pass": !held_out_results.is_empty()
+            && held_out_results.iter().all(|v| v["verdict"] == "pass"),
+        "proposal_kind": proposal["proposal_kind"],
+        "target_template_id": proposal["target_template_id"],
     });
     if final_verdict == "pass" && cfg.publish {
         set_step(
@@ -1815,9 +2061,12 @@ async fn run_loop(st: AppState, owner_id: String, autonomous_id: String, body: V
             None,
         )
         .await;
-        let publish_body = json!({
+        let mut publish_body = json!({
             "acknowledge_review_flags": cfg.acknowledge_review_flags,
         });
+        if proposal["proposal_kind"] == "enhancement" {
+            publish_body["template_id"] = proposal["target_template_id"].clone();
+        }
         match publish_proposal_inner(
             &st,
             &owner_id,
@@ -2037,6 +2286,26 @@ async fn repair_once(
             "next_action": "designate a direct-LLM profile for repair",
         });
     }
+    // RSI R3 outcome feedback: open repair signals for this
+    // proposal / its target template feed the reviser, so failed
+    // or edited runs shape the repair instead of being rediscovered.
+    let signals = crate::r3::open_signals_for(st, owner_id, proposal).await;
+    let signals_text = if signals.is_empty() {
+        "none recorded".to_string()
+    } else {
+        signals
+            .iter()
+            .map(|s| {
+                format!(
+                    "- [{} x{}] {}",
+                    s["kind"].as_str().unwrap_or("signal"),
+                    s["occurrences"].as_u64().unwrap_or(1),
+                    s["summary"].as_str().unwrap_or("")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let prompt = format!(
         "You repair a converted workflow template so that dry-running \
          it on the same input reproduces the source chat output.\n\n\
@@ -2044,6 +2313,8 @@ async fn repair_once(
          Expected output (source chat):\n{}\n\n\
          Equivalence report from the last dry run:\n{}\n\n\
          Dry-run final output:\n{}\n\n\
+         Outcome feedback signals from failed/edited runs of this \
+         workflow (repair these causes too, not just the mismatch):\n{}\n\n\
          Reply with ONLY a JSON object:\n\
          {{\"definition\": <full revised template definition>,\n\
           \"transition_provenance\": [{{\"transition_key\": \"...\", \
@@ -2081,6 +2352,7 @@ async fn repair_once(
                 .unwrap_or_else(|| "null".into()),
             4000
         ),
+        excerpt(&signals_text, 3000),
     );
     let messages = vec![
         json!({"role": "system", "content":
@@ -2276,8 +2548,14 @@ pub async fn autonomous_convert(
     gate(&st)?;
     let owner_id = owner(&identity)?;
     let body = if body.is_object() { body } else { json!({}) };
-    let _ = parse_config(&body)?;
+    let parsed = parse_config(&body)?;
     let proposal = owned_proposal(&st, &owner_id, &id).await?;
+    if proposal["proposal_kind"] == "enhancement" && parsed.held_out_variants.is_empty() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "enhancement proposals require at least one held_out_variants              entry (params + expected output): equivalence on the pinned              input alone does not prove the revision generalises",
+        ));
+    }
     if proposal["status"].as_str() == Some("published") {
         return Err(err(
             StatusCode::CONFLICT,
@@ -2313,6 +2591,8 @@ pub async fn autonomous_convert(
         "publish": body["publish"].as_bool().unwrap_or(true),
         "acknowledge_review_flags":
             body["acknowledge_review_flags"].as_bool().unwrap_or(false),
+        "held_out_variants": parsed.held_out_variants,
+        "proposal_kind": proposal["proposal_kind"],
     });
     crate::db::execute(
         &st.pool,

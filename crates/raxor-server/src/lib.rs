@@ -12,6 +12,7 @@ pub mod handler_registry;
 pub mod llm;
 pub mod llm_tools;
 pub mod openapi;
+pub mod r3;
 pub use raxor_protocol as protocol;
 pub mod remote;
 pub mod routes;
@@ -290,6 +291,54 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/workflow-proposals/{id}/autonomous-convert",
             post(autonomous::autonomous_convert),
+        )
+        // RSI R3: enhancement, pattern mining, outcome feedback,
+        // script-handler adaptation (docs/WORKFLOW-R3.md).
+        .route(
+            "/api/v1/workflow-templates/{id}/enhance",
+            post(r3::enhance_template),
+        )
+        .route(
+            "/api/v1/workflow-patterns/mine",
+            post(r3::mine_patterns_endpoint),
+        )
+        .route("/api/v1/workflow-patterns", get(r3::list_patterns))
+        .route(
+            "/api/v1/workflow-patterns/{id}/dismiss",
+            post(r3::dismiss_pattern),
+        )
+        .route(
+            "/api/v1/workflow-patterns/{id}/propose",
+            post(r3::propose_pattern),
+        )
+        .route(
+            "/api/v1/workflow-outcome-signals/collect",
+            post(r3::collect_signals),
+        )
+        .route("/api/v1/workflow-outcome-signals", get(r3::list_signals))
+        .route(
+            "/api/v1/workflow-outcome-signals/{id}/acknowledge",
+            post(r3::acknowledge_signal),
+        )
+        .route(
+            "/api/v1/workflow-outcome-signals/{id}/resolve",
+            post(r3::resolve_signal),
+        )
+        .route(
+            "/api/v1/script-handler-adaptations",
+            get(r3::list_adaptations).post(r3::create_adaptation),
+        )
+        .route(
+            "/api/v1/script-handler-adaptations/{id}",
+            get(r3::get_adaptation),
+        )
+        .route(
+            "/api/v1/script-handler-adaptations/{id}/test",
+            post(r3::test_adaptation),
+        )
+        .route(
+            "/api/v1/script-handler-adaptations/{id}/commit-pin",
+            post(r3::commit_pin_adaptation),
         )
         .route(
             "/api/v1/workflow-autonomous-conversions",

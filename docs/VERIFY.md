@@ -700,6 +700,26 @@ Automated: Playwright `e2e/browser/workflow-unwired-fixes.spec.ts`
 `cargo test -p raxor-server --test workflow_template_patch
 --test workflow_slash --test workflow_export --test llm_providers`.
 
+## RSI R3 — enhancement, mining, outcome feedback, script adaptation
+
+VM-green / awaiting L5 (docs/WORKFLOW-R3.md). Automated:
+`cargo test -p raxor-workflow r3::`,
+`cargo test -p raxor-server --test workflow_r3`, JS
+`r3.test.ts`, Playwright `e2e/browser/workflow-r3.spec.ts`.
+On the Mac (L5/L7 evidence): open **Improve workflows** (⌘K),
+mine patterns over your real conversations — are the candidates
+real recurring work, are the frequency/success stats believable,
+does opt-in conversion produce a sensible proposal? Collect
+outcome signals — do they name the runs that actually failed or
+were edited? Adapt a real heredoc from a past chat — does the
+draft test pass, and does commit+pin (only after ticking the
+review box) register it without pushing? Enhancement: convert a
+real prompt unit against an existing template
+(`POST /workflow-templates/{id}/enhance`), check the diff, run
+autonomous conversion with a held-out variant you supply, and
+confirm it publishes as a new revision of the same template —
+and that manual publish without evidence is refused.
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |
@@ -718,6 +738,7 @@ Automated: Playwright `e2e/browser/workflow-unwired-fixes.spec.ts`
 | R2 | Static Petri analysis | Run workflow inspector; load a deadlocked net | Static analysis findings + node highlight; publish blocked on errors | no |
 | R1 | Slash workflows | `/r[Latest file · first row] show the first row` | slash menu entries; steps + output in chat; human errors | no |
 | 13 | Quick convert + workflow profile | `find last file in the workspace and show first row of it`, then header Convert-to-workflow icon; or Add workflow profile + send | Run-workflow dialog review → Publish → Run now result; composer Workflow hint | no |
+| R3 | Enhancement/mining/signals/adaptation | ⌘K → Improve workflows…; mine, convert opt-in, collect signals, adapt heredoc | candidates with stats, proposal not published, signals listed, draft tested uncommitted until confirm | L5 calibration yes |
 | — | Publish-as-revision + rename/archive; LLM usage/Petri | publish same draft twice; pencil/archive icons; direct-LLM prompt → Activity + Workflow dialogs | one template rev 2, `/r` once; request-delta usage; Petri `p:done` | no |
 
 ## Evidence checklist for LI (TEST-PROFILE.md)
@@ -744,6 +765,10 @@ evidence, not green.
 - [ ] L5 Real history: convert one real prompt unit, dry-run,
   publish, `/r[...]` run; effects/leases panel populated.
   Expected: 2+ succeeded effects, released leases, output in chat.
+  R3: mine patterns + collect outcome signals + adapt one real
+  heredoc + one enhancement with a held-out variant (VERIFY R3
+  section). Expected: candidates/signals match your real history;
+  enhancement publishes only as a target revision on evidence.
 - [ ] L6 Postgres live (if/when used): server against real PG,
   migrations apply, workflow run completes.
 - [ ] L7 UX acceptance: ribbon tooltips fully visible, workflow

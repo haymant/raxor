@@ -3387,3 +3387,126 @@ async fn run_script_process(
         )
     })
 }
+
+/// RSI R3 script adaptation commit+pin: the ONLY path that turns a
+/// draft branch into a pinned handler, and only on the explicit
+/// user action that calls it (confirm=true at the API layer).
+/// Commits the draft worktree, merges the branch into the local
+/// registry's main worktree, activates the new commit (entries
+/// stored = pin available), and returns the handler pin. Never
+/// pushes; a merge conflict aborts the merge and leaves the draft
+/// intact for manual resolution.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_draft_and_activate(
+    st: &AppState,
+    owner_id: &str,
+    repo_id: &str,
+    branch: &str,
+    worktree_path: &str,
+    handler_key: &str,
+    message: &str,
+) -> Result<Value, ApiError> {
+    let repo = owned_repo(st, owner_id, repo_id).await?;
+    if !is_local(&repo) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "commit-pin is only supported for the local handler registry",
+        ));
+    }
+    validate_branch(branch).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let worktree = PathBuf::from(worktree_path);
+    if !worktree.join(".git").exists() {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "draft worktree is missing; re-create the adaptation draft",
+        ));
+    }
+    ensure_git_identity(&worktree).await;
+    git_ok(Some(&worktree), &["add", "-A"])
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let staged = git_ok(Some(&worktree), &["diff", "--cached", "--name-only"])
+        .await
+        .unwrap_or_default();
+    if !staged.trim().is_empty() {
+        git_ok(Some(&worktree), &["commit", "-m", message])
+            .await
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+    let draft_head = git_ok(Some(&worktree), &["rev-parse", "HEAD"])
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let dir = require_clean(&repo).await?;
+    ensure_git_identity(&dir).await;
+    let main_head = git_ok(Some(&dir), &["rev-parse", "HEAD"])
+        .await
+        .unwrap_or_default();
+    if main_head != draft_head {
+        let merge = git(
+            Some(&dir),
+            &["merge", "--no-ff", "-m", message, branch],
+            GIT_TIMEOUT,
+        )
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        if !merge.success {
+            let _ = git(Some(&dir), &["merge", "--abort"], GIT_SHORT_TIMEOUT).await;
+            return Err(err(
+                StatusCode::CONFLICT,
+                format!(
+                    "merging draft branch {branch} into the local registry \
+                     conflicted; draft left intact for manual resolution: {}",
+                    truncate(&merge.stderr, 500)
+                ),
+            ));
+        }
+    }
+    let head = git_ok(Some(&dir), &["rev-parse", "HEAD"])
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let diff = activate_commit(st, &repo, &head).await.map_err(|errors| {
+        err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "committed {head} but handler validation failed: {}",
+                errors.join("; ")
+            ),
+        )
+    })?;
+    let entry = fetch_one(
+        &st.pool,
+        "SELECT * FROM handler_entries WHERE repo_id = ? \
+         AND commit_sha = ? AND handler_key = ?",
+        &[json!(repo_id), json!(head), json!(handler_key)],
+    )
+    .await?;
+    let pin = entry.as_ref().map(|e| {
+        json!({
+            "registry_id": repo_id,
+            "handler_key": handler_key,
+            "commit_sha": head,
+            "source_hash": e["source_hash"],
+            "version": entry_spec(e).map(|s| s.version),
+        })
+    });
+    // Draft is merged; remove its worktree/branch so stale drafts
+    // do not accumulate. Failure here does not unpin anything.
+    let _ = git_ok(
+        Some(&dir),
+        &["worktree", "remove", "--force", worktree_path],
+    )
+    .await;
+    let _ = git_ok(Some(&dir), &["branch", "-D", branch]).await;
+    Ok(json!({
+        "repo_id": repo_id,
+        "handler_key": handler_key,
+        "branch": branch,
+        "commit": head,
+        "draft_commit": draft_head,
+        "committed": true,
+        "pinned": pin.is_some(),
+        "pin": pin,
+        "diff": diff,
+        "pushed": false,
+    }))
+}

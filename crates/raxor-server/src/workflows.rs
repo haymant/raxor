@@ -9277,6 +9277,12 @@ pub(crate) fn proposal_view(row: &Value) -> Value {
         "event_cursor": row["event_sequence"],
         "workflow_template_id": row["workflow_template_id"],
         "workflow_template_revision_id": row["workflow_template_revision_id"],
+        // RSI R3: proposal kind + enhancement target/diff.
+        "proposal_kind": row["proposal_kind"],
+        "target_template_id": row["target_template_id"],
+        "target_revision_id": row["target_revision_id"],
+        "diff": row["diff_json"],
+        "pattern_candidate_id": row["pattern_candidate_id"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
         "published_at": row["published_at"],
@@ -9564,13 +9570,33 @@ pub(crate) async fn resolve_source_scope(
     })
 }
 
-struct ProposalDraft {
-    compiled: Option<CompiledProposal>,
-    errors: Vec<TemplateError>,
-    source_kind: &'static str,
+pub(crate) struct ProposalDraft {
+    pub(crate) compiled: Option<CompiledProposal>,
+    pub(crate) errors: Vec<TemplateError>,
+    pub(crate) source_kind: &'static str,
 }
 
-async fn compile_proposal(
+/// RSI R3 proposal metadata: kind + enhancement target/diff or
+/// mined-pattern link. Default = plain new-template proposal.
+#[derive(Default, Clone)]
+pub(crate) struct ProposalMeta {
+    pub(crate) kind: &'static str,
+    pub(crate) target_template_id: Option<String>,
+    pub(crate) target_revision_id: Option<String>,
+    pub(crate) diff: Option<Value>,
+    pub(crate) pattern_candidate_id: Option<String>,
+}
+
+impl ProposalMeta {
+    pub(crate) fn new_template() -> Self {
+        Self {
+            kind: "new_template",
+            ..Default::default()
+        }
+    }
+}
+
+pub(crate) async fn compile_proposal(
     st: &AppState,
     owner_id: &str,
     source: &ResolvedSource,
@@ -9617,12 +9643,13 @@ async fn compile_proposal(
 /// Persist proposal + Proposed + Validated/Rejected events in one
 /// transaction. Invalid drafts are still recorded (status
 /// `rejected`, errors listed) so review can see exactly why.
-async fn insert_proposal(
+pub(crate) async fn insert_proposal(
     st: &AppState,
     owner_id: &str,
     name: &str,
     source: &ResolvedSource,
     draft: &ProposalDraft,
+    meta: &ProposalMeta,
 ) -> Result<Value, ApiError> {
     let id = new_id();
     let now = now_rfc3339();
@@ -9660,7 +9687,9 @@ async fn insert_proposal(
              source_hash, definition_json, definition_hash, \
              classifications_json, executors_json, permissions_json, \
              warnings_json, validation_errors_json, status, created_by, \
-             created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             created_at, updated_at, proposal_kind, target_template_id, \
+             target_revision_id, diff_json, pattern_candidate_id) \
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             &[
                 json!(id),
                 json!(owner_id),
@@ -9686,6 +9715,27 @@ async fn insert_proposal(
                 json!(owner_id),
                 json!(now.clone()),
                 json!(now),
+                json!(if meta.kind.is_empty() {
+                    "new_template"
+                } else {
+                    meta.kind
+                }),
+                meta.target_template_id
+                    .as_ref()
+                    .map(|v| json!(v))
+                    .unwrap_or(Value::Null),
+                meta.target_revision_id
+                    .as_ref()
+                    .map(|v| json!(v))
+                    .unwrap_or(Value::Null),
+                meta.diff
+                    .as_ref()
+                    .map(|v| json!(v.to_string()))
+                    .unwrap_or(Value::Null),
+                meta.pattern_candidate_id
+                    .as_ref()
+                    .map(|v| json!(v))
+                    .unwrap_or(Value::Null),
             ],
         )
         .await?;
@@ -9697,6 +9747,8 @@ async fn insert_proposal(
             "WorkflowDefinitionProposed",
             json!({
                 "proposal_id": id, "source_kind": draft.source_kind,
+                "proposal_kind": if meta.kind.is_empty() { "new_template" } else { meta.kind },
+                "target_template_id": meta.target_template_id,
                 "scope_kind": source.scope_kind,
                 "source_hash": source.content_hash(),
                 "message_ids": source.message_ids(),
@@ -9783,7 +9835,15 @@ pub async fn propose_workflow(
         .filter(|s| !s.is_empty() && s.chars().count() <= 200)
         .unwrap_or_else(|| "Workflow from conversation".to_string());
     let draft = compile_proposal(&st, &owner_id, &source, &body).await?;
-    let row = insert_proposal(&st, &owner_id, &name, &source, &draft).await?;
+    let row = insert_proposal(
+        &st,
+        &owner_id,
+        &name,
+        &source,
+        &draft,
+        &ProposalMeta::new_template(),
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(proposal_view(&row))).into_response())
 }
 
@@ -9913,6 +9973,16 @@ pub(crate) async fn revise_proposal_inner(
             "published proposal is immutable; create a new proposal",
         ));
     }
+    if existing["proposal_kind"] == "pattern" && body.get("llm_draft").is_none() {
+        // A mined-pattern proposal's definition is synthesized from
+        // the sequence, not compiled from the scope; recompiling
+        // from the scope would silently replace it. An explicit
+        // llm_draft edit is still allowed.
+        return Err(err(
+            StatusCode::CONFLICT,
+            "pattern proposal cannot be recompiled from its scope;              edit it via llm_draft or re-propose from the pattern candidate",
+        ));
+    }
     let conversation_id = existing["conversation_id"]
         .as_str()
         .unwrap_or_default()
@@ -9953,6 +10023,46 @@ pub(crate) async fn revise_proposal_inner(
             ),
         };
     let old_hash = existing["source_hash"].clone();
+    // RSI R3: an enhancement proposal's diff tracks the target's
+    // latest published revision after every revise/repair.
+    let (diff_value, target_revision_value) = if existing["proposal_kind"] == "enhancement" {
+        match (
+            existing["target_template_id"].as_str(),
+            draft.compiled.as_ref(),
+        ) {
+            (Some(tid), Some(compiled)) => {
+                let target = latest_published_revision(&st, tid).await?;
+                match target {
+                    Some(rev) => (
+                        json!(raxor_workflow::r3::definition_diff(
+                            &rev["definition_json"],
+                            &serde_json::to_value(&compiled.definition).unwrap_or_default(),
+                        )
+                        .to_string()),
+                        rev["id"].clone(),
+                    ),
+                    None => (
+                        existing["diff_json"].clone(),
+                        existing["target_revision_id"].clone(),
+                    ),
+                }
+            }
+            _ => (
+                existing["diff_json"].clone(),
+                existing["target_revision_id"].clone(),
+            ),
+        }
+    } else {
+        (
+            existing["diff_json"].clone(),
+            existing["target_revision_id"].clone(),
+        )
+    };
+    let diff_bind = if diff_value.is_string() || diff_value.is_null() {
+        diff_value
+    } else {
+        json!(diff_value.to_string())
+    };
     let mut conn = begin_txn(&st).await?;
     let result = async {
         exec_conn(
@@ -9963,7 +10073,8 @@ pub(crate) async fn revise_proposal_inner(
              source_hash = ?, definition_json = ?, definition_hash = ?, \
              classifications_json = ?, executors_json = ?, \
              permissions_json = ?, warnings_json = ?, \
-             validation_errors_json = ?, status = ?, updated_at = ? \
+             validation_errors_json = ?, status = ?, updated_at = ?, \
+             diff_json = ?, target_revision_id = ? \
              WHERE id = ? AND status != 'published'",
             &[
                 json!(name),
@@ -9985,6 +10096,8 @@ pub(crate) async fn revise_proposal_inner(
                 json!(serde_json::to_string(&draft.errors).unwrap_or_default()),
                 json!(status),
                 json!(now_rfc3339()),
+                diff_bind,
+                target_revision_value,
                 json!(id),
             ],
         )
@@ -10052,6 +10165,74 @@ pub(crate) async fn revise_proposal_inner(
             Err(e.into())
         }
     }
+}
+
+/// Latest published revision row of a template, if any.
+pub(crate) async fn latest_published_revision(
+    st: &AppState,
+    template_id: &str,
+) -> Result<Option<Value>, ApiError> {
+    Ok(fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_template_revisions \
+         WHERE workflow_template_id = ? AND status = 'published' \
+         ORDER BY revision DESC LIMIT 1",
+        &[json!(template_id)],
+    )
+    .await?)
+}
+
+/// RSI R3 enhancement publish gate: equivalence evidence is
+/// required, same as autonomous conversion, plus at least one
+/// held-out variant input that also passed, all against the exact
+/// current definition hash. Evidence may arrive with the publish
+/// call (autonomous loop) or from a prior verified autonomous run
+/// of this proposal. Returns the evidence to record in provenance.
+async fn enhancement_evidence(
+    st: &AppState,
+    proposal: &Value,
+    extra_provenance: Option<&Value>,
+) -> Result<Value, ApiError> {
+    if proposal["diff_json"]["identical"] == json!(true) {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "enhancement proposal is identical to the current published              revision; there is nothing to publish",
+        ));
+    }
+    let check = |evidence: &Value| -> bool {
+        evidence["verdict"] == "pass"
+            && evidence["definition_hash"] == proposal["definition_hash"]
+            && evidence["held_out_pass"] == json!(true)
+            && evidence["held_out_variants"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty() && v.iter().all(|x| x["verdict"] == "pass"))
+    };
+    if let Some(evidence) = extra_provenance {
+        if check(evidence) {
+            return Ok(evidence.clone());
+        }
+        return Err(err(
+            StatusCode::CONFLICT,
+            "enhancement publish requires an equivalence pass including              held-out variant inputs against the current definition;              the supplied evidence does not show one",
+        ));
+    }
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT evidence_json FROM workflow_autonomous_conversions \
+         WHERE proposal_id = ? AND status IN ('published', 'verified') \
+         ORDER BY created_at DESC LIMIT 20",
+        &[proposal["id"].clone()],
+    )
+    .await?;
+    for row in &rows {
+        if check(&row["evidence_json"]) {
+            return Ok(row["evidence_json"].clone());
+        }
+    }
+    Err(err(
+        StatusCode::CONFLICT,
+        "enhancement proposals cannot be published manually without          equivalence evidence: run autonomous conversion with at least          one held_out_variants entry (params + expected output) and          publish on its pass, so the revision is proven against the          source chat and a held-out input, not just reviewed",
+    ))
 }
 
 /// POST /api/v1/workflow-proposals/{id}/publish
@@ -10141,6 +10322,15 @@ pub(crate) async fn publish_proposal_inner(
     // RSI R2 publish gate (also covers autonomous publish, which
     // shares this core).
     let analysis = analysis_gate(&st, &owner_id, &def).await?;
+    // RSI R3: enhancement proposals publish only with equivalence
+    // evidence (incl. held-out variants) and only as a revision of
+    // their target template.
+    let is_enhancement = proposal["proposal_kind"] == "enhancement";
+    let enhancement_ev = if is_enhancement {
+        Some(enhancement_evidence(&st, &proposal, extra_provenance.as_ref()).await?)
+    } else {
+        None
+    };
     let mut provenance = json!({
         "source": "conversation_conversion",
         "proposal_id": id,
@@ -10155,10 +10345,44 @@ pub(crate) async fn publish_proposal_inner(
     if let Some(extra) = &extra_provenance {
         provenance["autonomous_conversion"] = extra.clone();
     }
+    provenance["proposal_kind"] = proposal["proposal_kind"].clone();
+    if is_enhancement {
+        provenance["enhancement"] = json!({
+            "target_template_id": proposal["target_template_id"],
+            "target_revision_id": proposal["target_revision_id"],
+            "diff": proposal["diff_json"],
+            "equivalence_evidence": enhancement_ev,
+        });
+        if provenance.get("autonomous_conversion").is_none() {
+            provenance["autonomous_conversion"] = enhancement_ev.clone().unwrap_or_default();
+        }
+    }
+    if proposal["proposal_kind"] == "pattern" {
+        provenance["pattern_candidate_id"] = proposal["pattern_candidate_id"].clone();
+    }
     let template_id = match body["template_id"].as_str() {
         Some(tid) => {
+            if is_enhancement && proposal["target_template_id"].as_str() != Some(tid) {
+                return Err(err(
+                    StatusCode::CONFLICT,
+                    "enhancement proposal is bound to its target template;                      it publishes as a revision of that template only",
+                ));
+            }
             owned_template_mutable(&st, &owner_id, tid).await?;
             tid.to_string()
+        }
+        None if is_enhancement => {
+            let tid = proposal["target_template_id"]
+                .as_str()
+                .ok_or_else(|| {
+                    err(
+                        StatusCode::CONFLICT,
+                        "enhancement proposal has no target template",
+                    )
+                })?
+                .to_string();
+            owned_template_mutable(&st, &owner_id, &tid).await?;
+            tid
         }
         None => {
             let tid = new_id();
@@ -10233,7 +10457,7 @@ pub(crate) async fn publish_proposal_inner(
             commit(&mut conn).await?;
             let mut view = proposal_view(&row);
             view["revision"] = revision;
-            if extra_provenance.is_none() {
+            if extra_provenance.is_none() && !is_enhancement {
                 // Manual publish without a Wave C equivalence pass
                 // for this exact definition: allowed, never silent.
                 let pass = fetch_one(

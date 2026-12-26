@@ -94,6 +94,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0022_workflow_autonomous_conversion",
         include_str!("../../../migrations/sqlite/0022_workflow_autonomous_conversion.sql"),
     ),
+    (
+        "0023_rsi_r3",
+        include_str!("../../../migrations/sqlite/0023_rsi_r3.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -183,6 +187,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0022_workflow_autonomous_conversion",
         include_str!("../../../migrations/postgres/0022_workflow_autonomous_conversion.sql"),
+    ),
+    (
+        "0023_rsi_r3",
+        include_str!("../../../migrations/postgres/0023_rsi_r3.sql"),
     ),
 ];
 

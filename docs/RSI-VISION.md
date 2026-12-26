@@ -26,7 +26,7 @@ unreviewed code. Every wave below preserves it.
 |---|---|---|---|---|
 | 1 | Core loop + core tools like pi | High — done in substance | **Have (partial polish)** | Wave A `3072391`: function-calling loop, builtin read/write/edit/grep/glob/bash under grants/approvals (`crates/raxor-server/src/llm.rs`, `llm_tools.rs`), stdio MCP client, compaction, usage. Vs pi: RAXOR core is heavier (server+DB+UI) but permissioned — a feature, not a gap. Missing vs pi: hot-reloadable in-process extensions (by design — see 5), multi-provider breadth (OpenAI-compatible only; pi-ai has 20+), TUI. |
 | 2 | Workflow registry → marketplace like pi packages | High for registry; marketplace is a trust problem, not a tech problem | **Partial** | Have: git handler registry, local repo auto-init, namespace dirs, per-handler `handler.toml`, pinned commit+hash, merge strategy (`handler_registry.rs`, `docs/HANDLER-REGISTRY.md`), workflow export/import, immutable revisions. Missing: package format bundling workflow+handlers+skills+prompts as one installable unit, install/update/remove UX, signing/provenance attestation, capability manifest review at install, discovery index. Pi's model (npm/git, full permissions, "review before installing") is exactly what RAXOR must improve on: install = grant review against declared effect classes. |
-| 3 | Learn/convert history → new or enhanced workflows | High for conversion; "enhance existing" and proactive learning are the frontier | **Partial, closest to done** | Have: deterministic conversion compiler with provenance (`crates/raxor-workflow/src/conversion.rs`), LLM-draft validation, dry-run equivalence + bounded repair + publish-on-pass (`autonomous.rs`, `docs/WORKFLOW-AUTONOMOUS.md`). Missing: (a) enhancement loop — diff a new conversion against an existing workflow and propose a revision, not just a new template; (b) pattern mining across many conversations (recurring tool sequences → candidate workflow) with frequency/success stats; (c) outcome feedback — runs that fail or get edited feed back as repair signals; (d) script-handler drafting that actually adapts heredocs to the stdin/JSON contract and commits/pins them (today: annotation only). |
+| 3 | Learn/convert history → new or enhanced workflows | High for conversion; "enhance existing" and proactive learning are the frontier | **Partial, closest to done** | Have: deterministic conversion compiler with provenance (`crates/raxor-workflow/src/conversion.rs`), LLM-draft validation, dry-run equivalence + bounded repair + publish-on-pass (`autonomous.rs`, `docs/WORKFLOW-AUTONOMOUS.md`), and R3 (VM-green/awaiting L5, `docs/WORKFLOW-R3.md`): (a) enhancement diff → revision proposal bound to the target, equivalence + held-out variant evidence required to publish; (b) pattern mining across conversations/runs with frequency/success stats, opt-in proposals, never auto-published, Improve-workflows UI panel; (c) outcome feedback — failed/cancelled/edited runs distilled into repair signals feeding autonomous repair; (d) heredoc/inline scripts adapted to the stdin/JSON contract as tested drafts in the local handler repo, commit/pin only on explicit user action, never pushed. Remaining: L5 real-history calibration of mining/enhancement; held-out expectations are user-supplied. |
 | 4 | Static Petri validation / dynamic testing / future proof (rattle-like) | Static: high. Dynamic: have. Proof: research-grade, scoped claims only | **Partial** | Have: structural validation (`validate_template*`), effect-class invariants, guard AST, dry-run dynamic testing with pinned input + equivalence. Missing static analyses that are cheap and valuable: reachability/dead transitions, unbounded token accumulation, join-policy liveness (can this net deadlock?), guard satisfiability, effect-class dataflow (does a readonly claim hold transitively?). Colored-net state-space exploration is feasible for bounded nets; unbounded/agent_task transitions make full verification undecidable in general — the honest claim is "verified properties over the deterministic skeleton, agent steps as opaque transitions with contracts". A rattle-style verified language is a multi-year research bet; the practical path is contracts + property tests + state-space checks on the skeleton. |
 | 5 | Workflow as anything: web app, backend service, sandbox dev env; sandboxed bash/MCP as workflow, not core | High for service/sandbox shapes; "anything" needs lifecycle, not just execution | **Partial** | Have: deterministic + agent_task transitions, script handlers (py/ts/bash), dry-run sandbox (git worktree/copy), frontend-tools MCP. Missing: long-running workflow instances (service lifecycle: start/stop/health/restart, ports, logs), resource quotas, real OS sandboxing (today bash/MCP run as server user — the known gap), container/micro-VM executor backend, artifact serving (a workflow that produces a web app needs preview/hosting). This is the correct place for sandboxing: an executor backend behind the handler interface, so core stays small like pi. |
 | 6 | Slash `/r[workflow](named params) free text` | Very high — smallest item, do first | **Done (R1)** | Server-side interception in the AG-UI bridge from any profile, pure parser + param coercion (`slash_workflow.rs`), exact-name resolution over owner/system templates, free-text binding to a declared string `prompt` param (else run prompt provenance), human errors in chat, `//r` escape, composer autocomplete over published templates. See `docs/SLASH-WORKFLOWS.md`. |
@@ -75,12 +75,20 @@ unreviewed code. Every wave below preserves it.
   conversion-proposal nets) with node highlighting; error findings
   block publish (template/revision/proposal/autonomous paths),
   warnings publish with the report.
-- **R3 — Enhancement + pattern mining.** Convert-against-existing diff →
-  revision proposal; recurring-sequence mining with stats; outcome
-  feedback into repair. Gate: equivalence evidence required same as new
-  workflows; mining proposals are opt-in, never auto-published.
-  Test split (TEST-PROFILE.md): V build/test on VM; green requires
-  L5 real-history calibration evidence from LI.
+- **R3 — Enhancement + pattern mining. VM-green / awaiting L5**
+  (`docs/WORKFLOW-R3.md`): convert-against-existing diff → revision
+  proposal bound to the target (publish only as its revision, only
+  with equivalence evidence including ≥1 held-out variant input);
+  recurring tool/handler sequence mining with frequency/success
+  stats, opt-in proposals, never auto-published, UI panel; outcome
+  feedback (failed/cancelled/edited runs → repair signals feeding
+  autonomous repair); heredoc/inline script adaptation to the
+  stdin/JSON contract as a tested draft in the local handler repo,
+  commit/pin only on explicit user action, never pushed. Gate held:
+  equivalence evidence required same as autonomous conversion;
+  mining opt-in. Test split (TEST-PROFILE.md): V done on VM
+  (pure + API + JS + Playwright); green requires L5 real-history
+  calibration evidence from LI.
 - **R4 — Sandboxed executor backend.** Container/micro-VM execution for
   bash/MCP/script handlers behind existing handler interface; quotas,
   network policy. Gate: escape tests (symlink, path traversal, network
@@ -119,5 +127,5 @@ core stays small, trusted, and outside the recursion.
 ## Test responsibility
 
 Per docs/TEST-PROFILE.md: VM-green is not green. R1/R2 are
-VM-green / awaiting LI evidence (L7); R3–R7 gates above name
-their V vs L/X evidence explicitly.
+VM-green / awaiting LI evidence (L7); R3 is VM-green / awaiting
+L5; R4–R7 gates above name their V vs L/X evidence explicitly.
