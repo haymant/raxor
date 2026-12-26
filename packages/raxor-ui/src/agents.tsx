@@ -201,6 +201,70 @@ export function ApprovalCard({ title, subtitle, capability, targetPath,
   );
 }
 
+/**
+ * Wave A LLM tool approval: the direct LLM executor's loop stays
+ * open on the same run while this card decides via the durable
+ * REST gate (no AG-UI interrupt/resume — that is the ACP shape).
+ * On reload the persisted requested part re-renders; the row is
+ * re-read so a settled approval shows its receipt, not buttons.
+ */
+export function LlmToolApprovalCard({ agent, data }: {
+  agent: any; data: any;
+}) {
+  const approvalId = data?.approvalId as string | undefined;
+  const [decided, setDecided] = useState<string>("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!approvalId || !agent?.rest) return;
+    let live = true;
+    void agent.rest(`/approvals/${approvalId}`)
+      .then(async (r: Response) => {
+        if (!r.ok) return;
+        const row = await r.json().catch(() => null);
+        if (live && row && row.status !== "pending")
+          setDecided(row.scope || row.status);
+      })
+      .catch(() => undefined);
+    return () => { live = false; };
+  }, [agent, approvalId]);
+  if (!approvalId) return null;
+  const decide = async (decision: string) => {
+    setBusy(true);
+    setError("");
+    try {
+      const res = await agent.rest(`/approvals/${approvalId}/decision`, {
+        method: "POST",
+        body: JSON.stringify({ decision }),
+      });
+      if (!res.ok) throw new Error(`decision failed (${res.status})`);
+      setDecided(decision);
+    } catch (e: any) {
+      setError(e?.message ?? String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div data-slot="llm-tool-approval">
+      <ApprovalCard anchorId={approvalId}
+        title="Approval required"
+        subtitle={data.toolTitle ?? data.toolName
+          ?? "The LLM agent wants to run a tool."}
+        capability={data.capability}
+        targetPath={data.targetPath ?? undefined}
+        rawInput={data.rawInput}
+        destructive={data.capability === "shell.exec"
+          || data.capability === "fs.write"}
+        decided={decided || undefined}
+        busy={busy}
+        autoFocus={false}
+        onDecide={(d) => void decide(d)} />
+      {error ? <div className="rx-error" role="alert">{error}</div> : null}
+    </div>
+  );
+}
+
 // ---------- 62 Option list ----------
 export interface OptionItem { id: string; label: string; description?: string; disabled?: boolean }
 export function OptionList({ options, selectionMode = "single", choice,
@@ -765,7 +829,18 @@ export function ApprovalsQueue({ agent, rest, conversationId, threads,
     setBusyId(row.id);
     setError("");
     try {
-      if (row.conversation_id === conversationId && onDecideCurrent) {
+      // Wave A LLM tool gate: the loop is still running server-side
+      // and polls the durable row — decide via REST only, never an
+      // interrupt resume (which would start a duplicate run).
+      const target = typeof row.target_json === "string"
+        ? JSON.parse(row.target_json) : row.target_json;
+      if (target?.llmTool) {
+        const res = await agent.rest(`/approvals/${row.id}/decision`, {
+          method: "POST",
+          body: JSON.stringify({ decision }),
+        });
+        if (!res.ok) throw new Error(`decision failed (${res.status})`);
+      } else if (row.conversation_id === conversationId && onDecideCurrent) {
         await onDecideCurrent(row.id, decision);
       } else {
         const res = await agent.rest(`/approvals/${row.id}/decision`, {

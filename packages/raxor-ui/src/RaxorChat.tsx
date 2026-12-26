@@ -43,7 +43,7 @@ import {
 } from "./elements.js";
 import {
   ApprovalDecisionProvider, ApprovalInterruptCards, ApprovalsQueue,
-  ArtifactCard, ElicitationCards, RecommendationCards,
+  ArtifactCard, ElicitationCards, LlmToolApprovalCard, RecommendationCards,
   SubagentApprovalCards,
 } from "./agents.js";
 import {
@@ -405,8 +405,18 @@ function MessageView() {
                   if (String(part.name ?? "").startsWith("acp")) return null;
                   // Approval CUSTOM events -> muted shield note, never
                   // a spec-sheet card; unknown raxor.* stays state-only.
+                  // Wave A LLM tool gate: live approval card deciding
+                  // via REST while the loop stream stays open.
+                  if (part.name === "raxor.approval.requested"
+                      && part.data?.llmTool)
+                    return <LlmToolApprovalCard agent={agent} data={part.data} />;
                   if (String(part.name ?? "").startsWith("raxor.approval."))
                     return <ApprovalNote name={part.name} data={part.data} />;
+                  if (part.name === "raxor.compaction")
+                    return <div className="rx-approval-note" role="note"
+                      data-slot="compaction-note">
+                      {part.data?.detail ?? "Context compacted"}
+                    </div>;
                   // C1 labelled branch/session-mode note.
                   if (part.name === "raxor.branch")
                     return <div className="rx-branch-note" role="note"

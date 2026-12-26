@@ -4752,13 +4752,15 @@ async fn expand_agent_output(
 /// Direct LLM `raxor.agent_task` (docs/LLM-PROVIDERS.md): the
 /// pinned profile's standalone OpenAI-compatible server answers
 /// the same bounded context package the ACP path would transmit,
-/// as chat messages. No ACP session, no tools — so no approval/
-/// elicitation gates can arise in v1; a provider `tool_calls`
-/// reply fails as `llm_unsupported` instead of being dropped.
+/// as chat messages, then the Wave A tool loop (`llm_tools`)
+/// executes any requested builtin/MCP tools against the bound
+/// workspace under the durable approval gate. No ACP session.
 /// Cancellation (durable run cancel or executor-adapter cancel)
-/// and the transition timeout abort the HTTP request. Output
-/// anchors mirror the ACP shape with `executor_key: "llm"` and
-/// null session ids; usage is provider-reported or unknown.
+/// aborts the loop; the transition timeout bounds execution time
+/// (approval waits excluded). Output anchors mirror the ACP
+/// shape with `executor_key: "llm"`, null session ids, real
+/// tool_call/approval ids, and per-turn provider-reported usage
+/// (unknown stays unknown).
 #[allow(clippy::too_many_arguments)]
 async fn execute_llm_agent_task(
     st: &AppState,
@@ -4901,78 +4903,35 @@ async fn execute_llm_agent_task(
     )
     .await;
     let timeout_ms = transition.timeout_ms.unwrap_or(120_000);
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let (mut stream_rx, handle) = crate::llm::stream_chat(&cfg, messages)
+    // Wave A tool loop: builtin tools against the bound
+    // workspace/worktree (run binding, else conversation binding),
+    // MCP servers from the profile, durable approval gate via
+    // wait_for_gate. The transition timeout is execution time;
+    // approval waits are excluded (like script handlers).
+    let tools_cfg = crate::llm_tools::tools_config_from_profile(profile)
         .map_err(|e| agent_failure("llm_config", e, false))?;
-    let mut text = String::new();
-    type LlmOutcome =
-        Result<(Option<crate::llm::LlmUsage>, Option<String>, Option<String>), HandlerFailure>;
-    let mut outcome: LlmOutcome = Err(agent_failure(
-        "llm_provider_error",
-        "LLM provider stream ended without a result",
-        true,
-    ));
-    loop {
-        tokio::select! {
-            event = stream_rx.recv() => {
-                match event {
-                    Some(crate::llm::LlmStreamEvent::Delta(delta)) => text.push_str(&delta),
-                    Some(crate::llm::LlmStreamEvent::Done { usage, finish_reason, model }) => {
-                        outcome = Ok((usage, finish_reason, model));
-                        break;
-                    }
-                    Some(crate::llm::LlmStreamEvent::Error(message)) => {
-                        outcome = Err(if message == crate::llm::TOOL_CALLS_UNSUPPORTED {
-                            agent_failure("llm_unsupported", message, false)
-                        } else {
-                            agent_failure("llm_provider_error", message, true)
-                        });
-                        break;
-                    }
-                    None => break,
-                }
-            }
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                if is_cancel_requested(st, run_id).await
-                    || driver.map(|d| d.is_cancelled()).unwrap_or(false)
-                {
-                    handle.abort();
-                    let _ = append_event_standalone(
-                        st, run_id, "CancellationPropagated",
-                        json!({"transition_key": transition.key,
-                            "provider_run_id": provider_run_id,
-                            "executor_key": crate::llm::LLM_EXECUTOR_KEY}),
-                        Some(&claim.execution_id), Some(&claim.task_id)).await;
-                    outcome = Err(agent_failure(
-                        "cancelled",
-                        "workflow cancellation aborted the LLM request",
-                        false,
-                    ));
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    handle.abort();
-                    let _ = append_event_standalone(
-                        st, run_id, "TaskTimedOut",
-                        json!({"transition_key": transition.key,
-                            "timeout_ms": timeout_ms,
-                            "provider_run_id": provider_run_id,
-                            "executor_key": crate::llm::LLM_EXECUTOR_KEY}),
-                        Some(&claim.execution_id), Some(&claim.task_id)).await;
-                    outcome = Err(agent_failure(
-                        "timeout",
-                        format!(
-                            "llm agent task timed out after {timeout_ms}ms \
-                             (HTTP request aborted; the provider may still \
-                             finish computing, but no workspace effect exists)"
-                        ),
-                        false,
-                    ));
-                    break;
-                }
+    let root = {
+        let mut root =
+            crate::llm_tools::bound_root(st, workspace_id.as_deref(), worktree_id.as_deref()).await;
+        if root.is_none() {
+            if let Ok(Some(conv)) = fetch_one(
+                &st.pool,
+                "SELECT primary_workspace_id, primary_worktree_id \
+                 FROM conversations WHERE id = ?",
+                &[json!(conversation_id.clone())],
+            )
+            .await
+            {
+                root = crate::llm_tools::bound_root(
+                    st,
+                    conv["primary_workspace_id"].as_str(),
+                    conv["primary_worktree_id"].as_str(),
+                )
+                .await;
             }
         }
-    }
+        root
+    };
     let finish_provider = |status: &'static str| {
         let pool = st.pool.clone();
         let id = provider_run_id.clone();
@@ -4985,33 +4944,193 @@ async fn execute_llm_agent_task(
             .await;
         }
     };
-    let (usage, finish_reason, response_model) = match outcome {
+    let prepared = match crate::llm_tools::prepare_tools(&tools_cfg, root).await {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            finish_provider("failed").await;
+            return Err(agent_failure("llm_config", message, false));
+        }
+    };
+    let rules = crate::llm_tools::load_approval_rules(st, profile).await;
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<crate::llm_tools::LoopEvent>(256);
+    let loop_ctx = crate::llm_tools::LoopContext {
+        st: st.clone(),
+        cfg: cfg.clone(),
+        tools_cfg: tools_cfg.clone(),
+        prepared,
+        gate: crate::llm_tools::GateContext {
+            conversation_id: conversation_id.clone(),
+            run_id: provider_run_id.clone(),
+            workspace_id: workspace_id.clone(),
+            worktree_id: worktree_id.clone(),
+            rules,
+            workflow: Some(crate::llm_tools::WorkflowGate {
+                workflow_run_id: run_id.to_string(),
+                task_id: claim.task_id.clone(),
+                transition_execution_id: claim.execution_id.clone(),
+                claim: claim.clone(),
+                driver: driver.cloned(),
+            }),
+        },
+        deadline: Instant::now() + Duration::from_millis(timeout_ms),
+        cancel: cancel.clone(),
+    };
+    let mut loop_handle = tokio::spawn(crate::llm_tools::run_loop(loop_ctx, messages, event_tx));
+    let mut text = String::new();
+    let mut parts: Vec<Value> = Vec::new();
+    let outcome = loop {
+        tokio::select! {
+            event = event_rx.recv() => {
+                match event {
+                    Some(crate::llm_tools::LoopEvent::Delta(delta)) => {
+                        text.push_str(&delta);
+                        if let Some(last) = parts.last_mut() {
+                            if last["type"] == "text" {
+                                let prev = last["text"].as_str().unwrap_or("").to_string();
+                                last["text"] = json!(format!("{prev}{delta}"));
+                                continue;
+                            }
+                        }
+                        parts.push(json!({"type": "text", "text": delta}));
+                    }
+                    Some(crate::llm_tools::LoopEvent::ToolStarted { call_id, name, args, effect }) => {
+                        let kind = match effect {
+                            crate::llm_tools::EffectClass::ReadOnly => "read",
+                            crate::llm_tools::EffectClass::Mutating => "edit",
+                            crate::llm_tools::EffectClass::Shell => "execute",
+                        };
+                        let part_args = json!({"title": name, "kind": kind,
+                            "status": "in_progress", "input": args});
+                        parts.push(json!({"type": "tool-call", "toolCallId": call_id,
+                            "toolName": name, "args": part_args,
+                            "argsText": part_args.to_string()}));
+                        let _ = append_event_standalone(
+                            st, run_id, "ToolCallObserved",
+                            json!({"external_call_id": call_id, "title": name,
+                                   "status": "in_progress",
+                                   "provider_run_id": provider_run_id,
+                                   "executor_key": crate::llm::LLM_EXECUTOR_KEY}),
+                            Some(&claim.execution_id), Some(&claim.task_id)).await;
+                    }
+                    Some(crate::llm_tools::LoopEvent::ToolFinished { call_id, name, content, is_error, .. }) => {
+                        if let Some(part) = parts.iter_mut().find(|p| {
+                            p["type"] == "tool-call" && p["toolCallId"] == call_id.as_str()
+                        }) {
+                            part["result"] = json!(content);
+                            if part["args"].is_object() {
+                                part["args"]["status"] =
+                                    json!(if is_error { "failed" } else { "completed" });
+                                part["argsText"] = json!(part["args"].to_string());
+                            }
+                            if is_error {
+                                part["isError"] = json!(true);
+                            }
+                        }
+                        let _ = append_event_standalone(
+                            st, run_id, "ToolCallUpdated",
+                            json!({"external_call_id": call_id, "title": name,
+                                   "status": if is_error { "failed" } else { "completed" },
+                                   "provider_run_id": provider_run_id,
+                                   "executor_key": crate::llm::LLM_EXECUTOR_KEY}),
+                            Some(&claim.execution_id), Some(&claim.task_id)).await;
+                    }
+                    Some(crate::llm_tools::LoopEvent::TurnUsage { turn, usage, model }) => {
+                        crate::llm::record_llm_usage_ordered(
+                            &st.pool,
+                            run["owner_id"].as_str(),
+                            &cfg,
+                            usage,
+                            model.as_deref(),
+                            crate::llm::LlmUsageLinks {
+                                task_id: Some(claim.task_id.clone()),
+                                run_id: Some(provider_run_id.clone()),
+                                workflow_run_id: Some(run_id.to_string()),
+                                workflow_template_id: run["workflow_template_id"]
+                                    .as_str().map(str::to_string),
+                                conversation_id: Some(conversation_id.clone()),
+                            },
+                            turn as u64,
+                        )
+                        .await;
+                    }
+                    Some(crate::llm_tools::LoopEvent::Compaction { detail }) => {
+                        parts.push(json!({"type": "data", "name": "raxor.compaction",
+                                          "data": {"detail": detail}}));
+                        let _ = append_event_standalone(
+                            st, run_id, "ContextCompacted",
+                            json!({"detail": detail,
+                                   "provider_run_id": provider_run_id,
+                                   "executor_key": crate::llm::LLM_EXECUTOR_KEY}),
+                            Some(&claim.execution_id), Some(&claim.task_id)).await;
+                    }
+                    Some(crate::llm_tools::LoopEvent::ApprovalAutoGranted {
+                        capability, tool_name, target_path,
+                    }) => {
+                        let _ = append_event_standalone(
+                            st, run_id, "GateAutoGranted",
+                            json!({"capability": capability, "tool_name": tool_name,
+                                   "target_path": target_path,
+                                   "provider_run_id": provider_run_id}),
+                            Some(&claim.execution_id), Some(&claim.task_id)).await;
+                    }
+                    Some(_) => {} // approval requested/decided: wait_for_gate events cover it
+                    None => {
+                        match (&mut loop_handle).await {
+                            Ok(result) => break result,
+                            Err(e) => break Err(crate::llm_tools::LoopError::Provider(
+                                format!("llm tool loop task failed: {e}"))),
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                if (is_cancel_requested(st, run_id).await
+                    || driver.map(|d| d.is_cancelled()).unwrap_or(false))
+                    && !cancel.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                        let _ = append_event_standalone(
+                            st, run_id, "CancellationPropagated",
+                            json!({"transition_key": transition.key,
+                                "provider_run_id": provider_run_id,
+                                "executor_key": crate::llm::LLM_EXECUTOR_KEY}),
+                            Some(&claim.execution_id), Some(&claim.task_id)).await;
+                }
+            }
+        }
+    };
+    let done = match outcome {
         Ok(done) => done,
-        Err(failure) => {
-            finish_provider(if failure.error_class == "cancelled" {
+        Err(error) => {
+            if matches!(error, crate::llm_tools::LoopError::Timeout(_)) {
+                let _ = append_event_standalone(
+                    st,
+                    run_id,
+                    "TaskTimedOut",
+                    json!({"transition_key": transition.key,
+                        "timeout_ms": timeout_ms,
+                        "provider_run_id": provider_run_id,
+                        "executor_key": crate::llm::LLM_EXECUTOR_KEY}),
+                    Some(&claim.execution_id),
+                    Some(&claim.task_id),
+                )
+                .await;
+            }
+            finish_provider(if error.error_class() == "cancelled" {
                 "cancelled"
             } else {
                 "failed"
             })
             .await;
-            return Err(failure);
+            return Err(agent_failure(
+                error.error_class(),
+                error.message(),
+                error.retryable(),
+            ));
         }
     };
-    crate::llm::record_llm_usage(
-        &st.pool,
-        run["owner_id"].as_str(),
-        &cfg,
-        usage,
-        response_model.as_deref(),
-        crate::llm::LlmUsageLinks {
-            task_id: Some(claim.task_id.clone()),
-            run_id: Some(provider_run_id.clone()),
-            workflow_run_id: Some(run_id.to_string()),
-            workflow_template_id: run["workflow_template_id"].as_str().map(str::to_string),
-            conversation_id: Some(conversation_id.clone()),
-        },
-    )
-    .await;
+    let usage = done.usage;
+    let finish_reason = done.finish_reason.clone();
     let usage_json = json!({
         "input_tokens": usage.and_then(|u| u.input_tokens),
         "output_tokens": usage.and_then(|u| u.output_tokens),
@@ -5030,9 +5149,9 @@ async fn execute_llm_agent_task(
         "llm_preset": cfg.preset,
         "llm_base_url": cfg.base_url,
         "llm_model": cfg.model,
-        "tool_call_ids": [],
+        "tool_call_ids": done.tool_call_row_ids,
         "artifact_ids": [],
-        "approval_ids": [],
+        "approval_ids": done.approval_ids,
         "elicitation_ids": [],
         "context_package_hash": package_hash,
         "executor_key": crate::llm::LLM_EXECUTOR_KEY,
@@ -5040,6 +5159,9 @@ async fn execute_llm_agent_task(
         "session_resumed": false,
         "gate_denied": false,
         "usage": usage_json,
+        "llm_turns": done.turns,
+        "llm_tool_calls": done.tool_records,
+        "llm_compactions": done.compactions,
     });
     if args.expand {
         expand_agent_output(st, run_id, claim, run, args, &text, &mut output).await?;
@@ -5073,7 +5195,11 @@ async fn execute_llm_agent_task(
                 "transition_key": transition.key,
             })
             .to_string()),
-            json!(json!([{"type": "text", "text": text}]).to_string()),
+            json!(if parts.is_empty() {
+                json!([{"type": "text", "text": text}]).to_string()
+            } else {
+                Value::Array(parts.clone()).to_string()
+            }),
             json!(conversation_id),
             json!(format!("workflow:{run_id}")),
             json!(now_rfc3339()),

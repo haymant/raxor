@@ -685,7 +685,7 @@ async fn chat_provider_error_tool_calls_and_unknown_usage() {
     let raw = v["raw"].as_str().unwrap_or("");
     assert!(raw.contains("RUN_ERROR"), "{raw}");
     assert!(raw.contains("tool_calls"), "{raw}");
-    assert!(raw.contains("does not support"), "{raw}");
+    assert!(raw.contains("no tools were offered"), "{raw}");
 
     // No usage from provider -> usage row with unknown (NULL)
     // counts, completeness unknown; text still delivered.

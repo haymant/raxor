@@ -1,0 +1,1133 @@
+//! Wave A LLM tool loop: scripted fake OpenAI-compatible provider
+//! (streamed tool-call fragments + a non-streamed variant) and a
+//! fake stdio MCP server. Covers read->answer, edit approval
+//! denied/approved/always-allow grant reuse, bash + timeout,
+//! grep/glob, containment escape denied, MCP namespacing +
+//! conservative approval + secret-ref env, iteration cap,
+//! compaction labelling, per-turn usage, persisted tool parts,
+//! and the workflow agent_task leg (incl. workflow approval gate).
+use axum::{
+    body::Body,
+    extract::State,
+    http::{Request, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use raxor_server::{build_state, config::Config, router, AppState};
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use tower::ServiceExt;
+
+// ---------- fake provider ----------
+
+#[derive(Default, Clone)]
+struct Recorded {
+    chat_bodies: Vec<Value>,
+}
+type Shared = Arc<Mutex<Recorded>>;
+
+fn sse(payload: String) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/event-stream")
+        .body(Body::from(payload))
+        .unwrap()
+}
+
+fn usage_chunk(model: &str, prompt: u64, completion: u64) -> Value {
+    json!({"model": model, "choices": [], "usage": {
+        "prompt_tokens": prompt, "completion_tokens": completion,
+        "prompt_tokens_details": {"cached_tokens": 1}}})
+}
+
+fn text_reply(model: &str, text: &str, prompt: u64, completion: u64) -> Response {
+    sse(format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"model": model, "choices": [{"delta": {"content": text}}]}),
+        json!({"model": model, "choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        usage_chunk(model, prompt, completion),
+    ))
+}
+
+/// Streamed tool calls in OpenAI fragment shape: id+name first,
+/// argument fragments split across chunks.
+fn tool_reply(model: &str, calls: &[(&str, &str, Value)], prompt: u64) -> Response {
+    let mut frames = String::new();
+    for (index, (id, name, args)) in calls.iter().enumerate() {
+        let args_text = args.to_string();
+        let split = args_text.len() / 2;
+        frames.push_str(&format!(
+            "data: {}\n\n",
+            json!({"model": model, "choices": [{"delta": {"tool_calls": [
+                {"index": index, "id": id, "type": "function",
+                 "function": {"name": name, "arguments": &args_text[..split]}}]}}]})
+        ));
+        frames.push_str(&format!(
+            "data: {}\n\n",
+            json!({"model": model, "choices": [{"delta": {"tool_calls": [
+                {"index": index,
+                 "function": {"arguments": &args_text[split..]}}]}}]})
+        ));
+    }
+    frames.push_str(&format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"model": model, "choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        usage_chunk(model, prompt, 5),
+    ));
+    sse(frames)
+}
+
+fn tool_results(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .map(|msgs| {
+            msgs.iter()
+                .filter(|m| m["role"] == "tool")
+                .filter_map(|m| m["content"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn fake_chat(State(shared): State<Shared>, Json(body): Json<Value>) -> Response {
+    shared.lock().unwrap().chat_bodies.push(body.clone());
+    let model = body["model"].as_str().unwrap_or("").to_string();
+    let results = tool_results(&body);
+    let turn = results.len() as u64;
+    match model.as_str() {
+        "read-model" => {
+            if results.is_empty() {
+                tool_reply(
+                    &model,
+                    &[("call_read", "read", json!({"path": "notes.txt"}))],
+                    10,
+                )
+            } else {
+                text_reply(&model, "read done", 20, 6)
+            }
+        }
+        "edit-model" => {
+            if results.is_empty() {
+                let user = body["messages"]
+                    .as_array()
+                    .and_then(|m| m.last())
+                    .and_then(|m| m["content"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let (old, new) = if user.contains("revert") {
+                    ("goodbye", "hello")
+                } else {
+                    ("hello", "goodbye")
+                };
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_edit",
+                        "edit",
+                        json!({"path": "notes.txt", "old_text": old, "new_text": new}),
+                    )],
+                    10,
+                )
+            } else if results[0].contains("denied") {
+                text_reply(&model, "edit denied noted", 20, 6)
+            } else {
+                text_reply(&model, "edit done", 20, 6)
+            }
+        }
+        "bash-model" => {
+            if results.is_empty() {
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_bash",
+                        "bash",
+                        json!({"command": "echo raxor-bash-ok && pwd"}),
+                    )],
+                    10,
+                )
+            } else {
+                text_reply(&model, "bash done", 20, 6)
+            }
+        }
+        "sleep-model" => {
+            if results.is_empty() {
+                tool_reply(
+                    &model,
+                    &[("call_sleep", "bash", json!({"command": "sleep 5"}))],
+                    10,
+                )
+            } else if results[0].contains("timed out") {
+                text_reply(&model, "bash timed out noted", 20, 6)
+            } else {
+                text_reply(&model, "bash finished", 20, 6)
+            }
+        }
+        "search-model" => {
+            if results.is_empty() {
+                tool_reply(
+                    &model,
+                    &[
+                        ("call_grep", "grep", json!({"pattern": "needle"})),
+                        ("call_glob", "glob", json!({"pattern": "**/*.txt"})),
+                    ],
+                    10,
+                )
+            } else {
+                text_reply(&model, "search done", 20, 6)
+            }
+        }
+        "escape-model" => {
+            if results.is_empty() {
+                tool_reply(
+                    &model,
+                    &[
+                        ("call_esc_read", "read", json!({"path": "../secret.txt"})),
+                        (
+                            "call_esc_write",
+                            "write",
+                            json!({"path": "../evil.txt", "content": "pwned"}),
+                        ),
+                    ],
+                    10,
+                )
+            } else {
+                text_reply(&model, "escape blocked noted", 20, 6)
+            }
+        }
+        "loop-model" => tool_reply(
+            &model,
+            &[("call_loop", "read", json!({"path": "notes.txt"}))],
+            10 + turn,
+        ),
+        "compact-model" => {
+            if results.len() < 3 {
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_big",
+                        "read",
+                        json!({"path": "big.txt", "limit": 5000}),
+                    )],
+                    10 + turn,
+                )
+            } else {
+                text_reply(&model, "compact done", 20, 6)
+            }
+        }
+        "mcp-model" => {
+            if results.is_empty() {
+                tool_reply(
+                    &model,
+                    &[
+                        ("call_ping", "mcp__fake__ping", json!({})),
+                        ("call_echo", "mcp__fake__echo", json!({"text": "hi"})),
+                    ],
+                    10,
+                )
+            } else {
+                text_reply(&model, "mcp done", 20, 6)
+            }
+        }
+        "nonstream-model" => {
+            if results.is_empty() {
+                Json(json!({
+                    "model": model,
+                    "choices": [{"message": {"role": "assistant", "content": null,
+                        "tool_calls": [{"id": "call_ns", "type": "function",
+                            "function": {"name": "read",
+                                         "arguments": {"path": "notes.txt"}}}]},
+                        "finish_reason": "tool_calls"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                }))
+                .into_response()
+            } else {
+                Json(json!({
+                    "model": model,
+                    "choices": [{"message": {"role": "assistant",
+                        "content": "nonstream done"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 6},
+                }))
+                .into_response()
+            }
+        }
+        _ => text_reply(&model, "plain reply", 10, 5),
+    }
+}
+
+async fn spawn_fake_provider() -> (String, Shared) {
+    let shared: Shared = Arc::new(Mutex::new(Recorded::default()));
+    let app = Router::new()
+        .route("/v1/chat/completions", post(fake_chat))
+        .with_state(shared.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("http://{addr}/v1"), shared)
+}
+
+// ---------- harness ----------
+
+async fn setup() -> (Router, String, AppState, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("raxor-llm-tools-{}", raxor_core::new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = Config {
+        database_url: format!("sqlite://{}/db.sqlite", dir.display()),
+        lake_dir: dir.join("lake"),
+        admin_api_key: None,
+        bootstrap_keys_env: None,
+        public_origin: None,
+        bind: "127.0.0.1:0".into(),
+        fake_agent_bin: std::env::var("RAXOR_FAKE_AGENT_BIN").unwrap_or_else(|_| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/debug/raxor-fake-agent")
+                .to_string_lossy()
+                .to_string()
+        }),
+        acp_tunnel_token: None,
+        remote_acp_url: None,
+        max_artifact_bytes: 1024 * 1024,
+        workflows_enabled: true,
+        resource_sample_interval_ms: 2000,
+        admission_memory_bytes: None,
+        admission_vram_bytes: None,
+        admission_allow_unknown: false,
+        local_model_margin_bytes: 1536 * 1024 * 1024,
+    };
+    let state = build_state(cfg).await.unwrap();
+    let token = std::fs::read_to_string(dir.join("lake/bootstrap-api-key.txt"))
+        .unwrap()
+        .trim()
+        .to_string();
+    (router(state.clone()), token, state, dir)
+}
+
+async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    call_headers(app, method, uri, token, body, &[]).await
+}
+
+async fn call_headers(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let req = if let Some(b) = body {
+        req.header("content-type", "application/json")
+            .body(Body::from(b.to_string()))
+            .unwrap()
+    } else {
+        req.body(Body::empty()).unwrap()
+    };
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 16 << 20)
+        .await
+        .unwrap();
+    let v: Value =
+        serde_json::from_slice(&bytes).unwrap_or(json!({"raw": String::from_utf8_lossy(&bytes)}));
+    (status, v)
+}
+
+/// Workspace dir with notes.txt + src/code.txt, secret outside it,
+/// registered + bound to a fresh conversation.
+async fn workspace_conversation(
+    app: &Router,
+    token: &str,
+    base: &std::path::Path,
+) -> (String, std::path::PathBuf) {
+    let ws = base.join(format!("ws-{}", raxor_core::new_id()));
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("notes.txt"), "hello needle\nsecond line\n").unwrap();
+    std::fs::write(ws.join("src/code.txt"), "needle in code\n").unwrap();
+    std::fs::write(base.join("secret.txt"), "TOP SECRET\n").unwrap();
+    let (s, row) = call(
+        app,
+        "POST",
+        "/api/v1/workspaces",
+        token,
+        Some(json!({"name": "tools-ws", "root_path": ws.to_string_lossy()})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{row}");
+    let ws_id = row["id"].as_str().unwrap().to_string();
+    let (s, conv) = call(
+        app,
+        "POST",
+        "/api/v1/conversations",
+        token,
+        Some(json!({"title": "tools", "primary_workspace_id": ws_id})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{conv}");
+    (conv["id"].as_str().unwrap().to_string(), ws)
+}
+
+async fn create_profile(
+    app: &Router,
+    token: &str,
+    id: &str,
+    base_url: &str,
+    model: &str,
+    extra: Value,
+) -> Value {
+    let mut body = json!({
+        "id": id, "name": format!("LLM {id}"),
+        "executor_kind": "llm", "llm_preset": "generic",
+        "llm_base_url": base_url, "llm_model": model,
+    });
+    if let (Some(obj), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+        for (k, v) in extra {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
+    let (s, profile) = call(app, "POST", "/api/v1/profiles", token, Some(body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{profile}");
+    profile
+}
+
+fn chat_body(conv: &str, run_id: &str, profile: &str, text: &str) -> Value {
+    json!({
+        "threadId": conv, "runId": run_id,
+        "messages": [{"id": format!("u-{run_id}"), "role": "user", "content": text}],
+        "forwardedProps": {"conversationId": conv, "profileId": profile},
+    })
+}
+
+async fn chat(
+    app: &Router,
+    token: &str,
+    conv: &str,
+    run_id: &str,
+    profile: &str,
+    text: &str,
+) -> String {
+    let (s, v) = call(
+        app,
+        "POST",
+        "/ag-ui",
+        token,
+        Some(chat_body(conv, run_id, profile, text)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    v["raw"].as_str().unwrap_or("").to_string()
+}
+
+/// Start a chat that will park on an approval; returns the handle.
+fn chat_spawn(
+    app: Router,
+    token: String,
+    conv: String,
+    run_id: String,
+    profile: String,
+    text: String,
+) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move { chat(&app, &token, &conv, &run_id, &profile, &text).await })
+}
+
+async fn wait_pending_approval(state: &AppState, conversation_id: &str) -> Value {
+    for _ in 0..300 {
+        let rows = raxor_server::db::fetch_all(
+            &state.pool,
+            "SELECT * FROM approvals WHERE conversation_id = ? AND status = 'pending' \
+             ORDER BY created_at DESC",
+            &[json!(conversation_id)],
+        )
+        .await
+        .unwrap();
+        if let Some(row) = rows.into_iter().next() {
+            return row;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("no pending approval appeared for {conversation_id}");
+}
+
+async fn decide(app: &Router, token: &str, approval_id: &str, decision: &str) {
+    let (s, v) = call(
+        app,
+        "POST",
+        &format!("/api/v1/approvals/{approval_id}/decision"),
+        token,
+        Some(json!({"decision": decision})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+}
+
+// ---------- tests ----------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_tool_loop_streams_persists_and_records_usage_per_turn() {
+    let (app, token, state, dir) = setup().await;
+    let (base_url, shared) = spawn_fake_provider().await;
+    create_profile(&app, &token, "read-llm", &base_url, "read-model", json!({})).await;
+    let (conv, _ws) = workspace_conversation(&app, &token, &dir).await;
+
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-read-1",
+        "read-llm",
+        "read the notes",
+    )
+    .await;
+    for needle in [
+        "TOOL_CALL_START",
+        "\"toolCallName\":\"read\"",
+        "TOOL_CALL_RESULT",
+        "hello needle",
+        "read done",
+        "RUN_FINISHED",
+        "\"offered\":[\"read\",\"write\",\"edit\",\"grep\",\"glob\",\"bash\"]",
+    ] {
+        assert!(raw.contains(needle), "missing {needle} in {raw}");
+    }
+    // Provider saw tools on turn 1 and the tool result on turn 2.
+    {
+        let rec = shared.lock().unwrap();
+        assert_eq!(rec.chat_bodies.len(), 2);
+        let tools = rec.chat_bodies[0]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6);
+        assert_eq!(rec.chat_bodies[0]["tool_choice"], json!("auto"));
+        let msgs = rec.chat_bodies[1]["messages"].as_array().unwrap();
+        let tool_msg = msgs.iter().find(|m| m["role"] == "tool").unwrap();
+        assert_eq!(tool_msg["tool_call_id"], json!("call_read"));
+        assert!(tool_msg["content"]
+            .as_str()
+            .unwrap()
+            .contains("hello needle"));
+        let assistant = msgs.iter().find(|m| m["tool_calls"].is_array()).unwrap();
+        assert_eq!(
+            assistant["tool_calls"][0]["function"]["name"],
+            json!("read")
+        );
+    }
+    // Persisted assistant parts carry the tool call + result
+    // (reload hydration), text is the final answer.
+    let messages = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT role, content_json, parts_json FROM messages \
+         WHERE conversation_id = ? ORDER BY sequence",
+        &[json!(conv)],
+    )
+    .await
+    .unwrap();
+    let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+    assert_eq!(assistant["content_json"]["text"], json!("read done"));
+    let parts = assistant["parts_json"].as_array().unwrap();
+    let tool_part = parts.iter().find(|p| p["type"] == "tool-call").unwrap();
+    assert_eq!(tool_part["toolName"], json!("read"));
+    assert!(tool_part["result"]
+        .as_str()
+        .unwrap()
+        .contains("hello needle"));
+    // tool_calls row + per-turn usage rows with request_order.
+    let tool_rows = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT * FROM tool_calls WHERE provider_run_id = 'run-read-1'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(tool_rows.len(), 1, "{tool_rows:?}");
+    assert_eq!(tool_rows[0]["status"], json!("completed"));
+    assert_eq!(tool_rows[0]["external_call_id"], json!("call_read"));
+    let usage = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT * FROM usage_records WHERE run_id = 'run-read-1' ORDER BY request_order",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(usage.len(), 2, "{usage:?}");
+    assert_eq!(usage[0]["input_tokens"], json!(10));
+    assert_eq!(usage[1]["input_tokens"], json!(20));
+    assert_eq!(usage[1]["request_order"], json!(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edit_approval_denied_approved_and_always_allow_grant() {
+    let (app, token, state, dir) = setup().await;
+    let (base_url, _shared) = spawn_fake_provider().await;
+    create_profile(&app, &token, "edit-llm", &base_url, "edit-model", json!({})).await;
+    let (conv, ws) = workspace_conversation(&app, &token, &dir).await;
+    let notes = ws.join("notes.txt");
+
+    // Denied: file untouched, model told, run still completes.
+    let handle = chat_spawn(
+        app.clone(),
+        token.clone(),
+        conv.clone(),
+        "run-edit-deny".into(),
+        "edit-llm".into(),
+        "edit the notes".into(),
+    );
+    let approval = wait_pending_approval(&state, &conv).await;
+    assert_eq!(approval["capability"], json!("fs.write"));
+    assert_eq!(approval["run_id"], json!("run-edit-deny"));
+    assert!(approval["target_json"]["toolCall"]["title"]
+        .as_str()
+        .unwrap()
+        .contains("edit"));
+    decide(&app, &token, approval["id"].as_str().unwrap(), "deny").await;
+    let raw = handle.await.unwrap();
+    assert!(raw.contains("edit denied noted"), "{raw}");
+    assert!(raw.contains("raxor.approval.requested"), "{raw}");
+    assert!(raw.contains("raxor.approval.decided"), "{raw}");
+    assert_eq!(
+        std::fs::read_to_string(&notes).unwrap(),
+        "hello needle\nsecond line\n"
+    );
+
+    // Always allow: edit lands and a grant is recorded.
+    let handle = chat_spawn(
+        app.clone(),
+        token.clone(),
+        conv.clone(),
+        "run-edit-allow".into(),
+        "edit-llm".into(),
+        "edit the notes".into(),
+    );
+    let approval = wait_pending_approval(&state, &conv).await;
+    decide(
+        &app,
+        &token,
+        approval["id"].as_str().unwrap(),
+        "always_allow",
+    )
+    .await;
+    let raw = handle.await.unwrap();
+    assert!(raw.contains("edit done"), "{raw}");
+    assert_eq!(
+        std::fs::read_to_string(&notes).unwrap(),
+        "goodbye needle\nsecond line\n"
+    );
+    let grants = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT * FROM capability_grants WHERE capability = 'fs.write'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(grants.len(), 1, "{grants:?}");
+
+    // Grant reuse: reverting the same file needs no new approval.
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-edit-revert",
+        "edit-llm",
+        "revert the edit",
+    )
+    .await;
+    assert!(raw.contains("edit done"), "{raw}");
+    assert!(raw.contains("raxor.approval.auto_granted"), "{raw}");
+    assert_eq!(
+        std::fs::read_to_string(&notes).unwrap(),
+        "hello needle\nsecond line\n"
+    );
+    let pending = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT id FROM approvals WHERE status = 'pending'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(pending.is_empty(), "{pending:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bash_grep_glob_and_bash_timeout() {
+    let (app, token, state, dir) = setup().await;
+    let (base_url, shared) = spawn_fake_provider().await;
+    let (conv, ws) = workspace_conversation(&app, &token, &dir).await;
+    // grep+glob are read-only: no approval, results reach model.
+    create_profile(
+        &app,
+        &token,
+        "search-llm",
+        &base_url,
+        "search-model",
+        json!({}),
+    )
+    .await;
+    let raw = chat(&app, &token, &conv, "run-search", "search-llm", "search").await;
+    assert!(raw.contains("search done"), "{raw}");
+    assert!(!raw.contains("raxor.approval.requested"), "{raw}");
+    {
+        let rec = shared.lock().unwrap();
+        let results = tool_results(rec.chat_bodies.last().unwrap());
+        assert_eq!(results.len(), 2);
+        assert!(results[0].contains("notes.txt:1"), "{results:?}");
+        assert!(results[0].contains("src/code.txt:1"), "{results:?}");
+        assert!(results[1].contains("src/code.txt"), "{results:?}");
+    }
+    // bash needs approval; cwd is the bound root.
+    create_profile(&app, &token, "bash-llm", &base_url, "bash-model", json!({})).await;
+    let handle = chat_spawn(
+        app.clone(),
+        token.clone(),
+        conv.clone(),
+        "run-bash".into(),
+        "bash-llm".into(),
+        "run echo".into(),
+    );
+    let approval = wait_pending_approval(&state, &conv).await;
+    assert_eq!(approval["capability"], json!("shell.exec"));
+    decide(&app, &token, approval["id"].as_str().unwrap(), "allow_once").await;
+    let raw = handle.await.unwrap();
+    assert!(raw.contains("bash done"), "{raw}");
+    assert!(raw.contains("raxor-bash-ok"), "{raw}");
+    let canonical_ws = std::fs::canonicalize(&ws).unwrap();
+    assert!(
+        raw.contains(&canonical_ws.to_string_lossy().to_string()),
+        "bash cwd is workspace root: {raw}"
+    );
+    // bash timeout kills the command and reports to the model.
+    create_profile(
+        &app,
+        &token,
+        "sleep-llm",
+        &base_url,
+        "sleep-model",
+        json!({"llm_tools_json": {"bash_timeout_ms": 1000}}),
+    )
+    .await;
+    let handle = chat_spawn(
+        app.clone(),
+        token.clone(),
+        conv.clone(),
+        "run-sleep".into(),
+        "sleep-llm".into(),
+        "sleep".into(),
+    );
+    let approval = wait_pending_approval(&state, &conv).await;
+    let started = std::time::Instant::now();
+    decide(&app, &token, approval["id"].as_str().unwrap(), "allow_once").await;
+    let raw = handle.await.unwrap();
+    assert!(raw.contains("bash timed out noted"), "{raw}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn containment_escape_denied_and_iteration_cap() {
+    let (app, token, state, dir) = setup().await;
+    let (base_url, shared) = spawn_fake_provider().await;
+    let (conv, _ws) = workspace_conversation(&app, &token, &dir).await;
+
+    create_profile(
+        &app,
+        &token,
+        "esc-llm",
+        &base_url,
+        "escape-model",
+        json!({}),
+    )
+    .await;
+    let handle = chat_spawn(
+        app.clone(),
+        token.clone(),
+        conv.clone(),
+        "run-escape".into(),
+        "esc-llm".into(),
+        "escape".into(),
+    );
+    // The write still goes through approval; containment denies it
+    // at execution even after approval.
+    let approval = wait_pending_approval(&state, &conv).await;
+    decide(&app, &token, approval["id"].as_str().unwrap(), "allow_once").await;
+    let raw = handle.await.unwrap();
+    assert!(raw.contains("escape blocked noted"), "{raw}");
+    assert!(!raw.contains("TOP SECRET"), "secret leaked: {raw}");
+    assert!(!dir.join("evil.txt").exists(), "escape write landed");
+    {
+        let rec = shared.lock().unwrap();
+        let results = tool_results(rec.chat_bodies.last().unwrap());
+        assert!(
+            results.iter().all(|r| r.contains("not inside")),
+            "{results:?}"
+        );
+    }
+
+    // Iteration cap fails visible, pending calls not executed.
+    create_profile(
+        &app,
+        &token,
+        "loop-llm",
+        &base_url,
+        "loop-model",
+        json!({"llm_tools_json": {"max_turns": 3}}),
+    )
+    .await;
+    let raw = chat(&app, &token, &conv, "run-loop", "loop-llm", "loop forever").await;
+    assert!(raw.contains("RUN_ERROR"), "{raw}");
+    assert!(raw.contains("llm_iteration_cap"), "{raw}");
+    assert!(raw.contains("max_turns cap (3)"), "{raw}");
+    let run = raxor_server::db::fetch_one(
+        &state.pool,
+        "SELECT status FROM runs WHERE id = 'run-loop'",
+        &[],
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(run["status"], json!("failed"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_stdio_server_namespaced_gated_and_secret_ref_env() {
+    let (app, token, state, dir) = setup().await;
+    let (base_url, shared) = spawn_fake_provider().await;
+    let (conv, _ws) = workspace_conversation(&app, &token, &dir).await;
+    let script = dir.join("fake_mcp.py");
+    std::fs::write(
+        &script,
+        r#"
+import sys, json, os
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    if "id" not in msg:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2024-11-05", "capabilities": {},
+                  "serverInfo": {"name": "fake", "version": "0"}}
+    elif method == "tools/list":
+        result = {"tools": [
+            {"name": "ping", "description": "ping",
+             "inputSchema": {"type": "object", "properties": {}},
+             "annotations": {"readOnlyHint": True}},
+            {"name": "echo", "description": "echo text",
+             "inputSchema": {"type": "object",
+                             "properties": {"text": {"type": "string"}},
+                             "required": ["text"]}},
+        ]}
+    elif method == "tools/call":
+        name = msg["params"]["name"]
+        args = msg["params"].get("arguments") or {}
+        if name == "ping":
+            text = "pong"
+        else:
+            text = "echo:%s token=%s" % (args.get("text", ""),
+                                          os.environ.get("FAKE_TOKEN", "missing"))
+        result = {"content": [{"type": "text", "text": text}], "isError": False}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"],
+                                 "result": result}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    std::env::set_var("RAXOR_TEST_MCP_TOKEN", "mcp-secret-999");
+    let profile = create_profile(
+        &app,
+        &token,
+        "mcp-llm",
+        &base_url,
+        "mcp-model",
+        json!({"llm_tools_json": {
+            "builtin": "none",
+            "mcp_servers": [{
+                "name": "fake", "command": "python3",
+                "args": [script.to_string_lossy()],
+                "env": {"FAKE_TOKEN": "env:RAXOR_TEST_MCP_TOKEN"},
+            }],
+        }}),
+    )
+    .await;
+    assert!(
+        !profile.to_string().contains("mcp-secret-999"),
+        "secret value stored on profile: {profile}"
+    );
+
+    let handle = chat_spawn(
+        app.clone(),
+        token.clone(),
+        conv.clone(),
+        "run-mcp".into(),
+        "mcp-llm".into(),
+        "use mcp".into(),
+    );
+    // ping is readOnlyHint (auto), echo is unannotated -> approval.
+    let approval = wait_pending_approval(&state, &conv).await;
+    assert_eq!(approval["capability"], json!("mcp.fake.echo"));
+    decide(&app, &token, approval["id"].as_str().unwrap(), "allow_once").await;
+    let raw = handle.await.unwrap();
+    assert!(raw.contains("mcp done"), "{raw}");
+    assert!(raw.contains("pong"), "{raw}");
+    assert!(raw.contains("echo:hi token=mcp-secret-999"), "{raw}");
+    {
+        let rec = shared.lock().unwrap();
+        let tools = rec.chat_bodies[0]["tools"].as_array().unwrap();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names, ["mcp__fake__ping", "mcp__fake__echo"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nonstreamed_tool_calls_and_compaction_label() {
+    let (app, token, _state, dir) = setup().await;
+    let (base_url, shared) = spawn_fake_provider().await;
+    let (conv, ws) = workspace_conversation(&app, &token, &dir).await;
+
+    create_profile(
+        &app,
+        &token,
+        "ns-llm",
+        &base_url,
+        "nonstream-model",
+        json!({}),
+    )
+    .await;
+    let raw = chat(&app, &token, &conv, "run-ns", "ns-llm", "read").await;
+    assert!(raw.contains("nonstream done"), "{raw}");
+    assert!(raw.contains("hello needle"), "{raw}");
+
+    // Big repeated reads exceed a small context budget: older tool
+    // results are compacted with a visible label.
+    let big: String = (0..3000)
+        .map(|i| format!("line {i} padding padding\n"))
+        .collect();
+    std::fs::write(ws.join("big.txt"), &big).unwrap();
+    create_profile(
+        &app,
+        &token,
+        "compact-llm",
+        &base_url,
+        "compact-model",
+        json!({"llm_tools_json": {"context_budget_chars": 6000,
+                                  "tool_result_max_chars": 20000}}),
+    )
+    .await;
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-compact",
+        "compact-llm",
+        "read big thrice",
+    )
+    .await;
+    assert!(raw.contains("compact done"), "{raw}");
+    assert!(raw.contains("raxor.compaction"), "{raw}");
+    let rec = shared.lock().unwrap();
+    let last = rec.chat_bodies.last().unwrap();
+    assert!(
+        last.to_string().contains("[raxor compaction"),
+        "provider saw labelled compaction"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tools_config_validation_and_disabled_tools() {
+    let (app, token, _state, dir) = setup().await;
+    let (base_url, shared) = spawn_fake_provider().await;
+    let (conv, _ws) = workspace_conversation(&app, &token, &dir).await;
+
+    // Plaintext MCP env + unknown builtin rejected at save time.
+    for (id, tools) in [
+        (
+            "bad-mcp",
+            json!({"mcp_servers": [{"name": "x", "command": "c",
+                                    "env": {"T": "sk-live-123"}}]}),
+        ),
+        ("bad-builtin", json!({"builtin": ["fly"]})),
+        ("bad-key", json!({"bogus": 1})),
+    ] {
+        let (s, v) = call(
+            &app,
+            "POST",
+            "/api/v1/profiles",
+            &token,
+            Some(json!({
+                "id": id, "name": id, "executor_kind": "llm",
+                "llm_base_url": base_url, "llm_model": "read-model",
+                "llm_tools_json": tools,
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{id}: {v}");
+    }
+
+    // Disabled tools: no tools field on the wire, provider
+    // tool_calls surface as unsupported (existing v1 behavior).
+    create_profile(
+        &app,
+        &token,
+        "off-llm",
+        &base_url,
+        "read-model",
+        json!({"llm_tools_json": {"enabled": false}}),
+    )
+    .await;
+    let raw = chat(&app, &token, &conv, "run-off", "off-llm", "read").await;
+    assert!(raw.contains("RUN_ERROR"), "{raw}");
+    assert!(raw.contains("no tools were offered"), "{raw}");
+    let rec = shared.lock().unwrap();
+    assert!(rec.chat_bodies.last().unwrap().get("tools").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_agent_task_tool_loop_and_approval_gate() {
+    let (app, token, state, dir) = setup().await;
+    let (base_url, _shared) = spawn_fake_provider().await;
+    let (conv, ws) = workspace_conversation(&app, &token, &dir).await;
+
+    async fn publish(app: &Router, token: &str, profile: &str) -> Value {
+        let (s, tpl) = call(
+            app,
+            "POST",
+            "/api/v1/workflow-templates",
+            token,
+            Some(
+                json!({"name": format!("llm-tools-{profile}"), "publish": true,
+                "definition": {
+                    "schema_version": "raxor.workflow-template.v1",
+                    "places": [{"key": "start", "is_start": true},
+                               {"key": "done", "is_end": true}],
+                    "transitions": [{"key": "agent",
+                                     "handler_key": "raxor.agent_task",
+                                     "args": {"profile_id": profile,
+                                              "instruction": "use tools",
+                                              "context_policy": {
+                                                  "include_params": [],
+                                                  "include_tokens": [],
+                                                  "max_bytes": 8192,
+                                                  "history": {"mode": "none"}}}}],
+                    "arcs": [{"from": "start", "to": "agent"},
+                             {"from": "agent", "to": "done"}],
+                }}),
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{tpl}");
+        tpl
+    }
+    async fn launch(app: &Router, token: &str, conv: &str, tpl: &Value, key: &str) -> String {
+        let (s, run) = call_headers(
+            app,
+            "POST",
+            "/api/v1/workflow-runs",
+            token,
+            Some(json!({"conversation_id": conv, "template_id": tpl["id"], "params": {}})),
+            &[("idempotency-key", key)],
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{run}");
+        run["workflow_run_id"].as_str().unwrap().to_string()
+    }
+    async fn wait_run(app: &Router, token: &str, run_id: &str) -> Value {
+        for _ in 0..600 {
+            let (s, run) = call(
+                app,
+                "GET",
+                &format!("/api/v1/workflow-runs/{run_id}"),
+                token,
+                None,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{run}");
+            if matches!(run["status"].as_str(), Some("completed" | "failed")) {
+                return run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        panic!("workflow run {run_id} never settled");
+    }
+
+    // Read-only tool in workflow: completes with tool anchors.
+    create_profile(&app, &token, "wf-read", &base_url, "read-model", json!({})).await;
+    let tpl = publish(&app, &token, "wf-read").await;
+    let run_id = launch(&app, &token, &conv, &tpl, "llm-tools-wf-1").await;
+    let done = wait_run(&app, &token, &run_id).await;
+    assert_eq!(done["status"], json!("completed"), "{done}");
+    let task = done["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "agent_task")
+        .unwrap()
+        .clone();
+    let output = &task["output_json"];
+    assert_eq!(output["text"], json!("read done"), "{output}");
+    assert_eq!(output["llm_turns"], json!(2));
+    assert_eq!(output["tool_call_ids"].as_array().unwrap().len(), 1);
+    assert_eq!(output["approval_ids"].as_array().unwrap().len(), 0);
+    assert_eq!(output["usage"]["input_tokens"], json!(30));
+    let tool_rows = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT * FROM tool_calls WHERE workflow_run_id = ?",
+        &[json!(run_id)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(tool_rows.len(), 1, "{tool_rows:?}");
+    assert_eq!(tool_rows[0]["status"], json!("completed"));
+    assert_eq!(tool_rows[0]["task_id"], task["id"]);
+    let usage = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT * FROM usage_records WHERE task_id = ? ORDER BY request_order",
+        &[task["id"].clone()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(usage.len(), 2, "{usage:?}");
+
+    // Mutating tool in workflow: durable gate, decide, completes.
+    create_profile(&app, &token, "wf-edit", &base_url, "edit-model", json!({})).await;
+    let tpl = publish(&app, &token, "wf-edit").await;
+    let run_id = launch(&app, &token, &conv, &tpl, "llm-tools-wf-2").await;
+    let approval = wait_pending_approval(&state, &conv).await;
+    assert_eq!(approval["workflow_run_id"], json!(run_id));
+    assert_eq!(approval["capability"], json!("fs.write"));
+    decide(&app, &token, approval["id"].as_str().unwrap(), "allow_once").await;
+    let done = wait_run(&app, &token, &run_id).await;
+    assert_eq!(done["status"], json!("completed"), "{done}");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("notes.txt")).unwrap(),
+        "goodbye needle\nsecond line\n"
+    );
+    let task = done["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "agent_task")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        task["output_json"]["approval_ids"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{task}"
+    );
+}

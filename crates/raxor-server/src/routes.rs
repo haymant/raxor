@@ -144,6 +144,7 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "llm_api_key_secret_ref",
                 "llm_temperature",
                 "llm_max_tokens",
+                "llm_tools_json",
                 "approval_policy_id",
                 "workspace_policy_json",
                 "status",
@@ -437,6 +438,18 @@ pub fn validate_profile(obj: &mut serde_json::Map<String, Value>) -> Result<(), 
             return Err(bad("llm_max_tokens must be a positive integer"));
         };
         obj.insert("llm_max_tokens".into(), json!(m));
+    }
+    // Wave A tool-loop config (builtin tools / stdio MCP servers /
+    // budgets): validated whenever present; MCP env values must be
+    // secret refs, never plaintext. Stored as a JSON object.
+    if let Some(tools) = obj.get("llm_tools_json").cloned().filter(|v| !v.is_null()) {
+        crate::llm_tools::parse_tools_config(Some(&tools)).map_err(bad)?;
+        let normalized = if let Some(text) = tools.as_str() {
+            serde_json::from_str::<Value>(text).map_err(|_| bad("llm_tools_json invalid JSON"))?
+        } else {
+            tools
+        };
+        obj.insert("llm_tools_json".into(), normalized);
     }
     if executor == "workflow" {
         if text(obj, "workflow_template_id").is_none() {

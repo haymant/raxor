@@ -80,6 +80,12 @@ export function normalizeLlmPresets(data: any): LlmPreset[] {
     }));
 }
 
+/** Builtin workspace tools the direct LLM executor can call
+ *  (server-side, bound workspace only; mutating/shell gated). */
+export const BUILTIN_LLM_TOOLS = [
+  "read", "write", "edit", "grep", "glob", "bash",
+] as const;
+
 export interface LlmDraft {
   preset: string;
   baseUrl: string;
@@ -88,15 +94,34 @@ export interface LlmDraft {
   /** Raw input strings; parsed/validated in llmExecutorFields. */
   temperature: string;
   maxTokens: string;
+  /** Wave A tool loop (llm_tools_json). Default on: builtin tools
+   *  are offered only when a workspace/worktree is bound. */
+  toolsEnabled: boolean;
+  builtinTools: string[];
+  /** Stdio MCP servers as a JSON array string:
+   *  [{name, command, args?, env?: {VAR: "env:REF"}}]. */
+  mcpServersJson: string;
+  maxTurns: string;
 }
 
 export const EMPTY_LLM_DRAFT: LlmDraft = {
   preset: "generic", baseUrl: "", model: "", apiKeySecretRef: "",
   temperature: "", maxTokens: "",
+  toolsEnabled: true, builtinTools: [...BUILTIN_LLM_TOOLS],
+  mcpServersJson: "", maxTurns: "",
 };
 
 /** Profile row -> editable draft (nulls read as blank). */
 export function llmDraftFromProfile(profile: any): LlmDraft {
+  let tools: any = profile?.llm_tools_json;
+  if (typeof tools === "string") {
+    try { tools = JSON.parse(tools); } catch { tools = null; }
+  }
+  const builtin = Array.isArray(tools?.builtin)
+    ? tools.builtin.filter((t: any) =>
+        (BUILTIN_LLM_TOOLS as readonly string[]).includes(t))
+    : tools?.builtin === "none" ? [] : [...BUILTIN_LLM_TOOLS];
+  const servers = tools?.mcp_servers ?? tools?.mcpServers;
   return {
     preset: profile?.llm_preset || "generic",
     baseUrl: profile?.llm_base_url ?? "",
@@ -106,6 +131,11 @@ export function llmDraftFromProfile(profile: any): LlmDraft {
       ? "" : String(profile.llm_temperature),
     maxTokens: profile?.llm_max_tokens == null
       ? "" : String(profile.llm_max_tokens),
+    toolsEnabled: tools?.enabled !== false,
+    builtinTools: builtin,
+    mcpServersJson: Array.isArray(servers) && servers.length
+      ? JSON.stringify(servers, null, 2) : "",
+    maxTurns: tools?.max_turns == null ? "" : String(tools.max_turns),
   };
 }
 
@@ -184,6 +214,32 @@ export function llmDraftError(draft: LlmDraft): string {
     if (!Number.isInteger(n) || n <= 0)
       return "Max tokens must be a positive integer.";
   }
+  if (draft.maxTurns.trim()) {
+    const n = Number(draft.maxTurns);
+    if (!Number.isInteger(n) || n < 1 || n > 100)
+      return "Max tool turns must be an integer between 1 and 100.";
+  }
+  if (draft.mcpServersJson.trim()) {
+    let servers: any;
+    try {
+      servers = JSON.parse(draft.mcpServersJson);
+    } catch {
+      return "MCP servers must be a JSON array.";
+    }
+    if (!Array.isArray(servers))
+      return "MCP servers must be a JSON array.";
+    for (const server of servers) {
+      if (!server || typeof server.name !== "string" || !server.name.trim()
+          || typeof server.command !== "string" || !server.command.trim())
+        return "Each MCP server needs a name and a command.";
+      for (const value of Object.values(server.env ?? {})) {
+        if (typeof value !== "string"
+            || !/^([a-z][a-z0-9_-]*:)?[A-Za-z_][A-Za-z0-9_]*$/.test(value))
+          return "MCP env values must be secret references "
+            + "(e.g. env:MY_TOKEN), never plaintext values.";
+      }
+    }
+  }
   return "";
 }
 
@@ -201,6 +257,14 @@ export function llmExecutorFields(
       ? Number(draft.temperature) : null,
     llm_max_tokens: draft.maxTokens.trim()
       ? Number(draft.maxTokens) : null,
+    llm_tools_json: {
+      enabled: draft.toolsEnabled,
+      builtin: BUILTIN_LLM_TOOLS.filter((t) => draft.builtinTools.includes(t)),
+      mcp_servers: draft.mcpServersJson.trim()
+        ? JSON.parse(draft.mcpServersJson) : [],
+      ...(draft.maxTurns.trim()
+        ? { max_turns: Number(draft.maxTurns) } : {}),
+    },
   };
 }
 
@@ -353,6 +417,58 @@ export function LlmFields({ rest, value, onChange }: {
           type="number" min="1" step="1" placeholder="4096"
           onChange={(e) => set({ maxTokens: e.target.value })} />
       </label>
+      <div className="rx-llm-tools" data-slot="llm-tools-fields">
+        <label className="field rx-check-field">
+          <input type="checkbox" checked={value.toolsEnabled}
+            aria-label="Enable LLM agent tools"
+            onChange={(e) => set({ toolsEnabled: e.target.checked })} />
+          <span>Agent tools (workspace + MCP)</span>
+        </label>
+        <p className="hint">
+          Builtin tools run server-side in the bound workspace only;
+          write/edit/bash and MCP tools ask for approval first.
+          Without a bound workspace only MCP tools are offered.
+          Bash is not an OS sandbox — an approved command runs with
+          the server user's permissions.
+        </p>
+        {value.toolsEnabled ? (
+          <>
+            <div className="rx-llm-builtin" data-slot="llm-builtin-tools">
+              {BUILTIN_LLM_TOOLS.map((tool) => (
+                <label key={tool} className="rx-check-field">
+                  <input type="checkbox"
+                    checked={value.builtinTools.includes(tool)}
+                    aria-label={`Builtin tool ${tool}`}
+                    onChange={(e) => set({
+                      builtinTools: e.target.checked
+                        ? [...value.builtinTools, tool]
+                        : value.builtinTools.filter((t) => t !== tool),
+                    })} />
+                  <span><code>{tool}</code></span>
+                </label>
+              ))}
+            </div>
+            <label className="field">
+              <span>Max tool turns (blank = 25)</span>
+              <input value={value.maxTurns} aria-label="LLM max tool turns"
+                type="number" min="1" max="100" step="1" placeholder="25"
+                onChange={(e) => set({ maxTurns: e.target.value })} />
+            </label>
+            <label className="field">
+              <span>MCP servers (JSON array, stdio)</span>
+              <textarea value={value.mcpServersJson}
+                aria-label="LLM MCP servers JSON" rows={4}
+                placeholder={'[{"name":"fs","command":"mcp-server-fs","args":["."],"env":{"TOKEN":"env:MY_TOKEN"}}]'}
+                onChange={(e) => set({ mcpServersJson: e.target.value })} />
+            </label>
+            <p className="hint">
+              MCP env values are secret references only
+              (<code>env:NAME</code>), resolved where raxor-server
+              runs — never paste plaintext values.
+            </p>
+          </>
+        ) : null}
+      </div>
       <button type="button" className="btn btn-ghost"
         disabled={testing || !value.baseUrl.trim()}
         onClick={() => void testConnection()}>

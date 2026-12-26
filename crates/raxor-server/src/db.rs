@@ -82,6 +82,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0019_profile_llm",
         include_str!("../../../migrations/sqlite/0019_profile_llm.sql"),
     ),
+    (
+        "0020_profile_llm_tools",
+        include_str!("../../../migrations/sqlite/0020_profile_llm_tools.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -159,6 +163,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0019_profile_llm",
         include_str!("../../../migrations/postgres/0019_profile_llm.sql"),
+    ),
+    (
+        "0020_profile_llm_tools",
+        include_str!("../../../migrations/postgres/0020_profile_llm_tools.sql"),
     ),
 ];
 

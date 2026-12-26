@@ -43,7 +43,10 @@ describe("workflow profile executor fields", () => {
       workflowRevisionPolicy: "latest",
       workflowTemplateRevisionId: "",
       llm: { preset: "generic", baseUrl: "", model: "",
-        apiKeySecretRef: "", temperature: "", maxTokens: "" },
+        apiKeySecretRef: "", temperature: "", maxTokens: "",
+        toolsEnabled: true,
+        builtinTools: ["read", "write", "edit", "grep", "glob", "bash"],
+        mcpServersJson: "", maxTurns: "" },
     });
     expect(profileOptionLabel(seeded)).toBe(
       "Workflow · Latest file first row · workflow (latest-file-first-row)");
@@ -69,6 +72,9 @@ describe("workflow profile executor fields", () => {
       llm_preset: "generic", llm_base_url: null, llm_model: null,
       llm_api_key_secret_ref: null, llm_temperature: null,
       llm_max_tokens: null,
+      llm_tools_json: { enabled: true,
+        builtin: ["read", "write", "edit", "grep", "glob", "bash"],
+        mcp_servers: [] },
     });
     expect(executorSaveFields({
       executorKind: "workflow", agentId: "",
@@ -87,6 +93,9 @@ describe("workflow profile executor fields", () => {
       llm_preset: "generic", llm_base_url: null, llm_model: null,
       llm_api_key_secret_ref: null, llm_temperature: null,
       llm_max_tokens: null,
+      llm_tools_json: { enabled: true,
+        builtin: ["read", "write", "edit", "grep", "glob", "bash"],
+        mcp_servers: [] },
     });
   });
   it("LLM profile reads, labels, and round-trips llm fields", () => {
@@ -117,6 +126,9 @@ describe("workflow profile executor fields", () => {
       llm_base_url: "http://127.0.0.1:11434/v1",
       llm_model: "llama3.1", llm_api_key_secret_ref: null,
       llm_temperature: 0.2, llm_max_tokens: 512,
+      llm_tools_json: { enabled: true,
+        builtin: ["read", "write", "edit", "grep", "glob", "bash"],
+        mcp_servers: [] },
     });
   });
 });

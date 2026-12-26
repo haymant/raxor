@@ -425,6 +425,46 @@ secret-ref resolution + no key leak, chat stream/persist/usage,
 workflow agent_task + subagent children, provider error and
 tool_calls surfacing).
 
+### Agent tool loop (Wave A) — model-dependent
+
+Prereq: an LLM profile (above) whose model supports function
+calling, and a workspace bound to the conversation (Workspace
+panel). Tools are on by default; the profile editor shows the
+enable checkbox, builtin tool checkboxes, max turns, and MCP
+servers JSON under the LLM fields.
+
+1. Send: `read README.md and summarize it`. Expected: a `read`
+   tool step in the timeline (args + result), then the answer;
+   reload keeps the tool step. No approval for read/grep/glob.
+2. Send: `edit README.md: change the first heading to Hello`.
+   Expected: an inline approval card (capability `fs.write`,
+   target path, raw args) while the run waits; **Deny** -> the
+   model is told and the file is unchanged; repeat and **Allow
+   Once** -> the edit lands and the answer follows in the same
+   run. **Always Allow** records a grant: the next edit of the
+   same file runs with an auto-granted note and no card.
+3. Send: `run pwd and ls via bash`. Expected: approval card
+   (`shell.exec`); after Allow, output shows the bound workspace
+   root as cwd. Note bash is not an OS sandbox — only approve
+   commands you would run yourself.
+4. MCP: add a stdio server in the profile editor, e.g.
+   `[{"name":"fs","command":"<your mcp server>","args":["."]}]`,
+   save, and ask the model to use it. Expected: tools appear as
+   `mcp__fs__<tool>` steps; unannotated MCP tools ask for
+   approval, `readOnlyHint` tools do not. A bad command fails
+   the run with an `llm_config` error naming the server.
+5. Unbind the workspace (or disable tools on the profile) and
+   repeat step 1: no builtin tools are offered; if the model
+   still emits tool_calls the run errors visibly instead of
+   dropping them.
+
+Automated: `cargo test -p raxor-server --test llm_tools`
+(scripted fake provider + fake stdio MCP server: read->answer,
+edit denied/approved/always-allow, bash + timeout, grep/glob,
+containment escape, MCP namespace/gate/secret-ref env, iteration
+cap, compaction label, per-turn usage, workflow gate). A real
+model emitting tool calls is the producer-dependent part.
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |

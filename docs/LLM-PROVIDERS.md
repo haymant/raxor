@@ -18,23 +18,29 @@ without any ACP session:
 
 - **Chat**: sending a message in a conversation bound to an LLM
   profile streams the completion over AG-UI
-  (`RUN_STARTED` / `STATE_SNAPSHOT` with `executorKind:"llm"` and
-  the model / `TEXT_MESSAGE_*` deltas / `RUN_FINISHED`, or
-  `RUN_ERROR` on provider failure). User/assistant messages and a
-  provider run row (`acp_session_id` NULL) persist like any chat
-  run. History sent to the provider is bounded: profile
-  `instructions` as the system message, then the last 40 persisted
-  user/assistant text messages (each truncated to 8000 chars), the
-  new prompt last.
+  (`RUN_STARTED` / `STATE_SNAPSHOT` with `executorKind:"llm"`, the
+  model and the offered tools / `TEXT_MESSAGE_*` deltas /
+  `TOOL_CALL_START|ARGS|END|RESULT` for tool calls /
+  `RUN_FINISHED`, or `RUN_ERROR` on provider failure).
+  User/assistant messages (including tool-call parts, so reload
+  restores the tool timeline) and a provider run row
+  (`acp_session_id` NULL) persist like any chat run. History sent
+  to the provider is bounded: profile `instructions` as the
+  system message, then the last 40 persisted user/assistant text
+  messages (each truncated to 8000 chars; prior tool calls enter
+  only as a labelled one-line summary), the new prompt last.
 - **Workflow `raxor.agent_task`**: a transition whose
   `profile_id` names an LLM profile sends the same bounded
   context package the ACP path would transmit, as chat messages
-  (instructions as system, package as user). Output anchors mirror
-  the ACP shape with `executor_key: "llm"`, null session ids,
-  `llm_preset`/`llm_base_url`/`llm_model`, and provider usage.
-  Subagent-dispatch children with an LLM `profile_id` take the
-  same path. Cancellation (workflow cancel / executor cancel) and
-  the transition timeout abort the HTTP request.
+  (instructions as system, package as user), then runs the same
+  tool loop as chat. Output anchors mirror the ACP shape with
+  `executor_key: "llm"`, null session ids,
+  `llm_preset`/`llm_base_url`/`llm_model`, real
+  `tool_call_ids`/`approval_ids`, `llm_turns`, and aggregate
+  provider usage. Subagent-dispatch children with an LLM
+  `profile_id` take the same path. Cancellation (workflow cancel
+  / executor cancel) aborts the loop; the transition timeout
+  bounds execution time, approval waits excluded.
 
 ## Starting a local server (generic)
 
@@ -67,6 +73,7 @@ profile create/patch-revision API (snake_case or camelCase):
 | `llm_api_key_secret_ref` | Optional reference to the API key: `env:NAME` or bare `NAME`, naming an environment variable in the **raxor-server** process environment. The key itself is never stored, returned, or logged. |
 | `llm_temperature` | Optional, 0–2. Omitted from the request when unset (server default applies). |
 | `llm_max_tokens` | Optional positive integer (`max_tokens`). Omitted when unset. |
+| `llm_tools_json` | Optional tool-loop config (migration 0020); see "Agent tool loop" below. Null = defaults. |
 | `agent_id` | Optional/empty for `llm` (stored `''`), as for workflow profiles. |
 | `instructions` | Existing profile field; sent as the system message. |
 
@@ -127,40 +134,170 @@ Selecting an LLM profile does not seed an ACP session:
 baseUrl, model}`) for the composer model pill, and
 `acp-mode`/`acp-config` return 400 (ACP-only concepts).
 
+## Agent tool loop (Wave A)
+
+With tools enabled (the default), the provider is sent
+OpenAI-compatible function definitions (`tools` +
+`tool_choice:"auto"`) and may answer with `tool_calls`; RAXOR
+executes them server-side and loops model -> tools -> model.
+Streamed tool-call fragments, whole-call chunks, object
+`arguments`, missing ids, and legacy `function_call` are all
+normalized. A model/server without function calling simply never
+calls tools; disable tools on the profile if a server rejects the
+`tools` field itself. When no tools are offered (disabled, or no
+workspace bound and no MCP servers) a provider `tool_calls` reply
+fails with an explicit unsupported error, as before.
+
+### Builtin tools (bound workspace only)
+
+`read` / `write` / `edit` / `grep` (literal substring) / `glob` /
+`bash`, offered only when a workspace/worktree is bound to the
+conversation (chat) or run/conversation (workflow) — the binding
+is the authorization grant. Every file path is canonicalized and
+must stay inside the bound root (`..` traversal and symlink
+escapes are rejected, including after parent-directory creation);
+reads/writes and tool results are size-capped; `bash` runs
+`sh -c` with cwd = root, an environment allowlist
+(PATH/HOME/LANG/TZ/USER/SHELL/TERM + `RAXOR_WORKSPACE`), output
+caps, and a timeout that kills the process group.
+
+**Honest sandbox limit:** `bash` and MCP servers are ordinary
+child processes of raxor-server, not an OS sandbox. An approved
+command runs with the server user's permissions and can read/write
+outside the root and reach the network. Containment binds the
+file tools and the bash cwd/env; the approval gate is the control
+for shell/mutating calls. There is a TOCTOU window between path
+resolution and file access if another process swaps symlinks
+concurrently.
+
+### Approvals and grants
+
+Effect classes map to the profile's approval policy rules:
+read-only tools `readOnly` (default allow), `write`/`edit` and
+MCP tools `mutating` (default approval), `bash` `shell` (default
+approval); each rule may be `allow|approval|deny`. Approval is
+the durable machinery: an `approvals` row (capability `fs.read` /
+`fs.write` / `shell.exec` / `mcp.<server>.<tool>`) decided via
+`POST /api/v1/approvals/{id}/decision` or the inline approval
+card / Approvals queue. In chat the AG-UI stream stays open while
+the card decides, then the loop continues in the same run (no
+resume run); in workflows the gate is `wait_for_gate`, identical
+to script handlers. `always_allow` records a capability grant
+(session/workspace/conversation scoped, path-scoped for file
+tools) that later matching calls reuse with an
+`raxor.approval.auto_granted` note. Denied/timed-out calls return
+an error tool result so the model can adapt; they never execute.
+Approval wait (default cap 3600s) does not consume the execution
+deadline (chat 300s, workflow transition timeout). If
+raxor-server restarts while a chat approval is pending, the loop
+task is gone: the approval row remains decidable but nothing
+resumes that run (re-send the prompt) — the same in-process limit
+as parked ACP permissions.
+
+### MCP servers (stdio)
+
+Configured per profile in `llm_tools_json.mcp_servers`:
+`[{name, command, args?, env?, enabled?}]`. The server spawns the
+command (cwd = bound root, env allowlist as bash plus configured
+vars), speaks MCP JSON-RPC over stdio (`initialize`,
+`notifications/initialized`, `tools/list` with pagination,
+`tools/call`), and namespaces tools `mcp__<server>__<tool>`.
+`env` values are secret references only (`env:NAME`), resolved
+from the raxor-server environment at spawn; plaintext values are
+rejected at profile save. MCP tools are classified conservatively
+as mutating (approval) unless annotated `readOnlyHint: true`
+without `destructiveHint`. A configured server that fails to
+spawn/initialize/list fails the run visibly (`llm_config`) rather
+than silently running without its tools. HTTP/SSE MCP transports
+are not supported yet.
+
+### Iteration, context, usage
+
+`llm_tools_json` fields (all optional): `enabled` (default true),
+`builtin` (array subset, `"all"`, or `"none"`), `mcp_servers`,
+`max_turns` (default 25, model turns), `max_tool_calls` (default
+100), `context_budget_chars` (default 200000),
+`tool_result_max_chars` (default 30000), `bash_timeout_ms`
+(default 120000), `approval_timeout_secs` (default 3600).
+Unknown keys/tools and out-of-range values are rejected at save
+time. Hitting a cap fails the run visibly
+(`llm_iteration_cap`); pending calls at the turn cap are not
+executed. When the estimated context exceeds the budget,
+compaction is deterministic (no LLM summary): older tool results
+become labelled head excerpts, older prose is truncated with a
+label, and oldest message groups (assistant tool_calls + their
+results together) drop behind a labelled summary message; the
+event surfaces as a `raxor.compaction` note in chat and a
+`ContextCompacted` workflow event. Usage is recorded per provider
+request (`request_order` = turn); the workflow output aggregate
+is present only when every turn reported usage.
+
+Example profile with tools + one MCP server:
+
+```json
+POST /api/v1/profiles
+{
+  "id": "omlx-agent",
+  "name": "oMLX agent",
+  "executor_kind": "llm",
+  "llm_preset": "omlx",
+  "llm_base_url": "http://127.0.0.1:8000/v1",
+  "llm_model": "<id from /v1/models>",
+  "llm_tools_json": {
+    "enabled": true,
+    "builtin": ["read", "write", "edit", "grep", "glob", "bash"],
+    "max_turns": 25,
+    "mcp_servers": [
+      {"name": "fs", "command": "mcp-server-filesystem", "args": ["."],
+       "env": {"TOKEN": "env:MY_MCP_TOKEN"}}
+    ]
+  }
+}
+```
+
+The profile editor exposes the same surface: enable checkbox,
+builtin tool checkboxes, max turns, and the MCP servers JSON.
+
 ## Usage accounting
 
 Requests ask for `stream_options.include_usage`. Provider-reported
 `prompt_tokens`/`completion_tokens`/`cached_tokens` are recorded
 in the usage ledger (`api: "openai-compatible"`, provider = preset
-or `openai-compatible`, model as reported), linked to the
+or `openai-compatible`, model as reported), one row per provider
+request (`request_order` = tool-loop turn), linked to the
 run/conversation in chat and to task + provider run + workflow
 run in workflows. If the provider sends no usage, the record
 still exists with every count unknown (NULL, completeness
 `unknown`) — never estimated, never zero-filled. Cost is never
 derived (no pricing table).
 
-## Limits (v1, honest)
+## Limits (honest)
 
-- **Text only.** No tools/function calling and no embeddings. If
-  a provider returns `tool_calls` anyway, the run fails with an
-  explicit unsupported error (`llm_unsupported` in workflows)
-  instead of silently dropping them. Use an ACP profile for
-  tool-using agents. Consequently no approval/elicitation gates
-  arise on the LLM path; workflow admission gates still apply
-  before the transition runs.
+- **Function calling is provider-dependent.** The loop speaks
+  OpenAI-compatible `tools`/`tool_calls`; whether a given
+  oMLX/MLX-LM/Ollama/LM Studio model actually emits well-formed
+  calls depends on the model + server. Malformed arguments return
+  an error tool result; a `finish_reason:"tool_calls"` with no
+  parseable call fails visibly. No embeddings.
 - Attachments/images in chat are not forwarded to the provider;
-  only message text is sent.
+  only message text is sent. Prior tool calls enter later-turn
+  history only as a labelled summary, not raw results.
 - Branch forks / frontend-tool continuations are ACP concepts and
   do not apply; an LLM chat run uses the bounded persisted history
   described above.
 - A provider that ignores `stream: true` and answers one JSON
-  body is read whole. Chat runs have a 300s ceiling;
-  `POST /runs/{id}/cancel` aborts the request. Workflow tasks use
-  the transition timeout.
+  body is read whole (tool calls included). Chat runs have a 300s
+  execution ceiling (approval waits excluded);
+  `POST /runs/{id}/cancel` aborts the loop. Workflow tasks use
+  the transition timeout the same way.
+- `bash`/MCP are not OS-sandboxed (see above); grep is literal
+  substring, not regex; MCP is stdio-only; a server restart
+  during a pending chat approval does not resume the run.
 - Error classes in workflows: `llm_config` (bad/missing profile
-  fields or secret env var, non-retryable), `llm_provider_error`
-  (transport/HTTP/provider error, retryable), `llm_unsupported`
-  (tool_calls), plus the usual `cancelled`/`timeout`.
+  fields, secret env var, or MCP spawn failure, non-retryable),
+  `llm_provider_error` (transport/HTTP/provider error, retryable),
+  `llm_unsupported` (tool_calls with no tools offered),
+  `llm_iteration_cap`, plus the usual `cancelled`/`timeout`.
 
 ## Provenance
 

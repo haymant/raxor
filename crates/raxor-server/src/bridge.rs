@@ -1363,17 +1363,41 @@ pub(crate) async fn find_grant(
     capability: &str,
     target_path: Option<&str>,
 ) -> Option<Value> {
+    find_grant_scoped(
+        st,
+        session_record_id,
+        None,
+        workspace_id,
+        capability,
+        target_path,
+    )
+    .await
+}
+
+/// Grant lookup additionally scoped by conversation (Wave A LLM
+/// tool loop has no ACP session; an Always-Allow grant recorded
+/// against the conversation must match later runs in it).
+pub(crate) async fn find_grant_scoped(
+    st: &AppState,
+    session_record_id: &str,
+    conversation_id: Option<&str>,
+    workspace_id: Option<&str>,
+    capability: &str,
+    target_path: Option<&str>,
+) -> Option<Value> {
     let rows = fetch_all(
         &st.pool,
         "SELECT * FROM capability_grants WHERE capability=? AND revoked_at IS NULL \
          AND (expires_at IS NULL OR expires_at > ?) \
-         AND (session_id=? OR (workspace_id IS NOT NULL AND workspace_id=?)) \
+         AND (session_id=? OR (workspace_id IS NOT NULL AND workspace_id=?) \
+              OR (conversation_id IS NOT NULL AND conversation_id=?)) \
          ORDER BY created_at DESC",
         &[
             json!(capability),
             json!(now_rfc3339()),
             json!(session_record_id),
             workspace_id.map(|w| json!(w)).unwrap_or(Value::Null),
+            conversation_id.map(|c| json!(c)).unwrap_or(Value::Null),
         ],
     )
     .await
@@ -1411,7 +1435,7 @@ pub struct UpdateState {
 }
 
 impl UpdateState {
-    fn push_text_part(&mut self, kind: &str, delta: &str) {
+    pub(crate) fn push_text_part(&mut self, kind: &str, delta: &str) {
         if let Some(last) = self.parts.last_mut() {
             if last["type"] == kind {
                 if let Some(t) = last["text"].as_str().map(|s| s.to_string()) {
@@ -1423,7 +1447,7 @@ impl UpdateState {
         self.parts.push(json!({"type": kind, "text": delta}));
     }
 
-    fn upsert_tool_part(&mut self, tc: &str, name: &str, args: &Value) {
+    pub(crate) fn upsert_tool_part(&mut self, tc: &str, name: &str, args: &Value) {
         if let Some(part) = self
             .parts
             .iter_mut()
@@ -1438,7 +1462,7 @@ impl UpdateState {
             "toolName":name,"args":args,"argsText":args.to_string()}));
     }
 
-    fn set_tool_result(&mut self, tc: &str, content: &str, failed: bool) {
+    pub(crate) fn set_tool_result(&mut self, tc: &str, content: &str, failed: bool) {
         if let Some(part) = self
             .parts
             .iter_mut()
@@ -3249,19 +3273,28 @@ async fn run_workflow_profile_ag_ui(
 }
 
 /// AG-UI leg for `executor_kind='llm'` profiles (direct LLM
-/// executor, docs/LLM-PROVIDERS.md): stream one OpenAI-compatible
-/// chat completion from the profile's standalone server, mirroring
-/// the workflow leg's persistence (provider run row with
-/// `acp_session_id` NULL, user/assistant messages, AG-UI
-/// RUN_STARTED / STATE_SNAPSHOT / TEXT_MESSAGE_* / RUN_FINISHED,
-/// RUN_ERROR on provider failure). No ACP session is created or
-/// seeded. History is bounded: profile instructions as the system
-/// message, then the last 40 persisted user/assistant text
-/// messages of the conversation (the new prompt last, deduplicated
-/// by id), each truncated to 8000 chars. Provider-reported usage
-/// is recorded; absent usage stays unknown. Cancellation
-/// (`POST /runs/{id}/cancel` -> `cancel_requested`) and a 300s
-/// ceiling abort the HTTP request.
+/// executor, docs/LLM-PROVIDERS.md): run the Wave A tool loop
+/// (`llm_tools::run_loop`) against the profile's standalone
+/// OpenAI-compatible server, mirroring the workflow leg's
+/// persistence (provider run row with `acp_session_id` NULL,
+/// user/assistant messages, AG-UI RUN_STARTED / STATE_SNAPSHOT /
+/// TEXT_MESSAGE_* / TOOL_CALL_* / RUN_FINISHED, RUN_ERROR on
+/// failure). No ACP session is created or seeded. History is
+/// bounded: profile instructions as the system message, then the
+/// last 40 persisted user/assistant text messages of the
+/// conversation (the new prompt last, deduplicated by id), each
+/// truncated to 8000 chars; prior tool calls enter history only
+/// as a labelled one-line summary per message (the model re-reads
+/// files with tools when it needs them). Builtin tools are
+/// offered only when a workspace/worktree is bound; MCP tools
+/// come from the profile config. Mutating/shell/MCP calls pass
+/// the durable approval gate: the stream stays open while the
+/// approval card decides via REST, then the loop continues in
+/// the same run. Provider-reported usage is recorded per turn;
+/// absent usage stays unknown. Cancellation (`POST
+/// /runs/{id}/cancel` -> `cancel_requested`) sets the loop cancel
+/// flag; the 300s ceiling is execution time, approval waits
+/// excluded.
 #[allow(clippy::too_many_arguments)]
 async fn run_llm_profile_ag_ui(
     st: AppState,
@@ -3278,6 +3311,8 @@ async fn run_llm_profile_ag_ui(
     // Fail fast on a missing secret env var before persisting a run.
     crate::llm::resolve_secret_ref(cfg.api_key_secret_ref.as_deref())
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    let tools_cfg = crate::llm_tools::tools_config_from_profile(&profile)
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
     let prompt = extract_prompt(&input, &json!({})).unwrap_or(PromptInput {
         id: None,
         text: String::new(),
@@ -3293,7 +3328,7 @@ async fn run_llm_profile_ag_ui(
     // current prompt appended once.
     let rows = fetch_all(
         &st.pool,
-        "SELECT id, role, content_json FROM messages \
+        "SELECT id, role, content_json, parts_json FROM messages \
          WHERE conversation_id=? AND role IN ('user','assistant') \
          ORDER BY sequence DESC LIMIT 40",
         &[json!(conversation_id.clone())],
@@ -3313,12 +3348,46 @@ async fn run_llm_profile_ag_ui(
             continue;
         }
         let text = row["content_json"]["text"].as_str().unwrap_or("");
-        if text.trim().is_empty() {
+        // Labelled tool summary so the model knows what it already
+        // did in this conversation without replaying raw results.
+        let tool_summary = row["parts_json"]
+            .as_array()
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter(|p| p["type"] == "tool-call")
+                    .map(|p| {
+                        format!(
+                            "{}({}) -> {}",
+                            p["toolName"].as_str().unwrap_or("tool"),
+                            p["args"]["input"]
+                                .to_string()
+                                .chars()
+                                .take(120)
+                                .collect::<String>(),
+                            if p["isError"] == json!(true) {
+                                "error"
+                            } else {
+                                "ok"
+                            }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if text.trim().is_empty() && tool_summary.is_empty() {
             continue;
+        }
+        let mut content: String = text.chars().take(8000).collect();
+        if !tool_summary.is_empty() {
+            content.push_str(&format!(
+                "\n[raxor: tools used in that turn: {}]",
+                tool_summary.join("; ")
+            ));
         }
         messages.push(json!({
             "role": row["role"],
-            "content": text.chars().take(8000).collect::<String>(),
+            "content": content,
         }));
     }
     messages.push(json!({"role": "user", "content": prompt.text}));
@@ -3340,6 +3409,8 @@ async fn run_llm_profile_ag_ui(
           json!(Value::Array(prompt.parts.clone()).to_string()),
           json!(conversation_id), json!(now)]).await?;
 
+    let workspace_id = conv["primary_workspace_id"].as_str().map(str::to_string);
+    let worktree_id = conv["primary_worktree_id"].as_str().map(str::to_string);
     let (tx, rx) = mpsc::channel::<Event>(256);
     let emitter = RunEmitter {
         st: st.clone(),
@@ -3348,34 +3419,29 @@ async fn run_llm_profile_ag_ui(
         tx,
         sequence: Arc::new(AtomicI64::new(0)),
     };
-    let snapshot = json!({
-        "conversationId": conversation_id,
-        "workspaceId": conv["primary_workspace_id"],
-        "worktreeId": conv["primary_worktree_id"],
-        "profileId": profile["id"],
-        "executorKind": "llm",
-        "model": cfg.model,
-        "llm": {
-            "preset": cfg.preset,
-            "baseUrl": cfg.base_url,
-            "model": cfg.model,
-        },
-        "plan": [], "artifacts": [], "acp": {},
-    });
     tokio::spawn(async move {
         emitter
             .emit(json!({"type":"RUN_STARTED","threadId":thread_id,"runId":run_id}))
             .await;
-        emitter
-            .emit(json!({"type":"STATE_SNAPSHOT","snapshot":snapshot}))
-            .await;
         let message_id = format!("{run_id}-assistant");
-        emitter
-            .emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}))
-            .await;
-        let (mut stream_rx, handle) = match crate::llm::stream_chat(&cfg, messages) {
-            Ok(pair) => pair,
+        // Prepare the toolset (spawns MCP servers) before the
+        // snapshot so the UI state lists the real offered tools.
+        let root =
+            crate::llm_tools::bound_root(&st, workspace_id.as_deref(), worktree_id.as_deref())
+                .await;
+        let prepared = match crate::llm_tools::prepare_tools(&tools_cfg, root).await {
+            Ok(prepared) => prepared,
             Err(message) => {
+                emitter
+                    .emit(json!({"type":"STATE_SNAPSHOT","snapshot":{
+                        "conversationId": conversation_id,
+                        "executorKind": "llm", "model": cfg.model,
+                        "plan": [], "artifacts": [], "acp": {},
+                    }}))
+                    .await;
+                emitter
+                    .emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}))
+                    .await;
                 finish_llm_run(
                     &st,
                     &emitter,
@@ -3384,37 +3450,163 @@ async fn run_llm_profile_ag_ui(
                     &message_id,
                     &user_msg_id,
                     "",
-                    Some(message),
+                    &[],
+                    Some((message, "llm_config".into())),
                 )
                 .await;
                 return;
             }
         };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+        let snapshot = json!({
+            "conversationId": conversation_id,
+            "workspaceId": conv["primary_workspace_id"],
+            "worktreeId": conv["primary_worktree_id"],
+            "profileId": profile["id"],
+            "executorKind": "llm",
+            "model": cfg.model,
+            "llm": {
+                "preset": cfg.preset,
+                "baseUrl": cfg.base_url,
+                "model": cfg.model,
+                "tools": {
+                    "enabled": tools_cfg.enabled,
+                    "offered": prepared.tool_names(),
+                    "notes": prepared.notes,
+                    "workspaceRoot": prepared.root.as_ref()
+                        .map(|r| r.to_string_lossy().to_string()),
+                },
+            },
+            "plan": [], "artifacts": [], "acp": {},
+        });
+        emitter
+            .emit(json!({"type":"STATE_SNAPSHOT","snapshot":snapshot}))
+            .await;
+        emitter
+            .emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}))
+            .await;
+        let rules = crate::llm_tools::load_approval_rules(&st, &profile).await;
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (event_tx, mut event_rx) = mpsc::channel::<crate::llm_tools::LoopEvent>(256);
+        let loop_ctx = crate::llm_tools::LoopContext {
+            st: st.clone(),
+            cfg: cfg.clone(),
+            tools_cfg: tools_cfg.clone(),
+            prepared,
+            gate: crate::llm_tools::GateContext {
+                conversation_id: conversation_id.clone(),
+                run_id: run_id.clone(),
+                workspace_id: workspace_id.clone(),
+                worktree_id: worktree_id.clone(),
+                rules,
+                workflow: None,
+            },
+            deadline: tokio::time::Instant::now().into_std() + std::time::Duration::from_secs(300),
+            cancel: cancel.clone(),
+        };
+        let mut loop_handle =
+            tokio::spawn(crate::llm_tools::run_loop(loop_ctx, messages, event_tx));
+        let mut upd_state = UpdateState::default();
         let mut text = String::new();
-        let mut outcome: Result<(Option<crate::llm::LlmUsage>, Option<String>), String> =
-            Err("LLM provider stream ended without a result".into());
-        let mut cancelled = false;
-        loop {
+        // Backstop: execution deadline (300s) + one approval wait +
+        // slack. The loop itself enforces the real bounds.
+        let hard_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(300 + tools_cfg.approval_timeout_secs + 120);
+        let outcome = loop {
             tokio::select! {
-                event = stream_rx.recv() => {
+                event = event_rx.recv() => {
                     match event {
-                        Some(crate::llm::LlmStreamEvent::Delta(delta)) => {
+                        Some(crate::llm_tools::LoopEvent::Delta(delta)) => {
                             text.push_str(&delta);
+                            upd_state.push_text_part("text", &delta);
                             emitter.emit(json!({
                                 "type":"TEXT_MESSAGE_CONTENT",
                                 "messageId":message_id,"delta":delta,
                             })).await;
                         }
-                        Some(crate::llm::LlmStreamEvent::Done { usage, model, .. }) => {
-                            outcome = Ok((usage, model));
-                            break;
+                        Some(crate::llm_tools::LoopEvent::ToolStarted { call_id, name, args, effect }) => {
+                            let kind = match effect {
+                                crate::llm_tools::EffectClass::ReadOnly => "read",
+                                crate::llm_tools::EffectClass::Mutating => "edit",
+                                crate::llm_tools::EffectClass::Shell => "execute",
+                            };
+                            let part_args = json!({"title": name, "kind": kind,
+                                "status": "in_progress", "input": args});
+                            upd_state.upsert_tool_part(&call_id, &name, &part_args);
+                            emitter.emit(json!({"type":"TOOL_CALL_START","toolCallId":call_id,
+                                "toolCallName":name,"parentMessageId":message_id})).await;
+                            emitter.emit(json!({"type":"TOOL_CALL_ARGS","toolCallId":call_id,
+                                "delta":part_args.to_string()})).await;
+                            emitter.emit(json!({"type":"TOOL_CALL_END","toolCallId":call_id})).await;
                         }
-                        Some(crate::llm::LlmStreamEvent::Error(message)) => {
-                            outcome = Err(message);
-                            break;
+                        Some(crate::llm_tools::LoopEvent::ToolFinished { call_id, content, is_error, .. }) => {
+                            upd_state.set_tool_result(&call_id, &content, is_error);
+                            let mut ev = json!({"type":"TOOL_CALL_RESULT",
+                                "messageId":new_id(),"toolCallId":call_id,
+                                "content":content,"role":"tool"});
+                            if is_error {
+                                ev["error"] = json!(content);
+                            }
+                            emitter.emit(ev).await;
                         }
-                        None => break,
+                        Some(crate::llm_tools::LoopEvent::ApprovalRequested {
+                            approval_id, capability, tool_name, title, target_path, args,
+                        }) => {
+                            let note = json!({"approvalId":approval_id,
+                                "capability":capability,"toolTitle":title,
+                                "targetPath":target_path,"toolName":tool_name,
+                                "rawInput":args,"llmTool":true});
+                            upd_state.push_data_part("raxor.approval.requested", note.clone());
+                            emitter.emit(json!({"type":"CUSTOM",
+                                "name":"raxor.approval.requested","value":note})).await;
+                        }
+                        Some(crate::llm_tools::LoopEvent::ApprovalDecided {
+                            approval_id, decision, tool_name,
+                        }) => {
+                            let note = json!({"approvalId":approval_id,
+                                "decision":decision,"toolName":tool_name});
+                            upd_state.push_data_part("raxor.approval.decided", note.clone());
+                            emitter.emit(json!({"type":"CUSTOM",
+                                "name":"raxor.approval.decided","value":note})).await;
+                        }
+                        Some(crate::llm_tools::LoopEvent::ApprovalAutoGranted {
+                            capability, tool_name, target_path,
+                        }) => {
+                            let note = json!({"capability":capability,
+                                "toolTitle":tool_name,"targetPath":target_path});
+                            upd_state.push_data_part("raxor.approval.auto_granted", note.clone());
+                            emitter.emit(json!({"type":"CUSTOM",
+                                "name":"raxor.approval.auto_granted","value":note})).await;
+                        }
+                        Some(crate::llm_tools::LoopEvent::Compaction { detail }) => {
+                            let note = json!({"detail":detail});
+                            upd_state.push_data_part("raxor.compaction", note.clone());
+                            emitter.emit(json!({"type":"CUSTOM",
+                                "name":"raxor.compaction","value":note})).await;
+                        }
+                        Some(crate::llm_tools::LoopEvent::TurnUsage { turn, usage, model }) => {
+                            crate::llm::record_llm_usage_ordered(
+                                &st.pool,
+                                owner_id.as_deref(),
+                                &cfg,
+                                usage,
+                                model.as_deref(),
+                                crate::llm::LlmUsageLinks {
+                                    run_id: Some(run_id.clone()),
+                                    conversation_id: Some(conversation_id.clone()),
+                                    ..Default::default()
+                                },
+                                turn as u64,
+                            )
+                            .await;
+                        }
+                        None => {
+                            // Loop task ended; collect its outcome.
+                            match (&mut loop_handle).await {
+                                Ok(result) => break result,
+                                Err(e) => break Err(crate::llm_tools::LoopError::Provider(
+                                    format!("llm tool loop task failed: {e}"))),
+                            }
+                        }
                     }
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
@@ -3423,51 +3615,20 @@ async fn run_llm_profile_ag_ui(
                         &[json!(run_id.clone())]).await.ok().flatten()
                         .and_then(|r| r["status"].as_str().map(str::to_string));
                     if status.as_deref() == Some("cancel_requested") {
-                        cancelled = true;
-                        handle.abort();
-                        break;
+                        cancel.store(true, Ordering::SeqCst);
                     }
-                    if tokio::time::Instant::now() > deadline {
-                        handle.abort();
-                        outcome = Err(format!(
-                            "LLM provider at {} did not finish within 300s",
-                            cfg.base_url));
-                        break;
+                    if tokio::time::Instant::now() > hard_deadline {
+                        cancel.store(true, Ordering::SeqCst);
+                        loop_handle.abort();
+                        break Err(crate::llm_tools::LoopError::Timeout(format!(
+                            "LLM provider at {} did not finish within the run ceiling",
+                            cfg.base_url)));
                     }
                 }
             }
-        }
-        if cancelled {
-            let _ = execute(
-                &st.pool,
-                "UPDATE runs SET status='cancelled', completed_at=? WHERE id=?",
-                &[json!(now_rfc3339()), json!(run_id)],
-            )
-            .await;
-            emitter
-                .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
-                .await;
-            emitter
-                .emit(json!({"type":"RUN_ERROR","message":"run cancelled",
-                                "code":"cancelled"}))
-                .await;
-            return;
-        }
+        };
         match outcome {
-            Ok((usage, model)) => {
-                crate::llm::record_llm_usage(
-                    &st.pool,
-                    owner_id.as_deref(),
-                    &cfg,
-                    usage,
-                    model.as_deref(),
-                    crate::llm::LlmUsageLinks {
-                        run_id: Some(run_id.clone()),
-                        conversation_id: Some(conversation_id.clone()),
-                        ..Default::default()
-                    },
-                )
-                .await;
+            Ok(_done) => {
                 finish_llm_run(
                     &st,
                     &emitter,
@@ -3476,11 +3637,44 @@ async fn run_llm_profile_ag_ui(
                     &message_id,
                     &user_msg_id,
                     &text,
+                    &upd_state.parts,
                     None,
                 )
                 .await;
             }
-            Err(message) => {
+            Err(crate::llm_tools::LoopError::Cancelled) => {
+                if !text.is_empty() || !upd_state.parts.is_empty() {
+                    let branch = BranchContext {
+                        branch_id: MAIN_BRANCH.to_string(),
+                        parent_message_id: Some(user_msg_id.clone()),
+                        ..Default::default()
+                    };
+                    persist_assistant_message(
+                        &st,
+                        &conversation_id,
+                        &run_id,
+                        &message_id,
+                        &text,
+                        &upd_state.parts,
+                        &branch,
+                    )
+                    .await;
+                }
+                let _ = execute(
+                    &st.pool,
+                    "UPDATE runs SET status='cancelled', completed_at=? WHERE id=?",
+                    &[json!(now_rfc3339()), json!(run_id)],
+                )
+                .await;
+                emitter
+                    .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
+                    .await;
+                emitter
+                    .emit(json!({"type":"RUN_ERROR","message":"run cancelled",
+                                "code":"cancelled"}))
+                    .await;
+            }
+            Err(error) => {
                 finish_llm_run(
                     &st,
                     &emitter,
@@ -3489,7 +3683,8 @@ async fn run_llm_profile_ag_ui(
                     &message_id,
                     &user_msg_id,
                     &text,
-                    Some(message),
+                    &upd_state.parts,
+                    Some((error.message(), error.error_class().to_string())),
                 )
                 .await;
             }
@@ -3499,8 +3694,9 @@ async fn run_llm_profile_ag_ui(
 }
 
 /// Persist the assistant message + settle the run row + close the
-/// AG-UI stream for an LLM chat run. Partial text is kept on
-/// provider error (labelled by the RUN_ERROR that follows it).
+/// AG-UI stream for an LLM chat run. Partial text and tool parts
+/// are kept on provider error (labelled by the RUN_ERROR that
+/// follows them).
 #[allow(clippy::too_many_arguments)]
 async fn finish_llm_run(
     st: &AppState,
@@ -3510,21 +3706,27 @@ async fn finish_llm_run(
     message_id: &str,
     user_msg_id: &str,
     text: &str,
-    error: Option<String>,
+    parts: &[Value],
+    error: Option<(String, String)>,
 ) {
     let branch = BranchContext {
         branch_id: MAIN_BRANCH.to_string(),
         parent_message_id: Some(user_msg_id.to_string()),
         ..Default::default()
     };
-    if !text.is_empty() {
+    if !text.is_empty() || !parts.is_empty() {
+        let parts = if parts.is_empty() {
+            vec![json!({"type":"text","text":text})]
+        } else {
+            parts.to_vec()
+        };
         persist_assistant_message(
             st,
             conversation_id,
             run_id,
             message_id,
             text,
-            &[json!({"type":"text","text":text})],
+            &parts,
             &branch,
         )
         .await;
@@ -3547,10 +3749,9 @@ async fn finish_llm_run(
         .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
         .await;
     match error {
-        Some(message) => {
+        Some((message, code)) => {
             emitter
-                .emit(json!({"type":"RUN_ERROR","message":message,
-                                "code":"llm_provider_error"}))
+                .emit(json!({"type":"RUN_ERROR","message":message,"code":code}))
                 .await;
         }
         None => {
@@ -4180,6 +4381,15 @@ async fn resume_run(
         )
         .await?
         .ok_or_else(|| not_found("approval"))?;
+        // Wave A LLM tool gate: no interrupt was emitted and no
+        // resume run exists — the loop polls the durable row in the
+        // original run. A resume here would be a duplicate prompt.
+        if approval["target_json"]["llmTool"].as_bool() == Some(true) {
+            return Err(err(
+                StatusCode::CONFLICT,
+                "LLM tool approvals are decided via POST /api/v1/approvals/{id}/decision; the tool loop continues in the original run",
+            ));
+        }
         if approval["status"] == "pending" {
             return Err(err(
                 StatusCode::CONFLICT,
@@ -4724,6 +4934,15 @@ pub async fn acp_session_state(
                 "preset": profile["llm_preset"],
                 "baseUrl": profile["llm_base_url"],
                 "model": profile["llm_model"],
+                "tools": crate::llm_tools::tools_config_from_profile(&profile)
+                    .map(|c| json!({
+                        "enabled": c.enabled,
+                        "builtin": c.builtin,
+                        "mcpServers": c.mcp_servers.iter()
+                            .filter(|m| m.enabled)
+                            .map(|m| m.name.clone()).collect::<Vec<_>>(),
+                    }))
+                    .unwrap_or_else(|e| json!({"enabled": false, "error": e})),
             },
         });
         return Ok(Json(json!({"state": state})).into_response());

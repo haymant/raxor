@@ -8,6 +8,7 @@ pub mod db;
 pub mod frontend_mcp;
 pub mod handler_registry;
 pub mod llm;
+pub mod llm_tools;
 pub mod openapi;
 pub use raxor_protocol as protocol;
 pub mod remote;

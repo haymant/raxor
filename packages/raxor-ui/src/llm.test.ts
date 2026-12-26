@@ -86,6 +86,9 @@ describe("LLM profile payloads", () => {
     preset: "openai", baseUrl: " https://api.openai.com/v1 ",
     model: " gpt-x ", apiKeySecretRef: "env:OPENAI_API_KEY",
     temperature: "0.2", maxTokens: "1024",
+    toolsEnabled: true,
+    builtinTools: ["read", "write", "edit", "grep", "glob", "bash"],
+    mcpServersJson: "", maxTurns: "",
   };
   it("executor fields trim, parse numbers, null the blanks", () => {
     expect(llmExecutorFields(draft)).toEqual({
@@ -95,11 +98,17 @@ describe("LLM profile payloads", () => {
       llm_api_key_secret_ref: "env:OPENAI_API_KEY",
       llm_temperature: 0.2,
       llm_max_tokens: 1024,
+      llm_tools_json: { enabled: true,
+        builtin: ["read", "write", "edit", "grep", "glob", "bash"],
+        mcp_servers: [] },
     });
     expect(llmExecutorFields(EMPTY_LLM_DRAFT)).toEqual({
       llm_preset: "generic", llm_base_url: null, llm_model: null,
       llm_api_key_secret_ref: null, llm_temperature: null,
       llm_max_tokens: null,
+      llm_tools_json: { enabled: true,
+        builtin: ["read", "write", "edit", "grep", "glob", "bash"],
+        mcp_servers: [] },
     });
   });
   it("create payload is executor_kind llm with no ACP agent", () => {
@@ -122,7 +131,9 @@ describe("LLM profile payloads", () => {
     expect(llmDraftFromProfile(profile)).toEqual({
       preset: "ollama", baseUrl: "http://127.0.0.1:11434/v1",
       model: "llama3.1", apiKeySecretRef: "", temperature: "0",
-      maxTokens: "",
+      maxTokens: "", toolsEnabled: true,
+      builtinTools: ["read", "write", "edit", "grep", "glob", "bash"],
+      mcpServersJson: "", maxTurns: "",
     });
     expect(llmExecutorFields(llmDraftFromProfile(profile)))
       .toEqual(expect.objectContaining({
@@ -149,5 +160,40 @@ describe("LLM profile payloads", () => {
       .toMatch(/Temperature/);
     expect(llmDraftError({ ...draft, maxTokens: "1.5" }))
       .toMatch(/Max tokens/);
+  });
+});
+
+describe("LLM tool-loop config", () => {
+  it("round-trips tools/MCP config through the draft", () => {
+    const profile = {
+      executor_kind: "llm", llm_preset: "generic",
+      llm_base_url: "http://127.0.0.1:8000/v1", llm_model: "m",
+      llm_tools_json: {
+        enabled: true, builtin: ["read", "grep"], max_turns: 7,
+        mcp_servers: [{ name: "fs", command: "mcp-fs", args: ["."],
+                        env: { TOKEN: "env:MY_TOKEN" } }],
+      },
+    };
+    const draft = llmDraftFromProfile(profile);
+    expect(draft.toolsEnabled).toBe(true);
+    expect(draft.builtinTools).toEqual(["read", "grep"]);
+    expect(draft.maxTurns).toBe("7");
+    expect(llmDraftError({ ...draft, baseUrl: "http://x/v1", model: "m" }))
+      .toBe("");
+    expect(llmExecutorFields(draft).llm_tools_json).toEqual({
+      enabled: true, builtin: ["read", "grep"], max_turns: 7,
+      mcp_servers: [{ name: "fs", command: "mcp-fs", args: ["."],
+                      env: { TOKEN: "env:MY_TOKEN" } }],
+    });
+  });
+  it("rejects plaintext MCP env and bad max turns", () => {
+    const base = { ...EMPTY_LLM_DRAFT, baseUrl: "http://x/v1", model: "m" };
+    expect(llmDraftError({ ...base,
+      mcpServersJson: '[{"name":"x","command":"c","env":{"T":"sk-live"}}]' }))
+      .toContain("secret references");
+    expect(llmDraftError({ ...base, mcpServersJson: "not json" }))
+      .toContain("JSON array");
+    expect(llmDraftError({ ...base, maxTurns: "0" }))
+      .toContain("Max tool turns");
   });
 });

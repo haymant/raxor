@@ -11,9 +11,12 @@
 //! the provider loop in RIGA `crates/riga-server/src/ws.rs`
 //! (baseline `7f0bc6e`, MIT) read as a reference; no RIGA code is
 //! copied and RIGA's tool loop / session ownership is not borrowed.
-//! v1 is text-only: no tools/function calling, no embeddings. If a
-//! provider returns `tool_calls` anyway, the run fails with an
-//! explicit unsupported error instead of silently dropping them.
+//! Wave A adds OpenAI-compatible function calling: when the caller
+//! sends `tools`, streamed/non-streamed `tool_calls` are parsed and
+//! returned on `Done` for the server-side tool loop in
+//! `llm_tools.rs`. When no tools are sent (tools disabled or no
+//! workspace bound) a provider `tool_calls` reply still fails with
+//! an explicit unsupported error instead of being dropped.
 //!
 //! API keys are never stored on a profile. `llm_api_key_secret_ref`
 //! names a server environment variable (`env:NAME` or bare `NAME`)
@@ -359,6 +362,24 @@ pub struct LlmUsage {
     pub cached_tokens: Option<u64>,
 }
 
+impl LlmUsage {
+    /// Sum two provider-reported usages. A field stays `None`
+    /// (unknown) unless every summed turn reported it — partial
+    /// sums would understate, so unknown never becomes a number.
+    pub fn aggregate(self, other: Option<LlmUsage>) -> LlmUsage {
+        let Some(other) = other else { return self };
+        let add = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => Some(a + b),
+            _ => None,
+        };
+        LlmUsage {
+            input_tokens: add(self.input_tokens, other.input_tokens),
+            output_tokens: add(self.output_tokens, other.output_tokens),
+            cached_tokens: add(self.cached_tokens, other.cached_tokens),
+        }
+    }
+}
+
 fn parse_usage(v: &Value) -> Option<LlmUsage> {
     if !v.is_object() {
         return None;
@@ -372,6 +393,19 @@ fn parse_usage(v: &Value) -> Option<LlmUsage> {
     })
 }
 
+/// One provider-requested function call, normalized across the
+/// shapes OpenAI-compatible servers emit: streamed fragments
+/// (`delta.tool_calls[]` with `index`, partial `function.arguments`),
+/// a whole `message.tool_calls[]` (streamed or not), and the legacy
+/// `function_call` object. `arguments` is the raw JSON text the
+/// provider sent (some servers send an object; it is stringified).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum LlmStreamEvent {
     Delta(String),
@@ -379,14 +413,91 @@ pub enum LlmStreamEvent {
         usage: Option<LlmUsage>,
         finish_reason: Option<String>,
         model: Option<String>,
+        /// Parsed tool calls for this turn (empty for a text turn).
+        tool_calls: Vec<LlmToolCall>,
     },
     Error(String),
 }
 
+/// Accumulates streamed tool-call fragments keyed by `index`
+/// (falling back to array position). Providers differ: OpenAI
+/// streams id+name first then argument fragments; Ollama/LM Studio
+/// may send the whole call in one chunk, repeat the id, or send
+/// `arguments` as an object. Fragments with an empty name/id never
+/// erase what an earlier fragment established.
+#[derive(Default)]
+struct ToolCallAccumulator {
+    calls: std::collections::BTreeMap<i64, LlmToolCall>,
+}
+
+impl ToolCallAccumulator {
+    fn ingest(&mut self, raw_calls: &Value) {
+        let Some(items) = raw_calls.as_array() else {
+            return;
+        };
+        for (pos, item) in items.iter().enumerate() {
+            let index = item["index"].as_i64().unwrap_or(pos as i64);
+            let entry = self.calls.entry(index).or_insert_with(|| LlmToolCall {
+                id: String::new(),
+                name: String::new(),
+                arguments: String::new(),
+            });
+            if let Some(id) = item["id"].as_str().filter(|v| !v.is_empty()) {
+                entry.id = id.to_string();
+            }
+            let function = if item["function"].is_object() {
+                &item["function"]
+            } else {
+                item
+            };
+            if let Some(name) = function["name"].as_str().filter(|v| !v.is_empty()) {
+                entry.name = name.to_string();
+            }
+            match &function["arguments"] {
+                Value::String(fragment) => entry.arguments.push_str(fragment),
+                Value::Null => {}
+                other => entry.arguments = other.to_string(),
+            }
+        }
+    }
+
+    fn ingest_legacy_function_call(&mut self, raw: &Value) {
+        if !raw.is_object() {
+            return;
+        }
+        self.ingest(&json!([{
+            "index": 0,
+            "id": raw["id"].clone(),
+            "function": {
+                "name": raw["name"].clone(),
+                "arguments": raw["arguments"].clone(),
+            },
+        }]));
+    }
+
+    fn finish(self) -> Vec<LlmToolCall> {
+        self.calls
+            .into_iter()
+            .filter(|(_, call)| !call.name.is_empty())
+            .enumerate()
+            .map(|(n, (_, mut call))| {
+                if call.id.is_empty() {
+                    call.id = format!("call_{n}");
+                }
+                if call.arguments.trim().is_empty() {
+                    call.arguments = "{}".into();
+                }
+                call
+            })
+            .collect()
+    }
+}
+
 pub(crate) const TOOL_CALLS_UNSUPPORTED: &str =
-    "LLM provider returned tool_calls, which the direct LLM \
-    executor does not support in v1 (text-only; no tools/function calling). Use an ACP \
-    profile for tool-using agents.";
+    "LLM provider returned tool_calls but no tools were offered for this run \
+    (tools disabled on the profile, or no workspace/worktree bound for the \
+    builtin tools and no MCP servers configured). Enable tools on the LLM \
+    profile and bind a workspace, or use an ACP profile.";
 
 /// Start a streaming chat completion. Secret resolution happens
 /// synchronously so a missing env var fails before any run state is
@@ -397,11 +508,28 @@ pub fn stream_chat(
     cfg: &LlmConfig,
     messages: Vec<Value>,
 ) -> Result<(mpsc::Receiver<LlmStreamEvent>, tokio::task::JoinHandle<()>), String> {
+    stream_chat_with_tools(cfg, messages, None)
+}
+
+/// `stream_chat` with OpenAI-compatible function definitions
+/// (`tools: [{type:"function", function:{name,description,
+/// parameters}}]`, `tool_choice:"auto"`). `None`/empty sends no
+/// tools field at all, preserving the text-only wire shape (and
+/// the unsupported-tool_calls error) for servers/models without
+/// function calling.
+pub fn stream_chat_with_tools(
+    cfg: &LlmConfig,
+    messages: Vec<Value>,
+    tools: Option<Vec<Value>>,
+) -> Result<(mpsc::Receiver<LlmStreamEvent>, tokio::task::JoinHandle<()>), String> {
     let api_key = resolve_secret_ref(cfg.api_key_secret_ref.as_deref())?;
     let cfg = cfg.clone();
+    let tools = tools.filter(|t| !t.is_empty());
     let (tx, rx) = mpsc::channel::<LlmStreamEvent>(64);
     let handle = tokio::spawn(async move {
-        if let Err(message) = stream_chat_inner(&cfg, api_key.as_deref(), messages, &tx).await {
+        if let Err(message) =
+            stream_chat_inner(&cfg, api_key.as_deref(), messages, tools, &tx).await
+        {
             let _ = tx.send(LlmStreamEvent::Error(message)).await;
         }
     });
@@ -412,8 +540,10 @@ async fn stream_chat_inner(
     cfg: &LlmConfig,
     api_key: Option<&str>,
     messages: Vec<Value>,
+    tools: Option<Vec<Value>>,
     tx: &mpsc::Sender<LlmStreamEvent>,
 ) -> Result<(), String> {
+    let tools_offered = tools.is_some();
     let client = http_client(None)?;
     let mut body = json!({
         "model": cfg.model,
@@ -426,6 +556,10 @@ async fn stream_chat_inner(
     }
     if let Some(m) = cfg.max_tokens {
         body["max_tokens"] = json!(m);
+    }
+    if let Some(tools) = tools {
+        body["tools"] = json!(tools);
+        body["tool_choice"] = json!("auto");
     }
     // reqwest's `json` feature is not enabled in this workspace;
     // send the serialized body explicitly.
@@ -467,10 +601,11 @@ async fn stream_chat_inner(
             return Err(format!("LLM provider error: {message}"));
         }
         let choice = &v["choices"][0];
-        if choice["message"]["tool_calls"]
-            .as_array()
-            .is_some_and(|calls| !calls.is_empty())
-        {
+        let mut acc = ToolCallAccumulator::default();
+        acc.ingest(&choice["message"]["tool_calls"]);
+        acc.ingest_legacy_function_call(&choice["message"]["function_call"]);
+        let tool_calls = acc.finish();
+        if !tool_calls.is_empty() && !tools_offered {
             return Err(TOOL_CALLS_UNSUPPORTED.into());
         }
         if let Some(content) = choice["message"]["content"].as_str() {
@@ -483,6 +618,7 @@ async fn stream_chat_inner(
                 usage: parse_usage(&v["usage"]),
                 finish_reason: choice["finish_reason"].as_str().map(str::to_string),
                 model: v["model"].as_str().map(str::to_string),
+                tool_calls,
             })
             .await;
         return Ok(());
@@ -492,6 +628,7 @@ async fn stream_chat_inner(
     let mut usage: Option<LlmUsage> = None;
     let mut finish_reason: Option<String> = None;
     let mut model: Option<String> = None;
+    let mut tool_acc = ToolCallAccumulator::default();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| transport_error(&cfg.base_url, &e))?;
         buffer.push_str(&String::from_utf8_lossy(&chunk));
@@ -521,15 +658,10 @@ async fn stream_chat_inner(
                 usage = Some(u);
             }
             let choice = &v["choices"][0];
-            if choice["delta"]["tool_calls"]
-                .as_array()
-                .is_some_and(|calls| !calls.is_empty())
-                || choice["message"]["tool_calls"]
-                    .as_array()
-                    .is_some_and(|calls| !calls.is_empty())
-            {
-                return Err(TOOL_CALLS_UNSUPPORTED.into());
-            }
+            tool_acc.ingest(&choice["delta"]["tool_calls"]);
+            tool_acc.ingest(&choice["message"]["tool_calls"]);
+            tool_acc.ingest_legacy_function_call(&choice["delta"]["function_call"]);
+            tool_acc.ingest_legacy_function_call(&choice["message"]["function_call"]);
             if let Some(reason) = choice["finish_reason"].as_str() {
                 finish_reason = Some(reason.to_string());
             }
@@ -545,11 +677,24 @@ async fn stream_chat_inner(
             }
         }
     }
+    let tool_calls = tool_acc.finish();
+    if !tool_calls.is_empty() && !tools_offered {
+        return Err(TOOL_CALLS_UNSUPPORTED.into());
+    }
+    if tool_calls.is_empty() && finish_reason.as_deref() == Some("tool_calls") {
+        return Err(
+            "LLM provider finished with finish_reason=tool_calls but sent no \
+             parseable tool call (name missing); refusing to pretend the turn \
+             completed"
+                .into(),
+        );
+    }
     let _ = tx
         .send(LlmStreamEvent::Done {
             usage,
             finish_reason,
             model,
+            tool_calls,
         })
         .await;
     Ok(())
@@ -578,6 +723,22 @@ pub async fn record_llm_usage(
     response_model: Option<&str>,
     links: LlmUsageLinks,
 ) {
+    record_llm_usage_ordered(pool, owner_id, cfg, usage, response_model, links, 1).await
+}
+
+/// One usage row per provider request; the tool loop records each
+/// turn with its 1-based `request_order` so per-turn usage and the
+/// aggregate are both recoverable from the ledger.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_llm_usage_ordered(
+    pool: &crate::db::Db,
+    owner_id: Option<&str>,
+    cfg: &LlmConfig,
+    usage: Option<LlmUsage>,
+    response_model: Option<&str>,
+    links: LlmUsageLinks,
+    request_order: u64,
+) {
     let usage = usage.unwrap_or_default();
     let record = raxor_execution::UsageRecord {
         task_id: links.task_id,
@@ -585,7 +746,7 @@ pub async fn record_llm_usage(
         workflow_run_id: links.workflow_run_id,
         workflow_template_id: links.workflow_template_id,
         conversation_id: links.conversation_id,
-        request_order: 1,
+        request_order,
         timestamp_ms: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -655,6 +816,61 @@ mod tests {
         assert!(missing.contains("NOPE_KEY"), "{missing}");
         assert!(resolve_secret_ref_with(Some("env:not a name"), lookup).is_err());
         assert!(resolve_secret_ref_with(Some("vault://x"), lookup).is_err());
+    }
+
+    #[test]
+    fn tool_call_fragments_accumulate() {
+        // OpenAI-style: id+name first, argument fragments after,
+        // second call interleaved by index.
+        let mut acc = ToolCallAccumulator::default();
+        acc.ingest(&json!([{"index": 0, "id": "call_a", "type": "function",
+            "function": {"name": "read", "arguments": ""}}]));
+        acc.ingest(&json!([{"index": 1, "id": "call_b", "type": "function",
+            "function": {"name": "grep", "arguments": "{\"pattern\":\"x\"}"}}]));
+        acc.ingest(&json!([{"index": 0,
+            "function": {"arguments": "{\"path\":"}}]));
+        acc.ingest(&json!([{"index": 0,
+            "function": {"arguments": "\"a.txt\"}"}}]));
+        let calls = acc.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].arguments, "{\"path\":\"a.txt\"}");
+        assert_eq!(calls[1].name, "grep");
+        // Whole-call chunk, object arguments, missing id (some
+        // local servers): id synthesized, arguments stringified.
+        let mut acc = ToolCallAccumulator::default();
+        acc.ingest(&json!([{"type": "function",
+            "function": {"name": "bash", "arguments": {"command": "ls"}}}]));
+        let calls = acc.finish();
+        assert_eq!(calls[0].id, "call_0");
+        assert_eq!(calls[0].arguments, "{\"command\":\"ls\"}");
+        // Legacy function_call.
+        let mut acc = ToolCallAccumulator::default();
+        acc.ingest_legacy_function_call(&json!({"name": "read", "arguments": "{\"path\":\"b\"}"}));
+        assert_eq!(acc.finish()[0].name, "read");
+        // Nameless fragments never become calls.
+        let mut acc = ToolCallAccumulator::default();
+        acc.ingest(&json!([{"index": 0, "function": {"arguments": "{}"}}]));
+        assert!(acc.finish().is_empty());
+    }
+
+    #[test]
+    fn usage_aggregate_keeps_unknown_unknown() {
+        let a = LlmUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            cached_tokens: None,
+        };
+        let b = LlmUsage {
+            input_tokens: Some(20),
+            output_tokens: None,
+            cached_tokens: Some(3),
+        };
+        let sum = a.aggregate(Some(b));
+        assert_eq!(sum.input_tokens, Some(30));
+        assert_eq!(sum.output_tokens, None);
+        assert_eq!(sum.cached_tokens, None);
+        assert_eq!(a.aggregate(None), a);
     }
 
     #[test]

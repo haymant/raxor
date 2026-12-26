@@ -1,7 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,7 +46,50 @@ test.beforeAll(async () => {
       let raw = "";
       req.on("data", (chunk) => { raw += chunk; });
       req.on("end", () => {
-        chatRequests.push(JSON.parse(raw || "{}"));
+        const body = JSON.parse(raw || "{}");
+        chatRequests.push(body);
+        // Wave A tool-loop scripting: prompts containing "tooltest"
+        // get a streamed tool_call first, then a final answer that
+        // echoes the tool result the loop sent back.
+        const messages = body.messages ?? [];
+        const lastUser = [...messages].reverse()
+          .find((m: any) => m.role === "user")?.content ?? "";
+        const toolResult = [...messages].reverse()
+          .find((m: any) => m.role === "tool");
+        if (String(lastUser).includes("tooltest")) {
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache",
+            connection: "keep-alive",
+          });
+          const frame = (delta: any, finish: string | null = null) =>
+            `data: ${JSON.stringify({
+              id: "chatcmpl-fake-tool", object: "chat.completion.chunk",
+              created: 0, model: MODEL,
+              choices: [{ index: 0, delta, finish_reason: finish }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            })}\n\n`;
+          if (!toolResult) {
+            const edit = String(lastUser).includes("edit");
+            const name = edit ? "edit" : "read";
+            const args = edit
+              ? { path: "note.txt", old_text: "hello",
+                  new_text: "hello edited" }
+              : { path: "note.txt" };
+            res.write(frame({ role: "assistant", tool_calls: [{
+              index: 0, id: "call_e2e", type: "function",
+              function: { name, arguments: JSON.stringify(args) },
+            }] }));
+            res.write(frame({}, "tool_calls"));
+          } else {
+            res.write(frame({ role: "assistant",
+              content: `Tool result seen: ${String(toolResult.content).slice(0, 120)}` }));
+            res.write(frame({}, "stop"));
+          }
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
         res.writeHead(200, {
           "content-type": "text/event-stream",
           "cache-control": "no-cache",
@@ -210,4 +253,93 @@ test("direct LLM profile: add, test connection, streamed chat reply",
     const last = chatRequests[chatRequests.length - 1];
     expect(last.model).toBe(MODEL);
     expect(JSON.stringify(last.messages)).toContain("hello direct llm");
+  });
+
+test("direct LLM tool loop: read step, edit approval card, reload",
+  async ({ page }) => {
+    // Profile + workspace via API/UI; provider scripts tool_calls.
+    const wsRoot = mkdtempSync(join(tmpdir(), "raxor-pw-llm-ws-"));
+    writeFileSync(join(wsRoot, "note.txt"), "hello tool loop\n");
+    const created = await fetch(BASE + "/api/v1/profiles", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`,
+        "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "llm-tool-e2e", name: "Fake LLM tools",
+        executor_kind: "llm", agent_id: "", llm_preset: "generic",
+        llm_base_url: providerBaseUrl, llm_model: MODEL,
+        approval_policy_id: "default",
+        llm_tools_json: { enabled: true,
+          builtin: ["read", "write", "edit", "grep", "glob", "bash"],
+          mcp_servers: [] },
+      }),
+    });
+    expect(created.ok).toBeTruthy();
+
+    await page.goto("/");
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toBeVisible();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+
+    const dlg = await openDialog(page, "ACP service");
+    await dlg.getByLabel("Profile", { exact: true })
+      .selectOption("llm-tool-e2e");
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+
+    // Bind the workspace (builtin tools need the binding).
+    await openDialog(page, "Workspace");
+    await page.getByLabel("Workspace root path").fill(wsRoot);
+    await page.getByRole("button", { name: "Register workspace" }).click();
+    await page.getByRole("button", { name: "Close Workspace", exact: true })
+      .click().catch(() => undefined);
+
+    // Read: no approval, tool step renders, answer echoes result.
+    await page.getByPlaceholder(/Send a message/)
+      .fill("tooltest read note.txt");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByText(/Tool result seen:.*hello tool loop/))
+      .toBeVisible({ timeout: 20_000 });
+    const step = page.locator("details.rx-tool-step").first();
+    await expect(step).toBeVisible();
+    await expect(step).toHaveAttribute("data-status", "complete");
+
+    // Edit denied: inline approval card, file unchanged.
+    await page.getByPlaceholder(/Send a message/)
+      .fill("tooltest edit note.txt");
+    await page.getByRole("button", { name: "Send" }).click();
+    const card = page.locator('[data-slot="llm-tool-approval"]');
+    await expect(card).toBeVisible({ timeout: 20_000 });
+    await expect(card).toContainText("fs.write");
+    await card.getByRole("button", { name: "Deny" }).click();
+    await expect(page.getByText(/Tool result seen:.*denied/))
+      .toBeVisible({ timeout: 20_000 });
+    expect(readFileSync(join(wsRoot, "note.txt"), "utf8"))
+      .toBe("hello tool loop\n");
+
+    // Edit approved: same run continues, file changes.
+    await page.getByPlaceholder(/Send a message/)
+      .fill("tooltest edit note.txt");
+    await page.getByRole("button", { name: "Send" }).click();
+    const card2 = page.locator('[data-slot="llm-tool-approval"]').last();
+    await expect(card2.getByRole("button", { name: "Allow Once" }))
+      .toBeVisible({ timeout: 20_000 });
+    await card2.getByRole("button", { name: "Allow Once" }).click();
+    await expect(page.getByText(/Tool result seen:.*edited note\.txt/))
+      .toBeVisible({ timeout: 20_000 });
+    expect(readFileSync(join(wsRoot, "note.txt"), "utf8"))
+      .toBe("hello edited tool loop\n");
+
+    // Reload: persisted tool steps + approval receipts restore.
+    await page.reload();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/))
+      .toBeVisible({ timeout: 15_000 });
+    await expect(page.locator("details.rx-tool-step").first())
+      .toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText(/Tool result seen:/).first())
+      .toBeVisible({ timeout: 15_000 });
   });
