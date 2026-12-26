@@ -28,7 +28,7 @@ unreviewed code. Every wave below preserves it.
 | 2 | Workflow registry → marketplace like pi packages | High for registry; marketplace is a trust problem, not a tech problem | **Partial** | Have: git handler registry, local repo auto-init, namespace dirs, per-handler `handler.toml`, pinned commit+hash, merge strategy (`handler_registry.rs`, `docs/HANDLER-REGISTRY.md`), workflow export/import, immutable revisions. Missing: package format bundling workflow+handlers+skills+prompts as one installable unit, install/update/remove UX, signing/provenance attestation, capability manifest review at install, discovery index. Pi's model (npm/git, full permissions, "review before installing") is exactly what RAXOR must improve on: install = grant review against declared effect classes. |
 | 3 | Learn/convert history → new or enhanced workflows | High for conversion; "enhance existing" and proactive learning are the frontier | **Partial, closest to done** | Have: deterministic conversion compiler with provenance (`crates/raxor-workflow/src/conversion.rs`), LLM-draft validation, dry-run equivalence + bounded repair + publish-on-pass (`autonomous.rs`, `docs/WORKFLOW-AUTONOMOUS.md`), and R3 (VM-green/awaiting L5, `docs/WORKFLOW-R3.md`): (a) enhancement diff → revision proposal bound to the target, equivalence + held-out variant evidence required to publish; (b) pattern mining across conversations/runs with frequency/success stats, opt-in proposals, never auto-published, Improve-workflows UI panel; (c) outcome feedback — failed/cancelled/edited runs distilled into repair signals feeding autonomous repair; (d) heredoc/inline scripts adapted to the stdin/JSON contract as tested drafts in the local handler repo, commit/pin only on explicit user action, never pushed. Remaining: L5 real-history calibration of mining/enhancement; held-out expectations are user-supplied. |
 | 4 | Static Petri validation / dynamic testing / future proof (rattle-like) | Static: high. Dynamic: have. Proof: research-grade, scoped claims only | **Partial** | Have: structural validation (`validate_template*`), effect-class invariants, guard AST, dry-run dynamic testing with pinned input + equivalence. Missing static analyses that are cheap and valuable: reachability/dead transitions, unbounded token accumulation, join-policy liveness (can this net deadlock?), guard satisfiability, effect-class dataflow (does a readonly claim hold transitively?). Colored-net state-space exploration is feasible for bounded nets; unbounded/agent_task transitions make full verification undecidable in general — the honest claim is "verified properties over the deterministic skeleton, agent steps as opaque transitions with contracts". A rattle-style verified language is a multi-year research bet; the practical path is contracts + property tests + state-space checks on the skeleton. |
-| 5 | Workflow as anything: web app, backend service, sandbox dev env; sandboxed bash/MCP as workflow, not core | High for service/sandbox shapes; "anything" needs lifecycle, not just execution | **Partial** | Have: deterministic + agent_task transitions, script handlers (py/ts/bash), dry-run sandbox (git worktree/copy), frontend-tools MCP. Missing: long-running workflow instances (service lifecycle: start/stop/health/restart, ports, logs), resource quotas, real OS sandboxing (today bash/MCP run as server user — the known gap), container/micro-VM executor backend, artifact serving (a workflow that produces a web app needs preview/hosting). This is the correct place for sandboxing: an executor backend behind the handler interface, so core stays small like pi. |
+| 5 | Workflow as anything: web app, backend service, sandbox dev env; sandboxed bash/MCP as workflow, not core | High for service/sandbox shapes; "anything" needs lifecycle, not just execution | **Partial** | Have: deterministic + agent_task transitions, script handlers (py/ts/bash), dry-run sandbox (git worktree/copy), frontend-tools MCP. Missing: long-running workflow instances (service lifecycle: start/stop/health/restart, ports, logs), container/micro-VM executor backend, artifact serving (a workflow that produces a web app needs preview/hosting). R4 added the OS-sandbox executor backend (sandbox-exec/bwrap, quotas, network policy, fail-closed) behind handler/bash/MCP execution; default remains explicit `none` and the escape gate is L4 blocked-on-Mac, so enforcement is not yet proven. This is the correct place for sandboxing: an executor backend behind the handler interface, so core stays small like pi. |
 | 6 | Slash `/r[workflow](named params) free text` | Very high — smallest item, do first | **Done (R1)** | Server-side interception in the AG-UI bridge from any profile, pure parser + param coercion (`slash_workflow.rs`), exact-name resolution over owner/system templates, free-text binding to a declared string `prompt` param (else run prompt provenance), human errors in chat, `//r` escape, composer autocomplete over published templates. See `docs/SLASH-WORKFLOWS.md`. |
 
 ## Risks
@@ -42,11 +42,15 @@ unreviewed code. Every wave below preserves it.
   evidence, judge scores, and repair history (partly have). Marketplace
   packages need the same plus signer identity and reproducible content
   hashes, or "learned from history" becomes un-auditable.
-- **Sandbox escape.** Bash/MCP/script handlers currently run as the server
-  user with containment checks that have a known symlink TOCTOU window.
-  Marketplace + RSI multiply the value of escape; OS-level sandbox
-  (container/micro-VM/landlock+seccomp class) is a prerequisite for
-  installing third-party packages, not a follow-up.
+- **Sandbox escape.** R4 landed the executor backend
+  (sandbox-exec/bwrap, fail-closed, deny-default network), but the
+  default backend is still explicit `none` (server-user execution,
+  symlink TOCTOU window in file-tool containment) and the
+  sandbox-exec escape gate is BLOCKED-ON-MAC (L4) — until LI's
+  evidence passes and `auto` is the operator's setting,
+  marketplace + RSI still multiply the value of escape. OS-level
+  sandbox enforcement proven by escape tests remains a
+  prerequisite for installing third-party packages (R5).
 - **Marketplace trust.** Pi's answer is "review it yourself, full
   permissions". RAXOR's differentiator must be capability manifests:
   declared effect classes, network/filesystem reach, and install-time grant
@@ -89,12 +93,26 @@ unreviewed code. Every wave below preserves it.
   mining opt-in. Test split (TEST-PROFILE.md): V done on VM
   (pure + API + JS + Playwright); green requires L5 real-history
   calibration evidence from LI.
-- **R4 — Sandboxed executor backend.** Container/micro-VM execution for
-  bash/MCP/script handlers behind existing handler interface; quotas,
-  network policy. Gate: escape tests (symlink, path traversal, network
-  egress) pass; core tools unchanged. Test split: backend/policy
-  V on VM, escape gate is L4 blocked-on-Mac (sandbox-exec) — VM
-  cannot run bwrap/Docker, gate must not be waived or faked.
+- **R4 — Sandboxed executor backend. VM-green code / escape gate
+  BLOCKED-ON-MAC** (`docs/SANDBOX.md`): executor abstraction behind
+  script-handler/bash/MCP/adaptation-test execution; backends
+  `none` (explicit current behaviour, default), `auto`,
+  `sandbox-exec` (generated Seatbelt profile), `bwrap` (Linux
+  namespaces + bind-mount allowlist); filesystem allowlist
+  (worktree + per-run tmp, canonicalised), network policy (deny
+  default sandboxed, `declared` honours handler
+  `permissions.network`, `allow`), env allowlist with proxy
+  stripping, quotas (wall/output caps + setrlimit
+  cpu/memory/file/processes), fail-closed unavailable-backend
+  refusal (never silently unsandboxed when policy requires a
+  sandbox), status endpoint + Workspace-dialog panel. Gate
+  **not yet passed**: escape tests (symlink, path traversal,
+  network egress) must pass on LI's Mac via the VERIFY.md R4 L4
+  script; core tools unchanged. Test split: backend/policy V on
+  VM (done), escape gate L4 blocked-on-Mac (sandbox-exec) — VM
+  cannot prove Seatbelt behaviour, gate must not be waived or
+  faked. Container/micro-VM backend remains future work behind
+  the same abstraction.
 - **R5 — Package format + install UX.** Bundle workflow+handlers+skills+
   prompts, capability manifest, signed content hashes, install = grant
   review. Gate: third-party package cannot exceed declared effects in
@@ -128,4 +146,5 @@ core stays small, trusted, and outside the recursion.
 
 Per docs/TEST-PROFILE.md: VM-green is not green. R1/R2 are
 VM-green / awaiting LI evidence (L7); R3 is VM-green / awaiting
-L5; R4–R7 gates above name their V vs L/X evidence explicitly.
+L5; R4 is VM-green code / escape gate BLOCKED-ON-MAC (L4);
+R5–R7 gates above name their V vs L/X evidence explicitly.

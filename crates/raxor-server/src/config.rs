@@ -34,6 +34,11 @@ pub struct Config {
     /// only so existing config construction keeps compiling. It is
     /// not read anywhere.
     pub local_model_margin_bytes: u64,
+    /// RSI R4: sandboxed executor policy (`RAXOR_SANDBOX_*`,
+    /// docs/SANDBOX.md). Default backend `none` is the explicit
+    /// current behaviour; `auto`/explicit backends fail closed
+    /// when unavailable.
+    pub sandbox: crate::sandbox::SandboxPolicy,
 }
 
 impl Config {
@@ -90,6 +95,7 @@ impl Config {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(raxor_execution::local_model::DEFAULT_FIT_MARGIN_BYTES),
+            sandbox: crate::sandbox::SandboxPolicy::from_env(),
         }
     }
     /// ACP requires absolute cwd; never hand an agent a relative path.

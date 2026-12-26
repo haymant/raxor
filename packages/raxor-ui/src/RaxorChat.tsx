@@ -77,6 +77,7 @@ import {
 } from "./workflows.js";
 import { HandlerRegistryPanel } from "./handlers.js";
 import { R3Panel } from "./r3.js";
+import { SandboxPanel } from "./sandbox.js";
 import { GenerativeView, SourcesView } from "./dataparts.js";
 import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
@@ -2354,6 +2355,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       {workspaceFiles.length ? (
       <p className="hint">{workspaceFiles.length} files available via @-mention.</p>
       ) : null}
+      <SandboxPanel rest={rest} />
       </div>
     ) : notConnected,
     agent: status === "connected" ? (

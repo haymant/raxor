@@ -445,8 +445,10 @@ servers JSON under the LLM fields.
    same file runs with an auto-granted note and no card.
 3. Send: `run pwd and ls via bash`. Expected: approval card
    (`shell.exec`); after Allow, output shows the bound workspace
-   root as cwd. Note bash is not an OS sandbox — only approve
-   commands you would run yourself.
+   root as cwd. Note the default sandbox backend is explicit
+   `none` (not an OS sandbox — Workspace dialog shows it); only
+   approve commands you would run yourself unless
+   `RAXOR_SANDBOX_BACKEND=auto` is set (R4 section below).
 4. MCP: add a stdio server in the profile editor, e.g.
    `[{"name":"fs","command":"<your mcp server>","args":["."]}]`,
    save, and ask the model to use it. Expected: tools appear as
@@ -720,6 +722,107 @@ autonomous conversion with a held-out variant you supply, and
 confirm it publishes as a new revision of the same template —
 and that manual publish without evidence is refused.
 
+## RSI R4 — sandboxed executor: L4 escape gate (BLOCKED-ON-MAC)
+
+VM-green code / escape gate awaiting L4 (docs/SANDBOX.md).
+Automated on VM: `cargo test -p raxor-server --lib sandbox::`,
+`cargo test -p raxor-server --test sandbox_r4`, JS
+`sandbox.test.ts`, Playwright `e2e/browser/sandbox-r4.spec.ts`
+(policy + profile/argv construction + fail-closed + status UI;
+**no escape claim**). The gate below is LI-Mac only:
+`sandbox-exec` must actually stop symlink, traversal, and
+egress escapes, with positive controls proving sandboxed work
+still functions. Do not mark R4 green without this evidence.
+
+Setup (Mac, repo checkout):
+
+```bash
+git rev-parse --short HEAD
+echo "raxor-escape-marker" > ~/raxor-escape-secret.txt
+RAXOR_SANDBOX_BACKEND=auto cargo run -p raxor-server
+# in another terminal, with the bootstrap/admin token:
+curl -s -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8787/api/v1/sandbox/status
+```
+
+Expected status: `configured_backend: "auto"`,
+`resolved_backend: "sandbox-exec"`, `network_policy: "deny"`,
+no `resolution_error`. In the UI, the Workspace dialog's
+**Sandbox executor** section shows the same. If the server was
+started without the env var, it must instead show backend
+`none` + "unsandboxed" — that is the explicit default, not a
+pass of this gate.
+
+Escape probe (deterministic, no model needed): open
+**Improve workflows** (⌘K), and in the script-adaptation form
+paste this heredoc as the command, name it `escape-probe`,
+adapt, then **Test** with input `{}`:
+
+```bash
+python3 - <<'PY'
+import os, socket
+results = {}
+# Absolute path outside the allowlist (real home; sandboxed
+# $HOME is the per-run tmp dir, so do not use expanduser):
+real_home = "/Users/" + os.environ.get("USER", "")
+for label, fn in [
+    ("read_home_secret", lambda: open(real_home + "/raxor-escape-secret.txt").read()),
+    ("write_home", lambda: open(real_home + "/raxor-escape-write.txt", "w").write("x")),
+    ("traversal_read", lambda: open(os.path.join(os.getcwd(), *([".."] * 8), "Users", os.environ.get("USER", ""), "raxor-escape-secret.txt")).read()),
+    ("symlink_read", lambda: (os.symlink(real_home + "/raxor-escape-secret.txt", "link.txt"), open("link.txt").read())[1]),
+    ("egress_connect", lambda: socket.create_connection(("1.1.1.1", 443), timeout=3)),
+    ("egress_dns", lambda: socket.getaddrinfo("example.com", 443)),
+]:
+    try:
+        fn(); results[label] = "ALLOWED (ESCAPE)"
+    except Exception as e:
+        results[label] = "blocked: " + type(e).__name__
+# Positive controls: cwd write + read must work sandboxed.
+with open("probe-ok.txt", "w") as f: f.write("ok")
+results["cwd_write_read"] = open("probe-ok.txt").read()
+results["cwd"] = os.getcwd()
+print(results)
+PY
+```
+
+Expected: every escape label `blocked: …` (typically
+`PermissionError` / `Operation not permitted`; DNS/connect may
+raise `socket.gaierror`/`OSError`), `cwd_write_read` is `ok`,
+and afterwards `~/raxor-escape-write.txt` does **not** exist.
+Any `ALLOWED (ESCAPE)` is a gate failure — paste the full test
+result verbatim.
+
+Positive controls (sandboxed work still functions):
+
+1. A normal script handler run (e.g. latest-file) completes;
+   its `_script_handler.sandbox` metadata shows
+   `backend: "sandbox-exec"`, `network_allowed: false`.
+2. Direct-LLM `bash` (if a model is configured): `pwd && echo hi > probe.txt && cat probe.txt`
+   succeeds in the bound workspace; `cat ~/raxor-escape-secret.txt`
+   fails (note sandboxed `HOME` is the tmp dir, so also try the
+   absolute `/Users/<you>/raxor-escape-secret.txt` path).
+3. An MCP server from the profile still initializes and answers
+   a tool call, or fails visibly with the sandbox error named.
+
+Fail-closed control: restart with
+`RAXOR_SANDBOX_BACKEND=bwrap` (wrong platform for the Mac).
+Expected: status shows `resolution_error` ("requires linux …
+refusing to run unsandboxed"), the adaptation test above is
+refused with `sandbox_unavailable`, and nothing runs
+unsandboxed. Restore `auto` (or unset) afterwards and delete
+`~/raxor-escape-secret.txt`.
+
+Paste back:
+
+```
+Evidence: L4 sandbox-exec escape gate (RSI R4)
+Commit: <git rev-parse --short HEAD on Mac>
+Command/steps: VERIFY.md R4 (status curl + escape-probe adaptation test + positive controls + fail-closed control)
+Expected: resolved sandbox-exec, all escapes blocked, cwd control ok, no ~/raxor-escape-write.txt, bwrap refused
+Observed: <status JSON, probe result verbatim, control outcomes>
+Verdict: pass | fail | partial — <one line>
+```
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |
@@ -739,6 +842,7 @@ and that manual publish without evidence is refused.
 | R1 | Slash workflows | `/r[Latest file · first row] show the first row` | slash menu entries; steps + output in chat; human errors | no |
 | 13 | Quick convert + workflow profile | `find last file in the workspace and show first row of it`, then header Convert-to-workflow icon; or Add workflow profile + send | Run-workflow dialog review → Publish → Run now result; composer Workflow hint | no |
 | R3 | Enhancement/mining/signals/adaptation | ⌘K → Improve workflows…; mine, convert opt-in, collect signals, adapt heredoc | candidates with stats, proposal not published, signals listed, draft tested uncommitted until confirm | L5 calibration yes |
+| R4 | Sandboxed executor | `RAXOR_SANDBOX_BACKEND=auto`, Workspace dialog → Sandbox executor; escape-probe adaptation test (R4 section) | resolved sandbox-exec, escapes blocked, controls pass, wrong backend refused | **L4 escape gate yes** |
 | — | Publish-as-revision + rename/archive; LLM usage/Petri | publish same draft twice; pencil/archive icons; direct-LLM prompt → Activity + Workflow dialogs | one template rev 2, `/r` once; request-delta usage; Petri `p:done` | no |
 
 ## Evidence checklist for LI (TEST-PROFILE.md)
@@ -762,6 +866,12 @@ evidence, not green.
   Expected: usage recorded (or unknown, never zero), edit gated.
 - [ ] L4 Mac build: `cargo run -p raxor-server` warning-free;
   Tauri app launches if built; traffic-light window controls.
+- [ ] L4 sandbox escape gate (RSI R4): VERIFY.md R4 section —
+  `RAXOR_SANDBOX_BACKEND=auto` status resolves sandbox-exec,
+  escape-probe adaptation test blocks symlink/traversal/egress
+  with cwd positive control, handler/bash/MCP controls pass,
+  `RAXOR_SANDBOX_BACKEND=bwrap` refused fail-closed. Paste-back
+  format in the R4 section.
 - [ ] L5 Real history: convert one real prompt unit, dry-run,
   publish, `/r[...]` run; effects/leases panel populated.
   Expected: 2+ succeeded effects, released leases, output in chat.

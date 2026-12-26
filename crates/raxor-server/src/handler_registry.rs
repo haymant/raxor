@@ -15,14 +15,15 @@
 //! with provenance — archival is not a kill switch for published
 //! revisions.
 //!
-//! Script sandbox (v1, honest limits): env is cleared to an
+//! Script execution (honest limits): env is cleared to an
 //! allowlist, cwd is the bound workspace only when the handler
 //! declares workspace read/write (otherwise an isolated temp dir),
 //! timeout and output caps are enforced by killing the child, and
 //! mutating/workspace-write/external handlers cross a durable
-//! approval gate first. Declared network permission is recorded
-//! for review but NOT OS-enforced (no netns/seccomp); proxy env
-//! vars are stripped unless the handler allowlists them.
+//! approval gate first. Declared network/workspace permissions are
+//! enforced under a sandboxed executor backend (RSI R4,
+//! docs/SANDBOX.md) and recorded-only under the explicit
+//! backend=none; proxy env vars are stripped when egress is denied.
 use crate::auth::AuthIdentity;
 use crate::db::{fetch_all, fetch_one};
 use crate::routes::{err, not_found, ApiError, ApiResult};
@@ -3126,7 +3127,7 @@ pub(crate) async fn execute_script_handler(
     )
     .await;
     let _ = std::fs::remove_dir_all(&temp_dir);
-    let output = result.map_err(|mut f| {
+    let (output, sandbox_summary) = result.map_err(|mut f| {
         if retryable(&f.error_class) {
             f.retryable = true;
         }
@@ -3163,6 +3164,7 @@ pub(crate) async fn execute_script_handler(
                 "commit_sha": pin.commit_sha,
                 "source_hash": pin.source_hash,
                 "approval_id": approval_id,
+                "sandbox": sandbox_summary,
             }),
         );
     }
@@ -3184,49 +3186,82 @@ async fn run_script_process(
     claim: &Claim,
     workspace_root: Option<&FsPath>,
     dry_run: bool,
-) -> Result<Value, HandlerFailure> {
-    let mut cmd = tokio::process::Command::new(spec.language.interpreter());
-    cmd.arg(script_path)
-        .current_dir(cwd)
-        .env_clear()
+) -> Result<(Value, Value), HandlerFailure> {
+    // Env allowlist: executor base (PATH/LANG/TZ/...) + the
+    // declared vars below. Wave B: declared env vars (often
+    // credential-bearing) are never copied into a dry-run
+    // process. RSI R4: spawn through the sandboxed executor —
+    // declared `permissions.network`/`workspace` become the
+    // enforced allowlist under a sandboxed backend, and an
+    // unavailable required sandbox fails closed with
+    // `sandbox_unavailable` instead of running unsandboxed.
+    let mut declared_env: Vec<(String, String)> = Vec::new();
+    if !dry_run {
+        for name in &spec.permissions.env {
+            if let Ok(value) = std::env::var(name) {
+                declared_env.push((name.clone(), value));
+            }
+        }
+    }
+    declared_env.push(("HOME".into(), home_dir.to_string_lossy().to_string()));
+    declared_env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+    declared_env.push(("RAXOR_WORKFLOW_RUN_ID".into(), run_id.to_string()));
+    declared_env.push(("RAXOR_TRANSITION_KEY".into(), claim.transition.key.clone()));
+    declared_env.push(("RAXOR_ATTEMPT".into(), claim.attempt.to_string()));
+    declared_env.push(("RAXOR_HANDLER_KEY".into(), spec.handler_key.clone()));
+    declared_env.push(("RAXOR_HANDLER_COMMIT".into(), pin.commit_sha.clone()));
+    declared_env.push(("RAXOR_HANDLER_SOURCE_HASH".into(), pin.source_hash.clone()));
+    declared_env.push((
+        "RAXOR_DRY_RUN".into(),
+        if dry_run { "1".into() } else { "0".into() },
+    ));
+    if let Some(root) = workspace_root {
+        declared_env.push((
+            "RAXOR_WORKSPACE_ROOT".into(),
+            root.to_string_lossy().to_string(),
+        ));
+    }
+    let mut read_write = vec![home_dir.to_path_buf()];
+    let mut read_only: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(parent) = script_path.parent() {
+        read_only.push(parent.to_path_buf());
+    }
+    if let Some(root) = workspace_root {
+        match spec.permissions.workspace {
+            WorkspacePermission::Write => read_write.push(root.to_path_buf()),
+            WorkspacePermission::Read => read_only.push(root.to_path_buf()),
+            WorkspacePermission::None => {}
+        }
+    }
+    let mut prepared = crate::sandbox::SandboxExecutor::new(st.cfg.sandbox.clone())
+        .prepare(&crate::sandbox::ExecutionRequest {
+            kind: crate::sandbox::ExecutionKind::ScriptHandler,
+            program: spec.language.interpreter().to_string(),
+            args: vec![script_path.to_string_lossy().to_string()],
+            cwd: cwd.to_path_buf(),
+            env: declared_env,
+            fs: crate::sandbox::FsAccess {
+                read_write,
+                read_only,
+            },
+            network_declared: spec.permissions.network,
+            timeout_ms: Some(timeout_ms),
+            max_output_bytes: Some(max_output as u64),
+        })
+        .map_err(|e| failure(e.code, e.message.clone(), false))?;
+    let timeout_ms = prepared.effective_timeout_ms.unwrap_or(timeout_ms);
+    let max_output = prepared
+        .effective_max_output_bytes
+        .map(|cap| cap as usize)
+        .unwrap_or(max_output);
+    let sandbox_summary = prepared.summary.clone();
+    prepared
+        .command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Env allowlist: PATH/LANG/TZ + spec-declared names copied from
-    // the server env when present. Proxy vars are stripped unless
-    // the handler explicitly allowlists them (network permission
-    // itself is declared/recorded, not OS-enforced in v1).
-    for name in ["PATH", "LANG", "TZ"] {
-        if let Ok(value) = std::env::var(name) {
-            cmd.env(name, value);
-        }
-    }
-    if std::env::var_os("PATH").is_none() {
-        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
-    }
-    // Wave B: declared env vars (often credential-bearing) are
-    // never copied into a dry-run sandbox process.
-    if !dry_run {
-        for name in &spec.permissions.env {
-            if let Ok(value) = std::env::var(name) {
-                cmd.env(name, value);
-            }
-        }
-    }
-    cmd.env("HOME", home_dir)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("RAXOR_WORKFLOW_RUN_ID", run_id)
-        .env("RAXOR_TRANSITION_KEY", &claim.transition.key)
-        .env("RAXOR_ATTEMPT", claim.attempt.to_string())
-        .env("RAXOR_HANDLER_KEY", &spec.handler_key)
-        .env("RAXOR_HANDLER_COMMIT", &pin.commit_sha)
-        .env("RAXOR_HANDLER_SOURCE_HASH", &pin.source_hash)
-        .env("RAXOR_DRY_RUN", if dry_run { "1" } else { "0" });
-    if let Some(root) = workspace_root {
-        cmd.env("RAXOR_WORKSPACE_ROOT", root);
-    }
-    let mut child = cmd.spawn().map_err(|e| {
+    let mut child = prepared.command.spawn().map_err(|e| {
         failure(
             "script_error",
             format!(
@@ -3376,7 +3411,7 @@ async fn run_script_process(
             false,
         ));
     }
-    serde_json::from_str::<Value>(text).map_err(|e| {
+    let output = serde_json::from_str::<Value>(text).map_err(|e| {
         failure(
             "script_output_invalid",
             format!(
@@ -3385,7 +3420,8 @@ async fn run_script_process(
             ),
             false,
         )
-    })
+    })?;
+    Ok((output, sandbox_summary))
 }
 
 /// RSI R3 script adaptation commit+pin: the ONLY path that turns a

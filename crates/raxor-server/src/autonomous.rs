@@ -345,7 +345,7 @@ async fn reviser_text(
         return Ok((text, meta));
     }
     let cfg = crate::llm::LlmConfig::from_profile(profile)?;
-    let prepared = crate::llm_tools::prepare_tools(&tools_cfg, root).await?;
+    let prepared = crate::llm_tools::prepare_tools(&tools_cfg, root, &st.cfg.sandbox).await?;
     let offered = prepared.tool_names();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<crate::llm_tools::LoopEvent>(256);
     let ctx = crate::llm_tools::LoopContext {

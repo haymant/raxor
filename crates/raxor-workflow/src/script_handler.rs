@@ -92,13 +92,17 @@ impl WorkspacePermission {
     }
 }
 
-/// Declared permissions. `network` is recorded and shown for review
-/// but NOT OS-enforced in v1 (no netns/seccomp sandbox; proxy env
-/// vars are stripped unless allowlisted in `env`). `workspace`
-/// controls the script cwd: read/write run in the bound workspace
-/// root (the binding is the grant), none runs in an isolated temp
-/// dir. `env` names are copied from the server environment when
-/// present; everything else is cleared.
+/// Declared permissions. Under a sandboxed executor backend
+/// (RSI R4, docs/SANDBOX.md) these become the enforced
+/// allowlist: `network` is honoured only under
+/// `RAXOR_SANDBOX_NETWORK=declared|allow` (deny is the sandboxed
+/// default), `workspace` read is read-only and write is
+/// read/write. Under the default explicit `none` backend they
+/// are recorded/shown for review but not OS-enforced. `workspace`
+/// also controls the script cwd: read/write run in the bound
+/// workspace root (the binding is the grant), none runs in an
+/// isolated temp dir. `env` names are copied from the server
+/// environment when present; everything else is cleared.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HandlerPermissions {
     #[serde(default)]

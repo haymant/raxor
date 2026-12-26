@@ -71,6 +71,7 @@ pub fn document() -> Value {
         "/api/v1/workflow-autonomous-conversions",
         "/api/v1/workflow-autonomous-conversions/{id}",
         "/api/v1/workflow-templates/{id}/enhance",
+        "/api/v1/sandbox/status",
         "/api/v1/workflow-patterns/mine",
         "/api/v1/workflow-patterns",
         "/api/v1/workflow-patterns/{id}/dismiss",

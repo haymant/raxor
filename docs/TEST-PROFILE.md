@@ -72,7 +72,7 @@ Status vocabulary: **green** (all required evidence present) ·
 | Effects/leases wiring | pass | L7 (panel populated on Mac) | VM-green / awaiting LI evidence |
 | Unwired-audit fixes | pass (server 183, Playwright) | L3 usage panel, L7 | VM-green / awaiting LI evidence |
 | RSI R3 enhancement/mining | pass (pure + API workflow_r3 + JS + Playwright workflow-r3) | L5 calibration gate (real-history mining/enhancement), L7 panel | VM-green / awaiting LI evidence |
-| RSI R4 sandboxed executor | not built | L4 escape-test gate (sandbox-exec); VM cannot run bwrap/Docker | not built |
+| RSI R4 sandboxed executor | pass (policy/profile/argv construction, fail-closed, quotas, status API/UI, Playwright sandbox-r4) | L4 escape-test gate (sandbox-exec symlink/traversal/egress, VERIFY.md R4); VM cannot prove Seatbelt behaviour | VM-green code / escape gate BLOCKED-ON-MAC (awaiting LI evidence) |
 | RSI R5 package/install | not built | X6, R4 enforcement evidence | not built |
 | RSI R6 service workflows | not built | L4 port/process under Tauri | not built |
 | RSI R7 marketplace | not built | X7 only if centralised; L5 real package | not built |

@@ -35,6 +35,7 @@ async fn setup() -> (axum::Router, String, std::path::PathBuf) {
         admission_vram_bytes: None,
         admission_allow_unknown: false,
         local_model_margin_bytes: 1536 * 1024 * 1024,
+        sandbox: Default::default(),
     };
     let state = build_state(cfg).await.unwrap();
     let token = std::fs::read_to_string(dir.join("lake/bootstrap-api-key.txt"))
@@ -228,6 +229,7 @@ async fn relative_lake_dir_yields_absolute_acp_cwd() {
         admission_vram_bytes: None,
         admission_allow_unknown: false,
         local_model_margin_bytes: 1536 * 1024 * 1024,
+        sandbox: Default::default(),
     };
     let state = build_state(cfg).await.unwrap();
     assert!(state.cfg.lake_dir.is_absolute(), "lake_dir must absolutize");

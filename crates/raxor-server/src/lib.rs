@@ -16,6 +16,7 @@ pub mod r3;
 pub use raxor_protocol as protocol;
 pub mod remote;
 pub mod routes;
+pub mod sandbox;
 pub mod slash_workflow;
 pub mod telemetry;
 pub mod workflows;
@@ -171,6 +172,7 @@ pub fn router(state: AppState) -> Router {
             post(frontend_mcp::post_call_result),
         )
         .route("/api/v1/health", get(routes::health))
+        .route("/api/v1/sandbox/status", get(sandbox::sandbox_status))
         // WORKFLOW-ADR Slice 1: executable templates/runs (404 when
         // RAXOR_WORKFLOWS=0). Registered before the generic
         // {entity} routes so static segments win.

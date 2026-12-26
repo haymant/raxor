@@ -14,13 +14,16 @@
 //!   containment: `..` traversal and symlink escapes rejected).
 //!   Read/write sizes and tool-result sizes are capped. `bash`
 //!   runs `sh -c` with cwd = root and an environment allowlist.
-//!   Honest limit: `bash` (and MCP servers) are ordinary child
-//!   processes of raxor-server, NOT an OS sandbox — a command the
-//!   user approves can read/write outside the root with the
-//!   server user's permissions and reach the network. The
-//!   containment above binds the file tools and the bash cwd/env,
-//!   and every shell/mutating call passes the approval gate; it
-//!   does not make an approved command safe.
+//!   RSI R4: `bash` and MCP servers spawn through the sandboxed
+//!   executor (`sandbox.rs`, docs/SANDBOX.md). With the default
+//!   explicit `none` backend they remain ordinary child processes
+//!   of raxor-server — an approved command can read/write outside
+//!   the root with the server user's permissions and reach the
+//!   network. With `RAXOR_SANDBOX_BACKEND=auto|sandbox-exec|bwrap`
+//!   the filesystem allowlist (root + per-run tmp), network policy
+//!   (deny by default), env allowlist, and quotas are enforced by
+//!   the OS backend, and an unavailable backend refuses execution
+//!   instead of falling back. Escape evidence is the L4 Mac gate.
 //! - Stdio MCP servers from the profile's `llm_tools_json`
 //!   (`mcp_servers: [{name, command, args, env}]`, env values are
 //!   secret refs only). Tools are namespaced `mcp__<server>__<tool>`
@@ -469,10 +472,11 @@ fn builtin_def(name: &str) -> ToolDef {
             "fs.read",
         ),
         _ => (
-            "Run a shell command with `sh -c` in the bound workspace root. Environment is \
-             an allowlist (PATH/HOME/LANG/TZ/USER/SHELL/TERM + RAXOR_WORKSPACE). Requires \
-             approval. This is not an OS sandbox: an approved command runs with the \
-             server user's permissions.",
+            "Run a shell command with `sh -c` in the bound workspace root, through the \
+             sandboxed executor (backend/policy in the Workspace dialog; default backend \
+             none = not OS-sandboxed, sandboxed backends confine writes to the workspace \
+             + tmp and deny network by default). Environment is an allowlist \
+             (PATH/HOME/LANG/TZ/USER/SHELL/TERM + RAXOR_WORKSPACE). Requires approval.",
             json!({"type": "object", "properties": {
                 "command": {"type": "string"},
                 "timeout_ms": {"type": "integer", "description": "Capped by profile config"},
@@ -494,6 +498,9 @@ fn builtin_def(name: &str) -> ToolDef {
 // ---------- stdio MCP client ----------
 
 struct McpClient {
+    /// Executor guard: holds the per-run sandbox tmp dir for the
+    /// server's lifetime (removed on drop).
+    _sandbox: crate::sandbox::PreparedCommand,
     child: tokio::process::Child,
     stdin: tokio::process::ChildStdin,
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
@@ -502,28 +509,48 @@ struct McpClient {
 }
 
 impl McpClient {
-    async fn spawn(config: &McpServerConfig, cwd: &Path) -> Result<(Self, Vec<Value>), String> {
-        let mut cmd = tokio::process::Command::new(&config.command);
-        cmd.args(&config.args)
-            .current_dir(cwd)
-            .env_clear()
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
-            .kill_on_drop(true);
-        for name in ["PATH", "HOME", "LANG", "TZ", "USER", "SHELL", "TERM"] {
-            if let Ok(value) = std::env::var(name) {
-                cmd.env(name, value);
-            }
-        }
+    async fn spawn(
+        config: &McpServerConfig,
+        cwd: &Path,
+        root: Option<&Path>,
+        policy: &crate::sandbox::SandboxPolicy,
+    ) -> Result<(Self, Vec<Value>), String> {
+        // RSI R4: MCP servers spawn through the sandboxed
+        // executor; declared env is secret refs only, resolved
+        // here and passed as the caller env allowlist.
+        let mut declared_env: Vec<(String, String)> = Vec::new();
         for (var, secret_ref) in &config.env {
             let value = crate::llm::resolve_secret_ref(Some(secret_ref))
                 .map_err(|e| format!("mcp server {}: env.{var}: {e}", config.name))?;
             if let Some(value) = value {
-                cmd.env(var, value);
+                declared_env.push((var.clone(), value));
             }
         }
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut prepared = crate::sandbox::SandboxExecutor::new(policy.clone())
+            .prepare(&crate::sandbox::ExecutionRequest {
+                kind: crate::sandbox::ExecutionKind::McpServer,
+                program: config.command.clone(),
+                args: config.args.clone(),
+                cwd: cwd.to_path_buf(),
+                env: declared_env,
+                fs: crate::sandbox::FsAccess {
+                    // No bound root: only the executor tmp dir is
+                    // writable (never the whole system temp dir).
+                    read_write: root.map(|r| vec![r.to_path_buf()]).unwrap_or_default(),
+                    read_only: vec![],
+                },
+                network_declared: false,
+                timeout_ms: None,
+                max_output_bytes: None,
+            })
+            .map_err(|e| format!("mcp server {}: {e}", config.name))?;
+        prepared
+            .command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true);
+        let mut child = prepared.command.spawn().map_err(|e| {
             format!(
                 "mcp server {}: failed to spawn {:?}: {e} — check the command is \
                  installed and on PATH where raxor-server runs",
@@ -533,6 +560,7 @@ impl McpClient {
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let mut client = McpClient {
+            _sandbox: prepared,
             child,
             stdin,
             lines: BufReader::new(stdout).lines(),
@@ -699,6 +727,8 @@ impl Drop for McpClient {
 pub struct PreparedTools {
     pub defs: Vec<ToolDef>,
     pub root: Option<PathBuf>,
+    /// RSI R4 executor policy for bash/MCP spawns in this run.
+    pub sandbox: crate::sandbox::SandboxPolicy,
     /// Human-readable notes (e.g. builtins withheld: no root).
     pub notes: Vec<String>,
     mcp_clients: HashMap<String, Arc<tokio::sync::Mutex<McpClient>>>,
@@ -738,10 +768,12 @@ fn sanitize_tool_name(raw: &str) -> String {
 pub async fn prepare_tools(
     cfg: &LlmToolsConfig,
     root: Option<PathBuf>,
+    sandbox: &crate::sandbox::SandboxPolicy,
 ) -> Result<PreparedTools, String> {
     let mut prepared = PreparedTools {
         defs: Vec::new(),
         root: root.clone(),
+        sandbox: sandbox.clone(),
         notes: Vec::new(),
         mcp_clients: HashMap::new(),
     };
@@ -762,7 +794,7 @@ pub async fn prepare_tools(
     }
     let cwd = root.clone().unwrap_or_else(std::env::temp_dir);
     for server in cfg.mcp_servers.iter().filter(|s| s.enabled) {
-        let (client, tools) = McpClient::spawn(server, &cwd).await?;
+        let (client, tools) = McpClient::spawn(server, &cwd, root.as_deref(), sandbox).await?;
         for tool in &tools {
             let Some(remote_name) = tool["name"].as_str().filter(|n| !n.is_empty()) else {
                 continue;
@@ -1342,41 +1374,61 @@ async fn tool_bash(
     args: &Value,
     cfg: &LlmToolsConfig,
     cancel: &AtomicBool,
+    policy: &crate::sandbox::SandboxPolicy,
 ) -> ToolOutcome {
     let command = match arg_str(args, "command") {
         Ok(c) if !c.trim().is_empty() => c.to_string(),
         _ => return ToolOutcome::err("command must be a non-empty string".into()),
     };
-    let timeout_ms = args["timeout_ms"]
+    let requested_timeout_ms = args["timeout_ms"]
         .as_u64()
         .unwrap_or(cfg.bash_timeout_ms)
         .clamp(100, cfg.bash_timeout_ms);
-    let mut cmd = tokio::process::Command::new("sh");
-    cmd.arg("-c")
-        .arg(&command)
-        .current_dir(root)
-        .env_clear()
+    // RSI R4: spawn through the sandboxed executor (fail-closed
+    // when policy requires a sandbox that is unavailable).
+    let mut prepared = match crate::sandbox::SandboxExecutor::new(policy.clone()).prepare(
+        &crate::sandbox::ExecutionRequest {
+            kind: crate::sandbox::ExecutionKind::Bash,
+            program: "sh".into(),
+            args: vec!["-c".into(), command],
+            cwd: root.to_path_buf(),
+            env: vec![("RAXOR_WORKSPACE".into(), root.to_string_lossy().to_string())],
+            fs: crate::sandbox::FsAccess {
+                read_write: vec![root.to_path_buf()],
+                read_only: vec![],
+            },
+            network_declared: false,
+            timeout_ms: Some(requested_timeout_ms),
+            max_output_bytes: Some(MAX_BASH_OUTPUT_BYTES as u64),
+        },
+    ) {
+        Ok(prepared) => prepared,
+        Err(e) => return ToolOutcome::err(e.to_string()),
+    };
+    let timeout_ms = prepared
+        .effective_timeout_ms
+        .unwrap_or(requested_timeout_ms);
+    let output_cap = prepared
+        .effective_max_output_bytes
+        .map(|cap| cap as usize)
+        .unwrap_or(MAX_BASH_OUTPUT_BYTES);
+    prepared
+        .command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    for name in ["PATH", "HOME", "LANG", "TZ", "USER", "SHELL", "TERM"] {
-        if let Ok(value) = std::env::var(name) {
-            cmd.env(name, value);
-        }
-    }
-    cmd.env("RAXOR_WORKSPACE", root);
     #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = match cmd.spawn() {
+    prepared.command.process_group(0);
+    let mut child = match prepared.command.spawn() {
         Ok(c) => c,
         Err(e) => return ToolOutcome::err(format!("failed to spawn sh: {e}")),
     };
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let out_task = tokio::spawn(read_capped(stdout, MAX_BASH_OUTPUT_BYTES));
-    let err_task = tokio::spawn(read_capped(stderr, MAX_BASH_OUTPUT_BYTES));
+    let out_task = tokio::spawn(read_capped(stdout, output_cap));
+    let err_task = tokio::spawn(read_capped(stderr, output_cap));
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut timed_out = false;
     let mut cancelled = false;
@@ -1418,9 +1470,7 @@ async fn tool_bash(
     if !stdout_text.is_empty() {
         content.push_str(&stdout_text);
         if out_trunc {
-            content.push_str(&format!(
-                "\n[stdout truncated at {MAX_BASH_OUTPUT_BYTES} bytes]"
-            ));
+            content.push_str(&format!("\n[stdout truncated at {output_cap} bytes]"));
         }
     }
     if !stderr_text.is_empty() {
@@ -1430,9 +1480,7 @@ async fn tool_bash(
         content.push_str("[stderr]\n");
         content.push_str(&stderr_text);
         if err_trunc {
-            content.push_str(&format!(
-                "\n[stderr truncated at {MAX_BASH_OUTPUT_BYTES} bytes]"
-            ));
+            content.push_str(&format!("\n[stderr truncated at {output_cap} bytes]"));
         }
     }
     let code = status.and_then(|s| s.code());
@@ -2543,7 +2591,7 @@ async fn execute_tool(
                 "edit" => tool_edit(root, args),
                 "grep" => tool_grep(root, args, cancel),
                 "glob" => tool_glob(root, args, cancel),
-                "bash" => tool_bash(root, args, cfg, cancel).await,
+                "bash" => tool_bash(root, args, cfg, cancel, &prepared.sandbox).await,
                 other => ToolOutcome::err(format!("unknown builtin tool {other:?}")),
             }
         }

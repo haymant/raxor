@@ -1054,31 +1054,52 @@ async fn run_adaptation_test(
         "input": test_input, "args": {}, "params": {},
         "inputs": {}, "context": {"adaptation_test": true},
     });
-    let mut cmd = tokio::process::Command::new(interpreter);
-    cmd.arg(dir.join(entry))
-        .current_dir(&dir)
-        .env_clear()
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("HOME", &dir)
+    // RSI R4: adaptation tests run untrusted adapted code, so
+    // they spawn through the sandboxed executor too (fail-closed
+    // when policy requires an unavailable sandbox).
+    let mut prepared = match crate::sandbox::SandboxExecutor::new(st.cfg.sandbox.clone()).prepare(
+        &crate::sandbox::ExecutionRequest {
+            kind: crate::sandbox::ExecutionKind::AdaptationTest,
+            program: interpreter.to_string(),
+            args: vec![dir.join(entry).to_string_lossy().to_string()],
+            cwd: dir.clone(),
+            env: vec![("HOME".into(), dir.to_string_lossy().to_string())],
+            fs: crate::sandbox::FsAccess {
+                read_write: vec![dir.clone()],
+                read_only: vec![],
+            },
+            network_declared: false,
+            timeout_ms: Some(15_000),
+            max_output_bytes: None,
+        },
+    ) {
+        Ok(prepared) => prepared,
+        Err(e) => {
+            return json!({"passed": false, "error": e.to_string()});
+        }
+    };
+    let timeout = Duration::from_millis(prepared.effective_timeout_ms.unwrap_or(15_000));
+    prepared
+        .command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     let run = async {
-        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let mut child = prepared.command.spawn().map_err(|e| e.to_string())?;
         if let Some(mut stdin) = child.stdin.take() {
             use tokio::io::AsyncWriteExt;
             let _ = stdin.write_all(envelope.to_string().as_bytes()).await;
         }
         child.wait_with_output().await.map_err(|e| e.to_string())
     };
-    let output = match tokio::time::timeout(Duration::from_secs(15), run).await {
+    let output = match tokio::time::timeout(timeout, run).await {
         Ok(Ok(out)) => out,
         Ok(Err(e)) => {
             return json!({"passed": false, "error": format!("spawn failed: {e}")});
         }
         Err(_) => {
-            return json!({"passed": false, "error": "adapted script timed out after 15s"});
+            return json!({"passed": false, "error": format!("adapted script timed out after {}ms", timeout.as_millis())});
         }
     };
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();

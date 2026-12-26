@@ -5471,7 +5471,7 @@ async fn execute_llm_agent_task(
             .await;
         }
     };
-    let prepared = match crate::llm_tools::prepare_tools(&tools_cfg, root).await {
+    let prepared = match crate::llm_tools::prepare_tools(&tools_cfg, root, &st.cfg.sandbox).await {
         Ok(prepared) => prepared,
         Err(message) => {
             finish_provider("failed").await;

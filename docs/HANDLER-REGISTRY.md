@@ -238,15 +238,21 @@ Absent on builtin transitions and pre-registry templates.
   `script_timeout`, `script_output_invalid`, `output_too_large`,
   `cancelled`, `internal`.
 
-### Sandbox limits (v1, honest)
+### Sandbox limits (RSI R4, honest)
 
-There is **no OS sandbox**: no netns/seccomp/landlock. Declared
-`network` permission is recorded and shown for review but **not
-enforced** — a script can open sockets if the host can; only
-proxy env vars are stripped (unless allowlisted). Workspace
-`read` is likewise a cwd convention, not a read-only mount: a
-script can write anywhere the server user can. The controls that
-do apply are the approval gate, env clearing, cwd choice,
-timeout, output caps, and pinning to reviewed source. Treat
-handler repos as code you trust to run as the server user; review
-pending diffs (source is in the handler detail) before confirming.
+Script handlers spawn through the sandboxed executor
+(docs/SANDBOX.md). With the default explicit
+`RAXOR_SANDBOX_BACKEND=none` there is **no OS sandbox**: declared
+`network`/`workspace` permissions are recorded and shown for
+review but not OS-enforced, and a script runs as the server
+user. With `RAXOR_SANDBOX_BACKEND=auto|sandbox-exec|bwrap` the
+declared permissions become the enforced allowlist (workspace
+`read` is read-only, `write` is read/write, network denied
+unless `RAXOR_SANDBOX_NETWORK=declared|allow`), quotas and the
+env allowlist apply, and an unavailable backend refuses
+execution (`sandbox_unavailable`) instead of falling back.
+Escape evidence for `sandbox-exec` is the L4 Mac gate
+(docs/VERIFY.md R4) — not yet claimed. Either way: review
+pending diffs (source is in the handler detail) before
+confirming, and keep the approval gate, timeout, output caps,
+and pinning to reviewed source.

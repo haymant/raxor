@@ -161,14 +161,20 @@ reads/writes and tool results are size-capped; `bash` runs
 (PATH/HOME/LANG/TZ/USER/SHELL/TERM + `RAXOR_WORKSPACE`), output
 caps, and a timeout that kills the process group.
 
-**Honest sandbox limit:** `bash` and MCP servers are ordinary
-child processes of raxor-server, not an OS sandbox. An approved
-command runs with the server user's permissions and can read/write
-outside the root and reach the network. Containment binds the
-file tools and the bash cwd/env; the approval gate is the control
-for shell/mutating calls. There is a TOCTOU window between path
-resolution and file access if another process swaps symlinks
-concurrently.
+**Honest sandbox limit:** `bash` and MCP servers spawn through
+the sandboxed executor (docs/SANDBOX.md). Under the default
+explicit `RAXOR_SANDBOX_BACKEND=none` they are ordinary child
+processes of raxor-server: an approved command runs with the
+server user's permissions and can read/write outside the root
+and reach the network. Under
+`RAXOR_SANDBOX_BACKEND=auto|sandbox-exec|bwrap` writes are
+confined to the root + per-run tmp, network is denied by
+default, quotas/env allowlist apply, and an unavailable backend
+refuses execution instead of falling back. Escape evidence is
+the L4 Mac gate (docs/VERIFY.md R4), not yet claimed. The file
+tools keep canonical containment either way; there is a TOCTOU
+window between path resolution and file access if another
+process swaps symlinks concurrently.
 
 ### Approvals and grants
 

@@ -295,6 +295,7 @@ async fn setup() -> (Router, String, AppState, std::path::PathBuf) {
         admission_vram_bytes: None,
         admission_allow_unknown: false,
         local_model_margin_bytes: 1536 * 1024 * 1024,
+        sandbox: Default::default(),
     };
     let state = build_state(cfg).await.unwrap();
     let token = std::fs::read_to_string(dir.join("lake/bootstrap-api-key.txt"))

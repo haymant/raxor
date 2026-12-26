@@ -3916,7 +3916,9 @@ async fn run_llm_profile_ag_ui(
         let root =
             crate::llm_tools::bound_root(&st, workspace_id.as_deref(), worktree_id.as_deref())
                 .await;
-        let prepared = match crate::llm_tools::prepare_tools(&tools_cfg, root).await {
+        let prepared = match crate::llm_tools::prepare_tools(&tools_cfg, root, &st.cfg.sandbox)
+            .await
+        {
             Ok(prepared) => prepared,
             Err(message) => {
                 emitter
