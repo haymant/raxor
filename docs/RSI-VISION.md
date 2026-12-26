@@ -1,0 +1,100 @@
+# RAXOR as an RSI agent — vision assessment
+
+Status: assessment only (2026-12-26), no implementation authorised by this
+document. Baseline: `1dcae39` (agent tool loop + dry-run + autonomous
+conversion). Reference: pi coding agent (earendil-works/pi) — minimal core,
+extensions/skills/prompt templates/themes bundled as packages shared via
+npm/git, `pi install npm:<pkg>`, no built-in permission system, sandboxing
+external (Docker/micro-VM/OpenShell). Pi extensions run with full user
+permissions; that is the trust model RAXOR deliberately does **not** copy.
+
+## The vision in one line
+
+RAXOR = small trusted core (agent loop + Petri workflow engine + grants)
+that recursively improves itself by turning its own history into validated,
+versioned, shareable workflows — where "improvement" lands as data
+(workflows/handlers) under review gates, never as silent self-modification
+of the core binary.
+
+That last clause is what makes RSI practical here: the recursion is over
+artifacts with provenance, equivalence evidence, and rollback, not over
+unreviewed code. Every wave below preserves it.
+
+## Point-by-point practicality and distance
+
+| # | Vision point | Practicality | Distance | Evidence / gap |
+|---|---|---|---|---|
+| 1 | Core loop + core tools like pi | High — done in substance | **Have (partial polish)** | Wave A `3072391`: function-calling loop, builtin read/write/edit/grep/glob/bash under grants/approvals (`crates/raxor-server/src/llm.rs`, `llm_tools.rs`), stdio MCP client, compaction, usage. Vs pi: RAXOR core is heavier (server+DB+UI) but permissioned — a feature, not a gap. Missing vs pi: hot-reloadable in-process extensions (by design — see 5), multi-provider breadth (OpenAI-compatible only; pi-ai has 20+), TUI. |
+| 2 | Workflow registry → marketplace like pi packages | High for registry; marketplace is a trust problem, not a tech problem | **Partial** | Have: git handler registry, local repo auto-init, namespace dirs, per-handler `handler.toml`, pinned commit+hash, merge strategy (`handler_registry.rs`, `docs/HANDLER-REGISTRY.md`), workflow export/import, immutable revisions. Missing: package format bundling workflow+handlers+skills+prompts as one installable unit, install/update/remove UX, signing/provenance attestation, capability manifest review at install, discovery index. Pi's model (npm/git, full permissions, "review before installing") is exactly what RAXOR must improve on: install = grant review against declared effect classes. |
+| 3 | Learn/convert history → new or enhanced workflows | High for conversion; "enhance existing" and proactive learning are the frontier | **Partial, closest to done** | Have: deterministic conversion compiler with provenance (`crates/raxor-workflow/src/conversion.rs`), LLM-draft validation, dry-run equivalence + bounded repair + publish-on-pass (`autonomous.rs`, `docs/WORKFLOW-AUTONOMOUS.md`). Missing: (a) enhancement loop — diff a new conversion against an existing workflow and propose a revision, not just a new template; (b) pattern mining across many conversations (recurring tool sequences → candidate workflow) with frequency/success stats; (c) outcome feedback — runs that fail or get edited feed back as repair signals; (d) script-handler drafting that actually adapts heredocs to the stdin/JSON contract and commits/pins them (today: annotation only). |
+| 4 | Static Petri validation / dynamic testing / future proof (rattle-like) | Static: high. Dynamic: have. Proof: research-grade, scoped claims only | **Partial** | Have: structural validation (`validate_template*`), effect-class invariants, guard AST, dry-run dynamic testing with pinned input + equivalence. Missing static analyses that are cheap and valuable: reachability/dead transitions, unbounded token accumulation, join-policy liveness (can this net deadlock?), guard satisfiability, effect-class dataflow (does a readonly claim hold transitively?). Colored-net state-space exploration is feasible for bounded nets; unbounded/agent_task transitions make full verification undecidable in general — the honest claim is "verified properties over the deterministic skeleton, agent steps as opaque transitions with contracts". A rattle-style verified language is a multi-year research bet; the practical path is contracts + property tests + state-space checks on the skeleton. |
+| 5 | Workflow as anything: web app, backend service, sandbox dev env; sandboxed bash/MCP as workflow, not core | High for service/sandbox shapes; "anything" needs lifecycle, not just execution | **Partial** | Have: deterministic + agent_task transitions, script handlers (py/ts/bash), dry-run sandbox (git worktree/copy), frontend-tools MCP. Missing: long-running workflow instances (service lifecycle: start/stop/health/restart, ports, logs), resource quotas, real OS sandboxing (today bash/MCP run as server user — the known gap), container/micro-VM executor backend, artifact serving (a workflow that produces a web app needs preview/hosting). This is the correct place for sandboxing: an executor backend behind the handler interface, so core stays small like pi. |
+| 6 | Slash `/r[workflow](named params) free text` | Very high — smallest item, do first | **Missing (small)** | Have: slash-command surfacing from ACP agents, workflow dropdown+Run, params with defaults. Missing: composer parser for `/r name(k=v,…) free text`, autocomplete over registry, free-text binding (to a designated prompt param or agent_task context), error UX for unknown workflow/params. Days, not weeks. |
+
+## Risks
+
+- **Self-modification safety.** The recursion must never let a workflow
+  modify the core, its own grants, or the validator. Learned artifacts are
+  data; publishing requires equivalence evidence or human review; grants
+  are never self-granted. Autonomous publish stays limited to
+  deterministic, fully-proven (non-mocked) conversions.
+- **Provenance.** Every learned workflow carries source scope/hash, dry-run
+  evidence, judge scores, and repair history (partly have). Marketplace
+  packages need the same plus signer identity and reproducible content
+  hashes, or "learned from history" becomes un-auditable.
+- **Sandbox escape.** Bash/MCP/script handlers currently run as the server
+  user with containment checks that have a known symlink TOCTOU window.
+  Marketplace + RSI multiply the value of escape; OS-level sandbox
+  (container/micro-VM/landlock+seccomp class) is a prerequisite for
+  installing third-party packages, not a follow-up.
+- **Marketplace trust.** Pi's answer is "review it yourself, full
+  permissions". RAXOR's differentiator must be capability manifests:
+  declared effect classes, network/filesystem reach, and install-time grant
+  review, enforced at runtime. Without enforcement, manifests are theatre.
+- **Equivalence gaming.** A fuzzy judge can be satisfied by outputs that
+  look right; repair loops can overfit to the pinned input. Mitigate:
+  held-out variant inputs, exact checks wherever deterministic, judge
+  inconclusive ≠ pass (already), human publish for anything side-effecting.
+- **Drift/ossification.** Learned workflows freeze yesterday's method.
+  Outcome feedback (point 3c) and revision proposals keep them current;
+  stale-workflow detection (handler pins behind, repeated failures) should
+  surface, not silently run.
+
+## Phased roadmap (gates, not dates)
+
+- **R1 — `/r` slash invocation + registry autocomplete.** Gate: Playwright
+  e2e parse/run/unknown-param errors; no new permissions surface.
+- **R2 — Static Petri analyses.** Reachability, deadlock/liveness on the
+  deterministic skeleton, guard satisfiability, transitive effect check.
+  Gate: analysis results in conversion review + publish gate; property
+  tests over generated nets.
+- **R3 — Enhancement + pattern mining.** Convert-against-existing diff →
+  revision proposal; recurring-sequence mining with stats; outcome
+  feedback into repair. Gate: equivalence evidence required same as new
+  workflows; mining proposals are opt-in, never auto-published.
+- **R4 — Sandboxed executor backend.** Container/micro-VM execution for
+  bash/MCP/script handlers behind existing handler interface; quotas,
+  network policy. Gate: escape tests (symlink, path traversal, network
+  egress) pass; core tools unchanged.
+- **R5 — Package format + install UX.** Bundle workflow+handlers+skills+
+  prompts, capability manifest, signed content hashes, install = grant
+  review. Gate: third-party package cannot exceed declared effects in
+  tests. Depends on R4.
+- **R6 — Service workflows.** Long-running instances, health/logs/ports,
+  artifact preview. Gate: lifecycle e2e; resource quotas enforced.
+- **R7 — Marketplace/discovery.** Index over git/npm-style sources with
+  provenance display. Gate: R5 trust model proven locally first; no
+  central hosting required initially (federated git registries).
+- **Research track (parallel, uncommitted):** contract language for
+  transitions, state-space verification of bounded colored nets,
+  rattle-like verified subset. Gate: scoped, checkable claims only.
+
+## Verdict
+
+Practical, and closer than it sounds: points 1 and 3 are substantially
+built, 6 is small, 4-static and 2-registry are extensions of existing
+machinery. The genuinely hard parts are the trust stack (R4+R5) that a
+marketplace and self-improvement demand, and honest scoping of proof
+claims. RAXOR's advantage over pi is precisely the permissioned,
+provenance-carrying core; the RSI loop is safe exactly to the extent that
+core stays small, trusted, and outside the recursion.
