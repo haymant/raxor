@@ -23,6 +23,11 @@ pub struct AuthIdentity {
 fn required_scope(method: &Method, path: &str) -> &'static str {
     if path.starts_with("/api/v1/api-keys") {
         "admin"
+    } else if *method != Method::GET && path.starts_with("/api/v1/packages") {
+        // RSI R5: exporting/installing/updating/removing a package
+        // (and generating the signing key) is an approve-scope
+        // grant decision, not a plain run action.
+        "approve"
     } else if *method != Method::GET && path.starts_with("/api/v1/workflow-templates") {
         // WORKFLOW-ADR §13: authoring/publishing a template is a
         // separate authorization from running one (run scope below).

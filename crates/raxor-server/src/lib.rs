@@ -12,6 +12,7 @@ pub mod handler_registry;
 pub mod llm;
 pub mod llm_tools;
 pub mod openapi;
+pub mod packages;
 pub mod r3;
 pub use raxor_protocol as protocol;
 pub mod remote;
@@ -173,6 +174,32 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/health", get(routes::health))
         .route("/api/v1/sandbox/status", get(sandbox::sandbox_status))
+        // RSI R5 packages (docs/PACKAGES.md): signed bundles,
+        // install = grant review. Static segments before {id}.
+        .route(
+            "/api/v1/packages/signing-key",
+            get(packages::get_signing_key),
+        )
+        .route(
+            "/api/v1/packages/signing-key/generate",
+            post(packages::generate_signing_key),
+        )
+        .route("/api/v1/packages/export", post(packages::export_package))
+        .route("/api/v1/packages/preview", post(packages::preview_package))
+        .route("/api/v1/packages/install", post(packages::install_package))
+        .route("/api/v1/packages", get(packages::list_packages))
+        .route(
+            "/api/v1/packages/{id}",
+            get(packages::get_package).delete(packages::remove_package),
+        )
+        .route(
+            "/api/v1/packages/{id}/update",
+            post(packages::update_package),
+        )
+        .route(
+            "/api/v1/packages/{id}/export",
+            get(packages::export_installed_package),
+        )
         // WORKFLOW-ADR Slice 1: executable templates/runs (404 when
         // RAXOR_WORKFLOWS=0). Registered before the generic
         // {entity} routes so static segments win.

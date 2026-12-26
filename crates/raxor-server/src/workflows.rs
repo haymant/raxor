@@ -3654,6 +3654,10 @@ async fn execute_handler_live(
     ctx: &EvalContext<'_>,
 ) -> Result<Value, HandlerFailure> {
     let transition = &claim.transition;
+    // RSI R5: a package-installed transition may not exceed the
+    // capabilities granted at install review (subset of the
+    // signed manifest); removed/denied packages refuse here.
+    crate::packages::enforce_package_grant(st, run_id, transition).await?;
     let output = if transition.handler_key == "raxor.agent_task" {
         // Wave R1: agent tasks route through the ACP executor
         // adapter (TaskExecutor start/attach/cancel/inspect/

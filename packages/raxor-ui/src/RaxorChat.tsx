@@ -28,7 +28,7 @@ import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
   Activity, Archive, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
   ChevronRight, Copy, Download, Ellipsis, FolderGit2, History, ListPlus,
-  BookMarked, BrainCircuit, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Paperclip, PlugZap, Plus, RefreshCw,
+  BookMarked, BrainCircuit, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Package, Paperclip, PlugZap, Plus, RefreshCw,
   PanelTopClose, PanelTopOpen, PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
   Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
@@ -78,6 +78,7 @@ import {
 import { HandlerRegistryPanel } from "./handlers.js";
 import { R3Panel } from "./r3.js";
 import { SandboxPanel } from "./sandbox.js";
+import { PackagesPanel } from "./packages.js";
 import { GenerativeView, SourcesView } from "./dataparts.js";
 import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
@@ -2092,7 +2093,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
          { id: "handlers" as RaxorDialogId, title: "Handlers",
            icon: <Blocks size={15} />, w: 880, h: 700 },
          { id: "improve" as RaxorDialogId, title: "Improve workflows",
-           icon: <WandSparkles size={15} />, w: 720, h: 680 }]
+           icon: <WandSparkles size={15} />, w: 720, h: 680 },
+         { id: "packages" as RaxorDialogId, title: "Packages",
+           icon: <Package size={15} />, w: 760, h: 720 }]
       : []),
     { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
@@ -2401,6 +2404,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     improve: status === "connected" && workflowsEnabled
       ? <R3Panel rest={rest} />
       : notConnected,
+    packages: status === "connected" && workflowsEnabled
+      ? <PackagesPanel rest={rest} />
+      : notConnected,
     artifacts: status === "connected"
       ? <ArtifactsPanel rest={rest} conversationId={conversationId} bare />
       : notConnected,
@@ -2475,6 +2481,10 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             hint: "Mined patterns, outcome signals, script adaptation (RSI R3)",
             icon: <WandSparkles size={15} />,
             run: () => openDialog("improve") },
+          { id: "packages", label: "Packages…",
+            hint: "Signed workflow packages, install grant review (RSI R5)",
+            icon: <Package size={15} />,
+            run: () => openDialog("packages") },
         ] : []),
         { id: "dlg-prompts", label: "Open prompt library", run: () => openDialog("prompts") },
         // B7: insert a saved prompt into the composer via ⌘K

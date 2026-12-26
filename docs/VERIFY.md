@@ -823,6 +823,24 @@ Observed: <status JSON, probe result verbatim, control outcomes>
 Verdict: pass | fail | partial — <one line>
 ```
 
+## RSI R5 — packages: signed bundles, install grant review
+
+VM-green / awaiting R4 L4 + X6 (docs/PACKAGES.md). Automated:
+`cargo test -p raxor-workflow package::`,
+`cargo test -p raxor-server --test package_r5`, JS
+`packages.test.ts`, Playwright `e2e/browser/packages-r5.spec.ts`
+(export → preview → approve with declared grants → provenance;
+tampered bundle flagged with approve disabled; excess grant
+rejected by the API; deny and remove). On the Mac (L7 + X6
+evidence): open **Packages** (⌘K), generate the signing key,
+export one of your real workflows as a package, install it back
+through the grant review, and run the installed template.
+Confirm the custody choice: local lake key file (0600) or
+`RAXOR_PACKAGE_SIGNING_KEY_REF=env:NAME` — or ask for
+Sigstore/keyless (X6). Enforcement of a granted handler's
+network/workspace reach still depends on the R4 L4 escape gate
+above; do not mark R5 green without it.
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |
@@ -842,6 +860,7 @@ Verdict: pass | fail | partial — <one line>
 | R1 | Slash workflows | `/r[Latest file · first row] show the first row` | slash menu entries; steps + output in chat; human errors | no |
 | 13 | Quick convert + workflow profile | `find last file in the workspace and show first row of it`, then header Convert-to-workflow icon; or Add workflow profile + send | Run-workflow dialog review → Publish → Run now result; composer Workflow hint | no |
 | R3 | Enhancement/mining/signals/adaptation | ⌘K → Improve workflows…; mine, convert opt-in, collect signals, adapt heredoc | candidates with stats, proposal not published, signals listed, draft tested uncommitted until confirm | L5 calibration yes |
+| R5 | Packages | ⌘K → Packages; export, preview grant review, approve/deny, tamper a bundle | installed provenance (signer/fingerprint/digest/grants); tampered/unsigned/excess refused | **R4 L4 + X6 yes** |
 | R4 | Sandboxed executor | `RAXOR_SANDBOX_BACKEND=auto`, Workspace dialog → Sandbox executor; escape-probe adaptation test (R4 section) | resolved sandbox-exec, escapes blocked, controls pass, wrong backend refused | **L4 escape gate yes** |
 | — | Publish-as-revision + rename/archive; LLM usage/Petri | publish same draft twice; pencil/archive icons; direct-LLM prompt → Activity + Workflow dialogs | one template rev 2, `/r` once; request-delta usage; Petri `p:done` | no |
 
@@ -886,3 +905,8 @@ evidence, not green.
   in main diagram — at your normal window width. Screenshot any
   busy/clipped surface.
 - [ ] X1–X5 external: RELEASE-SETUP.md E1–E5 checklists.
+- [ ] X6 signing-key custody (RSI R5): confirm local-key default
+  (lake key file or env secret ref) or request Sigstore/keyless;
+  export + reinstall one real package through the Packages
+  dialog grant review (VERIFY R5 section). R5 also inherits the
+  R4 L4 escape gate above.

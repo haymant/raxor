@@ -72,6 +72,15 @@ pub fn document() -> Value {
         "/api/v1/workflow-autonomous-conversions/{id}",
         "/api/v1/workflow-templates/{id}/enhance",
         "/api/v1/sandbox/status",
+        "/api/v1/packages",
+        "/api/v1/packages/signing-key",
+        "/api/v1/packages/signing-key/generate",
+        "/api/v1/packages/export",
+        "/api/v1/packages/preview",
+        "/api/v1/packages/install",
+        "/api/v1/packages/{id}",
+        "/api/v1/packages/{id}/update",
+        "/api/v1/packages/{id}/export",
         "/api/v1/workflow-patterns/mine",
         "/api/v1/workflow-patterns",
         "/api/v1/workflow-patterns/{id}/dismiss",
@@ -156,6 +165,86 @@ pub fn document() -> Value {
                 }
             }),
         );
+    }
+    // RSI R5 packages (docs/PACKAGES.md): grant-review bodies.
+    // Non-GET package endpoints need the approve scope.
+    let bundle_schema = json!({
+        "type": "object",
+        "description": "raxor.package.v1 signed bundle (manifest + contents + ed25519 signature)",
+        "required": ["schema", "manifest", "contents"],
+        "properties": {
+            "schema": {"const": "raxor.package.v1"},
+            "manifest": {"type": "object"},
+            "contents": {"type": "object"},
+            "signature": {"type": ["object", "null"]}
+        }
+    });
+    for (path, summary, extra) in [
+        ("/api/v1/packages/preview",
+         "Preview a bundle: declared vs derived capabilities, requested grants, signer provenance (no writes)",
+         json!({})),
+        ("/api/v1/packages/install",
+         "Install = grant review: approve with granted_capabilities subset of the signed manifest, or deny",
+         json!({
+            "decision": {"enum": ["approve", "deny"]},
+            "granted_capabilities": {"type": "array", "items": {"type": "string"},
+                "description": "Subset of declared grants; exceeding the manifest is refused"}
+         })),
+        ("/api/v1/packages/{id}/update",
+         "Update an installed package through the same grant review",
+         json!({
+            "decision": {"enum": ["approve", "deny"]},
+            "granted_capabilities": {"type": "array", "items": {"type": "string"}}
+         })),
+    ] {
+        if let Some(entry) = map.get_mut(path).and_then(|v| v.as_object_mut()) {
+            let mut properties = serde_json::Map::new();
+            properties.insert("bundle".into(), bundle_schema.clone());
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    properties.insert(k.clone(), v.clone());
+                }
+            }
+            entry.insert("post".into(), json!({
+                "summary": summary,
+                "requestBody": {"required": true, "content": {
+                    "application/json": {"schema": {
+                        "type": "object", "required": ["bundle"],
+                        "properties": properties}}}},
+                "responses": {
+                    "200": {"description": "Preview / updated install with provenance"},
+                    "201": {"description": "Installed or denied record"},
+                    "400": {"description": "Validation failed, unsigned/tampered, or grants exceed the manifest"},
+                    "409": {"description": "Same version already installed with a different digest"}
+                }
+            }));
+        }
+    }
+    if let Some(entry) = map
+        .get_mut("/api/v1/packages/export")
+        .and_then(|v| v.as_object_mut())
+    {
+        entry.insert("post".into(), json!({
+            "summary": "Export templates/handlers/prompts/skills as a signed package bundle (local key)",
+            "requestBody": {"required": true, "content": {
+                "application/json": {"schema": {
+                    "type": "object", "required": ["name", "version"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "version": {"type": "string"},
+                        "description": {"type": "string"},
+                        "template_ids": {"type": "array", "items": {"type": "string"}},
+                        "handler_keys": {"type": "array", "items": {"type": "string"}},
+                        "prompt_ids": {"type": "array", "items": {"type": "string"}},
+                        "skill_ids": {"type": "array", "items": {"type": "string"}},
+                        "skills": {"type": "array", "items": {"type": "object"}}
+                    }}}}},
+            "responses": {
+                "200": {"description": "Signed bundle + digest + requested grants"},
+                "400": {"description": "Nothing/invalid to export"},
+                "409": {"description": "Template unpublished or pinned handler missing"}
+            }
+        }));
     }
     json!({
         "openapi": "3.1.0",
