@@ -28,7 +28,7 @@ unreviewed code. Every wave below preserves it.
 | 2 | Workflow registry → marketplace like pi packages | High for registry; marketplace is a trust problem, not a tech problem | **Partial** | Have: git handler registry, local repo auto-init, namespace dirs, per-handler `handler.toml`, pinned commit+hash, merge strategy (`handler_registry.rs`, `docs/HANDLER-REGISTRY.md`), workflow export/import, immutable revisions, and R5 packages (`docs/PACKAGES.md`): signed bundle of templates+handlers+skills+prompts, capability manifest, install grant review, update/remove, provenance. Missing: discovery index (R7), signer trust store / Sigstore custody (X6). Pi's model (npm/git, full permissions, "review before installing") is exactly what RAXOR must improve on: install = grant review against declared effect classes. |
 | 3 | Learn/convert history → new or enhanced workflows | High for conversion; "enhance existing" and proactive learning are the frontier | **Partial, closest to done** | Have: deterministic conversion compiler with provenance (`crates/raxor-workflow/src/conversion.rs`), LLM-draft validation, dry-run equivalence + bounded repair + publish-on-pass (`autonomous.rs`, `docs/WORKFLOW-AUTONOMOUS.md`), and R3 (VM-green/awaiting L5, `docs/WORKFLOW-R3.md`): (a) enhancement diff → revision proposal bound to the target, equivalence + held-out variant evidence required to publish; (b) pattern mining across conversations/runs with frequency/success stats, opt-in proposals, never auto-published, Improve-workflows UI panel; (c) outcome feedback — failed/cancelled/edited runs distilled into repair signals feeding autonomous repair; (d) heredoc/inline scripts adapted to the stdin/JSON contract as tested drafts in the local handler repo, commit/pin only on explicit user action, never pushed. Remaining: L5 real-history calibration of mining/enhancement; held-out expectations are user-supplied. |
 | 4 | Static Petri validation / dynamic testing / future proof (rattle-like) | Static: high. Dynamic: have. Proof: research-grade, scoped claims only | **Partial** | Have: structural validation (`validate_template*`), effect-class invariants, guard AST, dry-run dynamic testing with pinned input + equivalence. Missing static analyses that are cheap and valuable: reachability/dead transitions, unbounded token accumulation, join-policy liveness (can this net deadlock?), guard satisfiability, effect-class dataflow (does a readonly claim hold transitively?). Colored-net state-space exploration is feasible for bounded nets; unbounded/agent_task transitions make full verification undecidable in general — the honest claim is "verified properties over the deterministic skeleton, agent steps as opaque transitions with contracts". A rattle-style verified language is a multi-year research bet; the practical path is contracts + property tests + state-space checks on the skeleton. |
-| 5 | Workflow as anything: web app, backend service, sandbox dev env; sandboxed bash/MCP as workflow, not core | High for service/sandbox shapes; "anything" needs lifecycle, not just execution | **Partial** | Have: deterministic + agent_task transitions, script handlers (py/ts/bash), dry-run sandbox (git worktree/copy), frontend-tools MCP. Missing: long-running workflow instances (service lifecycle: start/stop/health/restart, ports, logs), container/micro-VM executor backend, artifact serving (a workflow that produces a web app needs preview/hosting). R4 added the OS-sandbox executor backend (sandbox-exec/bwrap, quotas, network policy, fail-closed) behind handler/bash/MCP execution; default remains explicit `none` and the escape gate is L4 blocked-on-Mac, so enforcement is not yet proven. This is the correct place for sandboxing: an executor backend behind the handler interface, so core stays small like pi. |
+| 5 | Workflow as anything: web app, backend service, sandbox dev env; sandboxed bash/MCP as workflow, not core | High for service/sandbox shapes; "anything" needs lifecycle, not just execution | **Partial** | Have: deterministic + agent_task transitions, script handlers (py/ts/bash), dry-run sandbox (git worktree/copy), frontend-tools MCP, and R6 service workflows (`docs/SERVICE-WORKFLOWS.md`): long-running instances from a template's script transition or a pinned handler, durable lifecycle state machine, port allocation/conflicts, health checks, bounded logs, local-only artifact preview, restart policies. Missing: container/micro-VM executor backend, non-local hosting. R4 added the OS-sandbox executor backend (sandbox-exec/bwrap, quotas, network policy, fail-closed) behind handler/bash/MCP/service execution; default remains explicit `none` and the escape gate is L4 blocked-on-Mac, so enforcement is not yet proven. This is the correct place for sandboxing: an executor backend behind the handler interface, so core stays small like pi. |
 | 6 | Slash `/r[workflow](named params) free text` | Very high — smallest item, do first | **Done (R1)** | Server-side interception in the AG-UI bridge from any profile, pure parser + param coercion (`slash_workflow.rs`), exact-name resolution over owner/system templates, free-text binding to a declared string `prompt` param (else run prompt provenance), human errors in chat, `//r` escape, composer autocomplete over published templates. See `docs/SLASH-WORKFLOWS.md`. |
 
 ## Risks
@@ -130,10 +130,22 @@ unreviewed code. Every wave below preserves it.
   withheld capability refuses at runtime. Enforcement evidence
   still inherits the R4 L4 escape gate; X6 custody confirmation
   is LI's decision.
-- **R6 — Service workflows.** Long-running instances, health/logs/ports,
-  artifact preview. Gate: lifecycle e2e; resource quotas enforced. Test split:
-  lifecycle V; quotas partial until R4; L4 Mac port/process
-  evidence for green.
+- **R6 — Service workflows. VM-green / awaiting L4**
+  (`docs/SERVICE-WORKFLOWS.md`): long-running instances from a
+  published template's script transition or a pinned handler
+  (no arbitrary command), durable lifecycle state machine +
+  audit events, port allocation/conflict handling, HTTP/TCP
+  health checks with startup grace, bounded log capture,
+  restart policies with backoff, local-only artifact preview
+  (traversal/symlink refusal, content-type allowlist, CSP
+  sandbox), Services dialog. Quotas partial as gated: R4
+  rlimits/filesystem/env apply under a sandboxed backend;
+  wall/output quotas do not kill services (bounded logs +
+  optional `max_lifetime_ms` instead); sandboxed network-deny
+  refuses service starts fail-closed. Gate held on VM:
+  lifecycle e2e (Rust acceptance + Playwright fake service).
+  Test split: lifecycle V done; L4 Mac port/process +
+  sandbox-exec service evidence for green.
 - **R7 — Marketplace/discovery.** Index over git/npm-style sources with
   provenance display. Gate: R5 trust model proven locally first; no
   central hosting required initially (federated git registries).
@@ -158,5 +170,6 @@ core stays small, trusted, and outside the recursion.
 Per docs/TEST-PROFILE.md: VM-green is not green. R1/R2 are
 VM-green / awaiting LI evidence (L7); R3 is VM-green / awaiting
 L5; R4 is VM-green code / escape gate BLOCKED-ON-MAC (L4);
-R5 is VM-green / awaiting R4 L4 + X6; R6–R7 gates above name
+R5 is VM-green / awaiting R4 L4 + X6; R6 is VM-green /
+awaiting L4; R7 gate above names
 their V vs L/X evidence explicitly.

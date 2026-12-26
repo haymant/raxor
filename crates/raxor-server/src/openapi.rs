@@ -81,6 +81,18 @@ pub fn document() -> Value {
         "/api/v1/packages/{id}",
         "/api/v1/packages/{id}/update",
         "/api/v1/packages/{id}/export",
+        "/api/v1/services",
+        "/api/v1/services/{id}",
+        "/api/v1/services/{id}/start",
+        "/api/v1/services/{id}/stop",
+        "/api/v1/services/{id}/restart",
+        "/api/v1/services/{id}/logs",
+        "/api/v1/services/{id}/health",
+        "/api/v1/services/{id}/ports",
+        "/api/v1/services/{id}/events",
+        "/api/v1/services/{id}/artifacts",
+        "/api/v1/services/{id}/preview",
+        "/api/v1/services/{id}/preview/{path}",
         "/api/v1/workflow-patterns/mine",
         "/api/v1/workflow-patterns",
         "/api/v1/workflow-patterns/{id}/dismiss",
@@ -243,6 +255,41 @@ pub fn document() -> Value {
                 "200": {"description": "Signed bundle + digest + requested grants"},
                 "400": {"description": "Nothing/invalid to export"},
                 "409": {"description": "Template unpublished or pinned handler missing"}
+            }
+        }));
+    }
+    // RSI R6 services (docs/SERVICE-WORKFLOWS.md): create body.
+    // Non-GET service endpoints need the approve scope.
+    if let Some(entry) = map
+        .get_mut("/api/v1/services")
+        .and_then(|v| v.as_object_mut())
+    {
+        entry.insert("post".into(), json!({
+            "summary": "Create a long-running service instance from a pinned script handler or a published template's script transition (auto_start optional)",
+            "requestBody": {"required": true, "content": {
+                "application/json": {"schema": {
+                    "type": "object", "required": ["name", "source"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "source": {"type": "object",
+                            "description": "{kind: handler, handler_key, repo_id?, commit_sha?} or {kind: template, template_id, revision_id?, transition_key?}"},
+                        "params": {"type": "object"},
+                        "port": {"type": ["integer", "null"],
+                            "description": "1024..=65535, or 0/null for auto-allocation from RAXOR_SERVICE_PORT_RANGE"},
+                        "health": {"type": "object",
+                            "description": "{type: http|tcp|none, path, interval_ms, timeout_ms, startup_grace_ms, failure_threshold, expect_status}"},
+                        "restart_policy": {"enum": ["never", "on_failure", "always"]},
+                        "max_restarts": {"type": "integer"},
+                        "workspace_id": {"type": "string"},
+                        "stop_grace_ms": {"type": "integer"},
+                        "max_lifetime_ms": {"type": "integer"},
+                        "auto_start": {"type": "boolean"}
+                    }}}}},
+            "responses": {
+                "201": {"description": "Service instance (status created or starting)"},
+                "400": {"description": "Invalid source/health/port"},
+                "403": {"description": "package_grant_denied for package handlers"},
+                "409": {"description": "port_conflict or unpublished template"}
             }
         }));
     }

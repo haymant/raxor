@@ -23,6 +23,10 @@ pub struct AuthIdentity {
 fn required_scope(method: &Method, path: &str) -> &'static str {
     if path.starts_with("/api/v1/api-keys") {
         "admin"
+    } else if *method != Method::GET && path.starts_with("/api/v1/services") {
+        // RSI R6: creating/starting a long-running listening
+        // service is an approve-scope decision, like packages.
+        "approve"
     } else if *method != Method::GET && path.starts_with("/api/v1/packages") {
         // RSI R5: exporting/installing/updating/removing a package
         // (and generating the signing key) is an approve-scope

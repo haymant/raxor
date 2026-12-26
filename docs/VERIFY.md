@@ -841,6 +841,46 @@ Sigstore/keyless (X6). Enforcement of a granted handler's
 network/workspace reach still depends on the R4 L4 escape gate
 above; do not mark R5 green without it.
 
+## RSI R6 — service workflows: lifecycle, health, logs, ports, preview
+
+VM-green / awaiting L4 (docs/SERVICE-WORKFLOWS.md). Automated:
+`cargo test -p raxor-server --lib services::`,
+`cargo test -p raxor-server --test service_r6`, JS
+`services.test.ts`, Playwright
+`e2e/browser/services-r6.spec.ts` (fake service handler →
+create/start in the Services dialog → running/healthy →
+logs/artifacts/preview → restart → stop → delete; port
+conflict + preview traversal refused at the API).
+
+On the Mac (L4 evidence): with the server running
+(`cargo run -p raxor-server`), register a handler repo with a
+small Python HTTP service handler (binds `127.0.0.1:$PORT`,
+answers `/healthz`, writes `index.html` to
+`$RAXOR_ARTIFACT_DIR`), then in the **Services** dialog
+(⌘K → Services…) create + start it and check: status reaches
+running/healthy, `curl http://127.0.0.1:<port>/` answers,
+logs show the listen line, artifact preview renders
+index.html, restart returns to healthy on the same port,
+stop frees the port (`curl` then refuses), delete removes
+it. Then repeat the start with
+`RAXOR_SANDBOX_BACKEND=auto RAXOR_SANDBOX_NETWORK=declared`
+and confirm the instance view shows the sandbox-exec backend
+and the service still reaches healthy; and with
+`RAXOR_SANDBOX_NETWORK=deny` confirm the start is refused
+with `service_network_denied`. Paste back:
+
+```
+Evidence: L4 R6 service lifecycle on Mac
+Commit: <git rev-parse --short HEAD on Mac>
+Command/steps: VERIFY.md R6 (Services dialog lifecycle + curl + sandboxed declared/deny controls)
+Expected: running/healthy, curl ok, preview renders, restart same port, stop frees port; sandbox-exec healthy under declared, refused under deny
+Observed: <status/health/port verbatim, curl output, sandbox summary, refusal text>
+Verdict: pass | fail | partial — <one line>
+```
+
+Do not mark R6 green without this; quota enforcement under
+sandbox-exec also inherits the R4 L4 escape gate.
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |
@@ -861,6 +901,7 @@ above; do not mark R5 green without it.
 | 13 | Quick convert + workflow profile | `find last file in the workspace and show first row of it`, then header Convert-to-workflow icon; or Add workflow profile + send | Run-workflow dialog review → Publish → Run now result; composer Workflow hint | no |
 | R3 | Enhancement/mining/signals/adaptation | ⌘K → Improve workflows…; mine, convert opt-in, collect signals, adapt heredoc | candidates with stats, proposal not published, signals listed, draft tested uncommitted until confirm | L5 calibration yes |
 | R5 | Packages | ⌘K → Packages; export, preview grant review, approve/deny, tamper a bundle | installed provenance (signer/fingerprint/digest/grants); tampered/unsigned/excess refused | **R4 L4 + X6 yes** |
+| R6 | Service workflows | ⌘K → Services; create/start a service handler, curl its port, preview artifact, restart/stop/delete | running/healthy, bounded logs, same-port restart, port freed on stop; sandboxed deny refused | **L4 port/process yes** |
 | R4 | Sandboxed executor | `RAXOR_SANDBOX_BACKEND=auto`, Workspace dialog → Sandbox executor; escape-probe adaptation test (R4 section) | resolved sandbox-exec, escapes blocked, controls pass, wrong backend refused | **L4 escape gate yes** |
 | — | Publish-as-revision + rename/archive; LLM usage/Petri | publish same draft twice; pencil/archive icons; direct-LLM prompt → Activity + Workflow dialogs | one template rev 2, `/r` once; request-delta usage; Petri `p:done` | no |
 
@@ -905,6 +946,11 @@ evidence, not green.
   in main diagram — at your normal window width. Screenshot any
   busy/clipped surface.
 - [ ] X1–X5 external: RELEASE-SETUP.md E1–E5 checklists.
+- [ ] L4 R6 service lifecycle (RSI R6): VERIFY.md R6 section —
+  Services dialog create/start/health/logs/preview/restart/
+  stop/delete on a real handler, curl the allocated port,
+  sandboxed `declared` healthy + `deny` refused controls.
+  Paste-back format in the R6 section.
 - [ ] X6 signing-key custody (RSI R5): confirm local-key default
   (lake key file or env secret ref) or request Sigstore/keyless;
   export + reinstall one real package through the Packages

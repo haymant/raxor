@@ -102,6 +102,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0024_rsi_r5_packages",
         include_str!("../../../migrations/sqlite/0024_rsi_r5_packages.sql"),
     ),
+    (
+        "0025_rsi_r6_services",
+        include_str!("../../../migrations/sqlite/0025_rsi_r6_services.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -199,6 +203,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0024_rsi_r5_packages",
         include_str!("../../../migrations/postgres/0024_rsi_r5_packages.sql"),
+    ),
+    (
+        "0025_rsi_r6_services",
+        include_str!("../../../migrations/postgres/0025_rsi_r6_services.sql"),
     ),
 ];
 

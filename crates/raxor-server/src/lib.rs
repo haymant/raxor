@@ -18,6 +18,7 @@ pub use raxor_protocol as protocol;
 pub mod remote;
 pub mod routes;
 pub mod sandbox;
+pub mod services;
 pub mod slash_workflow;
 pub mod telemetry;
 pub mod workflows;
@@ -127,6 +128,10 @@ pub struct AppState {
     /// Wave R4: shared OS resource monitor (CPU-percent deltas are
     /// computed across successive samples of the same scope).
     pub resource_monitor: std::sync::Arc<telemetry::OsResourceMonitor>,
+    /// RSI R6: live service supervisors by instance id. Durable
+    /// lifecycle state is in service_instances; this only holds
+    /// the stop handle for children of this process.
+    pub services: services::ServiceRegistry,
 }
 
 pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
@@ -144,7 +149,10 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         workflow_live_claims: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         acp_executor: acp_executor::AcpTaskExecutor::new(),
         resource_monitor: std::sync::Arc::new(telemetry::OsResourceMonitor::new()),
+        services: services::new_registry(),
     };
+    // RSI R6: children are not adopted across server restarts.
+    services::reconcile_on_startup(&state).await;
     // Local handler registry (lake/handlers-repo): init/seed on
     // first start, register from existing HEAD afterwards.
     // Idempotent; failures surface as repo status, not startup
@@ -174,6 +182,49 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/health", get(routes::health))
         .route("/api/v1/sandbox/status", get(sandbox::sandbox_status))
+        // RSI R6 service workflows (docs/SERVICE-WORKFLOWS.md):
+        // long-running instances, lifecycle/health/logs/ports,
+        // local-only artifact preview. Static segments first.
+        .route(
+            "/api/v1/services",
+            get(services::list_services).post(services::create_service),
+        )
+        .route(
+            "/api/v1/services/{id}",
+            get(services::get_service).delete(services::delete_service),
+        )
+        .route("/api/v1/services/{id}/start", post(services::start_service))
+        .route("/api/v1/services/{id}/stop", post(services::stop_service))
+        .route(
+            "/api/v1/services/{id}/restart",
+            post(services::restart_service),
+        )
+        .route("/api/v1/services/{id}/logs", get(services::service_logs))
+        .route(
+            "/api/v1/services/{id}/health",
+            get(services::service_health),
+        )
+        .route("/api/v1/services/{id}/ports", get(services::service_ports))
+        .route(
+            "/api/v1/services/{id}/events",
+            get(services::service_events),
+        )
+        .route(
+            "/api/v1/services/{id}/artifacts",
+            get(services::service_artifacts),
+        )
+        .route(
+            "/api/v1/services/{id}/preview",
+            get(services::service_preview_index),
+        )
+        .route(
+            "/api/v1/services/{id}/preview/",
+            get(services::service_preview_index),
+        )
+        .route(
+            "/api/v1/services/{id}/preview/{*path}",
+            get(services::service_preview),
+        )
         // RSI R5 packages (docs/PACKAGES.md): signed bundles,
         // install = grant review. Static segments before {id}.
         .route(
@@ -568,7 +619,13 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!("raxor-server listening on {bind}");
-    axum::serve(listener, app).await?;
+    // ConnectInfo lets the R6 artifact preview enforce its
+    // loopback-peer (local-only) rule.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 

@@ -475,6 +475,8 @@ pub enum ExecutionKind {
     Bash,
     McpServer,
     AdaptationTest,
+    /// RSI R6 long-running service instance (docs/SERVICE-WORKFLOWS.md).
+    Service,
 }
 
 impl ExecutionKind {
@@ -484,6 +486,7 @@ impl ExecutionKind {
             Self::Bash => "bash",
             Self::McpServer => "mcp_server",
             Self::AdaptationTest => "adaptation_test",
+            Self::Service => "service",
         }
     }
 }
