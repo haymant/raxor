@@ -532,6 +532,60 @@ workflow_autonomous` (scripted fake provider) + Playwright
 `e2e/browser/workflow-autonomous.spec.ts`. A real model as
 judge/reviser and a Mac run are the producer-dependent parts.
 
+### Slash workflows `/r[Name](params) free text` (RSI R1)
+
+Full reference: `docs/SLASH-WORKFLOWS.md`. With workflows on, a
+workspace registered and bound (Setup above), any profile selected
+(the seeded Default fake profile is fine — `/r` intercepts before
+profile dispatch):
+
+1. Click the composer and type `/`. Expected: the slash menu shows
+   a generic `/r` entry (syntax in its description) and
+   `/r[Latest file · first row]` with revision + params hint,
+   alongside the local/agent commands.
+2. Click the `/r[Latest file · first row]` entry. Expected: the
+   composer is filled with `/r[Latest file · first row] ` and
+   nothing is sent. Append `show the first row` and Send.
+   Expected: workflow step tool-calls plus `Latest file: …` /
+   `First line: …` in chat, like a workflow-profile run.
+3. Send `/r[Latest file · first row](bogus=1)`. Expected: a
+   human-readable assistant error naming the unknown parameter and
+   the declared ones; no workflow run is created.
+4. Send `/r[Nope] hi`, then `/r` alone. Expected: unknown-workflow
+   error listing available names; usage help. Send
+   `//r[Latest file · first row] literal` — the agent receives the
+   literal `/r[...]` text (fake agent echoes it), no workflow runs.
+
+Automated: `cargo test -p raxor-server --lib slash_workflow`,
+`cargo test -p raxor-server --test workflow_slash`, Playwright
+`e2e/browser/workflow-slash.spec.ts`.
+
+### Static Petri analysis (RSI R2)
+
+Open Run workflow. The inspector **Static analysis** section
+analyzes the canvas net (draft, or the conversion proposal in
+proposal mode) as you edit:
+
+1. With the sample/seeded net: summary reads `publishable`, no
+   error findings.
+2. Import JSON → Load into editor with a join whose input can
+   never arrive (e.g. `join` needs `a`+`b`, `b` is made by
+   consuming the only `a`): a `deadlock` error finding names the
+   stranded place; summary reads `publish blocked`. Click the
+   finding — its places/transitions highlight on the diagram.
+3. Publish (rocket → Publish): rejected with "Publish blocked by
+   static analysis: deadlock: …"; no revision is created. Fix the
+   net (or load a clean one) and publish succeeds; warnings (e.g.
+   `join_leftover_tokens`) publish with the report in the response.
+
+API: `POST /api/v1/workflow-templates/analyze` `{definition}`,
+`GET /api/v1/workflow-templates/{id}/analysis`. Automated:
+`cargo test -p raxor-workflow analysis`,
+`cargo test -p raxor-server --test workflow_analysis`, Playwright
+`e2e/browser/workflow-analysis.spec.ts`. Scope is honest: the
+deterministic skeleton only — agent/script transitions are opaque
+(`docs/WORKFLOW-ANALYSIS.md`).
+
 ## Summary
 
 | # | Feature | Fake prompt / entry | Where to look | Agent-dependent? |
@@ -546,4 +600,6 @@ judge/reviser and a Mac run are the producer-dependent parts.
 | 8 | Git status | register a repo path | Workspace dialog status line | no |
 | 9 | Subagent substitution | `hi tool d5 probe` | Workflow → Tool level | subagent updates |
 | 10 | Profile/policy editor | any prompt, then Agent dialog | editor + read-only keys | no |
+| R2 | Static Petri analysis | Run workflow inspector; load a deadlocked net | Static analysis findings + node highlight; publish blocked on errors | no |
+| R1 | Slash workflows | `/r[Latest file · first row] show the first row` | slash menu entries; steps + output in chat; human errors | no |
 | 13 | Quick convert + workflow profile | `find last file in the workspace and show first row of it`, then header Convert-to-workflow icon; or Add workflow profile + send | Run-workflow dialog review → Publish → Run now result; composer Workflow hint | no |

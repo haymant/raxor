@@ -7,6 +7,9 @@ import "@xyflow/react/dist/style.css";
 import { type RestFn } from "./elements.js";
 import { CodeEditor } from "./codeEditor.js";
 import {
+  WorkflowAnalysisPanel, type AnalysisReport,
+} from "./analysis.js";
+import {
   Bot, CirclePlus, CodeXml, FlaskConical, Import, Palette, PanelRight,
   PanelRightClose, Play, Rocket, SlidersHorizontal, SquarePlus, Trash2,
   ShieldCheck, Variable, WandSparkles, Wrench, X,
@@ -504,6 +507,19 @@ export function latestPromptMessage(messages: any[]): any | null {
 export function formatWorkflowError(body: any, fallback: string): string {
   const message = body?.error;
   if (typeof message !== "string") return fallback;
+  if (message.startsWith("static analysis failed: ")) {
+    const start = message.indexOf("[");
+    if (start >= 0) {
+      try {
+        const findings = JSON.parse(message.slice(start));
+        if (Array.isArray(findings)) {
+          return "Publish blocked by static analysis: " + findings
+            .map((f) => `${f.code}: ${f.message}`)
+            .join("; ");
+        }
+      } catch { /* fall through */ }
+    }
+  }
   const marker = "validation failed: ";
   if (message.startsWith(marker)) {
     try {
@@ -2550,6 +2566,13 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
 
   const [dryPolicy, setDryPolicy] =
     useState<"mock" | "readonly">("mock");
+  // RSI R2 static analysis of the canvas net (draft or proposal),
+  // debounced; finding clicks highlight nodes on the diagram.
+  const [analysis, setAnalysis] = useState<AnalysisReport | null>(null);
+  const [analysisError, setAnalysisError] = useState("");
+  const [analysisBusy, setAnalysisBusy] = useState(false);
+  const [highlighted, setHighlighted] = useState<ReadonlySet<string>>(
+    new Set());
   const selected = templates.find((t) => t.id === selectedId)
     ?? templates.find((t) => t.latest_published_revision)
     ?? templates[0];
@@ -2586,6 +2609,40 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
    *  proposal mode (once proposed), else the template draft. */
   const canvasDef = proposalMode && proposal?.definition
     ? proposal.definition : draft;
+
+  useEffect(() => {
+    if (!canvasDef?.places?.length) {
+      setAnalysis(null);
+      return;
+    }
+    let live = true;
+    setAnalysisBusy(true);
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await rest("/workflow-templates/analyze", {
+            method: "POST",
+            body: JSON.stringify({ definition: canvasDef }),
+          });
+          const body = await res.json().catch(() => null);
+          if (!live) return;
+          if (!res.ok) {
+            setAnalysis(null);
+            setAnalysisError(formatWorkflowError(body,
+              `Analysis failed (${res.status})`));
+            return;
+          }
+          setAnalysis(body);
+          setAnalysisError("");
+        } catch (e: any) {
+          if (live) setAnalysisError(`Analysis failed: ${e?.message ?? e}`);
+        } finally {
+          if (live) setAnalysisBusy(false);
+        }
+      })();
+    }, 450);
+    return () => { live = false; clearTimeout(timer); };
+  }, [canvasDef, rest]);
 
   const refreshTemplates = useCallback(async () => {
     try {
@@ -2950,6 +3007,8 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
           position: (proposalMode ? undefined : positions[place.key])
             ?? basePos.get(place.key) ?? { x: 0, y: 0 },
           selected: selection?.kind === "place" && selection.key === place.key,
+          className: highlighted.has(place.key)
+            ? "rx-wf-node-highlighted" : undefined,
           sourcePosition: Position.Right, targetPosition: Position.Left,
           data: {
             label: (
@@ -2990,6 +3049,8 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
             ?? basePos.get(transition.key) ?? { x: 0, y: 0 },
           selected: selection?.kind === "transition"
             && selection.key === transition.key,
+          className: highlighted.has(transition.key)
+            ? "rx-wf-node-highlighted" : undefined,
           sourcePosition: Position.Right, targetPosition: Position.Left,
           data: {
             label: (
@@ -3033,7 +3094,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       markerEnd: { type: MarkerType.ArrowClosed },
     }));
     return { nodes: editorNodes, edges: editorEdges };
-  }, [canvasDef, positions, selection, run, proposalMode]);
+  }, [canvasDef, positions, selection, run, proposalMode, highlighted]);
 
   const selectedPlace = selection?.kind === "place"
     ? (canvasDef.places ?? []).find((p: any) => p.key === selection.key) : null;
@@ -3464,6 +3525,18 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
                 ) : null}
               </div>
             ) : null}
+            <details open className="rx-wf-inspector-section"
+              data-slot="workflow-analysis-section">
+              <summary>
+                <ShieldCheck size={12} /> Static analysis
+                {analysis ? ` (${analysis.summary.errors} errors, `
+                  + `${analysis.summary.warnings} warnings)` : ""}
+              </summary>
+              <WorkflowAnalysisPanel report={analysis}
+                error={analysisError} busy={analysisBusy}
+                highlighted={highlighted}
+                onHighlight={(nodes) => setHighlighted(new Set(nodes))} />
+            </details>
             {!proposalMode ? (<>
             <details open className="rx-wf-inspector-section">
               <summary>Selection</summary>

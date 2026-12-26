@@ -80,6 +80,8 @@ pub fn document() -> Value {
         "/api/v1/workflow-runs/{id}/cancel",
         "/api/v1/workflow-templates/{id}/export",
         "/api/v1/workflow-templates/import",
+        "/api/v1/workflow-templates/analyze",
+        "/api/v1/workflow-templates/{id}/analysis",
         "/api/v1/workflow-runs/{id}/export",
         "/api/v1/workflow-runs/import",
         "/api/v1/workflow-runs/{id}/admission/{decision_id}/override",

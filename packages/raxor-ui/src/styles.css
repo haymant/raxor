@@ -1480,3 +1480,20 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-conv-name, .rx-conv-name-input { flex: 1 1 0; min-width: 0; }
 .topbar-right { flex: none; max-width: none; }
 @media (max-width: 560px) { .brand { display: none; } }
+
+/* RSI R2 static analysis findings + diagram highlighting. */
+.rx-wf-findings { list-style: none; margin: 0; padding: 0;
+  display: flex; flex-direction: column; gap: 4px; }
+.rx-wf-finding { display: flex; gap: 6px; align-items: flex-start;
+  width: 100%; text-align: left; font: inherit; font-size: 12px;
+  line-height: 1.4; padding: 6px 8px; border-radius: 8px;
+  border: 1px solid var(--rx-border); background: var(--rx-surface);
+  color: var(--rx-text); cursor: pointer; }
+.rx-wf-finding > svg { flex: none; margin-top: 1px; }
+.rx-wf-finding-error { border-color: var(--rx-danger, #c0392b); }
+.rx-wf-finding-error > svg { color: var(--rx-danger, #c0392b); }
+.rx-wf-finding-warning > svg { color: #b8860b; }
+.rx-wf-finding-info > svg { color: var(--rx-muted); }
+.rx-wf-finding-active { outline: 2px solid var(--rx-accent, #4f46e5); }
+.rx-wf-node-highlighted { outline: 3px solid var(--rx-accent, #4f46e5);
+  outline-offset: 2px; border-radius: 10px; }

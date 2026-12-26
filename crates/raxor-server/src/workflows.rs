@@ -385,6 +385,101 @@ pub(crate) fn typed_errors(errors: Vec<TemplateError>) -> ApiError {
     )
 }
 
+/// Static Petri analysis publish gate (RSI R2,
+/// docs/WORKFLOW-ANALYSIS.md): error-severity findings block
+/// publish; warnings/info publish with the report. Returns the
+/// report so publish responses can carry it.
+pub(crate) async fn analysis_gate(
+    st: &AppState,
+    owner_id: &str,
+    def: &TemplateDefinition,
+) -> Result<raxor_workflow::analysis::AnalysisReport, ApiError> {
+    let current = crate::handler_registry::current_registered(st, owner_id).await?;
+    let report = raxor_workflow::analysis::analyze_template_with_handlers(def, &current);
+    if report.summary.publishable {
+        Ok(report)
+    } else {
+        let details = serde_json::to_string(&report.findings).unwrap_or_default();
+        Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "static analysis failed: {} error finding(s) block publish: {details}",
+                report.summary.errors
+            ),
+        ))
+    }
+}
+
+/// POST /api/v1/workflow-templates/analyze {definition} — static
+/// Petri analysis of a draft definition (RSI R2). The definition
+/// is deserialized, not structurally validated, so drafts with
+/// schema issues still get findings; script handlers resolve
+/// against the current registry.
+pub async fn analyze_template(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let definition = body
+        .get("definition")
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "definition is required"))?;
+    if definition.to_string().len() > MAX_TEMPLATE_BYTES {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("definition exceeds {MAX_TEMPLATE_BYTES} bytes"),
+        ));
+    }
+    let def: TemplateDefinition = serde_json::from_value(definition.clone()).map_err(|e| {
+        err(
+            StatusCode::BAD_REQUEST,
+            format!("definition does not match the typed schema: {e}"),
+        )
+    })?;
+    let current = crate::handler_registry::current_registered(&st, &owner_id).await?;
+    let report = raxor_workflow::analysis::analyze_template_with_handlers(&def, &current);
+    Ok(Json(serde_json::to_value(report).unwrap_or_default()).into_response())
+}
+
+/// GET /api/v1/workflow-templates/{id}/analysis — analysis of the
+/// latest published revision (latest revision when unpublished).
+pub async fn template_analysis(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    owned_template(&st, &owner_id, &id).await?;
+    let revision = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_template_revisions \
+         WHERE workflow_template_id = ? \
+         ORDER BY (status = 'published') DESC, revision DESC LIMIT 1",
+        &[json!(id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("workflow template revision"))?;
+    let def: TemplateDefinition =
+        serde_json::from_value(revision["definition_json"].clone()).map_err(|e| {
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("stored definition does not parse: {e}"),
+            )
+        })?;
+    let current = crate::handler_registry::current_registered(&st, &owner_id).await?;
+    let report = raxor_workflow::analysis::analyze_template_with_handlers(&def, &current);
+    let mut out = serde_json::to_value(report).unwrap_or_default();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("template_id".into(), json!(id));
+        obj.insert("revision_id".into(), revision["id"].clone());
+        obj.insert("revision".into(), revision["revision"].clone());
+        obj.insert("revision_status".into(), revision["status"].clone());
+    }
+    Ok(Json(out).into_response())
+}
+
 // ---------- transaction helpers ----------
 
 pub(crate) async fn begin_txn(st: &AppState) -> anyhow::Result<AnyConnection> {
@@ -800,6 +895,13 @@ pub async fn create_template(
         ));
     }
     let def = parse_definition(&st, &owner_id, &body).await?;
+    let publish = body["publish"].as_bool().unwrap_or(false);
+    // RSI R2 publish gate: analysis errors block before any row.
+    let analysis = if publish {
+        Some(analysis_gate(&st, &owner_id, &def).await?)
+    } else {
+        None
+    };
     let id = new_id();
     let now = now_rfc3339();
     crate::db::execute(
@@ -816,7 +918,6 @@ pub async fn create_template(
         ],
     )
     .await?;
-    let publish = body["publish"].as_bool().unwrap_or(false);
     let provenance = body
         .get("provenance")
         .cloned()
@@ -826,6 +927,12 @@ pub async fn create_template(
     let mut view = template_view(&st, template).await?;
     if let Some(obj) = view.as_object_mut() {
         obj.insert("revision".into(), revision);
+        if let Some(report) = analysis {
+            obj.insert(
+                "analysis".into(),
+                serde_json::to_value(report).unwrap_or_default(),
+            );
+        }
     }
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
@@ -876,6 +983,9 @@ pub async fn create_revision(
     owned_template_mutable(&st, &owner_id, &id).await?;
     let def = parse_definition(&st, &owner_id, &body).await?;
     let publish = body["publish"].as_bool().unwrap_or(false);
+    if publish {
+        analysis_gate(&st, &owner_id, &def).await?;
+    }
     let provenance = body
         .get("provenance")
         .cloned()
@@ -919,6 +1029,8 @@ pub async fn publish_revision(
             "stored definition does not match its content hash",
         ));
     }
+    // RSI R2 publish gate.
+    analysis_gate(&st, &owner_id, &def).await?;
     crate::db::execute(
         &st.pool,
         "UPDATE workflow_template_revisions SET status = 'published', \
@@ -9582,6 +9694,9 @@ pub(crate) async fn publish_proposal_inner(
     // rejected by the parse above.
     crate::handler_registry::auto_pin(&mut def, &current)?;
     validate_template_with_handlers(&def, &current).map_err(typed_errors)?;
+    // RSI R2 publish gate (also covers autonomous publish, which
+    // shares this core).
+    let analysis = analysis_gate(&st, &owner_id, &def).await?;
     let mut provenance = json!({
         "source": "conversation_conversion",
         "proposal_id": id,
@@ -9590,6 +9705,8 @@ pub(crate) async fn publish_proposal_inner(
         "source_hash": proposal["source_hash"],
         "classifications": proposal["classifications_json"],
         "review_flags_acknowledged": !review_flags.is_empty(),
+        "static_analysis": serde_json::to_value(&analysis.summary)
+            .unwrap_or_default(),
     });
     if let Some(extra) = &extra_provenance {
         provenance["autonomous_conversion"] = extra.clone();

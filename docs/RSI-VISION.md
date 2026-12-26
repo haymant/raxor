@@ -29,7 +29,7 @@ unreviewed code. Every wave below preserves it.
 | 3 | Learn/convert history → new or enhanced workflows | High for conversion; "enhance existing" and proactive learning are the frontier | **Partial, closest to done** | Have: deterministic conversion compiler with provenance (`crates/raxor-workflow/src/conversion.rs`), LLM-draft validation, dry-run equivalence + bounded repair + publish-on-pass (`autonomous.rs`, `docs/WORKFLOW-AUTONOMOUS.md`). Missing: (a) enhancement loop — diff a new conversion against an existing workflow and propose a revision, not just a new template; (b) pattern mining across many conversations (recurring tool sequences → candidate workflow) with frequency/success stats; (c) outcome feedback — runs that fail or get edited feed back as repair signals; (d) script-handler drafting that actually adapts heredocs to the stdin/JSON contract and commits/pins them (today: annotation only). |
 | 4 | Static Petri validation / dynamic testing / future proof (rattle-like) | Static: high. Dynamic: have. Proof: research-grade, scoped claims only | **Partial** | Have: structural validation (`validate_template*`), effect-class invariants, guard AST, dry-run dynamic testing with pinned input + equivalence. Missing static analyses that are cheap and valuable: reachability/dead transitions, unbounded token accumulation, join-policy liveness (can this net deadlock?), guard satisfiability, effect-class dataflow (does a readonly claim hold transitively?). Colored-net state-space exploration is feasible for bounded nets; unbounded/agent_task transitions make full verification undecidable in general — the honest claim is "verified properties over the deterministic skeleton, agent steps as opaque transitions with contracts". A rattle-style verified language is a multi-year research bet; the practical path is contracts + property tests + state-space checks on the skeleton. |
 | 5 | Workflow as anything: web app, backend service, sandbox dev env; sandboxed bash/MCP as workflow, not core | High for service/sandbox shapes; "anything" needs lifecycle, not just execution | **Partial** | Have: deterministic + agent_task transitions, script handlers (py/ts/bash), dry-run sandbox (git worktree/copy), frontend-tools MCP. Missing: long-running workflow instances (service lifecycle: start/stop/health/restart, ports, logs), resource quotas, real OS sandboxing (today bash/MCP run as server user — the known gap), container/micro-VM executor backend, artifact serving (a workflow that produces a web app needs preview/hosting). This is the correct place for sandboxing: an executor backend behind the handler interface, so core stays small like pi. |
-| 6 | Slash `/r[workflow](named params) free text` | Very high — smallest item, do first | **Missing (small)** | Have: slash-command surfacing from ACP agents, workflow dropdown+Run, params with defaults. Missing: composer parser for `/r name(k=v,…) free text`, autocomplete over registry, free-text binding (to a designated prompt param or agent_task context), error UX for unknown workflow/params. Days, not weeks. |
+| 6 | Slash `/r[workflow](named params) free text` | Very high — smallest item, do first | **Done (R1)** | Server-side interception in the AG-UI bridge from any profile, pure parser + param coercion (`slash_workflow.rs`), exact-name resolution over owner/system templates, free-text binding to a declared string `prompt` param (else run prompt provenance), human errors in chat, `//r` escape, composer autocomplete over published templates. See `docs/SLASH-WORKFLOWS.md`. |
 
 ## Risks
 
@@ -62,12 +62,19 @@ unreviewed code. Every wave below preserves it.
 
 ## Phased roadmap (gates, not dates)
 
-- **R1 — `/r` slash invocation + registry autocomplete.** Gate: Playwright
-  e2e parse/run/unknown-param errors; no new permissions surface.
-- **R2 — Static Petri analyses.** Reachability, deadlock/liveness on the
-  deterministic skeleton, guard satisfiability, transitive effect check.
-  Gate: analysis results in conversion review + publish gate; property
-  tests over generated nets.
+- **R1 — `/r` slash invocation + registry autocomplete. DONE**
+  (`docs/SLASH-WORKFLOWS.md`): parser/coercion unit tests, bridge
+  integration tests, Playwright e2e parse/run/unknown-param errors;
+  no new permissions surface.
+- **R2 — Static Petri analyses. DONE** (`docs/WORKFLOW-ANALYSIS.md`):
+  reachability/co-reachability, bounded marking exploration
+  (deadlock, unbounded places, livelock cycles, completion),
+  guard satisfiability, join correctness, effect/dataflow
+  (`crates/raxor-workflow/src/analysis.rs`, generated-net property
+  tests). Findings render in the workflow inspector (draft and
+  conversion-proposal nets) with node highlighting; error findings
+  block publish (template/revision/proposal/autonomous paths),
+  warnings publish with the report.
 - **R3 — Enhancement + pattern mining.** Convert-against-existing diff →
   revision proposal; recurring-sequence mining with stats; outcome
   feedback into repair. Gate: equivalence evidence required same as new

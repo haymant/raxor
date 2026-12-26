@@ -243,6 +243,14 @@ pub fn router(state: AppState) -> Router {
             get(workflows::get_template),
         )
         .route(
+            "/api/v1/workflow-templates/analyze",
+            post(workflows::analyze_template),
+        )
+        .route(
+            "/api/v1/workflow-templates/{id}/analysis",
+            get(workflows::template_analysis),
+        )
+        .route(
             "/api/v1/workflow-templates/{id}/export",
             get(workflows::export_template),
         )

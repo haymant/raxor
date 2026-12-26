@@ -52,4 +52,8 @@ export {
 } from "./handlers.js";
 
 export { CodeEditor } from "./codeEditor.js";
+export {
+  WorkflowAnalysisPanel, analysisSummaryText, findingNodes,
+  type AnalysisFinding, type AnalysisReport, type AnalysisSeverity,
+} from "./analysis.js";
 export { TooltipHost, computeTooltipPosition } from "./tooltip.js";
