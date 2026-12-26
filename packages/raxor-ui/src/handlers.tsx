@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type RestFn } from "./elements.js";
+import { CodeEditor } from "./codeEditor.js";
 
 /**
  * Git handler registry: register handler repositories (review the
@@ -1675,29 +1676,25 @@ export function HandlerRegistryPanel({ rest }: { rest: RestFn }) {
           </div>
           <label className="field">
             <span>Source (stdin envelope {"{input, …}"} → stdout JSON)</span>
-            <textarea value={draft.source} aria-label="Draft source"
-              rows={10} className="rx-handler-code"
-              onChange={(e) => {
+            <CodeEditor value={draft.source} ariaLabel="Draft source"
+              rows={10} language={draft.language ?? "python"}
+              onChange={(v) => {
                 sourceTouched.current = true;
-                patchDraft({ source: e.target.value });
+                patchDraft({ source: v });
               }} />
           </label>
           <div className="rx-handler-form">
             <label className="field">
               <span>Input schema (JSON)</span>
-              <textarea value={draft.inputSchema}
-                aria-label="Draft input schema" rows={6}
-                className="rx-handler-code"
-                onChange={(e) =>
-                  patchDraft({ inputSchema: e.target.value })} />
+              <CodeEditor value={draft.inputSchema} language="json"
+                ariaLabel="Draft input schema" rows={6}
+                onChange={(v) => patchDraft({ inputSchema: v })} />
             </label>
             <label className="field">
               <span>Output schema (JSON)</span>
-              <textarea value={draft.outputSchema}
-                aria-label="Draft output schema" rows={6}
-                className="rx-handler-code"
-                onChange={(e) =>
-                  patchDraft({ outputSchema: e.target.value })} />
+              <CodeEditor value={draft.outputSchema} language="json"
+                ariaLabel="Draft output schema" rows={6}
+                onChange={(v) => patchDraft({ outputSchema: v })} />
             </label>
           </div>
           <div className="rx-handler-actions">

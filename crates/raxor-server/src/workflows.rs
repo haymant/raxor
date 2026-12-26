@@ -1521,6 +1521,9 @@ pub(crate) async fn create_run_inner(
                 .await;
             }
             let run = owned_run(&st, &owner_id, &run_id).await?;
+            if profile_id.is_none() {
+                create_workflow_chat_projection(&st, &run).await;
+            }
             spawn_workflow_worker(st.clone(), run_id);
             Ok((StatusCode::CREATED, run_response(&run)))
         }
@@ -2427,6 +2430,183 @@ enum Step {
     Terminal,
 }
 
+/// Chat projection (LI 2026-12-26): a dialog-launched workflow run
+/// is presented in the conversation history like any other run —
+/// user message naming the workflow, assistant message whose
+/// tool-call parts are the transition executions (same timeline
+/// element a tool call inferred from renders as) and whose text
+/// is the final output / human failure. No provider `runs` row:
+/// deterministic-only runs stay ACP-free (WORKFLOW-ADR §5.1);
+/// messages carry run_id = workflow_run_id.
+pub(crate) fn workflow_chat_user_id(run_id: &str) -> String {
+    format!("wf-{run_id}-user")
+}
+pub(crate) fn workflow_chat_assistant_id(run_id: &str) -> String {
+    format!("wf-{run_id}-assistant")
+}
+
+async fn create_workflow_chat_projection(st: &AppState, run: &Value) {
+    let Some(run_id) = run["id"].as_str() else {
+        return;
+    };
+    let conversation_id = run["conversation_id"].clone();
+    let template = fetch_one(
+        &st.pool,
+        "SELECT name FROM workflow_templates WHERE id = ?",
+        &[run["workflow_template_id"].clone()],
+    )
+    .await
+    .ok()
+    .flatten();
+    let name = template
+        .as_ref()
+        .and_then(|t| t["name"].as_str())
+        .unwrap_or("workflow");
+    let user_text = format!("Run workflow: {name} (rev {})", run["template_revision"]);
+    let now = now_rfc3339();
+    let _ = crate::db::execute(&st.pool,
+        "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,branch_id,created_at) \
+         VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),'main',?) \
+         ON CONFLICT(id) DO NOTHING",
+        &[json!(workflow_chat_user_id(run_id)), conversation_id.clone(),
+          json!(run_id), json!(json!({"text": user_text}).to_string()),
+          json!(json!([{"type":"text","text":user_text}]).to_string()),
+          conversation_id.clone(), json!(now.clone())]).await;
+    let text = format!("Running workflow {name}…");
+    let _ = crate::db::execute(&st.pool,
+        "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,branch_id,created_at) \
+         VALUES (?,?,?,'assistant',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),'main',?) \
+         ON CONFLICT(id) DO NOTHING",
+        &[json!(workflow_chat_assistant_id(run_id)), conversation_id.clone(),
+          json!(run_id), json!(json!({"text": text}).to_string()),
+          json!(json!([{"type":"text","text":text}]).to_string()),
+          conversation_id, json!(now)]).await;
+}
+
+/// Build assistant parts + final text for a run snapshot:
+/// one tool-call part per transition execution (label = transition
+/// label/key, result = output, error = human message), then the
+/// prominent final text (output, human failure, or running note).
+pub(crate) async fn workflow_chat_parts(
+    st: &AppState,
+    run_id: &str,
+) -> Option<(Vec<Value>, String)> {
+    let run = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_runs WHERE id = ?",
+        &[json!(run_id)],
+    )
+    .await
+    .ok()
+    .flatten()?;
+    let revision = fetch_one(
+        &st.pool,
+        "SELECT definition_json FROM workflow_template_revisions WHERE id = ?",
+        &[run["workflow_template_revision_id"].clone()],
+    )
+    .await
+    .ok()
+    .flatten();
+    let def = revision
+        .map(|r| r["definition_json"].clone())
+        .unwrap_or_else(|| json!({}));
+    let label_of = |key: &str| -> String {
+        def["transitions"]
+            .as_array()
+            .and_then(|ts| ts.iter().find(|t| t["key"] == key))
+            .and_then(|t| t["label"].as_str().map(str::to_string))
+            .unwrap_or_else(|| key.to_string())
+    };
+    let executions = fetch_all(
+        &st.pool,
+        "SELECT * FROM transition_executions WHERE workflow_run_id = ? \
+         ORDER BY created_at, attempt",
+        &[json!(run_id)],
+    )
+    .await
+    .unwrap_or_default();
+    let mut parts: Vec<Value> = Vec::new();
+    for e in &executions {
+        let key = e["transition_key"].as_str().unwrap_or("");
+        let status = e["status"].as_str().unwrap_or("");
+        let mut part = json!({
+            "type": "tool-call",
+            "toolCallId": e["id"],
+            "toolName": e["handler_key"],
+            "args": {"title": label_of(key), "transition_key": key,
+                     "handler_key": e["handler_key"], "status": status},
+            "argsText": format!("{} ({})", label_of(key),
+                e["handler_key"].as_str().unwrap_or("")),
+        });
+        if status == "completed" && !e["output_json"].is_null() {
+            part["result"] = e["output_json"].clone();
+        } else if matches!(status, "failed" | "unknown" | "skipped") {
+            part["isError"] = json!(true);
+            part["result"] = json!(e["error_json"]["message"]
+                .as_str()
+                .unwrap_or("transition failed"));
+        }
+        parts.push(part);
+    }
+    let status = run["status"].as_str().unwrap_or("");
+    let text = match status {
+        "completed" => {
+            let output = executions
+                .iter()
+                .rev()
+                .find(|e| e["status"] == "completed" && !e["output_json"].is_null())
+                .map(|e| e["output_json"].clone())
+                .unwrap_or_else(|| json!({}));
+            crate::bridge::format_workflow_output(&output)
+        }
+        "failed" | "cancelled" => {
+            let failure = &run["failure_json"];
+            let message = failure["message"]
+                .as_str()
+                .or_else(|| {
+                    executions
+                        .iter()
+                        .find(|e| e["status"] == "failed")
+                        .and_then(|e| e["error_json"]["message"].as_str())
+                })
+                .unwrap_or("workflow run did not complete");
+            let step = failure["transition_key"]
+                .as_str()
+                .map(|k| format!(" at step “{}”", label_of(k)))
+                .unwrap_or_default();
+            format!("Workflow {status}{step}: {message}")
+        }
+        "waiting_gate" => "Workflow is waiting for your approval — \
+            decide in the approval card / Approvals queue."
+            .to_string(),
+        "needs_reconciliation" => "Workflow needs reconciliation: an \
+            external effect outcome is unknown — resolve it in the \
+            workflow inspector."
+            .to_string(),
+        other => format!("Running workflow… ({other})"),
+    };
+    parts.push(json!({"type": "text", "text": text}));
+    Some((parts, text))
+}
+
+/// Refresh the assistant chat message from current run state.
+/// Best-effort: projection failure never fails the run.
+pub(crate) async fn sync_workflow_chat_projection(st: &AppState, run_id: &str) {
+    let Some((parts, text)) = workflow_chat_parts(st, run_id).await else {
+        return;
+    };
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE messages SET content_json = ?, parts_json = ? WHERE id = ?",
+        &[
+            json!(json!({"text": text}).to_string()),
+            json!(Value::Array(parts).to_string()),
+            json!(workflow_chat_assistant_id(run_id)),
+        ],
+    )
+    .await;
+}
+
 pub fn spawn_workflow_worker(st: AppState, run_id: String) {
     if !st.cfg.workflows_enabled {
         return;
@@ -2438,9 +2618,22 @@ pub fn spawn_workflow_worker(st: AppState, run_id: String) {
         }
     }
     tokio::spawn(async move {
+        // Periodic chat-projection sync: agent_task/gate handlers
+        // block inside execute_handler, so outcome-only sync would
+        // leave chat at "Running…" while waiting for approval.
+        let sync_st = st.clone();
+        let sync_id = run_id.clone();
+        let sync_task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                sync_workflow_chat_projection(&sync_st, &sync_id).await;
+            }
+        });
         if let Err(e) = drive_workflow_run(&st, &run_id).await {
             eprintln!("workflow worker {run_id} failed: {e:#}");
         }
+        sync_task.abort();
+        sync_workflow_chat_projection(&st, &run_id).await;
         st.workflow_workers.lock().unwrap().remove(&run_id);
     });
 }
@@ -2634,6 +2827,7 @@ pub async fn drive_workflow_run(st: &AppState, run_id: &str) -> anyhow::Result<(
                         }
                     }
                 }
+                sync_workflow_chat_projection(st, run_id).await;
             }
         }
     }
@@ -3398,7 +3592,7 @@ fn scan_latest_file(
     let Some((modified_at_ms, path, name, size)) = best else {
         return Err(HandlerFailure {
             error_class: "no_file_found".into(),
-            message: "no file found in the bound workspace directory".into(),
+            message: "no file found in the bound workspace directory — bind/select a workspace containing files, choose a subdirectory, or enable recursive".into(),
             retryable: false,
         });
     };
@@ -7273,7 +7467,35 @@ async fn claim_next_txn(
     } else {
         "no_enabled_transition"
     };
-    fail_run_txn(st, conn, &run, reason, json!({"reason": reason})).await?;
+    // Human-readable failure: surface the failed transition's own
+    // error message, never a bare {"reason":"transition_failed"}.
+    let failed_exec = fetch_one_conn(
+        st,
+        conn,
+        "SELECT transition_key, handler_key, error_class, error_json \
+         FROM transition_executions WHERE workflow_run_id = ? \
+         AND status IN ('failed','unknown') \
+         ORDER BY created_at ASC LIMIT 1",
+        &[run["id"].clone()],
+    )
+    .await
+    .ok()
+    .flatten();
+    let detail = match &failed_exec {
+        Some(e) => json!({
+            "reason": reason,
+            "message": e["error_json"]["message"].as_str()
+                .unwrap_or("a workflow transition failed"),
+            "transition_key": e["transition_key"],
+            "handler_key": e["handler_key"],
+            "error_class": e["error_class"],
+        }),
+        None => json!({"reason": reason, "message":
+            if reason == "no_enabled_transition" {
+                "workflow stalled: no transition is enabled (check guards, joins and token places)"
+            } else { "a workflow transition failed" }}),
+    };
+    fail_run_txn(st, conn, &run, reason, detail).await?;
     Ok(Step::Terminal)
 }
 

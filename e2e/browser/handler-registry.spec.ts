@@ -206,7 +206,9 @@ test("handler registry: add repo, review, confirm, browse, run", async ({ page }
   await wf.getByRole("button", { name: "Import workflow JSON" }).click();
   await expect(wf).toBeVisible();
   await wf.getByLabel("Template name").fill("Handler echo demo");
-  await wf.getByLabel("Template JSON").fill(JSON.stringify({
+  await wf.getByLabel("Template JSON").click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.insertText(JSON.stringify({
     schema_version: "raxor.workflow-template.v1",
     params: [],
     places: [
@@ -228,20 +230,22 @@ test("handler registry: add repo, review, confirm, browse, run", async ({ page }
     .toBeVisible({ timeout: 15_000 });
   await expect(wf.getByLabel("Workflow template"))
     .toContainText("Handler echo demo");
-  await wf.getByRole("button", { name: "Start run" }).click();
-  await expect(wf.locator('[data-slot="workflow-run-status"]'))
-    .toContainText("completed", { timeout: 20_000 });
-  await expect(wf.locator('[data-slot="workflow-run-result"]'))
-    .toContainText("hello raxor", { timeout: 10_000 });
+  // One click beside the dropdown (no params): output in chat.
+  await wf.getByRole("button", { name: "Run workflow now" }).click();
+  await expect(wf).toBeHidden({ timeout: 10_000 });
+  await expect(page.getByText(/hello raxor/).last())
+    .toBeVisible({ timeout: 20_000 });
 
   // Diagram-centric editor: the transition box shows only key +
   // handler key; the script itself is edited in the inspector.
-  await wf.getByRole("button", { name: "Close Launch run" }).click();
+  await page.keyboard.press("Control+k");
+  await page.getByRole("button", { name: "Run workflow…", exact: true }).click();
+  await expect(wf).toBeVisible();
   await wf.locator(".react-flow__node", { hasText: "demo.echo" }).click();
   const scriptEditor = wf.locator('[data-slot="workflow-script-editor"]');
   await expect(scriptEditor).toBeVisible({ timeout: 10_000 });
   await expect(wf.getByLabel("Script source for demo.echo"))
-    .toHaveValue(/hello|echo/i);
+    .toContainText(/hello|echo/i);
   await page.setViewportSize({ width: 1400, height: 900 });
   await page.waitForTimeout(500);
   await page.screenshot({

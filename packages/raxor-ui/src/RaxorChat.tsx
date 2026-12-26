@@ -1314,6 +1314,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     return id;
   });
   const [session, setSession] = useState(0); // bump to remount chat on reconnect
+  // Workflow run launched from dialog: chat history is the run
+  // presentation (steps + output), so reload it on launch and
+  // whenever a transition settles / the run terminates.
+  const [historyNonce, setHistoryNonce] = useState(0);
+  const restRef = useRef<any>(null);
   const [threadQuery, setThreadQuery] = useState("");
   const [acpSeed, setAcpSeed] = useState<any>(undefined);
   const [liveAcp, setLiveAcp] = useState<any>(undefined);
@@ -1453,6 +1458,38 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       setWorkflowTab(tab);
       openDialog("workflows");
     }, [openDialog]);
+  const onWorkflowRunLaunched = useCallback((workflowRunId: string) => {
+    closeDialog("workflows");
+    setHistoryNonce((n) => n + 1);
+    void (async () => {
+      let lastSignature = "";
+      for (let i = 0; i < 240; i++) {
+        await new Promise((r) => setTimeout(r, 700));
+        try {
+          const res = await restRef.current?.(
+            `/workflow-runs/${workflowRunId}`);
+          if (!res?.ok) continue;
+          const snap = await res.json();
+          const signature = `${snap.status}:`
+            + (snap.transition_executions ?? [])
+              .map((e: any) => `${e.transition_key}=${e.status}`).join(",");
+          // Refresh periodically too: agent_task steps stream
+          // into the same conversation between execution changes,
+          // and waiting_gate must keep polling so the post-approval
+          // continuation appears in chat without a manual reload.
+          if (signature !== lastSignature || i % 3 === 2) {
+            lastSignature = signature;
+            setHistoryNonce((n) => n + 1);
+          }
+          if (["completed", "failed", "cancelled",
+            "needs_reconciliation"].includes(snap.status)) {
+            setHistoryNonce((n) => n + 1);
+            return;
+          }
+        } catch { /* keep polling */ }
+      }
+    })();
+  }, [closeDialog]);
   const composerSetRef = useRef<((text: string) => void) | null>(null);
   const registerComposer = useCallback(
     (setText: ((text: string) => void) | null) => {
@@ -1510,6 +1547,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     return fetch(`${serverUrl.replace(/\/$/, "")}/api/v1${path}`, { ...init, headers });
   }, [serverUrl]);
 
+  restRef.current = rest;
   const refreshSavedPrompts = useCallback(async () => {
     try {
       const r = await rest("/saved-prompts");
@@ -2262,7 +2300,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           conversationId={conversationId}
           workspaceId={workspaceId || undefined}
           initialTab={workflowTab}
-          quickConvert={quickConvert} />
+          quickConvert={quickConvert}
+          onRunLaunched={onWorkflowRunLaunched} />
       : notConnected,
     handlers: status === "connected" && workflowsEnabled
       ? <HandlerRegistryPanel rest={rest} />
@@ -2509,7 +2548,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       })}
         <main className="centre">
           {agent ? (
-            <Chat key={`${session}:${conversationId}`} agent={agent} ctx={{
+            <Chat key={`${session}:${conversationId}:${historyNonce}`} agent={agent} ctx={{
               conversationId,
               conversationTitle: threads.find((t) => t.id === conversationId)?.title,
               profileId, profiles, agents, workspaceFiles,

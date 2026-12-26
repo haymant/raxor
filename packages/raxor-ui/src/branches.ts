@@ -30,8 +30,12 @@ export function branchParents(rows: BranchRow[]): Map<string, string | null> {
       parents.set(row.id, explicit);
     } else if (explicit) {
       parents.set(row.id, i > 0 ? rows[i - 1].id : null);
-    } else if (row.branch_id && row.branch_id !== "main") {
+    } else if (row.branch_id && row.branch_id !== "main"
+      && !row.branch_id.startsWith("workflow:")) {
       // Fork root (edited first message): parent is null by design.
+      // workflow:<run> rows are agent_task anchors inside the same
+      // conversation, not forks — chain them linearly so the
+      // workflow chat projection stays on the visible path.
       parents.set(row.id, null);
     } else {
       parents.set(row.id, i > 0 ? rows[i - 1].id : null);

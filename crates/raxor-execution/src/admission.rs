@@ -582,8 +582,8 @@ mod tests {
 
     #[test]
     fn estimator_needs_twenty_samples_and_confidence() {
-        assert!(estimate_memory("cls", &vec![100; 19]).is_none());
-        let est = estimate_memory("cls", &vec![100; 20]).unwrap();
+        assert!(estimate_memory("cls", &[100; 19]).is_none());
+        let est = estimate_memory("cls", &[100; 20]).unwrap();
         assert_eq!(est.sample_count, 20);
         assert_eq!(est.memory_p95_bytes, Some(100));
         assert_eq!(est.estimator_version, ESTIMATOR_VERSION);

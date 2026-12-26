@@ -66,10 +66,21 @@ async function importTemplate(page: any, name: string, definition: any) {
   await expect(dialog.locator('[data-slot="workflow-inspector"]')).toBeVisible();
   await dialog.getByRole("button", { name: "Import workflow JSON" }).click();
   await dialog.getByLabel("Template name").fill(name);
-  await dialog.getByLabel("Template JSON").fill(JSON.stringify(definition, null, 2));
+  await dialog.getByLabel("Template JSON").click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.insertText(JSON.stringify(definition, null, 2));
   await dialog.getByRole("button", { name: "Import and publish" }).click();
   await expect(dialog.getByRole("status").filter({ hasText: "Published" }))
     .toBeVisible({ timeout: 10_000 });
+  return dialog;
+}
+
+async function reopenRunDetails(page: any) {
+  await page.keyboard.press("Control+k");
+  await page.getByRole("button", { name: "Run workflow…", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Run workflow", exact: true });
+  await expect(dialog).toBeVisible();
+  await dialog.getByText("Run details", { exact: true }).click();
   return dialog;
 }
 
@@ -120,16 +131,21 @@ test("pilot: agent task with artifact completes in viewer", async ({ page }) => 
       { from: "copy", to: "done" },
     ],
   });
+  await dialog.getByRole("button", { name: "Run workflow now" }).click();
   await dialog.getByLabel("Parameter name").fill("li");
   await dialog.getByRole("button", { name: "Start run" }).click();
-  await expect(dialog.locator('[data-slot="workflow-run-status"]'))
+  await expect(dialog).toBeHidden({ timeout: 10_000 });
+  await expect(page.getByText("Run workflow: Pilot agent demo"))
+    .toBeVisible({ timeout: 20_000 });
+  const dialog2 = await reopenRunDetails(page);
+  await expect(dialog2.locator('[data-slot="workflow-run-status"]'))
     .toContainText("completed", { timeout: 20_000 });
-  const panel = dialog.locator('[data-slot="workflow-agent-tasks"]');
+  const panel = dialog2.locator('[data-slot="workflow-agent-tasks"]');
   await expect(panel).toContainText("Agent task");
   await expect(panel).toContainText("profile default rev 1");
   await expect(panel).toContainText("Artifacts:");
   await expect(panel).toContainText("Cancellation: none");
-  await expect(dialog.locator('[data-slot="workflow-run-events"]'))
+  await expect(dialog2.locator('[data-slot="workflow-run-events"]'))
     .toContainText("AgentTaskStarted", { timeout: 10_000 });
 });
 
@@ -152,13 +168,17 @@ test("pilot: approval gate decided from viewer resumes attempt", async ({ page }
       { from: "agent", to: "done" },
     ],
   });
-  await dialog.getByRole("button", { name: "Start run" }).click();
-  const gate = dialog.locator('[data-slot="workflow-gate"]');
+  await dialog.getByRole("button", { name: "Run workflow now" }).click();
+  await expect(dialog).toBeHidden({ timeout: 10_000 });
+  await expect(page.getByText(/waiting for your approval/))
+    .toBeVisible({ timeout: 20_000 });
+  const dialog2 = await reopenRunDetails(page);
+  const gate = dialog2.locator('[data-slot="workflow-gate"]');
   await expect(gate).toContainText("Approval required", { timeout: 20_000 });
-  await expect(dialog.locator('[data-slot="workflow-run-status"]'))
+  await expect(dialog2.locator('[data-slot="workflow-run-status"]'))
     .toContainText("waiting_gate");
   await gate.getByRole("button", { name: "Approve" }).click();
-  await expect(dialog.locator('[data-slot="workflow-run-status"]'))
+  await expect(dialog2.locator('[data-slot="workflow-run-status"]'))
     .toContainText("completed", { timeout: 20_000 });
 });
 
@@ -190,10 +210,12 @@ test("r2: subagent dispatch children with task/transition anchors", async ({ pag
       { from: "fanout", to: "done" },
     ],
   });
-  await dialog.getByRole("button", { name: "Start run" }).click();
-  await expect(dialog.locator('[data-slot="workflow-run-status"]'))
+  await dialog.getByRole("button", { name: "Run workflow now" }).click();
+  await expect(dialog).toBeHidden({ timeout: 10_000 });
+  const dialog2 = await reopenRunDetails(page);
+  await expect(dialog2.locator('[data-slot="workflow-run-status"]'))
     .toContainText("completed", { timeout: 20_000 });
-  const panel = dialog.locator('[data-slot="workflow-agent-tasks"]');
+  const panel = dialog2.locator('[data-slot="workflow-agent-tasks"]');
   await expect(panel).toContainText("Subagent dispatch");
   // Parent + 2 children, each with a stable task anchor id, and a
   // transition anchor cross-linking back to the tasks (§15.15).
@@ -206,6 +228,6 @@ test("r2: subagent dispatch children with task/transition anchors", async ({ pag
   await expect(transitionAnchors.first()).toContainText("Transition fanout");
   await expect(panel.getByRole("link", { name: "transition" }).first())
     .toBeVisible();
-  await expect(dialog.locator('[data-slot="workflow-run-events"]'))
+  await expect(dialog2.locator('[data-slot="workflow-run-events"]'))
     .toContainText("SubagentDispatchCompleted", { timeout: 10_000 });
 });

@@ -100,13 +100,23 @@ test("workflow telemetry: default-on, admission + usage/timing/resources panel",
   await expect(dialog.locator('[data-slot="workflow-inspector"]')).toBeVisible();
   await dialog.getByRole("button", { name: "Import workflow JSON" }).click();
   await dialog.getByLabel("Template name").fill("Telemetry demo");
-  await dialog.getByLabel("Template JSON").fill(JSON.stringify(TEMPLATE, null, 2));
+  await dialog.getByLabel("Template JSON").click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.insertText(JSON.stringify(TEMPLATE, null, 2));
   await dialog.getByRole("button", { name: "Import and publish" }).click();
   await expect(dialog.getByRole("status").filter({ hasText: "Published" }))
     .toBeVisible({ timeout: 10_000 });
 
+  await dialog.getByRole("button", { name: "Run workflow now" }).click();
   await dialog.getByLabel("Parameter name").fill("li");
   await dialog.getByRole("button", { name: "Start run" }).click();
+  await expect(dialog).toBeHidden({ timeout: 10_000 });
+  await expect(page.getByText("Run workflow: Telemetry demo"))
+    .toBeVisible({ timeout: 15_000 });
+  await page.keyboard.press("Control+k");
+  await page.getByRole("button", { name: "Run workflow…", exact: true }).click();
+  await expect(dialog).toBeVisible();
+  await dialog.getByText("Run details", { exact: true }).click();
   await expect(dialog.locator('[data-slot="workflow-run-status"]'))
     .toContainText("completed", { timeout: 15_000 });
 

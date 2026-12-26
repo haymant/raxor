@@ -43,6 +43,13 @@ describe("C1 branch history tree", () => {
     const parents = branchParents(legacy);
     expect(parents.get("a1")).toBe("u1");
     expect(parents.get("u1e")).toBeNull();
+    const wf = branchParents([
+      { id: "wu", role: "user", sequence: 1 },
+      { id: "wa", role: "assistant", sequence: 2 },
+      { id: "agent", role: "assistant", sequence: 3,
+        branch_id: "workflow:run1" },
+    ]);
+    expect(wf.get("agent")).toBe("wa");
   });
 
   it("session labels are honest about seed/resume fidelity", () => {

@@ -47,7 +47,7 @@ test.beforeAll(async () => {
 test.afterAll(() => proc?.kill());
 
 test("conversion: prompt unit proposal, review, publish", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/?theme=dark");
   await expect(page.getByRole("dialog", { name: "ACP service", exact: true }))
     .toBeVisible();
   await page.getByLabel("API key").fill(token);
@@ -93,6 +93,22 @@ test("conversion: prompt unit proposal, review, publish", async ({ page }) => {
     .toContainText("external_non_idempotent");
   await expect(dialog.locator('[data-slot="executable-workflow-viewer"]'))
     .toContainText("not executable");
+
+  // Advanced converted JSON: collapsed, prefilled (not empty),
+  // CodeMirror themed with the global (dark) theme.
+  const advanced = dialog.locator('[data-slot="workflow-llm-draft"]');
+  await expect(advanced).toBeVisible();
+  await expect(advanced.locator('[data-slot="code-editor"]')).toBeHidden();
+  await advanced.getByText("Advanced: converted template JSON").click();
+  const editor = advanced.locator('[data-slot="code-editor"] .cm-content');
+  await expect(editor).toBeVisible();
+  await expect(editor).toContainText('"definition"');
+  await expect(editor).toContainText('raxor.workflow-template.v1');
+  const bg = await advanced.locator(".cm-editor").evaluate(
+    (el) => getComputedStyle(el).backgroundColor);
+  expect(bg).not.toBe("rgb(255, 255, 255)");
+  await expect(advanced.getByRole("button",
+    { name: "Re-validate edited JSON" })).toBeVisible();
 
   const ack = dialog.getByLabel("Acknowledge review flags");
   if (await ack.isVisible().catch(() => false)) await ack.check();

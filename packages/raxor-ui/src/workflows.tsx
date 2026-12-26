@@ -5,6 +5,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { type RestFn } from "./elements.js";
+import { CodeEditor } from "./codeEditor.js";
 import {
   Bot, CirclePlus, CodeXml, Import, Palette, PanelRight,
   PanelRightClose, Play, Rocket, SlidersHorizontal, SquarePlus, Trash2,
@@ -217,6 +218,22 @@ export function workflowRunResultText(run: any): string | null {
   }
   if (typeof output.text === "string" && output.text) return output.text;
   return JSON.stringify(output, null, 2);
+}
+
+/** Human-readable run failure: the failed step's own message,
+ *  never {"reason":"transition_failed"}. */
+export function workflowRunFailureText(run: any): string | null {
+  if (!run || (run.status !== "failed" && run.status !== "cancelled")) {
+    return null;
+  }
+  const failure = run.failure ?? {};
+  const failed = [...(run.transition_executions ?? [])].reverse()
+    .find((e: any) => e.status === "failed" || e.status === "unknown");
+  const message = failure.message
+    ?? failed?.error_json?.message
+    ?? "workflow run did not complete";
+  const step = failure.transition_key ?? failed?.transition_key;
+  return `Workflow ${run.status}${step ? ` at step “${step}”` : ""}: ${message}`;
 }
 
 /** Latest user prompt message (quick convert's source: the most
@@ -947,8 +964,23 @@ export function ProposalReview({ proposal }: { proposal: any }) {
   );
 }
 
+/** Template JSON inferred/converted from chat, prefilled into the
+ *  advanced LLM-draft editor so the user sees/edits exactly what
+ *  conversion produced (definition + per-transition provenance). */
+export function proposalDraftJson(proposal: any): string {
+  if (!proposal?.definition) return "";
+  return JSON.stringify({
+    definition: proposal.definition,
+    transition_provenance: (proposal.classifications ?? []).map((c: any) => ({
+      transition_key: c.transition_key,
+      effect_class: c.effect_class,
+      source_refs: c.source_refs ?? [],
+    })),
+  }, null, 2);
+}
+
 export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
-  quick = false, onPublished }: {
+  quick = false, onPublished, onRunLaunched }: {
   rest: RestFn;
   conversationId: string;
   /** Bound workspace for Run-now (conversation binding is the
@@ -959,6 +991,7 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
    *  manual scope picker stays one toggle away. */
   quick?: boolean;
   onPublished?: () => void;
+  onRunLaunched?: (workflowRunId: string) => void;
 }) {
   const [messages, setMessages] = useState<any[]>([]);
   const [kind, setKind] = useState<ConversionScopeKind>("prompt_unit");
@@ -968,6 +1001,7 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
   const [selectedParts, setSelectedParts] = useState<string[]>([]);
   const [name, setName] = useState("");
   const [llmDraftText, setLlmDraftText] = useState("");
+  const llmDraftDirtyRef = useRef(false);
   const [proposal, setProposal] = useState<any>(null);
   const [ack, setAck] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -983,6 +1017,14 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
   const [runBusy, setRunBusy] = useState(false);
   const watchRef = useRef(0);
   useEffect(() => () => { watchRef.current += 1; }, []);
+  // Prefill advanced editor with converted proposal JSON (not
+  // empty); user edits are preserved until re-validate returns a
+  // new proposal.
+  useEffect(() => {
+    if (proposal?.definition && !llmDraftDirtyRef.current) {
+      setLlmDraftText(proposalDraftJson(proposal));
+    }
+  }, [proposal]);
 
   useEffect(() => {
     let live = true;
@@ -1063,6 +1105,7 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
         setError(formatWorkflowError(body, `Proposal failed (${res.status})`));
         return;
       }
+      llmDraftDirtyRef.current = false;
       setProposal(body);
       setNotice(body.status === "validated"
         ? "Proposal validated — review classifications, then publish explicitly."
@@ -1153,6 +1196,7 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
       }
       const runId = body.workflow_run_id;
       setRun(body);
+      onRunLaunched?.(runId);
       const generation = ++watchRef.current;
       // Transient poll failures (e.g. database locked under
       // concurrent writes) retry instead of abandoning the watch.
@@ -1183,7 +1227,7 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
     } finally {
       setRunBusy(false);
     }
-  }, [proposal, runParamValues, rest, conversationId, workspaceId]);
+  }, [proposal, runParamValues, rest, conversationId, workspaceId, onRunLaunched]);
 
   const flags = proposalReviewFlags(proposal);
   const runSpecs: WorkflowParamSpec[] = proposal?.definition?.params ?? [];
@@ -1287,13 +1331,6 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
           onChange={(e) => setName(e.target.value)}
           placeholder="Workflow from conversation" />
       </label>
-      <label className="field">
-        <span>LLM draft JSON (optional, untrusted — validated server-side)</span>
-        <textarea value={llmDraftText} aria-label="LLM draft JSON" rows={6}
-          onChange={(e) => setLlmDraftText(e.target.value)}
-          placeholder='{"definition": {...}, "transition_provenance": [...]}'
-          style={{ fontFamily: "monospace", fontSize: 12 }} />
-      </label>
       <div style={{ display: "flex", gap: 8 }}>
         <button type="button" className="btn btn-primary" disabled={busy}
           onClick={() => void propose(false)}>
@@ -1308,6 +1345,28 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
       </div>
       </>) : null}
       <ProposalReview proposal={proposal} />
+      <details className="rx-advanced" data-slot="workflow-llm-draft">
+        <summary>Advanced: converted template JSON</summary>
+        <p className="hint">
+          This is the workflow template JSON inferred/converted from
+          the chat above — edit it to adjust the net, then
+          Re-validate. You can also paste a template JSON proposed
+          by an LLM here instead; either way it is untrusted and
+          validated server-side before anything can publish or run.
+          (Plain template import lives under Import workflow JSON.)
+        </p>
+        <CodeEditor value={llmDraftText} language="json" rows={12}
+          ariaLabel="LLM draft JSON"
+          placeholder='{"definition": {...}, "transition_provenance": [...]}'
+          onChange={(v) => {
+            llmDraftDirtyRef.current = true;
+            setLlmDraftText(v);
+          }} />
+        <button type="button" className="btn btn-ghost" disabled={busy}
+          onClick={() => void propose(!!proposal?.id)}>
+          Re-validate edited JSON
+        </button>
+      </details>
       {proposal?.status === "validated" ? (
         <>
           {flags.length ? (
@@ -1369,8 +1428,8 @@ export function WorkflowConvertPanel({ rest, conversationId, workspaceId,
               <p className="hint" role="status"
                 data-slot="workflow-run-now-status">
                 Run {run.workflow_run_id} · {run.status}
-                {run.failure
-                  ? ` · failure ${JSON.stringify(run.failure)}` : ""}
+                {workflowRunFailureText(run)
+                  ? ` · ${workflowRunFailureText(run)}` : ""}
               </p>
               {resultText ? (
                 <pre className="rx-workflow-result" role="status"
@@ -1777,9 +1836,9 @@ function JsonField({ label, value, rows = 4, onApply }: {
   return (
     <label className="field">
       <span>{label}</span>
-      <textarea className="rx-wf-code" rows={rows} value={text}
-        aria-label={label} spellCheck={false}
-        onChange={(e) => setText(e.target.value)}
+      <CodeEditor value={text} language="json" rows={rows}
+        ariaLabel={label}
+        onChange={setText}
         onBlur={() => {
           try {
             onApply(JSON.parse(text || "{}"));
@@ -1796,13 +1855,16 @@ function JsonField({ label, value, rows = 4, onApply }: {
 type EditorOverlay = "run" | "publish" | "import" | "convert" | null;
 
 export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
-  initialTab = "run", quickConvert = false }: {
+  initialTab = "run", quickConvert = false, onRunLaunched }: {
   rest: RestFn;
   conversationId: string;
   workspaceId?: string;
   initialTab?: "run" | "create" | "convert";
   /** Open the convert overlay in one-click quick mode. */
   quickConvert?: boolean;
+  /** Run launched: host presents it in the chat body and may
+   *  close this dialog (diagram/inspector only). */
+  onRunLaunched?: (workflowRunId: string) => void;
 }) {
   const [templates, setTemplates] = useState<WorkflowTemplate[]>([]);
   const [selectedId, setSelectedId] = useState("");
@@ -1963,6 +2025,25 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
     }
   }, [rest]);
 
+  // Reopening the dialog restores the latest run for this
+  // conversation into the inspector Run details (chat is primary;
+  // diagram + details are the secondary view).
+  const latestRunLoadedRef = useRef(false);
+  useEffect(() => {
+    if (latestRunLoadedRef.current) return;
+    latestRunLoadedRef.current = true;
+    void (async () => {
+      try {
+        const res = await rest(
+          `/workflow-runs?conversation_id=${encodeURIComponent(conversationId)}`);
+        if (!res.ok) return;
+        const body = await res.json().catch(() => null);
+        const latest = body?.items?.[0];
+        if (latest?.workflow_run_id) void watchRun(latest.workflow_run_id);
+      } catch { /* no prior run */ }
+    })();
+  }, [rest, conversationId, watchRun]);
+
   const startRun = useCallback(async () => {
     if (!selected || !published) {
       setError("Select a template with a published revision first");
@@ -1990,12 +2071,12 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
           `Workflow launch failed (${res.status})`));
         return;
       }
-      setNotice(`Workflow run ${body.workflow_run_id} ${body.status} `
-        + `(revision ${body.template_revision}, hash `
-        + `${String(body.template_hash).slice(0, 12)}…)`);
+      setNotice("Workflow running — steps and output appear in the chat.");
       // Seed the status panel from the launch response so it exists
       // immediately, even if the first snapshot poll is slow/fails.
       setRun(body);
+      setOverlay(null);
+      onRunLaunched?.(body.workflow_run_id);
       await watchRun(body.workflow_run_id);
     } catch (e: any) {
       setError(`Workflow launch failed: ${e?.message ?? e}`);
@@ -2003,7 +2084,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       setBusy(false);
     }
   }, [selected, published, paramSpecs, paramValues, rest, conversationId,
-    workspaceId, watchRun]);
+    workspaceId, watchRun, onRunLaunched]);
 
   const cancelRun = useCallback(async () => {
     if (!run?.workflow_run_id) return;
@@ -2041,7 +2122,8 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       setSelectedId(body.id);
       setParamValues(paramDefaultValues(draft.params ?? []));
       await refreshTemplates();
-      setOverlay("run");
+      setOverlay(null);
+      setNotice((n) => `${n} — press Run beside the workflow dropdown.`);
     } catch (e: any) {
       setError(`Publish failed: ${e?.message ?? e}`);
     } finally {
@@ -2099,7 +2181,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
         if (!exportSchema) loadDefinition(parsed.value, importName.trim());
       }
       await refreshTemplates();
-      setOverlay("run");
+      setOverlay(null);
     } catch (e: any) {
       setError(`Publish failed: ${e?.message ?? e}`);
     } finally {
@@ -2276,6 +2358,18 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
             </option>
           ))}
         </select>
+        <button type="button" className="rx-wf-run-btn"
+          aria-label="Run workflow now" data-slot="workflow-run-now"
+          title={requiredParamSpecs(paramSpecs).length
+            ? "Run workflow (parameters required)"
+            : "Run workflow now (all parameters have defaults)"}
+          disabled={busy || !published}
+          onClick={() => {
+            if (requiredParamSpecs(paramSpecs).length) setOverlay("run");
+            else void startRun();
+          }}>
+          <Play size={14} /> Run
+        </button>
         <span className="rx-wf-draft-name" title={draftName || "Untitled draft"}>
           {draftName || "Untitled"}{dirty ? " ●" : ""}
         </span>
@@ -2318,8 +2412,6 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
         <IconBtn label="Publish workflow"
           onClick={() => setOverlay("publish")}>
           <Rocket size={15} /></IconBtn>
-        <IconBtn label="Run workflow" onClick={() => setOverlay("run")}>
-          <Play size={15} /></IconBtn>
       </div>
 
       <div className="rx-wf-editor-main">
@@ -2372,13 +2464,16 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
             </p>
           ) : null}
 
-          {overlay === "run" ? overlayCard("Launch run", (<>
+          {overlay === "run" ? overlayCard("Run parameters", (<>
             {dirty ? (
               <p className="hint" role="note">
                 Unpublished edits are not included — publish first to
                 run the edited net.
               </p>
             ) : null}
+            <p className="hint">
+              Steps and output will appear in the chat history.
+            </p>
             {paramSpecs.map((spec) => (
               <label className="field" key={spec.name}>
                 <span>
@@ -2398,49 +2493,12 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
                 />
               </label>
             ))}
-            <div style={{ display: "flex", gap: 8 }}>
-              <button type="button" className="btn btn-primary"
-                disabled={busy || !published}
-                onClick={() => void startRun()}>
-                Start run
-              </button>
-              {run && !TERMINAL.includes(run.status) ? (
-                <button type="button" className="btn btn-ghost"
-                  onClick={() => void cancelRun()}>
-                  Cancel run
-                </button>
-              ) : null}
-            </div>
-            {run ? (
-              <AgentTaskPanel rest={rest} run={run}
-                onChanged={() => void watchRun(run.workflow_run_id)} />
-            ) : null}
-            {run ? (
-              <WorkflowTelemetryPanel rest={rest} run={run}
-                onChanged={() => void watchRun(run.workflow_run_id)} />
-            ) : null}
-            {run ? (
-              <p className="hint" role="status" data-slot="workflow-run-status">
-                Run {run.workflow_run_id} · {run.status} · revision{" "}
-                {run.template_revision} · hash{" "}
-                {String(run.template_hash).slice(0, 12)}…
-                {cancelState(run) !== "none"
-                  ? ` · cancellation ${cancelState(run)}` : ""}
-                {run.failure ? ` · failure ${JSON.stringify(run.failure)}` : ""}
-              </p>
-            ) : null}
-            {run && workflowRunResultText(run) ? (
-              <pre className="rx-workflow-result" role="status"
-                data-slot="workflow-run-result">
-                {workflowRunResultText(run)}
-              </pre>
-            ) : null}
-            {events.length ? (
-              <p className="hint" data-slot="workflow-run-events">
-                Events: {events.join(" → ")}
-              </p>
-            ) : null}
-          </>), true) : null}
+            <button type="button" className="btn btn-primary"
+              disabled={busy || !published}
+              onClick={() => void startRun()}>
+              Start run
+            </button>
+          </>)) : null}
 
           {overlay === "publish" ? overlayCard("Publish workflow", (<>
             <label className="field">
@@ -2474,9 +2532,8 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
               <span>Template JSON or workflow export (validated +
                 published as an immutable revision; run exports import
                 as read-only history)</span>
-              <textarea className="rx-wf-code" value={importText}
-                aria-label="Template JSON" rows={14} spellCheck={false}
-                onChange={(e) => setImportText(e.target.value)} />
+              <CodeEditor value={importText} language="json" rows={14}
+                ariaLabel="Template JSON" onChange={setImportText} />
             </label>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <button type="button" className="btn btn-primary" disabled={busy}
@@ -2500,7 +2557,8 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
           {overlay === "convert" ? overlayCard("From conversation", (
             <WorkflowConvertPanel rest={rest} conversationId={conversationId}
               workspaceId={workspaceId} quick={quickConvert}
-              onPublished={() => void refreshTemplates()} />
+              onPublished={() => void refreshTemplates()}
+              onRunLaunched={onRunLaunched} />
           ), true) : null}
         </div>
 
@@ -2775,6 +2833,45 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
                 from the place's Selection section.
               </p>
             </details>
+
+            {run ? (
+            <details className="rx-wf-inspector-section"
+              data-slot="workflow-run-details">
+              <summary>Run details</summary>
+              <p className="hint" role="status" data-slot="workflow-run-status">
+                Run {run.status} · revision {run.template_revision}
+                {cancelState(run) !== "none"
+                  ? ` · cancellation ${cancelState(run)}` : ""}
+              </p>
+              {workflowRunFailureText(run) ? (
+                <p className="rx-error" role="alert"
+                  data-slot="workflow-run-failure">
+                  {workflowRunFailureText(run)}
+                </p>
+              ) : null}
+              {workflowRunResultText(run) ? (
+                <pre className="rx-workflow-result" role="status"
+                  data-slot="workflow-run-result">
+                  {workflowRunResultText(run)}
+                </pre>
+              ) : null}
+              {!TERMINAL.includes(run.status) ? (
+                <button type="button" className="btn btn-ghost"
+                  onClick={() => void cancelRun()}>
+                  Cancel run
+                </button>
+              ) : null}
+              <AgentTaskPanel rest={rest} run={run}
+                onChanged={() => void watchRun(run.workflow_run_id)} />
+              <WorkflowTelemetryPanel rest={rest} run={run}
+                onChanged={() => void watchRun(run.workflow_run_id)} />
+              {events.length ? (
+                <p className="hint" data-slot="workflow-run-events">
+                  Events: {events.join(" → ")}
+                </p>
+              ) : null}
+            </details>
+            ) : null}
           </aside>
         ) : null}
       </div>
@@ -2924,9 +3021,10 @@ function ScriptEditor({ rest, handlerKey, handlers, onNotice, onError }: {
           {detail.version ? ` · v${detail.version}` : ""}
           {dirty ? " · edited" : ""}
         </span>
-        <textarea className="rx-wf-code" rows={12} value={source}
-          aria-label={`Script source for ${handlerKey}`} spellCheck={false}
-          onChange={(e) => setSource(e.target.value)} />
+        <CodeEditor value={source} rows={12}
+          language={detail.language ?? "python"}
+          ariaLabel={`Script source for ${handlerKey}`}
+          onChange={setSource} />
       </label>
       <button type="button" className="btn btn-ghost"
         disabled={busy || !dirty} onClick={() => void save()}>

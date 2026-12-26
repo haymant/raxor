@@ -166,14 +166,15 @@ test("quick convert: latest prompt -> publish -> run now -> first line",
 
     await dialog.getByRole("button", { name: "Run now", exact: true })
       .click();
-    const result = dialog.locator('[data-slot="workflow-run-result"]');
-    await expect(result).toContainText("Latest file: new.csv",
-      { timeout: 15_000 });
-    await expect(result).toContainText(`First line: ${FIRST_LINE}`);
-    await expect(dialog.locator('[data-slot="workflow-run-now-status"]'))
-      .toContainText("completed");
-
-    await result.scrollIntoViewIfNeeded();
+    // Output lands in the chat history, dialog closed.
+    await expect(dialog).toBeHidden({ timeout: 10_000 });
+    await expect(page.getByText("Latest file: new.csv"))
+      .toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText(`First line: ${FIRST_LINE}`))
+      .toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('[data-slot="tool-timeline-step"]')
+      .filter({ hasText: "Latest file" }).first())
+      .toBeVisible({ timeout: 15_000 });
     await page.screenshot({
       path: "../../your_files/raxor-quick-convert-2026-12-25.png",
     });

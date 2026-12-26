@@ -50,3 +50,5 @@ export {
   filterHandlers, diffSummary, draftStub, validateDraft,
   type HandlerSummary, type HandlerRepo, type HandlerPendingDiff,
 } from "./handlers.js";
+
+export { CodeEditor } from "./codeEditor.js";

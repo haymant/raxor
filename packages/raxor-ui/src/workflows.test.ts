@@ -7,7 +7,7 @@ import {
   proposalScopeSummary, unknownExecutions,
   admissionSummary, fmtBytes, fmtMs, fmtUnknown,
   latestPromptMessage, paramDefaultValues, requiredParamSpecs,
-  workflowRunOutput, workflowRunResultText,
+  proposalDraftJson, workflowRunFailureText, workflowRunOutput, workflowRunResultText,
   editorAddPlace, editorAddTransition, editorConnect,
   editorDeleteSelection, editorRenameNode, editorRenameColorSet,
   colorSetsOf, colorSetHue, workflowVariables, handlerIconKind,
@@ -265,6 +265,27 @@ describe("quick convert + workflow profile helpers", () => {
         { status: "completed", output_json: "{\"text\":\"hi\"}" },
       ],
     })).toBe("hi");
+  });
+
+  it("failure text is human, never the raw reason code", () => {
+    expect(workflowRunFailureText({
+      status: "failed",
+      failure: { reason: "transition_failed",
+        message: "workflow run has no workspace/worktree bound",
+        transition_key: "latest_file" },
+      transition_executions: [],
+    })).toBe("Workflow failed at step “latest_file”: "
+      + "workflow run has no workspace/worktree bound");
+    expect(workflowRunFailureText({ status: "completed" })).toBeNull();
+    const draft = JSON.parse(proposalDraftJson({
+      definition: { places: [], transitions: [{ key: "a" }] },
+      classifications: [{ transition_key: "a", effect_class: "pure",
+        source_refs: [{ message_id: "m1" }] }],
+    }));
+    expect(draft.definition.transitions[0].key).toBe("a");
+    expect(draft.transition_provenance[0].source_refs[0].message_id)
+      .toBe("m1");
+    expect(proposalDraftJson(null)).toBe("");
   });
 });
 

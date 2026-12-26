@@ -2971,7 +2971,7 @@ pub fn extract_frontend_tool_results(input: &Value) -> Vec<(String, String)> {
 /// Format a completed workflow run's final output as assistant
 /// text. The latest-file example gets a readable rendering;
 /// anything else is pretty JSON (never a fabricated summary).
-fn format_workflow_output(output: &Value) -> String {
+pub(crate) fn format_workflow_output(output: &Value) -> String {
     if let (Some(path), Some(first_line)) = (output["path"].as_str(), output["first_line"].as_str())
     {
         let mut text = format!("Latest file: {path}\nFirst line: {first_line}");
@@ -3163,13 +3163,24 @@ async fn run_workflow_profile_ag_ui(
             parent_message_id: Some(user_msg_id),
             ..Default::default()
         };
+        // Chat presentation: transition executions as tool-call
+        // timeline parts + prominent final text (same mapping the
+        // dialog-launched projection persists).
+        let (parts, parts_text) = crate::workflows::workflow_chat_parts(&st, &workflow_run_id)
+            .await
+            .unwrap_or_else(|| (vec![json!({"type":"text","text":text})], text.clone()));
+        let text = if parts_text.is_empty() {
+            text
+        } else {
+            parts_text
+        };
         persist_assistant_message(
             &st,
             &conversation_id,
             &run_id,
             &message_id,
             &text,
-            &[json!({"type":"text","text":text})],
+            &parts,
             &branch,
         )
         .await;
@@ -3180,6 +3191,34 @@ async fn run_workflow_profile_ag_ui(
                 &[json!(run_status), json!(now_rfc3339()), json!(run_id)],
             )
             .await;
+        }
+        for part in parts.iter().filter(|p| p["type"] == "tool-call") {
+            let tc = part["toolCallId"].as_str().unwrap_or_default();
+            emitter
+                .emit(json!({"type":"TOOL_CALL_START","toolCallId":tc,
+                "toolCallName":part["args"]["title"],
+                "parentMessageId":message_id}))
+                .await;
+            emitter
+                .emit(json!({"type":"TOOL_CALL_ARGS","toolCallId":tc,
+                "delta":part["args"].to_string()}))
+                .await;
+            emitter
+                .emit(json!({"type":"TOOL_CALL_END","toolCallId":tc}))
+                .await;
+            if !part["result"].is_null() {
+                let content = match &part["result"] {
+                    Value::String(v) => v.clone(),
+                    v => v.to_string(),
+                };
+                let mut ev = json!({"type":"TOOL_CALL_RESULT",
+                    "messageId":new_id(),"toolCallId":tc,
+                    "content":content,"role":"tool"});
+                if part["isError"] == json!(true) {
+                    ev["error"] = json!(content);
+                }
+                emitter.emit(ev).await;
+            }
         }
         emitter
             .emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}))
