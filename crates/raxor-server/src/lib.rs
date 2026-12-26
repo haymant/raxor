@@ -15,6 +15,7 @@ pub mod openapi;
 pub use raxor_protocol as protocol;
 pub mod remote;
 pub mod routes;
+pub mod slash_workflow;
 pub mod telemetry;
 pub mod workflows;
 

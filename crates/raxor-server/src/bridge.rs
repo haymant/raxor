@@ -3010,14 +3010,34 @@ pub(crate) fn format_workflow_output(output: &Value) -> String {
     serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string())
 }
 
+/// Persist the user prompt message for a workflow/slash chat run
+/// (same shape as an ACP run's user message). Returns its id.
+async fn persist_user_prompt(
+    st: &AppState,
+    conversation_id: &str,
+    run_id: &str,
+    prompt: &PromptInput,
+    now: &str,
+) -> Result<String, ApiError> {
+    let user_msg_id = prompt.id.clone().unwrap_or_else(new_id);
+    if !prompt.text.is_empty() || !prompt.parts.is_empty() {
+        execute(&st.pool,
+            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,branch_id,created_at) \
+             VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),'main',?) \
+             ON CONFLICT(id) DO NOTHING",
+            &[json!(user_msg_id), json!(conversation_id), json!(run_id),
+              json!(json!({"text": prompt.text}).to_string()),
+              json!(Value::Array(prompt.parts.clone()).to_string()),
+              json!(conversation_id), json!(now)]).await?;
+    }
+    Ok(user_msg_id)
+}
+
 /// AG-UI leg for `executor_kind='workflow'` profiles: launch the
 /// profile's workflow (prompt text maps to `params.prompt` when
 /// declared, else stored on the run's created event;
-/// `forwardedProps.workflowParams` supplies template params),
-/// persist user/assistant messages like an ACP run, wait bounded
-/// (120s) for completion, and stream RUN_STARTED /
-/// STATE_SNAPSHOT / CUSTOM raxor.workflow.run / TEXT_MESSAGE_* /
-/// RUN_FINISHED (RUN_ERROR on workflow failure). Launch-time
+/// `forwardedProps.workflowParams` supplies template params), then
+/// stream it via `stream_workflow_run_ag_ui`. Launch-time
 /// validation errors (missing params, unbound template) return
 /// as HTTP errors before any stream starts.
 #[allow(clippy::too_many_arguments)]
@@ -3055,6 +3075,37 @@ async fn run_workflow_profile_ag_ui(
         format!("ag-ui:{run_id}"),
     )
     .await?;
+    stream_workflow_run_ag_ui(
+        st,
+        thread_id,
+        run_id,
+        conversation_id,
+        profile,
+        prompt,
+        run,
+        None,
+    )
+    .await
+}
+
+/// Shared AG-UI streaming leg for a launched workflow run (workflow
+/// profiles and `/r` slash invocations): persist user/assistant
+/// messages like an ACP run, wait bounded (120s) for completion,
+/// and stream RUN_STARTED / STATE_SNAPSHOT / CUSTOM
+/// raxor.workflow.run / tool-call step parts / TEXT_MESSAGE_* /
+/// RUN_FINISHED (RUN_ERROR on workflow failure), so steps+output
+/// appear in chat exactly the same however the run was launched.
+#[allow(clippy::too_many_arguments)]
+async fn stream_workflow_run_ag_ui(
+    st: AppState,
+    thread_id: String,
+    run_id: String,
+    conversation_id: String,
+    profile: Value,
+    prompt: PromptInput,
+    run: Value,
+    template_name: Option<String>,
+) -> ApiResult {
     let workflow_run_id = run["workflow_run_id"]
         .as_str()
         .unwrap_or_default()
@@ -3069,17 +3120,7 @@ async fn run_workflow_profile_ag_ui(
           profile["id"].clone(), profile["revision"].clone(),
           run["workspace_id"].clone(), run["worktree_id"].clone(),
           json!("running"), json!(workflow_run_id), json!(now), json!(now)]).await?;
-    let user_msg_id = prompt.id.clone().unwrap_or_else(new_id);
-    if !prompt.text.is_empty() || !prompt.parts.is_empty() {
-        execute(&st.pool,
-            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,branch_id,created_at) \
-             VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),'main',?) \
-             ON CONFLICT(id) DO NOTHING",
-            &[json!(user_msg_id), json!(conversation_id), json!(run_id),
-              json!(json!({"text": prompt.text}).to_string()),
-              json!(Value::Array(prompt.parts.clone()).to_string()),
-              json!(conversation_id), json!(now)]).await?;
-    }
+    let user_msg_id = persist_user_prompt(&st, &conversation_id, &run_id, &prompt, &now).await?;
     let (tx, rx) = mpsc::channel::<Event>(256);
     let emitter = RunEmitter {
         st: st.clone(),
@@ -3094,6 +3135,8 @@ async fn run_workflow_profile_ag_ui(
         "worktreeId": run["worktree_id"],
         "workflowRunId": workflow_run_id,
         "profileId": profile["id"],
+        "templateId": run["template_id"],
+        "templateName": template_name.clone(),
         "executorKind": "workflow",
         "plan": [], "artifacts": [], "acp": {},
     });
@@ -3109,6 +3152,7 @@ async fn run_workflow_profile_ag_ui(
                 "workflowRunId": workflow_run_id,
                 "profileId": profile["id"],
                 "templateId": run["template_id"],
+                "templateName": template_name,
                 "templateRevision": run["template_revision"],
             }}))
             .await;
@@ -3270,6 +3314,370 @@ async fn run_workflow_profile_ag_ui(
         }
     });
     Ok(sse_response(rx))
+}
+
+/// Human-readable form of a workflow launch error. The shared
+/// launch path reports validation failures as typed JSON
+/// (`validation failed: [{code,message,path},...]`), which is
+/// opaque in chat; surface the messages instead.
+fn humanize_launch_error(e: &ApiError) -> String {
+    if let Some(details) = e.1.strip_prefix("validation failed: ") {
+        if let Ok(items) = serde_json::from_str::<Vec<Value>>(details) {
+            let messages: Vec<String> = items
+                .iter()
+                .filter_map(|i| i["message"].as_str().map(str::to_string))
+                .collect();
+            if !messages.is_empty() {
+                return messages.join("\n");
+            }
+        }
+    }
+    e.1.clone()
+}
+
+/// Stream a `/r` error as assistant text + RUN_ERROR and persist
+/// user/assistant messages, so the failure is visible in chat
+/// (and after reload) instead of an opaque HTTP error. Nothing
+/// is launched.
+#[allow(clippy::too_many_arguments)]
+async fn slash_error_ag_ui(
+    st: AppState,
+    thread_id: String,
+    run_id: String,
+    conversation_id: String,
+    conv: Value,
+    profile: Value,
+    prompt: PromptInput,
+    message: String,
+) -> ApiResult {
+    let now = now_rfc3339();
+    execute(&st.pool,
+        "INSERT INTO runs (id,conversation_id,acp_session_id,profile_id,profile_revision,workspace_id,worktree_id,status,branch_id,created_at,started_at,completed_at) VALUES (?,?,NULL,?,?,?,?,?,'main',?,?,?) \
+         ON CONFLICT(id) DO NOTHING",
+        &[json!(run_id), json!(conversation_id),
+          profile["id"].clone(), profile["revision"].clone(),
+          conv["primary_workspace_id"].clone(),
+          conv["primary_worktree_id"].clone(),
+          json!("failed"), json!(now), json!(now), json!(now)]).await?;
+    let user_msg_id = persist_user_prompt(&st, &conversation_id, &run_id, &prompt, &now).await?;
+    let message_id = format!("{run_id}-assistant");
+    let branch = BranchContext {
+        branch_id: MAIN_BRANCH.to_string(),
+        parent_message_id: Some(user_msg_id),
+        ..Default::default()
+    };
+    persist_assistant_message(
+        &st,
+        &conversation_id,
+        &run_id,
+        &message_id,
+        &message,
+        &[json!({"type":"text","text":message})],
+        &branch,
+    )
+    .await;
+    let (tx, rx) = mpsc::channel::<Event>(256);
+    let emitter = RunEmitter {
+        st: st.clone(),
+        run_id: run_id.clone(),
+        workflow_id: None,
+        tx,
+        sequence: Arc::new(AtomicI64::new(0)),
+    };
+    tokio::spawn(async move {
+        emitter
+            .emit(json!({"type":"RUN_STARTED","threadId":thread_id,"runId":run_id}))
+            .await;
+        emitter
+            .emit(json!({"type":"STATE_SNAPSHOT","snapshot":{
+                "conversationId": conversation_id,
+                "profileId": profile["id"],
+                "executorKind": "workflow",
+                "plan": [], "artifacts": [], "acp": {},
+            }}))
+            .await;
+        emitter
+            .emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}))
+            .await;
+        emitter
+            .emit(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":message_id,"delta":message}))
+            .await;
+        emitter
+            .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
+            .await;
+        emitter
+            .emit(json!({"type":"RUN_ERROR","message":message,"code":"slash_workflow_error"}))
+            .await;
+    });
+    Ok(sse_response(rx))
+}
+
+/// `/r[workflow](params) free text` (RSI R1): resolve the template
+/// by exact name (owner or system, not archived), take its latest
+/// published revision, coerce params against the declared schema,
+/// and launch through the shared `create_run_inner` path, streaming
+/// steps+output exactly like a workflow-profile run. Every
+/// resolution/validation failure is a human-readable chat error;
+/// nothing launches on error. Works from any profile type: the
+/// current profile is recorded as launch provenance only.
+#[allow(clippy::too_many_arguments)]
+async fn run_slash_workflow_ag_ui(
+    st: AppState,
+    owner_id: Option<String>,
+    thread_id: String,
+    run_id: String,
+    conversation_id: String,
+    conv: Value,
+    profile: Value,
+    prompt: PromptInput,
+    inv: crate::slash_workflow::SlashInvocation,
+) -> ApiResult {
+    macro_rules! fail {
+        ($msg:expr) => {
+            return slash_error_ag_ui(
+                st,
+                thread_id,
+                run_id,
+                conversation_id,
+                conv,
+                profile,
+                prompt,
+                $msg,
+            )
+            .await
+        };
+    }
+    if !st.cfg.workflows_enabled {
+        fail!("Workflows are disabled on this server, so `/r` cannot run \
+               a workflow. (RAXOR_WORKFLOWS is off.)"
+            .to_string());
+    }
+    let Some(owner_id) = owner_id.filter(|k| !k.is_empty()) else {
+        fail!("Running a workflow with `/r` needs an authenticated \
+               identity; connect with an API key first."
+            .to_string());
+    };
+    let matches = fetch_all(
+        &st.pool,
+        "SELECT * FROM workflow_templates \
+         WHERE name = ? AND (owner_id = ? OR owner_id = 'system') \
+         AND archived_at IS NULL ORDER BY owner_id, id",
+        &[json!(inv.name), json!(owner_id)],
+    )
+    .await?;
+    let template = match matches.len() {
+        1 => matches.into_iter().next().unwrap(),
+        0 => {
+            let archived = fetch_all(
+                &st.pool,
+                "SELECT name FROM workflow_templates \
+                 WHERE name = ? AND (owner_id = ? OR owner_id = 'system') \
+                 AND archived_at IS NOT NULL LIMIT 1",
+                &[json!(inv.name), json!(owner_id)],
+            )
+            .await
+            .unwrap_or_default();
+            if !archived.is_empty() {
+                fail!(format!(
+                    "Workflow \"{}\" is archived and cannot be run. \
+                     Unarchive it or pick another workflow from the \
+                     `/` menu.",
+                    inv.name
+                ));
+            }
+            let available = fetch_all(
+                &st.pool,
+                "SELECT name FROM workflow_templates \
+                 WHERE (owner_id = ? OR owner_id = 'system') \
+                 AND archived_at IS NULL ORDER BY name LIMIT 51",
+                &[json!(owner_id)],
+            )
+            .await
+            .unwrap_or_default();
+            let mut names: Vec<String> = available
+                .iter()
+                .filter_map(|r| r["name"].as_str().map(str::to_string))
+                .collect();
+            let more = names.len() > 50;
+            names.truncate(50);
+            fail!(if names.is_empty() {
+                format!(
+                    "Unknown workflow \"{}\": no workflow templates \
+                     exist yet. Create and publish one first, then \
+                     run it with /r[name](params) free text.",
+                    inv.name
+                )
+            } else {
+                format!(
+                    "Unknown workflow \"{}\". Available workflows: {}{}. \
+                     Names must match exactly; the `/` menu lists them.",
+                    inv.name,
+                    names.join(", "),
+                    if more { ", …" } else { "" }
+                )
+            });
+        }
+        _ => {
+            let listed: Vec<String> = matches
+                .iter()
+                .map(|t| {
+                    format!(
+                        "\"{}\" (owner: {}, id: {})",
+                        t["name"].as_str().unwrap_or(""),
+                        t["owner_id"].as_str().unwrap_or(""),
+                        t["id"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            fail!(format!(
+                "Workflow name \"{}\" is ambiguous: {} templates match \
+                 ({}). Rename one of them so `/r` can pick exactly one.",
+                inv.name,
+                matches.len(),
+                listed.join(", ")
+            ));
+        }
+    };
+    let template_id = template["id"].as_str().unwrap_or_default().to_string();
+    let revision = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_template_revisions \
+         WHERE workflow_template_id = ? AND status = 'published' \
+         ORDER BY revision DESC LIMIT 1",
+        &[json!(template_id)],
+    )
+    .await?;
+    let Some(revision) = revision else {
+        fail!(format!(
+            "Workflow \"{}\" has no published revision yet, so there \
+             is nothing to run. Publish a revision first.",
+            inv.name
+        ));
+    };
+    let def: raxor_workflow::template::TemplateDefinition =
+        match serde_json::from_value(revision["definition_json"].clone()) {
+            Ok(def) => def,
+            Err(e) => {
+                fail!(format!(
+                    "Workflow \"{}\" revision {} has an unreadable \
+                     definition ({e}); it cannot be launched.",
+                    inv.name,
+                    revision["revision"].as_i64().unwrap_or(0)
+                ));
+            }
+        };
+    let params = match crate::slash_workflow::coerce_params(&def.params, &inv) {
+        Ok(params) => Value::Object(params),
+        Err(errors) => {
+            fail!(format!(
+                "Could not run workflow \"{}\":\n{}",
+                inv.name,
+                errors
+                    .iter()
+                    .map(|e| format!("- {e}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+    };
+    // Free text is always recorded as run prompt provenance; when
+    // the template declares a string `prompt` param and it was not
+    // set explicitly, coerce_params already bound it there too.
+    let mut body = json!({
+        "conversation_id": conversation_id,
+        "template_id": template_id,
+        "params": params,
+        "profile_id": profile["id"],
+        "profile_revision": profile["revision"],
+    });
+    if let Some(ws) = conv["primary_workspace_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        body["workspace_id"] = json!(ws);
+    }
+    if let Some(wt) = conv["primary_worktree_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        body["worktree_id"] = json!(wt);
+    }
+    if !inv.free_text.is_empty() {
+        body["prompt"] = json!(inv.free_text);
+    }
+    let run = match crate::workflows::create_run_inner(
+        st.clone(),
+        owner_id,
+        format!("ag-ui:{run_id}"),
+        body,
+    )
+    .await
+    {
+        Ok((_status, run)) => run,
+        Err(e) => {
+            fail!(format!(
+                "Could not run workflow \"{}\": {}",
+                inv.name,
+                humanize_launch_error(&e)
+            ));
+        }
+    };
+    // Admission preflight can answer 409 with an error body instead
+    // of a run; surface its reasons rather than streaming a phantom.
+    if let Some(error) = run["error"].as_str() {
+        let reasons = run["admission"]["reasons"]
+            .as_array()
+            .map(|rs| {
+                rs.iter()
+                    .filter_map(|r| r.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .filter(|s| !s.is_empty());
+        fail!(format!(
+            "Could not run workflow \"{}\": {error}{}",
+            inv.name,
+            reasons.map(|r| format!(" ({r})")).unwrap_or_default()
+        ));
+    }
+    stream_workflow_run_ag_ui(
+        st,
+        thread_id,
+        run_id,
+        conversation_id,
+        profile,
+        prompt,
+        run,
+        Some(inv.name.clone()),
+    )
+    .await
+}
+
+/// Rewrite the last user message's text in an AG-UI payload (the
+/// `//r` escape: the agent receives the literal `/r...` text, and
+/// the persisted user message shows what the agent saw).
+fn rewrite_last_user_text(input: &mut Value, literal: &str) {
+    let Some(messages) = input["messages"].as_array_mut() else {
+        return;
+    };
+    for m in messages.iter_mut().rev() {
+        if m["role"] != "user" {
+            continue;
+        }
+        if m["content"].is_string() {
+            m["content"] = json!(literal);
+            return;
+        }
+        if let Some(parts) = m["content"].as_array_mut() {
+            for part in parts.iter_mut() {
+                if part["type"] == "text" {
+                    part["text"] = json!(literal);
+                    return;
+                }
+            }
+        }
+        return;
+    }
 }
 
 /// AG-UI leg for `executor_kind='llm'` profiles (direct LLM
@@ -3926,6 +4334,59 @@ pub async fn ag_ui(
     )
     .await?
     .ok_or_else(|| not_found("profile"))?;
+    // RSI R1 `/r` slash workflows: intercept before profile
+    // dispatch, from any profile type. Resume continuations
+    // returned above; frontend tool-result continuations (trailing
+    // tool messages) are never intercepted, so an earlier `/r`
+    // prompt in history cannot relaunch. `//r...` escapes to the
+    // literal `/r...` prompt for the agent/profile below.
+    let mut input = input;
+    let last_is_tool = input["messages"]
+        .as_array()
+        .and_then(|ms| ms.last())
+        .map(|m| m["role"] == "tool")
+        .unwrap_or(false);
+    if !last_is_tool && extract_frontend_tool_results(&input).is_empty() {
+        if let Some(prompt) = extract_prompt(&input, &json!({})) {
+            match crate::slash_workflow::parse_slash(&prompt.text) {
+                crate::slash_workflow::SlashOutcome::NotSlash => {}
+                crate::slash_workflow::SlashOutcome::Literal(literal) => {
+                    rewrite_last_user_text(&mut input, &literal);
+                }
+                crate::slash_workflow::SlashOutcome::Error(message) => {
+                    return slash_error_ag_ui(
+                        st,
+                        thread_id,
+                        run_id,
+                        conversation_id,
+                        conv,
+                        profile,
+                        prompt,
+                        message,
+                    )
+                    .await;
+                }
+                crate::slash_workflow::SlashOutcome::Invocation(inv) => {
+                    let owner_id = identity
+                        .as_ref()
+                        .map(|Extension(id)| id.key_id.clone())
+                        .filter(|k| !k.is_empty());
+                    return run_slash_workflow_ag_ui(
+                        st,
+                        owner_id,
+                        thread_id,
+                        run_id,
+                        conversation_id,
+                        conv,
+                        profile,
+                        prompt,
+                        inv,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
     // Workflow profiles execute their template instead of an ACP
     // agent: launch the workflow run, wait bounded for completion,
     // and stream the result as assistant text. No ACP session is

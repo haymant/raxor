@@ -83,6 +83,11 @@ import {
 import {
   branchHeadId, branchParents, branchSessionLabel,
 } from "./branches.js";
+import {
+  SLASH_WORKFLOW_ENTRY, publishedSlashWorkflows,
+  slashWorkflowDescription, slashWorkflowInsertText,
+  slashWorkflowLabel, type SlashWorkflowTemplate,
+} from "./slashWorkflow.js";
 export type { RaxorFrontendTool } from "./frontendTools.js";
 export type { RaxorDialogId } from "./dialogs.js";
 
@@ -705,7 +710,7 @@ function QueueAwareComposerInput({ workflow = false, llm = false }: {
           ? "Send a prompt to run the workflow…"
           : llm
             ? "Send a message to the direct LLM…"
-            : "Send a message…  (/ commands, @ mentions)"}
+            : "Send a message…  (/ commands, /r[workflow] runs a workflow, @ mentions)"}
       aria-label="Message"
       rows={1}
     />
@@ -735,6 +740,30 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
     ...((acp as any)?.subagentUpdate?.sessionId
       ? [(acp as any).subagentUpdate.sessionId] : []),
   ]);
+  // RSI R1 `/r` slash workflows: published templates for the slash
+  // menu (server parses/validates on send; selecting only inserts
+  // template text into the composer, never sends). Refetched when
+  // the conversation/profile changes so newly published workflows
+  // appear without a reload. Workflows disabled -> 404 -> no
+  // workflow entries, the generic /r entry still explains syntax.
+  const [slashWorkflows, setSlashWorkflows] =
+    useState<SlashWorkflowTemplate[]>([]);
+  useEffect(() => {
+    let live = true;
+    void (async () => {
+      try {
+        const res = await agent.rest("/workflow-templates");
+        if (!live || !res.ok) return;
+        setSlashWorkflows(publishedSlashWorkflows(items(await res.json())));
+      } catch { /* menu keeps local + agent commands */ }
+    })();
+    return () => { live = false; };
+  }, [agent, ctx.conversationId, ctx.profileId]);
+  const insertComposerText = (text: string) => {
+    // removeOnExecute strips the typed trigger first; insert on the
+    // next tick like agent-command prefill does.
+    setTimeout(() => composerRef.current?.(text), 0);
+  };
   // available_commands_update -> SlashCommands: agent commands merged
   // with local ones; selecting inserts "/name " (hint shown in palette),
   // sending passes the text through to the agent as the prompt.
@@ -743,12 +772,21 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const slash = unstable_useSlashCommandAdapter({
     removeOnExecute: true,
     commands: [
+      { id: SLASH_WORKFLOW_ENTRY.id, label: SLASH_WORKFLOW_ENTRY.label,
+        description: SLASH_WORKFLOW_ENTRY.description,
+        execute: () => insertComposerText(SLASH_WORKFLOW_ENTRY.insertText) },
+      ...slashWorkflows.map((t) => ({
+        id: `workflow:${t.id}`,
+        label: slashWorkflowLabel(t),
+        description: slashWorkflowDescription(t),
+        execute: () => insertComposerText(slashWorkflowInsertText(t)),
+      })),
       { id: "new", label: "New conversation", description: "Start a fresh conversation",
         execute: () => ctx.onNewConversation() },
       { id: "dark", label: "Dark theme", execute: () => ctx.onTheme("dark") },
       { id: "light", label: "Light theme", execute: () => ctx.onTheme("light") },
       ...agentCommands
-        .filter((c) => c?.name && !["new", "dark", "light"].includes(c.name))
+        .filter((c) => c?.name && !["new", "dark", "light", "r"].includes(c.name))
         .map((c) => ({
           id: `agent:${c.name}`,
           label: c.name,
