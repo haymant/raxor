@@ -57,6 +57,7 @@ import {
   type WindowControlsPreference,
 } from "./dialogs.js";
 import { MarkdownCodeHighlighter } from "./highlight.js";
+import { TooltipHost } from "./tooltip.js";
 import { AssistantMarkdown } from "./math.js";
 import { EffectsLeasesPanel, RunInspector } from "./ops.js";
 import {
@@ -2346,6 +2347,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   return (
     <div ref={rootRef}
       className={`app rx-root${props.className ? ` ${props.className}` : ""}`} data-theme={theme}>
+      <TooltipHost />
       <CommandPalette actions={[
         { id: "new", label: "New conversation", run: newConversation },
         { id: "dark", label: "Dark theme", run: () => setTheme("dark") },

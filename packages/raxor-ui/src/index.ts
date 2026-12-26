@@ -52,3 +52,4 @@ export {
 } from "./handlers.js";
 
 export { CodeEditor } from "./codeEditor.js";
+export { TooltipHost, computeTooltipPosition } from "./tooltip.js";

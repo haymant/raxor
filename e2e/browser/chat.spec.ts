@@ -1106,6 +1106,50 @@ test("responsive header + ribbon: slim header, grouped ribbon, collapse persists
   await expect(page.locator('[data-slot="ribbon"]')).toBeVisible();
 });
 
+test("ribbon tooltip is a portal, fully visible, not clipped by ribbon overflow", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await login(page);
+  const ribbon = page.locator('[data-slot="ribbon"]');
+  await expect(ribbon).toBeVisible();
+  // The ribbon clips vertically (overflow-y:hidden for horizontal
+  // scroll): a CSS ::after tooltip below a button was invisible.
+  // The portal tooltip must render under document.body, below the
+  // ribbon, fully inside the viewport, above popup dialogs.
+  const btn = ribbon.getByRole("button", { name: "Session activity" });
+  await btn.hover();
+  const tip = page.locator('[data-slot="rx-tooltip"]');
+  await expect(tip).toBeVisible();
+  await expect(tip).toHaveText("Session activity");
+  const geo = await tip.evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    const ribbonEl = document.querySelector('[data-slot="ribbon"]')!;
+    return {
+      parentIsBody: el.parentElement === document.body,
+      zIndex: Number(getComputedStyle(el).zIndex),
+      left: r.left, top: r.top, right: r.right, bottom: r.bottom,
+      // Tooltip sits below its button, extending past the ribbon's
+      // clipped box (over the group-label strip / chat below).
+      ribbonBottom: ribbonEl.getBoundingClientRect().bottom,
+      // pointer-events:none by design, so elementFromPoint skips it
+      vw: window.innerWidth, vh: window.innerHeight,
+    };
+  });
+  expect(geo.parentIsBody).toBe(true);
+  expect(geo.zIndex).toBeGreaterThan(1000); // above dialogs (60+) + menus
+  expect(geo.top).toBeGreaterThanOrEqual(geo.ribbonBottom);
+  expect(geo.left).toBeGreaterThanOrEqual(0);
+  expect(geo.right).toBeLessThanOrEqual(geo.vw);
+  expect(geo.bottom).toBeLessThanOrEqual(geo.vh);
+  await page.screenshot({
+    path: "../../your_files/raxor-ribbon-tooltip-2026-12-26.png",
+    clip: { x: 0, y: 0, width: 1280, height: 320 },
+  });
+  // Moving away hides it and restores the native title fallback.
+  await page.mouse.move(640, 600);
+  await expect(tip).toBeHidden();
+  await expect(btn).toHaveAttribute("title", "Session activity");
+});
+
 test("workflow nodes draggable, positions persist, reset restores", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 });
   await login(page);
