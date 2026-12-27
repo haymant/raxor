@@ -182,6 +182,15 @@ pub fn router(state: AppState) -> Router {
             post(frontend_mcp::post_call_result),
         )
         .route("/api/v1/health", get(routes::health))
+        .route("/api/v1/server-info", get(routes::server_info))
+        .route(
+            "/api/v1/background-processes",
+            get(routes::list_background_processes),
+        )
+        .route(
+            "/api/v1/background-processes/{pid}/kill",
+            axum::routing::post(routes::kill_background_process),
+        )
         .route("/api/v1/sandbox/status", get(sandbox::sandbox_status))
         // RSI R6 service workflows (docs/SERVICE-WORKFLOWS.md):
         // long-running instances, lifecycle/health/logs/ports,

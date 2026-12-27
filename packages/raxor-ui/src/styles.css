@@ -1155,6 +1155,8 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-prompt-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .rx-prompt-actions { display: inline-flex; gap: 4px; flex: none; }
 .rx-editor-head { margin: 16px 0 8px; font-size: 13px; }
+.rx-profile-list { margin: 0 0 8px; padding: 0; list-style: none; font-size: 12.5px; }
+.rx-profile-list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 3px 0; overflow-wrap: anywhere; }
 .rx-api-keys { margin: 0 0 8px; padding: 0; list-style: none; font-size: 12.5px; }
 .rx-api-keys li { padding: 2px 0; overflow-wrap: anywhere; }
 /* C2 frontend-tool confirm (approval-style) */
@@ -1510,3 +1512,4 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-wf-finding-active { outline: 2px solid var(--rx-accent, #4f46e5); }
 .rx-wf-node-highlighted { outline: 3px solid var(--rx-accent, #4f46e5);
   outline-offset: 2px; border-radius: 10px; }
+.rx-bg-process { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:6px 8px; margin:4px 0; border:1px solid var(--rx-border, #ddd); border-radius:8px; font-size:12.5px; }

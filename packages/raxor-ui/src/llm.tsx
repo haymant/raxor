@@ -562,26 +562,6 @@ export function LlmFields({ rest, value, onChange }: {
                 onChange={(e) => set({ perTurnTimeoutSecs: e.target.value })} />
             </label>
             <label className="field">
-              <span>Context window tokens (blank = 64000)</span>
-              <input value={value.contextWindowTokens}
-                aria-label="LLM context window tokens"
-                type="number" min="4000" max="2000000" step="1" placeholder="64000"
-                onChange={(e) => set({ contextWindowTokens: e.target.value })} />
-            </label>
-            <label className="field">
-              <span>Compaction trigger % of window (blank = 80)</span>
-              <input value={value.compactionTriggerPercent}
-                aria-label="LLM compaction trigger percent"
-                type="number" min="50" max="95" step="1" placeholder="80"
-                onChange={(e) => set({ compactionTriggerPercent: e.target.value })} />
-            </label>
-            <label className="field rx-check-field">
-              <input type="checkbox" checked={value.compactionEnabled}
-                aria-label="Enable structured context compaction"
-                onChange={(e) => set({ compactionEnabled: e.target.checked })} />
-              <span>Structured context compaction</span>
-            </label>
-            <label className="field">
               <span>Max provider retries (blank = 2)</span>
               <input value={value.maxRetries}
                 aria-label="LLM max provider retries"
@@ -610,6 +590,26 @@ export function LlmFields({ rest, value, onChange }: {
           </>
         ) : null}
       </div>
+          <label className="field">
+            <span>Context window tokens (blank = 64000)</span>
+            <input value={value.contextWindowTokens}
+              aria-label="LLM context window tokens"
+              type="number" min="4000" max="2000000" step="1" placeholder="64000"
+              onChange={(e) => set({ contextWindowTokens: e.target.value })} />
+          </label>
+          <label className="field">
+            <span>Compaction trigger % of window (blank = 80)</span>
+            <input value={value.compactionTriggerPercent}
+              aria-label="LLM compaction trigger percent"
+              type="number" min="50" max="95" step="1" placeholder="80"
+              onChange={(e) => set({ compactionTriggerPercent: e.target.value })} />
+          </label>
+          <label className="field rx-check-field">
+            <input type="checkbox" checked={value.compactionEnabled}
+              aria-label="Enable structured context compaction"
+              onChange={(e) => set({ compactionEnabled: e.target.checked })} />
+            <span>Structured context compaction</span>
+          </label>
       <button type="button" className="btn btn-ghost"
         disabled={testing || !value.baseUrl.trim()}
         onClick={() => void testConnection()}>

@@ -37,7 +37,7 @@ import {
   AcpSeedContext, AgentStatusPill, ApprovalNote, ArtifactsPanel, CommandPalette,
   ContextRing, DataPartView, DraftRestore, FeedbackDialogButton,
   GrantsPanel, ModeConfigSelects, NoticeToasts, PlanList, QuoteToolbar,
-  ReasoningText, SessionActivityView, ToolTimelineStep, mergeAcpState, mergeSessionState,
+  ReasoningText, RestContext, SessionActivityView, ToolTimelineStep, mergeAcpState, mergeSessionState,
   acpShapeSummary, daySeparatorLabel, formatElapsed, formatMessageTime, sameDay,
   RunsPanel, SessionStatusStrip, SubagentList, UsageTotalsPanel,
 } from "./elements.js";
@@ -77,6 +77,9 @@ import {
   requiredParamSpecs, type WorkflowParamSpec,
 } from "./workflows.js";
 import { HandlerRegistryPanel } from "./handlers.js";
+import {
+  AUTO_CONNECT_KEY, loadSelection, saveSelection, shouldAutoConnect,
+} from "./persistence.js";
 import { R3Panel } from "./r3.js";
 import { SandboxPanel } from "./sandbox.js";
 import { PackagesPanel } from "./packages.js";
@@ -1170,6 +1173,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   });
   return (
     <AssistantRuntimeProvider runtime={runtime}>
+      <RestContext.Provider value={(path, init) => agent.rest(path, init)}>
       <AcpSeedContext.Provider value={ctx.acpSeed}>
       <BranchHeadBridge agent={agent} conversationId={ctx.conversationId} />
       <AcpStateBridge onState={(next) => ctx.onLiveAcp(next)}
@@ -1424,6 +1428,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
       </ThreadPrimitive.Root>
       </ApprovalDecisionProvider>
       </AcpSeedContext.Provider>
+      </RestContext.Provider>
     </AssistantRuntimeProvider>
   );
 }
@@ -1444,10 +1449,19 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   const [error, setError] = useState("");
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [agents, setAgents] = useState<AgentInfo[]>([]);
-  const [profileId, setProfileId] = useState(props.profileId ?? props.agentId ?? "default");
+  // Per-conversation profile/workspace selection persists across
+  // reload (LI 2026-12-27); restored here for the initial
+  // conversation, validated against server lists on connect.
+  const [profileId, setProfileId] = useState(() =>
+    props.profileId ?? props.agentId
+    ?? loadSelection(localStorage.getItem("raxor-conversation") ?? "")
+      .profileId
+    ?? "default");
   const [threads, setThreads] = useState<ThreadInfo[]>([]);
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
-  const [workspaceId, setWorkspaceId] = useState("");
+  const [workspaceId, setWorkspaceId] = useState(() =>
+    loadSelection(localStorage.getItem("raxor-conversation") ?? "")
+      .workspaceId ?? "");
   const [workspaceFiles, setWorkspaceFiles] = useState<string[]>([]);
   const [newRoot, setNewRoot] = useState("");
   const [conversationId, setConversationId] = useState(() => {
@@ -1471,9 +1485,17 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   const [liveAcp, setLiveAcp] = useState<any>(undefined);
   // Popup card dialogs (no sidebar): open-order array = z-order,
   // last is topmost. Geometry persisted per dialog.
+  const willAutoConnect = shouldAutoConnect({
+    token: props.apiKey ?? sessionStorage.getItem("raxor-token") ?? "",
+    autoConnectPref: (() => {
+      try { return localStorage.getItem(AUTO_CONNECT_KEY); }
+      catch { return null; }
+    })(),
+  });
   const [openDialogs, setOpenDialogs] = useState<RaxorDialogId[]>(() =>
     props.defaultOpenDialogs
-      ?? (props.defaultPanelOpen === false ? [] : ["connection"]));
+      ?? (props.defaultPanelOpen === false || willAutoConnect
+        ? [] : ["connection"]));
   const [dialogGeometry, setDialogGeometry] =
     useState<Record<string, DialogGeometry>>(() => loadDialogGeometry());
   // B4: dialogs are container-relative. Track the root size; clamp
@@ -1760,7 +1782,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       return;
     }
     try {
-      const [pRes, aRes] = await Promise.all([rest("/profiles"), rest("/agents")]);
+      const [pRes, aRes, wRes, tRes] = await Promise.all([
+        rest("/profiles"), rest("/agents"),
+        rest("/workspaces").catch(() => null),
+        rest("/conversations?limit=50").catch(() => null),
+      ]);
       if (pRes.status === 401 || aRes.status === 401) {
         setStatus("error");
         setError("API key rejected (401). Paste the bootstrap key from RAXOR_LAKE_DIR/bootstrap-api-key.txt.");
@@ -1770,23 +1796,71 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       const profs = items(await pRes.json()) as Profile[];
       setProfiles(profs);
       setAgents(items(await aRes.json()) as AgentInfo[]);
-      if (profs.length && !profs.some((p) => p.id === profileId)) {
-        setProfileId(profs[0].id);
+      const wsList = (wRes?.ok
+        ? items(await wRes.json()) : []) as WorkspaceInfo[];
+      setWorkspaces(wsList);
+      const threadList = (tRes?.ok
+        ? items(await tRes.json()).filter((t: any) => !t.archived_at)
+        : []) as ThreadInfo[];
+      if (threadList.length) setThreads(threadList);
+      // Restore this conversation's profile/workspace selection
+      // (validated; server-bound workspace is the fallback).
+      const saved = loadSelection(conversationId);
+      const restoredProfile = [saved.profileId, profileId]
+        .find((id) => id && profs.some((p) => p.id === id))
+        ?? profs[0]?.id;
+      if (restoredProfile && restoredProfile !== profileId) {
+        setProfileId(restoredProfile);
+      }
+      const boundWorkspace = threadList
+        .find((t) => t.id === conversationId)?.primary_workspace_id ?? "";
+      const restoredWorkspace = [saved.workspaceId, boundWorkspace, workspaceId]
+        .find((id) => id && wsList.some((w) => w.id === id)) ?? "";
+      if (restoredWorkspace !== workspaceId) {
+        setWorkspaceId(restoredWorkspace);
+      }
+      if (restoredProfile) {
+        saveSelection(conversationId, {
+          profileId: restoredProfile, workspaceId: restoredWorkspace,
+        });
       }
       localStorage.setItem("raxor-server", serverUrl);
+      try { localStorage.setItem(AUTO_CONNECT_KEY, "1"); } catch { /* */ }
       sessionStorage.setItem("raxor-token", tokenRef.current);
       setSession((s) => s + 1);
       setStatus("connected");
       closeDialog("connection");
       void refreshThreads();
-      void rest("/workspaces").then(async (r) => {
-        if (r.ok) setWorkspaces(items(await r.json()));
-      }).catch(() => undefined);
     } catch (e: any) {
       setStatus("error");
       setError(e?.message ?? String(e));
     }
-  }, [serverUrl, rest, profileId, refreshThreads, closeDialog]);
+  }, [serverUrl, rest, profileId, workspaceId, conversationId,
+    refreshThreads, closeDialog]);
+
+  // Reload persistence: auto-reconnect with the tab's stored token
+  // (sessionStorage survives reload) instead of reopening the ACP
+  // service dialog (LI 2026-12-27). Explicit Disconnect opts out.
+  const autoConnectTried = useRef(false);
+  useEffect(() => {
+    if (autoConnectTried.current || !willAutoConnect) return;
+    autoConnectTried.current = true;
+    void connect().then(() => {
+      // Failed auto-connect: surface the dialog with the error.
+      setStatus((st) => {
+        if (st === "error") openDialog("connection");
+        return st;
+      });
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Persist profile/workspace selection per conversation whenever
+  // it changes while connected (select, create, switch, new).
+  useEffect(() => {
+    if (status !== "connected") return;
+    saveSelection(conversationId, { profileId, workspaceId });
+  }, [status, conversationId, profileId, workspaceId]);
 
   // Selected profile + workflow-profile composer params. For a
   // workflow profile, fetch its template's params (pinned revision
@@ -1938,6 +2012,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   }, [status, rest]);
 
   const disconnect = () => {
+    // Explicit disconnect opts out of reload auto-connect.
+    try { localStorage.setItem(AUTO_CONNECT_KEY, "0"); } catch { /* */ }
     setStatus("disconnected");
     setError("");
     openDialog("connection");
@@ -2136,10 +2212,25 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     // Dialog stays open (browsing + double-click rename need it).
     if (id !== conversationId) setLiveAcp(undefined);
     localStorage.setItem("raxor-conversation", id);
+    // Restore that conversation's saved profile/workspace
+    // (server-bound workspace as fallback).
+    const saved = loadSelection(id);
+    const bound = saved.workspaceId
+      ?? threads.find((t) => t.id === id)?.primary_workspace_id ?? "";
     setConversationId(id);
-    const bound = threads.find((t) => t.id === id)?.primary_workspace_id ?? "";
     setWorkspaceId(bound);
     agent?.setWorkspaceId(bound || undefined);
+    if (saved.profileId
+        && profiles.some((p) => p.id === saved.profileId)
+        && saved.profileId !== profileId) {
+      setProfileId(saved.profileId);
+      agent?.setProfileId(saved.profileId);
+      const chosen = profiles.find((p) => p.id === saved.profileId);
+      if (isWorkflowProfile(chosen) || isLlmProfile(chosen)) {
+        setLiveAcp(undefined);
+        setAcpSeed(undefined);
+      }
+    }
   };
 
   const commitRename = async () => {
@@ -2262,6 +2353,18 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       ))}
       </select>
       </label>
+      <div className="rx-profile-templates">
+        <button className="btn btn-ghost"
+          onClick={() => openDialog("agent")}>
+          <PenLine size={14} aria-hidden /> Edit selected profile</button>
+      </div>
+      <p className="hint">
+        Profiles are stored server-side in the <code>profiles</code>{" "}
+        table of the raxor-server database (SQLite under{" "}
+        <code>RAXOR_LAKE_DIR</code> by default; exact path in the
+        Agent dialog). Edit opens the profile editor; saving creates
+        a new revision.
+      </p>
       <div className="rx-profile-templates">
         <button className="btn btn-ghost"
           onClick={() => void selectProfile(
@@ -2458,6 +2561,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     agent: status === "connected" ? (
       <div className="rx-dialog-content">
       <ProfilePolicyPanel rest={rest} profileId={profileId} agents={agents}
+        profiles={profiles}
+        onSelectProfile={(id) => void selectProfile(id)}
         onProfileSaved={(saved) => setProfiles((ps) =>
           ps.some((p) => p.id === saved.id)
             ? ps.map((p) => p.id === saved.id ? { ...p, ...saved } : p)

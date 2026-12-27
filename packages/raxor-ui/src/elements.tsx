@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Bot, Brain, Check, ChevronDown, Circle, FileSearch, FolderInput, Globe, Info, ListTodo, Paperclip, PenLine, Search, ShieldAlert, ShieldCheck, SlidersHorizontal, Terminal, ThumbsDown, Trash2, Wrench, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, Check, ChevronDown, Circle, FileSearch, FolderInput, Globe, Info, ListTodo, Paperclip, PenLine, Search, ShieldAlert, Square, ShieldCheck, SlidersHorizontal, Terminal, ThumbsDown, Trash2, Wrench, X } from "lucide-react";
 import { useAgUiState } from "@assistant-ui/react-ag-ui";
 import {
   SelectionToolbarPrimitive,
@@ -17,6 +17,57 @@ import { ReasoningMarkdown } from "./math.js";
  */
 
 export type RestFn = (path: string, init?: RequestInit) => Promise<Response>;
+/** REST access for inline step actions (background-process Stop). */
+export const RestContext = React.createContext<RestFn | null>(null);
+
+/** Parse a detached background-process result line. */
+export function backgroundProcessInfo(text: string):
+  { pid: number; url?: string; log?: string } | null {
+  const m = text.match(/\[background process\] pid=(\d+) running log=(\S+)(?: url=(\S+))?/);
+  if (!m) return null;
+  return { pid: Number(m[1]), log: m[2], url: m[3] };
+}
+
+function BackgroundProcessBar({ text }: { text: string }) {
+  const rest = React.useContext(RestContext);
+  const info = backgroundProcessInfo(text);
+  const [state, setState] = useState<"running" | "stopping" | "stopped" | "error">("running");
+  if (!info) return null;
+  const stop = async () => {
+    if (!rest) return;
+    setState("stopping");
+    try {
+      const r = await rest(`/background-processes/${info.pid}/kill`,
+        { method: "POST", body: "{}" });
+      setState(r.ok ? "stopped" : "error");
+    } catch { setState("error"); }
+  };
+  return (
+    <div className="rx-bg-process" data-slot="background-process"
+      role="status">
+      <span className={`rx-status-dot ${state === "running" ? "rx-status-dot-working" : ""}`}
+        aria-hidden />
+      <span>
+        {state === "stopped" ? "Background process stopped"
+          : state === "error" ? "Background process (stop failed — may have exited)"
+          : "Background process running"}
+        {" "}· pid {info.pid}
+        {info.url ? <> · <a href={info.url} target="_blank"
+          rel="noreferrer">{info.url}</a></> : null}
+        {info.log ? <> · log <code>{info.log}</code></> : null}
+      </span>
+      {state === "running" || state === "stopping" ? (
+        <button type="button" className="btn btn-ghost"
+          disabled={state === "stopping" || !rest}
+          aria-label={`Stop background process ${info.pid}`}
+          onClick={(e) => { e.preventDefault(); void stop(); }}>
+          <Square size={13} aria-hidden />
+          {state === "stopping" ? "Stopping…" : "Stop"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
 
 // ---------- B9 timestamps / day separators / timing ----------
 export function daySeparatorLabel(d: Date, now = new Date()): string {
@@ -225,6 +276,12 @@ export function ToolTimelineStep(props: any) {
               </div>
             );
           }
+          if (backgroundProcessInfo(text)) {
+            return (<>
+              <BackgroundProcessBar text={text} />
+              <TerminalView text={text} status={status} />
+            </>);
+          }
           if (looksLikeDiff(text)) return <DiffView text={text} />;
           if (kind === "execute") return <TerminalView text={text} status={status} />;
           return <CodeBlock code={text}
@@ -328,9 +385,28 @@ export function ContextDisplayView({ tokens, limit, real, cost, limitSource }: {
     </span>
   );
 }
+/** Ring values: an explicit resolved limit (direct-LLM profile /
+ *  provider / default) wins over ACP usage_update — that usage may
+ *  be stale state from an earlier ACP agent in the same
+ *  conversation (LI 2026-12-27: profile 65536, ring showed the old
+ *  agent's 128,000). ACP usage only drives the ring when no
+ *  explicit limit is supplied. */
+export function resolveContextRing(input: {
+  limit?: number; usage?: any; estimatedTokens: number;
+}): { tokens: number; limit: number; real: boolean } {
+  if (input.limit && input.limit > 0) {
+    return { tokens: input.estimatedTokens, limit: input.limit, real: false };
+  }
+  const usage = input.usage;
+  if (usage && typeof usage.used === "number" && usage.size > 0) {
+    return { tokens: usage.used, limit: usage.size, real: true };
+  }
+  return { tokens: input.estimatedTokens, limit: 64_000, real: false };
+}
+
 export function ContextRing({ limit, limitSource }: {
   /** Resolved context-window limit for direct-LLM profiles
-   *  (profile/provider/default); ACP usage_update still wins. */
+   *  (profile/provider/default); wins over stale ACP usage. */
   limit?: number; limitSource?: string;
 } = {}) {
   const acp = useAcpState();
@@ -342,14 +418,14 @@ export function ContextRing({ limit, limitSource }: {
     }
     return n;
   });
-  // usage_update (ACP) replaces the chars/4 estimate when present.
-  const real = usage && typeof usage.used === "number" && usage.size > 0;
-  const cost = usage?.cost
+  const ring = resolveContextRing({
+    limit, usage, estimatedTokens: Math.round(chars / 4),
+  });
+  const cost = ring.real && usage?.cost
     ? `${usage.cost.currency ?? ""} ${Number(usage.cost.amount ?? 0).toFixed(4)}` : "";
-  return <ContextDisplayView real={!!real} cost={cost}
+  return <ContextDisplayView real={ring.real} cost={cost}
     limitSource={limitSource}
-    tokens={real ? usage.used : Math.round(chars / 4)}
-    limit={real ? usage.size : (limit && limit > 0 ? limit : 64_000)} />;
+    tokens={ring.tokens} limit={ring.limit} />;
 }
 
 // ---------- composer: draft restore (per conversation) ----------

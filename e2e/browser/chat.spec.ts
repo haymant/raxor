@@ -204,8 +204,7 @@ test("history hydrates, feedback persists, attachment uploads to lake", async ({
 
   // Reload + reconnect: history adapter hydrates persisted messages.
   await page.reload();
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect on reload (no ACP dialog).
   await expect(page.getByText("history probe", { exact: true })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByText(/Hello from fake ACP agent/).first())
     .toBeVisible({ timeout: 15_000 });
@@ -269,8 +268,7 @@ test("elements: draft restore, command palette, feedback dialog, panels", async 
   await input.fill("Add a regression test for draft restore");
   await page.waitForTimeout(300);
   await page.reload();
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect on reload (no ACP dialog).
   await expect(page.getByPlaceholder(/Send a message/))
     .toHaveValue("Add a regression test for draft restore", { timeout: 15_000 });
   await page.screenshot({ path: "test-results/elements-composer.png" });
@@ -301,8 +299,7 @@ test("elements: draft restore, command palette, feedback dialog, panels", async 
   await expect(page.locator(".rx-popup-dialog")).toHaveCount(3);
   await page.screenshot({ path: "test-results/elements-dark.png" });
   await page.goto("/?theme=light");
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect (session token); no ACP dialog.
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
   await page.screenshot({ path: "test-results/elements-light.png" });
 });
@@ -561,8 +558,7 @@ test("reload + switch restore reasoning/tools/plan/approval/title/usage", async 
 
   // Reload + reconnect: everything restored without a new run.
   await page.reload();
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect on reload (no ACP dialog).
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
   await assertRestored();
   await page.screenshot({
@@ -615,8 +611,7 @@ test("workspace binding sets agent cwd; outside permission HITL; activity log pe
 
   // Reload: activity log + mapped elements persist without a new run.
   await page.reload();
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect on reload (no ACP dialog).
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
   const activity2 = await openDialog(page, "Session activity");
   await expect(activity2).toBeVisible({ timeout: 15_000 });
@@ -1010,8 +1005,7 @@ test("shell: tiny header, popup dialogs drag/resize/persist, dblclick rename", a
   await closeDialog(page, "Agent");
   // Geometry persists across reload.
   await page.reload();
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect on reload (no ACP dialog).
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
   const conv2 = await openDialog(page, "Conversations");
   const restored = (await conv2.boundingBox())!;
@@ -1214,8 +1208,7 @@ test("workflow nodes draggable, positions persist, reset restores", async ({ pag
 
   // Reload: dragged layout restored for this conversation/net/mode.
   await page.reload();
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect on reload (no ACP dialog).
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
   diagram = await openWorkflow();
   const place2 = await rel(diagram, diagram.locator('[data-node="p:done"]'));
@@ -1482,8 +1475,7 @@ test("window controls: mac traffic lights left, standard right", async ({ page }
 
 async function reconnect(page: import("@playwright/test").Page) {
   await page.reload();
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect on reload (no ACP dialog).
   await expect(page.getByPlaceholder(/Send a message/))
     .toBeVisible({ timeout: 15_000 });
 }
@@ -2319,8 +2311,7 @@ test("B8: sources part renders citations; malformed degrades state-only", async 
     .toHaveAttribute("href", "https://example.com/raxor-spec");
   // Persisted part survives reload + reconnect.
   await page.reload();
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect on reload (no ACP dialog).
   await expect(page.locator('[data-slot="sources"]')).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('[data-slot="inline-citation"]')).toHaveCount(2);
   // Malformed sources (javascript: URL, no title): no card, no link.
@@ -2406,8 +2397,7 @@ test("C3: generative bar-chart/table render, invalid kind state-only", async ({ 
   await expect(page.locator('[data-slot="generative"]')).toHaveCount(2);
   // Persisted generative parts survive reload.
   await page.reload();
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect on reload (no ACP dialog).
   await expect(page.locator('[data-slot="generative"]'))
     .toHaveCount(2, { timeout: 15_000 });
 });
@@ -2448,8 +2438,7 @@ test("C1: edit forks a branch, both branches navigable after reload", async ({ p
   // After reload both branches remain navigable (branchable history
   // + persisted active head).
   await page.reload();
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect on reload (no ACP dialog).
   await expect(page.getByText("branch beta edited", { exact: true }))
     .toBeVisible({ timeout: 15_000 });
   await expect(page.locator('[data-slot="branch-chip"]'))
@@ -2497,8 +2486,7 @@ test("D5: subagent substitution renders, layout persists, export/import", async 
   const dragged = await transformOf();
 
   await page.reload();
-  await page.getByLabel("API key").fill(token);
-  await page.getByRole("button", { name: "Connect" }).click();
+  // Auto-reconnect on reload (no ACP dialog).
   await expect(page.getByPlaceholder("Send a message…"))
     .toBeVisible({ timeout: 15_000 });
   const dlg2 = await openDialog(page, "Workflow");

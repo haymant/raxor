@@ -588,10 +588,16 @@ fn builtin_def(name: &str) -> ToolDef {
              sandboxed executor (backend/policy in the Workspace dialog; default backend \
              none = not OS-sandboxed, sandboxed backends confine writes to the workspace \
              + tmp and deny network by default). Environment is an allowlist \
-             (PATH/HOME/LANG/TZ/USER/SHELL/TERM + RAXOR_WORKSPACE). Requires approval.",
+             (PATH/HOME/LANG/TZ/USER/SHELL/TERM + RAXOR_WORKSPACE). Requires approval. \
+             Long-running commands (dev servers, watchers) are auto-detected and run \
+             detached in the background with log capture — or set background=true. \
+             Never foreground a dev server.",
             json!({"type": "object", "properties": {
                 "command": {"type": "string"},
                 "timeout_ms": {"type": "integer", "description": "Capped by profile config"},
+                "background": {"type": "boolean", "description": "Run detached (dev server/watcher); returns pid, log path, URL and log tail immediately"},
+                "ready_url": {"type": "string", "description": "URL to probe for readiness in background mode"},
+                "ready_timeout_ms": {"type": "integer", "description": "Readiness probe budget in background mode (default 8000, max 30000)"},
             }, "required": ["command"]}),
             EffectClass::Shell,
             "shell.exec",
@@ -1486,6 +1492,295 @@ async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
     (buf, truncated)
 }
 
+// ---------- background / long-running bash (LI 2026-12-27) ----------
+// A dev server (`npm run dev --host 0.0.0.0 2>&1 &`) used to hang
+// the conversation: the shell exited but the grandchild held the
+// stdout pipe open, so reading output never reached EOF. Long-
+// running commands now run detached with log capture and a
+// readiness probe, returning immediately with pid/url/log tail.
+
+#[derive(Debug, Clone)]
+pub struct BackgroundProcess {
+    pub pid: u32,
+    pub command: String,
+    pub log_path: String,
+    pub url: Option<String>,
+}
+
+fn background_registry() -> &'static std::sync::Mutex<HashMap<u32, BackgroundProcess>> {
+    static REGISTRY: std::sync::OnceLock<std::sync::Mutex<HashMap<u32, BackgroundProcess>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn list_background_processes() -> Vec<BackgroundProcess> {
+    let mut out: Vec<_> = background_registry()
+        .lock()
+        .unwrap()
+        .values()
+        .cloned()
+        .collect();
+    out.sort_by_key(|p| p.pid);
+    out
+}
+
+/// Kill a detached process group started by the bash tool.
+/// Only pids in the registry are killable (never arbitrary pids).
+pub fn kill_background_process(pid: u32) -> bool {
+    let known = background_registry().lock().unwrap().remove(&pid);
+    if known.is_none() {
+        return false;
+    }
+    #[cfg(unix)]
+    unsafe {
+        libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+    }
+    true
+}
+
+/// True when the command backgrounds itself (`... &`, `nohup ...`)
+/// or matches a known long-running server/watcher shape.
+pub fn is_long_running_command(command: &str) -> bool {
+    let cmd = command.trim();
+    let lower = cmd.to_ascii_lowercase();
+    // Trailing background operator (not `&&`).
+    let trimmed = lower.trim_end_matches([';', ' ']);
+    if trimmed.ends_with('&') && !trimmed.ends_with("&&") {
+        return true;
+    }
+    if lower.starts_with("nohup ") || lower.contains(" nohup ") {
+        return true;
+    }
+    const PATTERNS: &[&str] = &[
+        "npm run dev",
+        "npm run start",
+        "npm run serve",
+        "npm start",
+        "pnpm dev",
+        "pnpm run dev",
+        "pnpm start",
+        "pnpm run start",
+        "yarn dev",
+        "yarn start",
+        "bun dev",
+        "bun run dev",
+        "vite",
+        "next dev",
+        "next start",
+        "nuxt dev",
+        "astro dev",
+        "webpack serve",
+        "webpack-dev-server",
+        "nodemon",
+        "python -m http.server",
+        "python3 -m http.server",
+        "uvicorn",
+        "flask run",
+        "rails server",
+        "rails s ",
+        "cargo run",
+        "cargo watch",
+        "go run .",
+        "php -S",
+        "deno task dev",
+        "turbo dev",
+        "nx serve",
+        "ng serve",
+        "vue-cli-service serve",
+        "react-scripts start",
+        "tail -f",
+        "watch ",
+    ];
+    PATTERNS.iter().any(|pat| {
+        lower == *pat
+            || lower.starts_with(&format!("{pat} "))
+            || lower.contains(&format!(" {pat} "))
+            || lower.contains(&format!(" {pat}\n"))
+            || lower.contains(&format!("&& {pat}"))
+            || lower.contains(&format!("; {pat}"))
+            || lower.ends_with(&format!(" {pat}"))
+    })
+}
+
+/// First http(s) URL in log text, or a localhost:port mention.
+fn detect_ready_url(log: &str) -> Option<String> {
+    for token in log.split(|c: char| c.is_whitespace() || c == '"' || c == '\'') {
+        let t = token.trim_end_matches(['.', ',', ')', ']']);
+        if (t.starts_with("http://") || t.starts_with("https://")) && t.len() > 10 {
+            return Some(t.to_string());
+        }
+    }
+    // "listening on port 5173" / "port: 8080" shapes.
+    let lower = log.to_ascii_lowercase();
+    for marker in ["localhost:", "127.0.0.1:", "0.0.0.0:", "port ", "port:"] {
+        if let Some(idx) = lower.rfind(marker) {
+            let digits: String = lower[idx + marker.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(port) = digits.parse::<u16>() {
+                if port > 0 {
+                    return Some(format!("http://127.0.0.1:{port}/"));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn url_port(url: &str) -> Option<u16> {
+    let rest = url.split("://").nth(1)?;
+    let authority = rest.split('/').next()?;
+    if let Some((_, port)) = authority.rsplit_once(':') {
+        return port.parse().ok();
+    }
+    if url.starts_with("https://") {
+        Some(443)
+    } else {
+        Some(80)
+    }
+}
+
+async fn probe_ready(url: &str) -> bool {
+    let Some(port) = url_port(url) else {
+        return false;
+    };
+    let addr = format!("127.0.0.1:{port}");
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(400),
+            tokio::net::TcpStream::connect(&addr),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
+fn log_tail(path: &Path, max_chars: usize) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let start = text.len().saturating_sub(max_chars);
+    text[start..].to_string()
+}
+
+async fn tool_bash_background(
+    root: &Path,
+    command: &str,
+    args: &Value,
+    mut prepared: crate::sandbox::PreparedCommand,
+) -> ToolOutcome {
+    let log_dir = root.join(".raxor").join("logs");
+    if let Err(e) = std::fs::create_dir_all(&log_dir) {
+        return ToolOutcome::err(format!("cannot create log dir: {e}"));
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let log_path = log_dir.join(format!("bash-{stamp}.log"));
+    let log_file = match std::fs::File::create(&log_path) {
+        Ok(f) => f,
+        Err(e) => return ToolOutcome::err(format!("cannot create log file: {e}")),
+    };
+    let log_err = match log_file.try_clone() {
+        Ok(f) => f,
+        Err(e) => return ToolOutcome::err(format!("cannot clone log file: {e}")),
+    };
+    prepared
+        .command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log_file))
+        .stderr(std::process::Stdio::from(log_err))
+        .kill_on_drop(false);
+    #[cfg(unix)]
+    prepared.command.process_group(0);
+    let mut child = match prepared.command.spawn() {
+        Ok(c) => c,
+        Err(e) => return ToolOutcome::err(format!("failed to spawn sh: {e}")),
+    };
+    let pid = child.id().unwrap_or(0);
+    // Keep the sandbox tmp dir alive in the registry entry's log
+    // dir instead: prepared drops here (tmp removed), the process
+    // group keeps running detached.
+    drop(prepared);
+    let ready_timeout_ms = args["ready_timeout_ms"]
+        .as_u64()
+        .unwrap_or(8_000)
+        .clamp(500, 30_000);
+    let explicit_url = args["ready_url"].as_str().map(str::to_string);
+    let deadline = Instant::now() + Duration::from_millis(ready_timeout_ms);
+    let mut url: Option<String> = explicit_url.clone();
+    let mut ready = false;
+    let mut exited: Option<std::process::ExitStatus> = None;
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            exited = Some(status);
+            break;
+        }
+        let tail = log_tail(&log_path, 8_000);
+        if url.is_none() {
+            url = detect_ready_url(&tail);
+        }
+        if let Some(u) = &url {
+            if probe_ready(u).await {
+                ready = true;
+                break;
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let tail = log_tail(&log_path, 4_000);
+    let rel_log = log_path
+        .strip_prefix(root)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| log_path.to_string_lossy().to_string());
+    if let Some(status) = exited {
+        let code = status.code();
+        let content = format!(
+            "[background process exited] pid={pid} exit={} log={rel_log}\n[log tail]\n{tail}",
+            code.map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into())
+        );
+        return if code == Some(0) {
+            ToolOutcome::ok(content)
+        } else {
+            ToolOutcome::err(content)
+        };
+    }
+    background_registry().lock().unwrap().insert(
+        pid,
+        BackgroundProcess {
+            pid,
+            command: command.to_string(),
+            log_path: rel_log.clone(),
+            url: url.clone(),
+        },
+    );
+    // Reap in background so the registry does not leak zombies.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    ToolOutcome::ok(format!(
+        "[background process] pid={pid} running log={rel_log}{} ready={}\n\
+         Started detached; it does not block this conversation. \
+         Stop it with the Stop button on this step or `kill -- -{pid}`. \
+         Check output with `tail -n 100 {rel_log}`.\n[log tail]\n{tail}",
+        url.as_ref()
+            .map(|u| format!(" url={u}"))
+            .unwrap_or_default(),
+        if ready {
+            "yes"
+        } else {
+            "not yet (still starting or no URL detected)"
+        },
+    ))
+}
+
 async fn tool_bash(
     root: &Path,
     args: &Value,
@@ -1501,20 +1796,26 @@ async fn tool_bash(
         .as_u64()
         .unwrap_or(cfg.bash_timeout_ms)
         .clamp(100, cfg.bash_timeout_ms);
+    // Long-running/background: explicit flag or detected dev-server
+    // shape. Detached with log capture; never blocks the turn.
+    let background =
+        args["background"].as_bool().unwrap_or(false) || is_long_running_command(&command);
     // RSI R4: spawn through the sandboxed executor (fail-closed
     // when policy requires a sandbox that is unavailable).
     let mut prepared = match crate::sandbox::SandboxExecutor::new(policy.clone()).prepare(
         &crate::sandbox::ExecutionRequest {
             kind: crate::sandbox::ExecutionKind::Bash,
             program: "sh".into(),
-            args: vec!["-c".into(), command],
+            args: vec!["-c".into(), command.clone()],
             cwd: root.to_path_buf(),
             env: vec![("RAXOR_WORKSPACE".into(), root.to_string_lossy().to_string())],
             fs: crate::sandbox::FsAccess {
                 read_write: vec![root.to_path_buf()],
                 read_only: vec![],
             },
-            network_declared: false,
+            // Dev servers listen on a port: declare network so a
+            // sandboxed backend can allow it (approval already ran).
+            network_declared: background,
             timeout_ms: Some(requested_timeout_ms),
             max_output_bytes: Some(MAX_BASH_OUTPUT_BYTES as u64),
         },
@@ -1529,6 +1830,9 @@ async fn tool_bash(
         .effective_max_output_bytes
         .map(|cap| cap as usize)
         .unwrap_or(MAX_BASH_OUTPUT_BYTES);
+    if background {
+        return tool_bash_background(root, &command, args, prepared).await;
+    }
     prepared
         .command
         .stdin(std::process::Stdio::null())
@@ -1579,8 +1883,27 @@ async fn tool_bash(
             Err(e) => return ToolOutcome::err(format!("bash wait failed: {e}")),
         }
     };
-    let (out_bytes, out_trunc) = out_task.await.unwrap_or_default();
-    let (err_bytes, err_trunc) = err_task.await.unwrap_or_default();
+    // A backgrounded grandchild can hold the pipes open after the
+    // shell exits; bound the reader wait and detach instead of
+    // hanging the conversation (LI 2026-12-27).
+    let mut out_task = out_task;
+    let mut err_task = err_task;
+    let (out_bytes, out_trunc) =
+        match tokio::time::timeout(Duration::from_millis(750), &mut out_task).await {
+            Ok(joined) => joined.unwrap_or_default(),
+            Err(_) => {
+                out_task.abort();
+                (Vec::new(), true)
+            }
+        };
+    let (err_bytes, err_trunc) =
+        match tokio::time::timeout(Duration::from_millis(250), &mut err_task).await {
+            Ok(joined) => joined.unwrap_or_default(),
+            Err(_) => {
+                err_task.abort();
+                (Vec::new(), true)
+            }
+        };
     let mut content = String::new();
     let stdout_text = String::from_utf8_lossy(&out_bytes);
     let stderr_text = String::from_utf8_lossy(&err_bytes);
@@ -2725,28 +3048,91 @@ fn coerce_param_value(raw: &str) -> Value {
     }
 }
 
-/// First balanced `{…}` JSON object in `text` that parses.
+/// Repair common malformed-quote JSON from local models: smart/
+/// curly quotes, single-quoted strings, trailing commas. Returns
+/// None when the text is not plausibly JSON after repair.
+pub fn repair_json_text(text: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        return Some(v);
+    }
+    let mut repaired: String = text
+        .chars()
+        .map(|c| match c {
+            '\u{201c}' | '\u{201d}' | '\u{201e}' | '\u{00ab}' | '\u{00bb}' => '"',
+            '\u{2018}' | '\u{2019}' => '\'',
+            other => other,
+        })
+        .collect();
+    // Single-quoted strings -> double-quoted (escape inner doubles).
+    if repaired.contains('\'') {
+        let mut out = String::with_capacity(repaired.len());
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut esc = false;
+        for c in repaired.chars() {
+            if esc {
+                out.push(c);
+                esc = false;
+                continue;
+            }
+            match c {
+                '\\' if in_single || in_double => {
+                    out.push(c);
+                    esc = true;
+                }
+                '"' if in_single => out.push_str("\\\""),
+                '"' => {
+                    in_double = !in_double;
+                    out.push(c);
+                }
+                '\'' if !in_double => {
+                    in_single = !in_single;
+                    out.push('"');
+                }
+                _ => out.push(c),
+            }
+        }
+        repaired = out;
+    }
+    // Trailing commas before } or ].
+    let mut cleaned = String::with_capacity(repaired.len());
+    let chars: Vec<char> = repaired.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if *c == ',' {
+            let next = chars[i + 1..].iter().find(|c| !c.is_whitespace());
+            if matches!(next, Some('}') | Some(']')) {
+                continue;
+            }
+        }
+        cleaned.push(*c);
+    }
+    serde_json::from_str::<Value>(&cleaned).ok()
+}
+
+/// First balanced `{…}` JSON object in `text` that parses
+/// (after malformed-quote repair). Char-based so curly quotes
+/// count as string delimiters and braces inside command strings
+/// (e.g. `mkdir -p src/{a,b}`) do not break balancing.
 fn first_json_object(text: &str) -> Option<Value> {
-    let bytes = text.as_bytes();
-    for start in 0..bytes.len() {
-        if bytes[start] != b'{' {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    for (si, (start, c)) in chars.iter().enumerate() {
+        if *c != '{' {
             continue;
         }
         let (mut depth, mut in_str, mut esc) = (0i32, false, false);
-        for end in start..bytes.len() {
-            let b = bytes[end];
+        for (end, ch) in &chars[si..] {
             if esc {
                 esc = false;
                 continue;
             }
-            match b {
-                b'\\' if in_str => esc = true,
-                b'"' => in_str = !in_str,
-                b'{' if !in_str => depth += 1,
-                b'}' if !in_str => {
+            match ch {
+                '\\' if in_str => esc = true,
+                '"' | '\u{201c}' | '\u{201d}' => in_str = !in_str,
+                '{' if !in_str => depth += 1,
+                '}' if !in_str => {
                     depth -= 1;
                     if depth == 0 {
-                        if let Ok(v) = serde_json::from_str::<Value>(&text[start..=end]) {
+                        if let Some(v) = repair_json_text(&text[*start..=*end]) {
                             if v.is_object() {
                                 return Some(v);
                             }
@@ -3154,7 +3540,11 @@ pub async fn run_loop(
              a denied call returns an error result, adapt instead of retrying it \
              unchanged. Always emit tool calls through the structured tool-calling \
              interface — never as text, XML tags (<function>/<parameter>), or JSON \
-             in your reply; text tool calls do not execute.",
+             in your reply; text tool calls do not execute. Never run a dev server \
+             or watcher in the foreground (npm run dev, vite, uvicorn, …): use the \
+             bash tool with background=true (auto-detected for known shapes); it \
+             returns pid, log path and URL immediately. Check logs with tail, stop \
+             with kill -- -<pid>.",
             ctx.prepared.tool_names().join(", ")
         );
         let insert_at = if messages
@@ -3508,8 +3898,10 @@ pub async fn run_loop(
                 )));
             }
             let unique_id = format!("{}-t{turn}-{}", ctx.gate.run_id, call.id);
-            let args_value: Value = serde_json::from_str(&call.arguments)
-                .unwrap_or_else(|_| json!({"_raw": call.arguments}));
+            // Malformed-quote arguments (smart/single quotes,
+            // trailing commas) are repaired before giving up.
+            let args_value: Value = repair_json_text(&call.arguments)
+                .unwrap_or_else(|| json!({"_raw": call.arguments}));
             let def = ctx.prepared.def(&call.name).cloned();
             let (content, is_error, approval_id) = match &def {
                 None => {
@@ -4148,6 +4540,98 @@ mod tests {
         assert!(grep.content.contains("src/a.txt:2"), "{}", grep.content);
         let glob = tool_glob(&root, &json!({"pattern": "**/*.txt"}), &cancel);
         assert!(glob.content.contains("src/a.txt"), "{}", glob.content);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn long_running_detection_and_quote_repair() {
+        assert!(is_long_running_command("npm run dev --host 0.0.0.0 2>&1 &"));
+        assert!(is_long_running_command("pnpm dev"));
+        assert!(is_long_running_command("cd app && vite --port 5173"));
+        assert!(is_long_running_command("python3 -m http.server 8000"));
+        assert!(!is_long_running_command("npm run build"));
+        assert!(!is_long_running_command("ls -la && echo done"));
+        // Smart-quote command JSON with braces inside the string.
+        let avail: Vec<String> = vec!["bash".into()];
+        let calls = recover_malformed_tool_calls(
+            "{\u{201c}command\u{201d}: \u{201c}mkdir -p src/{a,b}\u{201d}}",
+            &avail,
+        )
+        .unwrap();
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["command"], json!("mkdir -p src/{a,b}"));
+        // Single quotes + trailing comma.
+        let v = repair_json_text("{'command': 'echo hi',}").unwrap();
+        assert_eq!(v["command"], json!("echo hi"));
+        assert_eq!(
+            detect_ready_url("Local: http://localhost:5173/ ready").as_deref(),
+            Some("http://localhost:5173/")
+        );
+    }
+
+    #[tokio::test]
+    async fn background_bash_returns_immediately_and_kills() {
+        let dir = std::env::temp_dir().join(format!("raxor-bg-test-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let cfg = LlmToolsConfig::default();
+        let cancel = AtomicBool::new(false);
+        let policy = crate::sandbox::SandboxPolicy::default();
+        // Dev-server shape: prints URL, then sleeps forever.
+        let started = Instant::now();
+        let out = tool_bash(
+            &root,
+            &json!({
+                "command": "echo 'Local: http://127.0.0.1:9/' && sleep 60",
+                "background": true, "ready_timeout_ms": 1500,
+            }),
+            &cfg,
+            &cancel,
+            &policy,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "background bash blocked: {:?}",
+            started.elapsed()
+        );
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("[background process] pid="),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("log=.raxor/logs/"), "{}", out.content);
+        let pid: u32 = out
+            .content
+            .split("pid=")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(kill_background_process(pid));
+        assert!(!kill_background_process(pid));
+        // Foreground shell backgrounding a pipe-holder must not hang.
+        let started = Instant::now();
+        let out = tool_bash(
+            &root,
+            &json!({
+                "command": "sleep 5 >&2 & echo started",
+                "timeout_ms": 5000,
+            }),
+            &cfg,
+            &cancel,
+            &policy,
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "pipe-holder hung: {:?}",
+            started.elapsed()
+        );
+        let _ = out;
         std::fs::remove_dir_all(&dir).ok();
     }
 }

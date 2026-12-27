@@ -1808,6 +1808,55 @@ pub async fn health(State(st): State<AppState>) -> Response {
     .into_response()
 }
 
+/// Authenticated storage locations (LI 2026-12-27: "where is the
+/// profile configuration stored?"). Profiles live in the
+/// `profiles` table of the server database — SQLite file under
+/// RAXOR_LAKE_DIR by default, Postgres when DATABASE_URL is set
+/// (credentials never echoed, only the kind).
+pub async fn server_info(State(st): State<AppState>) -> Response {
+    let (database_kind, database_path) =
+        if let Some(path) = st.cfg.database_url.strip_prefix("sqlite://") {
+            ("sqlite", Some(path.to_string()))
+        } else if st.cfg.is_postgres() {
+            ("postgres", None)
+        } else {
+            ("unknown", None)
+        };
+    Json(json!({
+        "lake_dir": st.cfg.lake_dir.to_string_lossy(),
+        "database_kind": database_kind,
+        "database_path": database_path,
+        "profile_storage": "profiles table in the server database \
+            (edit via Agent dialog; saving creates a new revision)",
+        "workflows_enabled": st.cfg.workflows_enabled,
+    }))
+    .into_response()
+}
+
+/// Detached background processes started by the bash tool
+/// (dev servers/watchers). Kill only accepts registry pids.
+pub async fn list_background_processes() -> Response {
+    let items: Vec<Value> = crate::llm_tools::list_background_processes()
+        .into_iter()
+        .map(|p| {
+            json!({"pid": p.pid, "command": p.command,
+            "log_path": p.log_path, "url": p.url})
+        })
+        .collect();
+    Json(json!({"items": items})).into_response()
+}
+
+pub async fn kill_background_process(Path(pid): Path<u32>) -> ApiResult {
+    if crate::llm_tools::kill_background_process(pid) {
+        Ok(Json(json!({"pid": pid, "killed": true})).into_response())
+    } else {
+        Err(err(
+            StatusCode::NOT_FOUND,
+            "no such background process (only bash-tool detached pids can be stopped)",
+        ))
+    }
+}
+
 pub async fn readiness(State(st): State<AppState>) -> ApiResult {
     sqlx::query("SELECT 1").execute(&st.pool).await?;
     Ok(Json(json!({"status": "ready"})).into_response())

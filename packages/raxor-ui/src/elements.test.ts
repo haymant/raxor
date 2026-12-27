@@ -1,7 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
-  daySeparatorLabel, formatElapsed, modelSelectorState, sameDay,
+  daySeparatorLabel, formatElapsed, modelSelectorState,
+  resolveContextRing, sameDay,
 } from "./elements";
+
+describe("context ring limit resolution", () => {
+  it("explicit LLM profile limit wins over stale ACP usage", () => {
+    expect(resolveContextRing({
+      limit: 65536, estimatedTokens: 5671,
+      usage: { used: 5671, size: 128000 },
+    })).toEqual({ tokens: 5671, limit: 65536, real: false });
+  });
+  it("ACP usage drives the ring without an explicit limit", () => {
+    expect(resolveContextRing({
+      estimatedTokens: 10, usage: { used: 900, size: 128000 },
+    })).toEqual({ tokens: 900, limit: 128000, real: true });
+    expect(resolveContextRing({ estimatedTokens: 10 }))
+      .toEqual({ tokens: 10, limit: 64000, real: false });
+  });
+});
 
 describe("B9 timestamps", () => {
   const now = new Date(2026, 11, 24, 12, 0);
@@ -191,5 +208,16 @@ describe("request-delta usage (direct LLM, no ACP events)", () => {
       },
     });
     expect(lines[0]).toContain("Input unknown · output 10");
+  });
+});
+
+import { backgroundProcessInfo } from "./elements";
+describe("background process result parsing", () => {
+  it("extracts pid/log/url from detached bash result", () => {
+    expect(backgroundProcessInfo(
+      "[background process] pid=4242 running log=.raxor/logs/bash-1.log url=http://127.0.0.1:5173/ ready=yes"))
+      .toEqual({ pid: 4242, log: ".raxor/logs/bash-1.log",
+        url: "http://127.0.0.1:5173/" });
+    expect(backgroundProcessInfo("plain output")).toBeNull();
   });
 });

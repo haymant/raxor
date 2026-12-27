@@ -404,12 +404,13 @@ test("direct LLM tool loop: read step, edit approval card, reload",
     expect(readFileSync(join(wsRoot, "note.txt"), "utf8"))
       .toBe("hello edited tool loop\n");
 
-    // Reload: persisted tool steps + approval receipts restore.
+    // Reload: auto-reconnects (no ACP dialog), persisted tool
+    // steps + approval receipts restore.
     await page.reload();
-    await page.getByLabel("API key").fill(token);
-    await page.getByRole("button", { name: "Connect" }).click();
     await expect(page.getByPlaceholder(/Send a message/))
       .toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toHaveCount(0);
     await expect(page.locator("details.rx-tool-step").first())
       .toBeVisible({ timeout: 15_000 });
     await expect(page.getByText(/Tool result seen:/).first())

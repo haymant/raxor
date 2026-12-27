@@ -148,10 +148,14 @@ export function executorSaveFields(input: {
   };
 }
 
-export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: {
+export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
+  onSelectProfile, onProfileSaved }: {
   rest: RestFn;
   profileId: string;
   agents: { id: string; name?: string; transport?: string }[];
+  /** All profiles, for the discoverable Edit list. */
+  profiles?: any[];
+  onSelectProfile?: (profileId: string) => void;
   onProfileSaved?: (profile: any) => void;
 }) {
   const [profile, setProfile] = useState<any>(null);
@@ -174,10 +178,14 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
   const [templates, setTemplates] = useState<any[]>([]);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+  const [serverInfo, setServerInfo] = useState<any>(null);
   const [apiKeys, setApiKeys] = useState<any[] | null>(null);
   const [apiKeysForbidden, setApiKeysForbidden] = useState(false);
 
   const load = useCallback(async () => {
+    void rest("/server-info").then(async (r) => {
+      if (r.ok) setServerInfo(await r.json());
+    }).catch(() => undefined);
     const [pr, polr, kr, tr] = await Promise.all([
       rest(`/profiles/${encodeURIComponent(profileId)}`).catch(() => null),
       rest("/approval-policies").catch(() => null),
@@ -278,6 +286,29 @@ export function ProfilePolicyPanel({ rest, profileId, agents, onProfileSaved }: 
   if (!profile) return <p className="hint">Loading profile…</p>;
   return (
     <div aria-label="Agent details">
+      <h3 className="rx-editor-head">Profiles</h3>
+      <p className="hint" data-slot="profile-storage">
+        Stored server-side: {serverInfo?.profile_storage
+          ?? "profiles table in the raxor-server database"}
+        {serverInfo?.database_path
+          ? <> — <code>{serverInfo.database_path}</code></> : null}
+        {serverInfo?.lake_dir
+          ? <> (lake dir <code>{serverInfo.lake_dir}</code>)</> : null}.
+        Click Edit to load a profile into the editor below.
+      </p>
+      <ul className="rx-profile-list" data-slot="profile-list">
+        {(profiles?.length ? profiles : [profile]).map((p: any) => (
+          <li key={p.id}>
+            <span>{profileOptionLabel(p)}
+              {p.id === profileId ? " · selected" : ""}</span>
+            <button type="button" className="btn btn-ghost"
+              aria-label={`Edit profile ${p.name ?? p.id}`}
+              onClick={() => onSelectProfile?.(p.id)}>
+              Edit</button>
+          </li>
+        ))}
+      </ul>
+      <h3 className="rx-editor-head">Edit profile</h3>
       <dl className="rx-spec">
         <dt>Profile</dt><dd>{profile.id} · rev {profile.revision}</dd>
         <dt>Executor</dt>

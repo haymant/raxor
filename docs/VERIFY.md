@@ -1035,3 +1035,53 @@ visible "recovered … structured call(s)" note and the tool
 actually running (approval gate still applies), or a bounded
 nudge / resumable stop — never a quiet exit. Paste back: ring
 breakdown line + any recovery note.
+
+## Reload persistence + profile editing (2026-12-27)
+
+- Profiles are stored server-side in the `profiles` table of the
+  raxor-server database: SQLite at `$RAXOR_LAKE_DIR/raxor.db` by
+  default (`.raxor-lake/raxor.db`), Postgres when `DATABASE_URL`
+  is set. The Agent dialog shows the exact lake dir / database
+  path (`GET /api/v1/server-info`, authenticated). Edit existing
+  profiles via ACP service → **Edit selected profile**, or the
+  profile list with per-profile **Edit** buttons in the Agent
+  dialog; saving creates a new revision.
+- The composer context ring for a direct-LLM profile uses the
+  explicit profile `context_window_tokens` first (breakdown says
+  "profile context_window_tokens"), then provider model metadata,
+  then the 64,000 server default. Stale ACP usage from an earlier
+  agent in the same conversation never overrides it — a profile
+  set to 65536 must show 65,536, never 128,000.
+- Reload: the tab auto-reconnects with its session-stored API key
+  (sessionStorage only, never localStorage) and does not reopen
+  the ACP service dialog; explicit Disconnect opts out of
+  auto-connect. The conversation's selected profile and workspace
+  are restored (per-conversation selection in localStorage,
+  validated against server lists; server-bound workspace is the
+  fallback).
+- LI Mac check (L3/L7): select the oMLX profile with
+  `context_window_tokens` 65536 + a workspace, reload the page,
+  confirm no ACP dialog, same profile/workspace selected, ring
+  breakdown 65,536 / "profile context_window_tokens". Paste back
+  the breakdown line.
+
+## Background bash / dev servers (2026-12-27)
+
+- Long-running bash commands never block the conversation: known
+  dev-server/watcher shapes (`npm run dev`, `vite`, `uvicorn`, …),
+  trailing `&`/`nohup`, or explicit `background=true` run detached
+  with output captured to `.raxor/logs/bash-<ts>.log` in the
+  workspace. The tool result returns immediately with pid, log
+  path, detected URL (readiness-probed), and log tail; the tool
+  step shows a running indicator with a Stop button
+  (`POST /api/v1/background-processes/{pid}/kill`, registry pids
+  only). Foreground commands that background a pipe-holding
+  grandchild no longer hang on output EOF; timeout/cancel kills
+  the whole process group.
+- Malformed-quote tool JSON (smart/curly quotes, single quotes,
+  trailing commas) is repaired for both text tool calls and
+  structured arguments.
+- LI Mac check (L3): ask the oMLX profile to start the dashboard
+  dev server; expect a prompt return with pid/url/log, the page
+  loading at the URL, and Stop ending it. Paste back the
+  background-process line.
