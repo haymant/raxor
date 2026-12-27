@@ -24,10 +24,14 @@
 //!   (`resources`, `resource_policy`, a name that is not a DSL
 //!   identifier). Lossy is labelled, never silent (RSI-PLAN §2.4).
 //!
-//! Nothing is saved by either endpoint; publish stays the existing
-//! template path with its identical gates. Contracts are checked
-//! here as declarations + guard projection; storing/monitoring
-//! them is Wave 3 (RSI-PLAN §3/§7), and the UI labels that.
+//! Check/decompile save nothing. Wave 3 adds
+//! `POST /api/v1/workflows/dsl/publish` `{source, template_id?,
+//! name?, publish?}`: compile, then the identical publish gates
+//! as JSON authoring (validation + auto-pin, R2 analysis,
+//! contract cross-check/tier lint), storing definition +
+//! contracts sidecar + DSL source provenance on the revision
+//! (migration 0027). Runtime monitoring is in the executor
+//! (RSI-PLAN §7).
 
 use crate::auth::AuthIdentity;
 use crate::routes::{err, ApiResult};
@@ -179,6 +183,18 @@ pub async fn check_dsl(
         }
         diagnostics.push(d);
     }
+    // Wave 3: contract cross-check + tier-guard lint diagnostics
+    // (same findings the publish gate blocks on).
+    for f in raxor_workflow::contracts::validate_contracts(
+        &compiled.definition,
+        &compiled.contracts,
+        &current,
+    ) {
+        let (line, col) = span_of(Some(&f.transition));
+        let mut d = diagnostic(line, col, &f.severity, &f.code, f.message);
+        d["transitions"] = json!([f.transition]);
+        diagnostics.push(d);
+    }
     // Validation and analysis overlap (e.g. unknown_handler is a
     // validation error and an analysis warning at the same span):
     // keep one diagnostic per (code, line, col, transitions), the
@@ -304,4 +320,125 @@ pub async fn decompile_dsl(
         "lossy": lossy,
     }))
     .into_response())
+}
+
+/// POST /api/v1/workflows/dsl/publish {source, template_id?,
+/// name?, publish?} — Wave 3 DSL publish path. Compiles, then
+/// runs the identical gates as JSON authoring: template
+/// validation with auto-pin, R2 analysis (publish only), and the
+/// contract gate (effect under-declaration + tier lint, publish
+/// only). Stores definition + contracts + DSL source on the new
+/// revision. Without `template_id` a new template is created
+/// (name from body or the DSL workflow name); with it, a new
+/// revision of that owner template. `publish` defaults true.
+pub async fn publish_dsl(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    gate(&st)?;
+    let owner_id = owner(&identity)?;
+    let source = body
+        .get("source")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| err(StatusCode::BAD_REQUEST, "source is required"))?;
+    if source.len() > MAX_DSL_BYTES {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            format!("source exceeds {MAX_DSL_BYTES} bytes"),
+        ));
+    }
+    let compiled = compile(source).map_err(|e| {
+        err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("DSL compile failed: {e}"),
+        )
+    })?;
+    // Identical authoring parse as JSON templates (auto-pin +
+    // strict validation against builtin + current script handlers).
+    let def = crate::workflows::parse_definition(
+        &st,
+        &owner_id,
+        &json!({"definition": serde_json::to_value(&compiled.definition).unwrap_or_default()}),
+    )
+    .await?;
+    let publish = body["publish"].as_bool().unwrap_or(true);
+    let (analysis, contract_findings) = if publish {
+        (
+            Some(crate::workflows::analysis_gate(&st, &owner_id, &def).await?),
+            crate::workflows::contract_gate(&st, &owner_id, &def, &compiled.contracts).await?,
+        )
+    } else {
+        (None, Vec::new())
+    };
+    let provenance = json!({
+        "source": "dsl",
+        "dsl_source_hash": raxor_workflow::template::sha256_hex(source.as_bytes()),
+        "contracts_hash": raxor_workflow::contracts::contracts_hash(&compiled.contracts),
+        "workflow_name": compiled.name,
+    });
+    let (template_id, name) = match body.get("template_id").and_then(|v| v.as_str()) {
+        Some(id) => {
+            let template = crate::workflows::owned_template_mutable(&st, &owner_id, id).await?;
+            (
+                id.to_string(),
+                template["name"].as_str().unwrap_or_default().to_string(),
+            )
+        }
+        None => {
+            let name = body
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .unwrap_or(&compiled.name)
+                .to_string();
+            if name.chars().count() > 200 {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "name is required (max 200 chars)",
+                ));
+            }
+            let id = raxor_core::new_id();
+            let now = raxor_core::now_rfc3339();
+            crate::db::execute(
+                &st.pool,
+                "INSERT INTO workflow_templates (id, owner_id, name, description, \
+                 created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                &[
+                    json!(id),
+                    json!(owner_id),
+                    json!(name),
+                    body.get("description").cloned().unwrap_or(Value::Null),
+                    json!(now.clone()),
+                    json!(now),
+                ],
+            )
+            .await?;
+            (id, name)
+        }
+    };
+    let revision = crate::workflows::insert_revision_with_contracts(
+        &st,
+        &template_id,
+        &owner_id,
+        &def,
+        publish,
+        &provenance,
+        &compiled.contracts,
+        Some(source),
+    )
+    .await?;
+    let mut out = json!({
+        "template_id": template_id,
+        "name": name,
+        "revision": revision,
+        "contracts": compiled.contracts,
+        "contracts_hash": raxor_workflow::contracts::contracts_hash(&compiled.contracts),
+        "contract_findings": contract_findings,
+    });
+    if let Some(report) = analysis {
+        out["analysis"] = serde_json::to_value(report).unwrap_or_default();
+    }
+    Ok((StatusCode::CREATED, Json(out)).into_response())
 }

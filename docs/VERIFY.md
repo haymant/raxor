@@ -1175,3 +1175,25 @@ LI evidence owed (L7): at your normal Mac window width —
 6. Paste back: screenshot(s) at your width + anything
    busy/clipped/dead verbatim. Highlighting is StreamLanguage,
    not Lezer (labelled in the panel) — say if that matters.
+
+## RSI Wave 3 — contracts (2026-12-27, L3/L4/L7)
+
+VM evidence: `contracts.rs` units, `workflow_contracts` server
+tests, Playwright `workflow-dsl` publish step.
+LI evidence owed:
+
+1. L7: Split view, edit a step to add
+   `ensures output.tier == "tier2_llm"` + `effects [pure]` on a
+   `builtin.map` step, Publish. Expected: notice names contract
+   count + contracts hash; no "guard projection only" banner.
+2. L3: publish a DSL workflow whose `agent_task` step has an
+   `ensures` the real model will not meet (e.g.
+   `ensures exists(output.no_such_field)`) and an `on_error`
+   place. Run it. Expected: token lands on the error place,
+   execution shows `contract_violation`, run events include
+   `ContractChecked`/`ContractViolation` — never a silent pass
+   into the next place. Paste the event payloads.
+3. L4: with `RAXOR_SANDBOX_BACKEND` set on Mac, run a script
+   handler workflow with declared effects. Expected:
+   `ContractEffectAudit` event names the backend (not
+   `partial_declared_not_enforced`). Paste the payload.

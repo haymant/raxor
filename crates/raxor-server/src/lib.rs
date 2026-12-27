@@ -305,6 +305,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/workflows/dsl/decompile",
             post(dsl_api::decompile_dsl),
         )
+        .route("/api/v1/workflows/dsl/publish", post(dsl_api::publish_dsl))
         // Git handler registry (docs/HANDLER-REGISTRY.md).
         .route(
             "/api/v1/handler-repos",

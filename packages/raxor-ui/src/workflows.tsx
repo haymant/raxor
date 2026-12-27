@@ -59,6 +59,9 @@ export interface WorkflowTemplate {
     revision: number;
     content_hash: string;
     definition_json?: any;
+    contracts_json?: any[];
+    contracts_hash?: string | null;
+    dsl_source?: string | null;
   } | null;
   revisions?: any[];
 }
@@ -2816,6 +2819,10 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
         body: JSON.stringify({
           name: draftName || draftOrigin?.name || "workflow",
           definition: draft,
+          // Wave 3: prefill contract clauses from the selected
+          // template's published revision sidecar when present.
+          contracts: selected?.latest_published_revision
+            ?.contracts_json ?? [],
         }),
       });
       const body = await res.json().catch(() => null);
@@ -2834,7 +2841,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
     } finally {
       setDslBusy(false);
     }
-  }, [rest, draft, draftName, draftOrigin]);
+  }, [rest, draft, draftName, draftOrigin, selected]);
 
   const openDslView = useCallback((view: "diagram" | "split" | "dsl") => {
     setDslView(view);
@@ -3178,6 +3185,52 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
     if (!draftName.trim()) { setError("Template name is required"); return; }
     const plan = publishPlan(draftOrigin, draftName, allTemplates);
     setBusy(true);
+    // Wave 3: a DSL-edited (non-stale) draft publishes through the
+    // DSL endpoint so contracts + DSL source persist with the
+    // revision; diagram-only drafts keep the JSON path (which now
+    // also accepts a contracts sidecar).
+    if (dslSource && dslEditedRef.current && !dslStaleRef.current) {
+      setError("");
+      setNotice("");
+      try {
+        const res = await rest("/workflows/dsl/publish", {
+          method: "POST",
+          body: JSON.stringify({
+            source: dslSource,
+            name: draftName.trim(),
+            publish: true,
+            ...(plan.kind === "revision"
+              ? { template_id: plan.templateId } : {}),
+          }),
+        });
+        const body = await res.json().catch(() => null);
+        if (!res.ok) {
+          setError(formatWorkflowError(body,
+            `DSL publish failed (${res.status})`));
+          return;
+        }
+        setNotice(`Published ${body.name} revision `
+          + `${body.revision?.revision} with `
+          + `${(body.contracts ?? []).length} contract(s) `
+          + `(contracts hash `
+          + `${String(body.contracts_hash ?? "").slice(0, 12)}…)`
+          + " — press Run beside the workflow dropdown.");
+        setDirty(false);
+        setDraftOrigin({
+          templateId: body.template_id,
+          ownerId: plan.kind === "revision" ? plan.ownerId : null,
+          name: body.name,
+        });
+        setSelectedId(body.template_id);
+        await refreshTemplates();
+        setOverlay(null);
+      } catch (e: any) {
+        setError(`DSL publish failed: ${e?.message ?? e}`);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     setError("");
     setNotice("");
     try {
@@ -3264,7 +3317,7 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
     } finally {
       setBusy(false);
     }
-  }, [draft, draftName, draftOrigin, allTemplates, rest, refreshTemplates]);
+  }, [draft, draftName, draftOrigin, allTemplates, rest, refreshTemplates, dslSource]);
 
   // Rename / archive / unarchive the selected owner template
   // (PATCH, owner-only server-side; system templates get no
@@ -4123,8 +4176,9 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
               <div className="rx-wf-dsl-banner" role="note"
                 data-slot="workflow-dsl-contracts-note">
                 {dslContracts.length} contract(s) checked here;
-                publish stores the guard projection only until
-                Wave 3 contract storage/monitoring.
+                publishing stores them with the revision and the
+                executor monitors requires/ensures/effects
+                (contract_violation routes via error place).
               </div>
             ) : null}
             <DslEditor

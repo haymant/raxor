@@ -45,6 +45,7 @@ pub fn document() -> Value {
         "/api/v1/workflow-handlers",
         "/api/v1/workflows/dsl/check",
         "/api/v1/workflows/dsl/decompile",
+        "/api/v1/workflows/dsl/publish",
         "/api/v1/handler-repos",
         "/api/v1/handler-repos/drafts",
         "/api/v1/handler-repos/{id}",
@@ -405,6 +406,31 @@ pub fn document() -> Value {
                 "400": {"description": "Missing/oversized/malformed definition or contracts"},
                 "401": {"description": "Authenticated identity required"},
                 "404": {"description": "Workflows disabled (RAXOR_WORKFLOWS=0)"}
+            }
+        }));
+    }
+    if let Some(entry) = map
+        .get_mut("/api/v1/workflows/dsl/publish")
+        .and_then(|v| v.as_object_mut())
+    {
+        entry.remove("get");
+        entry.insert("post".into(), json!({
+            "summary": "Publish workflow DSL source through the identical gates as JSON authoring (validation + auto-pin, R2 analysis, contract effect cross-check + tier-guard lint); stores definition + contracts sidecar + DSL source provenance on the revision (Wave 3)",
+            "requestBody": {"required": true, "content": {
+                "application/json": {"schema": {
+                    "type": "object", "required": ["source"],
+                    "properties": {
+                        "source": {"type": "string", "maxLength": 262144},
+                        "template_id": {"type": "string", "description": "Existing owner template to add a revision to; absent creates a new template"},
+                        "name": {"type": "string", "description": "New-template name; defaults to the DSL workflow name"},
+                        "publish": {"type": "boolean", "default": true}
+                    }}}}},
+            "responses": {
+                "201": {"description": "{template_id, name, revision (incl. contracts_json/contracts_hash/dsl_source), contracts, contracts_hash, contract_findings, analysis}"},
+                "400": {"description": "Missing/oversized source or name"},
+                "401": {"description": "Authenticated identity required"},
+                "404": {"description": "Workflows disabled or template not owned"},
+                "422": {"description": "DSL compile, analysis, or contract gate failure (findings embedded)"}
             }
         }));
     }

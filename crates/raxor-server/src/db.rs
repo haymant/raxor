@@ -110,6 +110,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0026_rsi_r7_marketplace",
         include_str!("../../../migrations/sqlite/0026_rsi_r7_marketplace.sql"),
     ),
+    (
+        "0027_workflow_contracts",
+        include_str!("../../../migrations/sqlite/0027_workflow_contracts.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -215,6 +219,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0026_rsi_r7_marketplace",
         include_str!("../../../migrations/postgres/0026_rsi_r7_marketplace.sql"),
+    ),
+    (
+        "0027_workflow_contracts",
+        include_str!("../../../migrations/postgres/0027_workflow_contracts.sql"),
     ),
 ];
 

@@ -769,7 +769,7 @@ back per TEST-PROFILE format. Nothing below is claimed green by this plan.
 | **0** | This plan (`docs/RSI-PLAN.md`) | LI direction (2026-12-27) | doc review vs actual types | LI reads/approves direction | **this wave** |
 | **1** | DSL v1 core: lexer/parser/compiler/decompiler, contracts sidecar, IR JSON schema, Python SDK stub (§2) | Wave 0 | `cargo test -p raxor-workflow` round-trip/error tests, clippy, Python unittest | L7 only if LI eyeballs syntax (optional) | **this wave** |
 | 2 | Editor: highlighting, completion/hover/lint API, diagram sync, source spans (§4) | Wave 1 | JS unit + Playwright prefill→error→fix→diagram+sync; server API tests | **L7** Mac UX widths | VM-green / awaiting LI evidence (StreamLanguage, not Lezer; TS builder stub deferred) |
-| 3 | Contracts in publish path: effect cross-check vs registry, tier-guard lint, runtime monitoring (§3.2, §7), `$param` resolution, contracts-in-schema decision | Wave 1; server executor change review | executor/API tests, violation routing, dry-run contract gate | L3 real-model ensures; L4 sandbox-observed effects | not built |
+| 3 | Contracts in publish path: effect cross-check vs registry, tier-guard lint, runtime monitoring (§3.2, §7), `$param` resolution, contracts-in-schema decision | Wave 1; server executor change review | executor/API tests, violation routing, dry-run contract gate | L3 real-model ensures; L4 sandbox-observed effects | VM-green / awaiting LI evidence (contracts stay revision sidecar, not in template schema; see record below) |
 | 4 | Sub-workflow dispatch (`raxor.subworkflow` handler: pinned revision invocation or publish-time inlining — decide in ADR) | Wave 3 | nested run tests, bounds/depth, cancellation | L5 real nested demo workflow | not built |
 | 5 | NIP seed handlers local (§6.2) + fixtures + fake-handler demo workflow | Wave 1 (DSL demo skeleton); LI scope OK | handler fixture tests, demo workflow dry-run | **LI push approval**, then repo registration confirm; L3/L4/L5 real engines on Mac | not built |
 | 6 | Token lake (§5): color schemas, append-only store, tier guards, query MCP/API, Parquet/Qlib export | Wave 3 (tier lint), Wave 5 (producers) | schema/as_of/export round-trip tests | L5 real corpus + precision sample; L6 live Postgres | not built |
@@ -919,3 +919,63 @@ Filled in by the implementing change; kept factual, counts exact.
   contracts not persisted (Wave 3); split view at narrow widths
   squeezes the diagram (collapse inspector or use DSL/Diagram
   view) — L7 to judge.
+
+### Wave 3 implementation record (2026-12-27, VM-green / awaiting LI evidence)
+
+- **Contracts-in-schema decision: sidecar stays.** No contracts
+  field inside `TemplateDefinition`/`raxor.workflow-template.v1`;
+  migration `0027_workflow_contracts` (sqlite+postgres identical)
+  adds `contracts_json`/`contracts_hash`/`dsl_source` to
+  `workflow_template_revisions`. Pre-Wave-3 revisions default to
+  `[]`. Identity = `(content_hash, contracts_hash)`.
+- Pure core `crates/raxor-workflow/src/contracts.rs`:
+  `eval_contract` (failed-clause reporting), `$param` placeholder
+  resolution (recursive, exact-one-key, missing param = typed
+  validation failure, `secret_ref` params refused substitution),
+  `validate_contracts` (root/input-place discipline, effect
+  under-declaration vs builtin/script registry incl.
+  network/workspace permissions = error, over-declaration =
+  warning, tier-guard lint: publish/thesis transition consuming
+  `Claim`-colored tokens needs `requires tier in
+  [tier2_llm,human_verified]` unless it is the review raiser),
+  `audit_effects`.
+- Publish path: JSON create/revision accept `contracts`;
+  `POST /api/v1/workflows/dsl/publish` {source, template_id?,
+  name?, publish?} compiles then runs identical gates
+  (validation+auto-pin, R2 analysis, contract gate) and stores
+  contracts + DSL source; draft-revision publish re-checks
+  stored contracts against the current registry. DSL check now
+  also emits contract findings as span-mapped diagnostics. UI:
+  DSL-edited non-stale drafts publish via the DSL endpoint
+  (notice names contract count/hash); decompile prefill carries
+  stored contracts; contracts banner updated.
+- Executor (`execute_handler`): `$param` resolved in args +
+  mapping literals before every dispatch path (builtin, script
+  merge, agent_task, dry-run gate); `requires` pre-check and
+  `ensures` post-check (over mapped output) emit
+  `ContractChecked` (hashes, failed clause) and on failure
+  `ContractViolation` + typed `contract_violation` failure
+  routed via existing `error_place`/failed-token path,
+  non-retryable unless the handler spec lists
+  `contract_violation` (script handlers: never auto-retry,
+  labelled). Effect audit emits `ContractEffectAudit`
+  (declared/observed/undeclared, sandbox backend +
+  partial-observation label under backend `none`); declared
+  `pure` but observed non-pure is a violation, other undeclared
+  atoms (e.g. `approval`) audit-only. Dry-run mocked outputs are
+  ensures-checked too (mock that violates ensures fails the dry
+  run visibly).
+- Evidence (V): `contracts.rs` unit tests,
+  `crates/raxor-server/tests/workflow_contracts.rs` (DSL publish
+  persists + monitored run + `$param`; ensures violation →
+  error_place, tier-laundering blocked; requires pre-check
+  without guard projection; publish gates + check diagnostic),
+  Playwright `workflow-dsl.spec.ts` extended with UI publish.
+  L3 (real-model agent_task ensures) / L4 (sandbox-observed
+  effects) / L7 owed; nothing claimed green.
+- Gaps: observed effects are class atom + approval anchor +
+  registered script permissions only — no OS-level observation
+  under backend `none` (record says so); conversion/autonomous
+  publish does not yet emit contracts (dry-run ensures check
+  applies when contracts exist); package export/import does not
+  carry contracts yet.

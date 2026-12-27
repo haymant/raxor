@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// RSI Wave 2: CodeMirror DSL editor beside the workflow diagram —
+// RSI Wave 2+3: CodeMirror DSL editor beside the workflow diagram —
 // decompiled prefill with highlighting, server lint diagnostics
 // inline, fix recompiles and updates the diagram, editor↔diagram
 // selection sync via source spans. Screenshot path overridable
@@ -136,6 +136,23 @@ test("DSL editor: prefill, lint diagnostic, fix updates diagram, sync",
       .first().click();
     await expect(canvas.locator(".react-flow__node.selected"))
       .toContainText("validate", { timeout: 10_000 });
+
+    // Wave 3: publish the DSL-edited draft through the DSL
+    // endpoint — contracts persist with the revision (notice
+    // names the contract count + hash).
+    await expect(panel.locator(
+      '[data-slot="workflow-dsl-contracts-note"]'))
+      .toContainText("contract(s) checked here");
+    await dialog.getByRole("button",
+      { name: "Publish workflow", exact: true }).click();
+    const publishCard = dialog.locator(
+      '[data-slot="workflow-overlay"]');
+    await expect(publishCard).toBeVisible();
+    await publishCard.getByRole("button",
+      { name: "Publish", exact: true }).click();
+    await expect(dialog).toContainText("contract(s)",
+      { timeout: 10_000 });
+    await expect(dialog).toContainText("contracts hash");
 
     const shot = process.env.RAXOR_DSL_SCREENSHOT
       ?? join(root, "e2e/test-results/workflow-dsl.png");

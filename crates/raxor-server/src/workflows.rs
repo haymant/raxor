@@ -410,6 +410,45 @@ pub(crate) async fn analysis_gate(
     }
 }
 
+/// Parse the optional `contracts` sidecar from an authoring body
+/// (Wave 3). Absent/null = no contracts.
+pub(crate) fn parse_contracts(
+    body: &Value,
+) -> Result<Vec<raxor_workflow::dsl::TransitionContract>, ApiError> {
+    match body.get("contracts") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+            err(
+                StatusCode::BAD_REQUEST,
+                format!("contracts do not match the typed schema: {e}"),
+            )
+        }),
+    }
+}
+
+/// Wave 3 contract publish gate (RSI-PLAN §3.2/§5.3): effect
+/// under-declaration vs the registered handler, root/place
+/// discipline, and the tier-guard lint. Error findings block
+/// publish (422, findings embedded); warnings ride the report.
+pub(crate) async fn contract_gate(
+    st: &AppState,
+    owner_id: &str,
+    def: &TemplateDefinition,
+    contracts: &[raxor_workflow::dsl::TransitionContract],
+) -> Result<Vec<raxor_workflow::contracts::ContractFinding>, ApiError> {
+    let current = crate::handler_registry::current_registered(st, owner_id).await?;
+    let findings = raxor_workflow::contracts::validate_contracts(def, contracts, &current);
+    if findings.iter().any(|f| f.severity == "error") {
+        let details = serde_json::to_string(&findings).unwrap_or_default();
+        Err(err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("contract check failed: error finding(s) block publish: {details}"),
+        ))
+    } else {
+        Ok(findings)
+    }
+}
+
 /// POST /api/v1/workflow-templates/analyze {definition} — static
 /// Petri analysis of a draft definition (RSI R2). The definition
 /// is deserialized, not structurally validated, so drafts with
@@ -728,7 +767,7 @@ pub(crate) async fn owned_template(
 
 /// Exact-ownership check for template mutations (new revisions,
 /// publishing into an existing template).
-async fn owned_template_mutable(
+pub(crate) async fn owned_template_mutable(
     st: &AppState,
     owner_id: &str,
     id: &str,
@@ -769,7 +808,7 @@ async fn template_view(st: &AppState, template: Value) -> Result<Value, ApiError
 /// script transitions from the current registry, then strict
 /// validation. Explicit stale pins are rejected by the lenient
 /// parse (pin must match a current entry).
-async fn parse_definition(
+pub(crate) async fn parse_definition(
     st: &AppState,
     owner_id: &str,
     body: &Value,
@@ -791,6 +830,32 @@ pub(crate) async fn insert_revision(
     def: &TemplateDefinition,
     publish: bool,
     provenance: &Value,
+) -> Result<Value, ApiError> {
+    insert_revision_with_contracts(
+        st,
+        template_id,
+        owner_id,
+        def,
+        publish,
+        provenance,
+        &[],
+        None,
+    )
+    .await
+}
+
+/// Wave 3: contracts (+ DSL source provenance) persist with the
+/// revision sidecar (migration 0027).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn insert_revision_with_contracts(
+    st: &AppState,
+    template_id: &str,
+    owner_id: &str,
+    def: &TemplateDefinition,
+    publish: bool,
+    provenance: &Value,
+    contracts: &[raxor_workflow::dsl::TransitionContract],
+    dsl_source: Option<&str>,
 ) -> Result<Value, ApiError> {
     let mut conn = begin_txn(st).await?;
     let result = async {
@@ -819,8 +884,9 @@ pub(crate) async fn insert_revision(
             &mut conn,
             "INSERT INTO workflow_template_revisions (id, workflow_template_id, \
              revision, schema_version, definition_json, content_hash, status, \
-             provenance_json, created_by, created_at, published_at) \
-             VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+             provenance_json, created_by, created_at, published_at, \
+             contracts_json, contracts_hash, dsl_source) \
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             &[
                 json!(id),
                 json!(template_id),
@@ -833,6 +899,9 @@ pub(crate) async fn insert_revision(
                 json!(owner_id),
                 json!(now.clone()),
                 if publish { json!(now) } else { Value::Null },
+                json!(serde_json::to_string(contracts).unwrap_or_else(|_| "[]".into())),
+                json!(raxor_workflow::contracts::contracts_hash(contracts)),
+                dsl_source.map(|d| json!(d)).unwrap_or(Value::Null),
             ],
         )
         .await?;
@@ -895,12 +964,17 @@ pub async fn create_template(
         ));
     }
     let def = parse_definition(&st, &owner_id, &body).await?;
+    let contracts = parse_contracts(&body)?;
     let publish = body["publish"].as_bool().unwrap_or(false);
     // RSI R2 publish gate: analysis errors block before any row.
-    let analysis = if publish {
-        Some(analysis_gate(&st, &owner_id, &def).await?)
+    // Wave 3: contract errors block publish the same way.
+    let (analysis, contract_findings) = if publish {
+        (
+            Some(analysis_gate(&st, &owner_id, &def).await?),
+            contract_gate(&st, &owner_id, &def, &contracts).await?,
+        )
     } else {
-        None
+        (None, Vec::new())
     };
     let id = new_id();
     let now = now_rfc3339();
@@ -922,7 +996,17 @@ pub async fn create_template(
         .get("provenance")
         .cloned()
         .unwrap_or_else(|| json!({"source": "json_import"}));
-    let revision = insert_revision(&st, &id, &owner_id, &def, publish, &provenance).await?;
+    let revision = insert_revision_with_contracts(
+        &st,
+        &id,
+        &owner_id,
+        &def,
+        publish,
+        &provenance,
+        &contracts,
+        None,
+    )
+    .await?;
     let template = owned_template(&st, &owner_id, &id).await?;
     let mut view = template_view(&st, template).await?;
     if let Some(obj) = view.as_object_mut() {
@@ -931,6 +1015,12 @@ pub async fn create_template(
             obj.insert(
                 "analysis".into(),
                 serde_json::to_value(report).unwrap_or_default(),
+            );
+        }
+        if !contract_findings.is_empty() {
+            obj.insert(
+                "contract_findings".into(),
+                serde_json::to_value(&contract_findings).unwrap_or_default(),
             );
         }
     }
@@ -1084,15 +1174,27 @@ pub async fn create_revision(
     let owner_id = owner(&identity)?;
     owned_template_mutable(&st, &owner_id, &id).await?;
     let def = parse_definition(&st, &owner_id, &body).await?;
+    let contracts = parse_contracts(&body)?;
     let publish = body["publish"].as_bool().unwrap_or(false);
     if publish {
         analysis_gate(&st, &owner_id, &def).await?;
+        contract_gate(&st, &owner_id, &def, &contracts).await?;
     }
     let provenance = body
         .get("provenance")
         .cloned()
         .unwrap_or_else(|| json!({"source": "json_import"}));
-    let revision = insert_revision(&st, &id, &owner_id, &def, publish, &provenance).await?;
+    let revision = insert_revision_with_contracts(
+        &st,
+        &id,
+        &owner_id,
+        &def,
+        publish,
+        &provenance,
+        &contracts,
+        None,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(revision)).into_response())
 }
 
@@ -1133,6 +1235,12 @@ pub async fn publish_revision(
     }
     // RSI R2 publish gate.
     analysis_gate(&st, &owner_id, &def).await?;
+    // Wave 3: stored contracts re-checked against the current
+    // registry (a handler whose effect class/permissions changed
+    // since the draft was saved can newly under-declare).
+    let contracts: Vec<raxor_workflow::dsl::TransitionContract> =
+        serde_json::from_value(revision["contracts_json"].clone()).unwrap_or_default();
+    contract_gate(&st, &owner_id, &def, &contracts).await?;
     crate::db::execute(
         &st.pool,
         "UPDATE workflow_template_revisions SET status = 'published', \
@@ -3603,13 +3711,125 @@ pub async fn override_admission(
     .into_response())
 }
 
+/// Wave 3 contract for one claimed transition, loaded from the
+/// run's pinned revision sidecar (migration 0027). Absent row /
+/// unparseable sidecar = no contract (pre-Wave-3 revisions).
+async fn contract_for_claim(
+    st: &AppState,
+    run_id: &str,
+    transition_key: &str,
+) -> Option<raxor_workflow::dsl::TransitionContract> {
+    let row = fetch_one(
+        &st.pool,
+        "SELECT r.contracts_json AS contracts_json, w.owner_id AS owner_id \
+         FROM workflow_runs w JOIN workflow_template_revisions r \
+         ON r.id = w.workflow_template_revision_id WHERE w.id = ?",
+        &[json!(run_id)],
+    )
+    .await
+    .ok()
+    .flatten()?;
+    let contracts: Vec<raxor_workflow::dsl::TransitionContract> =
+        serde_json::from_value(row["contracts_json"].clone()).unwrap_or_default();
+    contracts
+        .into_iter()
+        .find(|c| c.transition == transition_key)
+}
+
+fn contract_violation_failure(
+    transition: &TemplateTransition,
+    phase: &str,
+    clause: &str,
+) -> HandlerFailure {
+    // Non-retryable by default (§7): retryable only when the
+    // handler spec lists contract_violation (and fail_claim then
+    // also requires the transition retry budget). Script handlers
+    // have no builtin spec here, so they never auto-retry a
+    // violation — labelled, conservative.
+    let retryable = lookup_handler(&transition.handler_key, transition.handler_schema_version)
+        .is_some_and(|spec| {
+            spec.retryable_error_classes
+                .iter()
+                .any(|c| c == raxor_workflow::contracts::CONTRACT_VIOLATION)
+        });
+    HandlerFailure {
+        error_class: raxor_workflow::contracts::CONTRACT_VIOLATION.into(),
+        message: format!(
+            "contract {phase} violated on transition {}: {clause}",
+            transition.key
+        ),
+        retryable,
+    }
+}
+
 async fn execute_handler(
     st: &AppState,
     run_id: &str,
     claim: &Claim,
     ctx: &EvalContext<'_>,
 ) -> Result<Value, HandlerFailure> {
+    // Wave 3: resolve $param placeholders in args + mapping
+    // literals against run params before any dispatch path reads
+    // them (builtin, script merge, agent_task, dry-run gate).
+    let mut resolved_claim = claim.clone();
+    resolved_claim.transition.args =
+        raxor_workflow::contracts::resolve_param_placeholders(&claim.transition.args, ctx.params)?;
+    for mapping in &mut resolved_claim.transition.output_mappings {
+        if let Some(literal) = &mapping.literal {
+            mapping.literal = Some(raxor_workflow::contracts::resolve_param_placeholders(
+                literal, ctx.params,
+            )?);
+        }
+    }
+    let claim = &resolved_claim;
     let transition = &claim.transition;
+    let contract = contract_for_claim(st, run_id, &transition.key).await;
+    let input_hash = raxor_workflow::contracts::value_hash(&json!({
+        "params": ctx.params,
+        "inputs": claim.inputs.iter().map(|(p, v)| json!([p, v])).collect::<Vec<_>>(),
+    }));
+    // Wave 3 pre-check: requires evaluated at dispatch. The guard
+    // projection usually gates enablement earlier; a contract
+    // supplied without guard projection (JSON authoring) is
+    // enforced here and routed like any failure (error_place /
+    // failed tokens via fail_claim), never silently skipped.
+    if let Some(requires) = contract.as_ref().and_then(|c| c.requires.as_ref()) {
+        let eval = raxor_workflow::contracts::eval_contract_ctx(requires, ctx, None);
+        let _ = append_event_standalone(
+            st,
+            run_id,
+            "ContractChecked",
+            raxor_workflow::contracts::contract_event_payload(
+                &transition.key,
+                "requires",
+                &eval,
+                &input_hash,
+                None,
+            ),
+            Some(&claim.execution_id),
+            Some(&claim.task_id),
+        )
+        .await;
+        if !eval.passed {
+            let clause = eval.failed_clause.clone().unwrap_or_default();
+            let _ = append_event_standalone(
+                st,
+                run_id,
+                "ContractViolation",
+                json!({
+                    "transition_key": transition.key,
+                    "phase": "requires",
+                    "failed_clause": clause,
+                    "error_class": raxor_workflow::contracts::CONTRACT_VIOLATION,
+                    "error_place": transition.error_place,
+                }),
+                Some(&claim.execution_id),
+                Some(&claim.task_id),
+            )
+            .await;
+            return Err(contract_violation_failure(transition, "requires", &clause));
+        }
+    }
     // Wave B side-effect gating: in a dry run, external /
     // non-idempotent / network / agent effects are mocked or
     // recorded (never executed against real systems); pure and
@@ -3644,7 +3864,145 @@ async fn execute_handler(
         }
         None => output,
     };
-    finish_handler_output(transition, ctx, output)
+    let mapped = finish_handler_output(transition, ctx, output)?;
+    // Wave 3 post-check: ensures over the mapped output (the token
+    // downstream places will see). A violation is a typed
+    // contract_violation failure routed via error_place / failed
+    // tokens — never passed silently into the next place (the
+    // tier-laundering path, RSI-PLAN §7).
+    if let Some(contract) = &contract {
+        let output_hash = raxor_workflow::contracts::value_hash(&mapped);
+        if let Some(ensures) = &contract.ensures {
+            let eval = raxor_workflow::contracts::eval_contract_ctx(ensures, ctx, Some(&mapped));
+            let _ = append_event_standalone(
+                st,
+                run_id,
+                "ContractChecked",
+                raxor_workflow::contracts::contract_event_payload(
+                    &transition.key,
+                    "ensures",
+                    &eval,
+                    &input_hash,
+                    Some(&output_hash),
+                ),
+                Some(&claim.execution_id),
+                Some(&claim.task_id),
+            )
+            .await;
+            if !eval.passed {
+                let clause = eval.failed_clause.clone().unwrap_or_default();
+                let _ = append_event_standalone(
+                    st,
+                    run_id,
+                    "ContractViolation",
+                    json!({
+                        "transition_key": transition.key,
+                        "phase": "ensures",
+                        "failed_clause": clause,
+                        "error_class": raxor_workflow::contracts::CONTRACT_VIOLATION,
+                        "error_place": transition.error_place,
+                        "output_hash": output_hash,
+                    }),
+                    Some(&claim.execution_id),
+                    Some(&claim.task_id),
+                )
+                .await;
+                return Err(contract_violation_failure(transition, "ensures", &clause));
+            }
+        }
+        // Effect audit vs declared (§7): observed class atom +
+        // approval anchor + registered script permissions. Under
+        // sandbox backend `none` observation is partial
+        // (declared-not-enforced) and the record says so.
+        if !contract.effects.is_empty() {
+            let mut observed = vec![effect_class_str(transition).to_string()];
+            if mapped["approval_ids"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+            {
+                observed.push("approval".into());
+            }
+            if transition.handler_pin.is_some() {
+                if let Ok(Some(run)) = fetch_one(
+                    &st.pool,
+                    "SELECT owner_id FROM workflow_runs WHERE id = ?",
+                    &[json!(run_id)],
+                )
+                .await
+                {
+                    if let Some(owner_id) = run["owner_id"].as_str() {
+                        if let Ok(current) =
+                            crate::handler_registry::current_registered(st, owner_id).await
+                        {
+                            if let Some(h) = current
+                                .iter()
+                                .find(|h| h.pin.as_ref() == transition.handler_pin.as_ref())
+                            {
+                                if h.network {
+                                    observed.push("network".into());
+                                }
+                                match h.workspace_permission.as_str() {
+                                    "write" => observed.push("fs.write".into()),
+                                    "read" => observed.push("fs.read".into()),
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let undeclared = raxor_workflow::contracts::audit_effects(&contract.effects, &observed);
+            let _ = append_event_standalone(
+                st,
+                run_id,
+                "ContractEffectAudit",
+                json!({
+                    "transition_key": transition.key,
+                    "declared": contract.effects,
+                    "observed": observed,
+                    "undeclared": undeclared,
+                    "sandbox_backend": st.cfg.sandbox.backend.as_str(),
+                    "observation": if st.cfg.sandbox.backend.as_str() == "none" {
+                        "partial_declared_not_enforced"
+                    } else {
+                        "sandbox_backend_configured"
+                    },
+                }),
+                Some(&claim.execution_id),
+                Some(&claim.task_id),
+            )
+            .await;
+            // Declared pure but observed non-pure is a violation,
+            // not just an audit note: false purity is exactly what
+            // publish cross-check exists to prevent, and a registry
+            // change since publish must not launder it at runtime.
+            // Other undeclared atoms (e.g. approval) are audit-only.
+            if contract.effects.iter().any(|e| e == "pure")
+                && observed
+                    .iter()
+                    .any(|o| o == "local_idempotent" || o == "external_non_idempotent")
+            {
+                let clause = format!("declared effects [pure] but observed {observed:?}");
+                let _ = append_event_standalone(
+                    st,
+                    run_id,
+                    "ContractViolation",
+                    json!({
+                        "transition_key": transition.key,
+                        "phase": "effects",
+                        "failed_clause": clause,
+                        "error_class": raxor_workflow::contracts::CONTRACT_VIOLATION,
+                        "error_place": transition.error_place,
+                    }),
+                    Some(&claim.execution_id),
+                    Some(&claim.task_id),
+                )
+                .await;
+                return Err(contract_violation_failure(transition, "effects", &clause));
+            }
+        }
+    }
+    Ok(mapped)
 }
 
 async fn execute_handler_live(
