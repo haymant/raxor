@@ -1272,3 +1272,19 @@ assistant-ui element 149 (Create task) form style, section titles
 element 150 (Software purchase). Verify: open ACP service, click
 the info icon beside API key — bootstrap-key explanation popover;
 inputs are 36px/8px-radius, primary button foreground-filled.
+
+## Style alignment: one token system (2026-12-28, L7)
+
+All common elements (buttons chat+dialog, inputs/selects, pills,
+cards, toggles, badges, menus/popovers) share one design-token set
+in `packages/raxor-ui/src/styles.css` (mirrored in
+`packages/raxor-react/src/styles.css`), assistant-ui/elements
+(shadcn) conventions: radius sm/md/lg/xl/2xl/full, dense text
+caption/xs/sm/base, control heights 28/32/36, shadow xs/md/lg,
+one focus ring. Suggestion/composer pills are the rounded-full
+variant of the secondary button (same font/weight/hover, sm/md
+heights); dialog buttons/inputs share radius-md at lg height.
+Verify: welcome suggestion pill vs ACP-service dialog buttons +
+Server URL input + composer MODE pill — same family, pill shape
+only where rounded-full. Playwright `style alignment` spec asserts
+computed radius/font/height.

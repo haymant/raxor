@@ -2823,3 +2823,36 @@ test("info icons + dialog form style", async ({ page }) => {
   await expect(pop).toHaveCount(0);
   await expect(dlg.getByLabel("Server URL")).toBeVisible();
 });
+
+test("style alignment: one token system chat+dialog", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await login(page);
+  const styleOf = (loc: ReturnType<typeof page.locator>) =>
+    loc.first().evaluate((el) => {
+      const s = getComputedStyle(el);
+      return { h: el.getBoundingClientRect().height, r: s.borderRadius,
+        fs: s.fontSize, fw: s.fontWeight, bg: s.backgroundColor };
+    });
+  // Suggestion pill = secondary button, rounded-full variant.
+  const sugg = await styleOf(page.locator(".rx-suggestion"));
+  expect(sugg.r).toBe("999px");
+  expect(sugg.fs).toBe("13px");
+  expect(sugg.h).toBeGreaterThanOrEqual(32);
+  // Composer pill = sm variant, same family.
+  const pill = await styleOf(page.locator(".rx-select-wrap"));
+  expect(pill.r).toBe("999px");
+  expect(pill.h).toBe(28);
+  const dlg = await openDialog(page, "ACP service");
+  // Dialog secondary button: same font/weight, radius-md, lg height.
+  const btn = await styleOf(dlg.locator(".btn-ghost"));
+  expect(btn.r).toBe("8px");
+  expect(btn.fs).toBe(sugg.fs);
+  expect(btn.fw).toBe(sugg.fw);
+  expect(btn.h).toBeGreaterThanOrEqual(36);
+  // Input shares radius-md with the button beside it.
+  const input = await styleOf(dlg.getByLabel("Server URL"));
+  expect(input.r).toBe(btn.r);
+  expect(input.h).toBeGreaterThanOrEqual(36);
+  await page.screenshot(
+    { path: "../../your_files/raxor-style-align-2026-12-28.png" });
+});
