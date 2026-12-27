@@ -8,11 +8,18 @@ export { default } from "./RaxorChat.js";
 export { RaxorChat as RaxorProvider } from "./RaxorChat.js";
 // Composable panels/elements for custom shells.
 export {
-  ApprovalCard, ArtifactCard, ElicitationCards, OptionList, QuestionFlow,
+  ApprovalCard, ApprovalPreview, ApprovalScopeSelector,
+  approvalDecisionBody, approvalPreview, approvalScopeOptions,
+  approvalSummary, alwaysAllowTitle, defaultScopeOption,
+  languageForPath, shellCommandPrefix,
+  type ApprovalGrant, type ApprovalGrantScope,
+  type ApprovalPreviewData, type ApprovalScopeOption,
+  ArtifactCard, ElicitationCards, OptionList, QuestionFlow,
   RecommendationCards,
 } from "./agents.js";
 export {
   AgentStatusPill, ArtifactsPanel, CommandPalette, ContextDisplayView,
+  grantDisplay, type GrantDisplay,
   ContextRing, DataPartView, FeedbackDialogButton, GrantsPanel, ModeConfigSelects,
   NoticeToasts, PlanList, PlanListView, ReasoningText, RunsPanel,
   SessionActivity, SessionStatusStrip, SubagentList, SubagentListView,

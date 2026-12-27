@@ -1390,24 +1390,576 @@ pub(crate) fn capability_for_tool(params: &Value) -> String {
     }
 }
 
-/// Grant lookup scoped by session OR workspace (a workspace rebind
-/// supersedes the session; an Always-Allow grant for that workspace
-/// must survive it), and by target path when the grant is path-scoped:
-/// canonical prefix-boundary containment, never string prefix.
+/// Human label for what an Always-Allow grant covers, stored in
+/// the approval's target_json as `grantScope` (with `grantRoot`)
+/// so the approval card can label the button honestly.
+pub(crate) fn grant_scope_label(capability: &str) -> String {
+    format!("{capability} in this workspace/conversation")
+}
+
+// ---------- scoped Always-Allow grants (LI 2026-12-27) ----------
+//
+// The user picks how wide an Always-Allow grant is:
+//   exact      — this one file / this exact shell command
+//   directory  — files under one directory (`<dir>/*`, subtree);
+//                for shell, commands matching a prefix pattern
+//                (e.g. `npm run *`) — the pattern analogue of a
+//                directory
+//   workspace  — everything under the workspace root (`<root>/*`);
+//                for shell, any command run in that workspace
+//   capability — the capability anywhere, still bounded by the
+//                grant's session/workspace/conversation scope
+//
+// Defaults when the decision body carries no `grant_scope`
+// (LI 2026-12-27, scoped lifting for all tools, no yolo):
+// read -> `workspace`, write -> `directory` (the file's
+// directory /*), shell -> command-prefix (`directory` scope
+// with a pattern like `npm run *`; exact when no safe prefix
+// can be suggested, e.g. a chained command). Path-less
+// capabilities (MCP, network, handlers) default to
+// `workspace` when a root is bound (for MCP the capability
+// already names the one tool), else `capability`. Exact and
+// capability remain one click away in
+// `scopeOptions` for every tool that can express them.
+//
+// Grant lifetime (`grant_expiry`: session|workspace|none)
+// defaults to `session` for exact/directory/prefix grants and
+// `workspace` for workspace/capability grants: narrow grants
+// die with the conversation/session, wide ones are bound to
+// the workspace. `none` keeps every binding (no expiry).
+// Grants stay visible/revocable via /api/v1/capability-grants
+// (PATCH revoked_at); expires_at is still honoured at lookup.
+//
+// Storage reuses the existing capability_grants columns (no
+// migration): `target_pattern` carries
+// `scope:<scope>@<expiry>` plus, for shell,
+// `:<command-or-pattern>`; `target_path` carries the
+// exact file / directory / workspace root, or NULL for
+// capability-wide. Rows without the `scope:` prefix are legacy
+// grants and keep their previous matching semantics (see
+// find_grant_scoped).
+
+pub(crate) const GRANT_SCOPES: [&str; 4] = ["exact", "directory", "workspace", "capability"];
+pub(crate) const GRANT_EXPIRIES: [&str; 3] = ["session", "workspace", "none"];
+
+/// Default grant lifetime for a scope (see above).
+pub(crate) fn default_grant_expiry(scope: &str) -> &'static str {
+    match scope {
+        "workspace" | "capability" => "workspace",
+        _ => "session",
+    }
+}
+
+pub(crate) fn is_shell_capability(capability: &str) -> bool {
+    capability == "shell.exec" || capability.ends_with(".shell") || capability == "shell"
+}
+
+/// Shell command in an ACP toolCall (rawInput.command/cmd), for
+/// grant scoping. Title is display text, never a command.
+pub fn extract_command(tool_call: &Value) -> Option<String> {
+    for key in ["command", "cmd", "script"] {
+        if let Some(c) = tool_call["rawInput"][key]
+            .as_str()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn default_grant_scope(
+    capability: &str,
+    target_path: Option<&str>,
+    command: Option<&str>,
+    grant_root: Option<&str>,
+) -> &'static str {
+    if is_shell_capability(capability) {
+        return match command.map(str::trim).filter(|c| !c.is_empty()) {
+            // Command-prefix by default; exact when the command
+            // has no safe prefix (separators/chaining).
+            Some(cmd) if suggested_shell_pattern(cmd) != normalize_command(cmd) => "directory",
+            Some(_) => "exact",
+            None if grant_root.is_some() => "workspace",
+            None => "capability",
+        };
+    }
+    let write_like = ["write", "edit", "delete", "move", "mutat"]
+        .iter()
+        .any(|k| capability.contains(k));
+    if write_like {
+        // Write -> the file's directory /*.
+        if target_path.is_some_and(|p| parent_dir(p).is_some()) {
+            return "directory";
+        }
+        return if grant_root.is_some() {
+            "workspace"
+        } else {
+            "capability"
+        };
+    }
+    if capability.contains("read") || capability.contains("search") {
+        // Read -> workspace.
+        return if grant_root.is_some() || target_path.is_some() {
+            "workspace"
+        } else {
+            "capability"
+        };
+    }
+    if target_path.is_some() || grant_root.is_some() {
+        "workspace"
+    } else {
+        "capability"
+    }
+}
+
+fn normalize_command(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Sensible prefix pattern for a shell command: `npm run build`
+/// -> `npm run *`, `cargo test --release` -> `cargo test *`,
+/// `ls -la` -> `ls *`. A command containing shell separators
+/// (`;`, `&&`, pipes, substitution, redirection) gets no prefix
+/// suggestion — only its exact form is offered, so a prefix
+/// grant can never silently cover a chained command.
+pub(crate) fn suggested_shell_pattern(command: &str) -> String {
+    let cmd = normalize_command(command);
+    if cmd.is_empty() || cmd.contains([';', '&', '|', '`', '\n', '<', '>']) || cmd.contains("$(") {
+        return cmd;
+    }
+    let mut tokens = cmd.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return cmd;
+    };
+    // Leading VAR=value assignments are not the program.
+    let mut program = first;
+    let mut rest: Vec<&str> = tokens.collect();
+    while program.contains('=') && !program.starts_with('=') {
+        match rest.first() {
+            Some(next) => {
+                program = next;
+                rest.remove(0);
+            }
+            None => break,
+        }
+    }
+    let plain_word = |t: &str| {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+            && !t.starts_with('-')
+    };
+    // Two-token prefix when the second token looks like a
+    // subcommand (npm run, cargo test, git status, …).
+    if let Some(second) = rest.first().filter(|t| plain_word(t)) {
+        format!("{program} {second} *")
+    } else {
+        format!("{program} *")
+    }
+}
+
+/// Does a stored shell pattern cover `command`?
+/// - `*` covers any command.
+/// - `<prefix> *` covers the prefix alone or with arguments,
+///   but never a command whose argument tail chains another
+///   command (`;`, `&&`, `|`, substitution, redirection, …):
+///   `npm run *` must not auto-allow `npm run x; rm -rf ~`.
+/// - anything else is an exact command (whitespace-normalized).
+pub(crate) fn shell_pattern_matches(pattern: &str, command: &str) -> bool {
+    let pattern = normalize_command(pattern);
+    let command = normalize_command(command);
+    if pattern == "*" {
+        return !command.is_empty();
+    }
+    if let Some(prefix) = pattern.strip_suffix(" *") {
+        if command == prefix {
+            return true;
+        }
+        let Some(tail) = command
+            .strip_prefix(prefix)
+            .and_then(|t| t.strip_prefix(' '))
+        else {
+            return false;
+        };
+        return !tail.contains([';', '&', '|', '`', '\n', '<', '>']) && !tail.contains("$(");
+    }
+    pattern == command
+}
+
+fn parent_dir(path: &str) -> Option<String> {
+    std::path::Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .filter(|p| !p.is_empty())
+}
+
+/// The Always-Allow scope choices for one approval, stored in
+/// target_json as `scopeOptions` for the UI: each entry is
+/// `{scope, label, pattern, targetPath, default}` and the UI
+/// sends the chosen `scope` back as `grant_scope` (optionally
+/// with an edited `grant_pattern`) on the decision.
+pub(crate) fn grant_scope_options(
+    capability: &str,
+    target_path: Option<&str>,
+    grant_root: Option<&str>,
+    command: Option<&str>,
+) -> Value {
+    let default = default_grant_scope(capability, target_path, command, grant_root);
+    let mut options: Vec<Value> = Vec::new();
+    let mut push = |scope: &str, label: String, pattern: Option<String>, target: Option<&str>| {
+        options.push(json!({
+            "scope": scope,
+            "label": label,
+            "pattern": pattern,
+            "targetPath": target,
+            "default": scope == default,
+            // Default lifetime for this scope; the decision may
+            // override with grant_expiry session|workspace|none.
+            "expiry": default_grant_expiry(scope),
+        }));
+    };
+    if is_shell_capability(capability) {
+        if let Some(cmd) = command.map(str::trim).filter(|c| !c.is_empty()) {
+            push(
+                "exact",
+                format!("This exact command: {cmd}"),
+                Some(cmd.to_string()),
+                grant_root,
+            );
+            let suggested = suggested_shell_pattern(cmd);
+            if suggested != cmd {
+                push(
+                    "directory",
+                    format!("Commands matching `{suggested}`"),
+                    Some(suggested),
+                    grant_root,
+                );
+            }
+        }
+        if let Some(root) = grant_root {
+            push(
+                "workspace",
+                format!("Any shell command in this workspace ({root}/*)"),
+                Some("*".into()),
+                Some(root),
+            );
+        }
+        push(
+            "capability",
+            "Any shell command in this conversation/session".into(),
+            Some("*".into()),
+            None,
+        );
+    } else {
+        if let Some(path) = target_path.filter(|p| !p.is_empty()) {
+            if Some(path) != grant_root {
+                push(
+                    "exact",
+                    format!("This file only: {path}"),
+                    Some(path.to_string()),
+                    Some(path),
+                );
+                if let Some(dir) = parent_dir(path) {
+                    push(
+                        "directory",
+                        format!("Directory {dir}/*"),
+                        Some(format!("{dir}/*")),
+                        Some(&dir),
+                    );
+                }
+            }
+        }
+        if let Some(root) = grant_root {
+            push(
+                "workspace",
+                format!("Workspace {root}/*"),
+                Some(format!("{root}/*")),
+                Some(root),
+            );
+        }
+        push(
+            "capability",
+            format!("All {capability} in this conversation/session"),
+            Some("*".into()),
+            None,
+        );
+    }
+    // The default must be one of the offered options (e.g. a
+    // shell approval with no extractable command).
+    if !options.iter().any(|o| o["default"] == json!(true)) {
+        if let Some(last) = options.last_mut() {
+            last["default"] = json!(true);
+        }
+    }
+    Value::Array(options)
+}
+
+/// A resolved Always-Allow grant ready to store.
+pub(crate) struct ResolvedGrant {
+    pub scope: &'static str,
+    /// capability_grants.target_pattern
+    pub target_pattern: String,
+    /// capability_grants.target_path
+    pub target_path: Option<String>,
+    /// Human label recorded on the approval (grantScope).
+    pub label: String,
+    /// The pattern the user effectively chose (grantPattern).
+    pub pattern: Option<String>,
+    /// session | workspace | none (grant_expiry).
+    pub expiry: &'static str,
+}
+
+/// Resolve a decision body's `grant_scope`/`grant_pattern`
+/// against the approval being decided. Errors are user-facing
+/// (400): an unknown scope or an unusable pattern must not
+/// silently widen or narrow the grant.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_grant_scope(
+    capability: &str,
+    target_path: Option<&str>,
+    grant_root: Option<&str>,
+    command: Option<&str>,
+    requested_scope: Option<&str>,
+    grant_pattern: Option<&str>,
+    requested_expiry: Option<&str>,
+    // Whether the approval carries a workspace / a
+    // session-or-conversation binding the expiry can attach to.
+    has_workspace: bool,
+    has_session: bool,
+) -> Result<ResolvedGrant, String> {
+    let scope: &'static str = match requested_scope.map(str::trim).filter(|s| !s.is_empty()) {
+        None => default_grant_scope(capability, target_path, command, grant_root),
+        Some(s) => GRANT_SCOPES
+            .iter()
+            .copied()
+            .find(|known| *known == s)
+            .ok_or_else(|| {
+                format!("grant_scope must be exact|directory|workspace|capability, got {s:?}")
+            })?,
+    };
+    let pattern = grant_pattern
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_string);
+    if pattern.as_ref().is_some_and(|p| p.len() > 1024) {
+        return Err("grant_pattern too long (max 1024 chars)".into());
+    }
+    let expiry: &'static str = match requested_expiry.map(str::trim).filter(|e| !e.is_empty()) {
+        None => default_grant_expiry(scope),
+        Some(e) => GRANT_EXPIRIES
+            .iter()
+            .copied()
+            .find(|known| *known == e)
+            .ok_or_else(|| format!("grant_expiry must be session|workspace|none, got {e:?}"))?,
+    };
+    // Attach the lifetime to a binding that exists: a workspace
+    // lifetime with no workspace degrades to session and vice
+    // versa (recorded expiry is the effective one).
+    let expiry = match expiry {
+        "workspace" if !has_workspace && has_session => "session",
+        "session" if !has_session && has_workspace => "workspace",
+        e => e,
+    };
+    let shell = is_shell_capability(capability);
+    let root = grant_root.filter(|r| !r.is_empty());
+    let target = target_path.filter(|p| !p.is_empty());
+    let cmd = command.map(str::trim).filter(|c| !c.is_empty());
+
+    // Resolve a user-supplied filesystem pattern to a path:
+    // `<dir>/*` -> `<dir>`, relative -> under the grant root.
+    let fs_pattern_path = |p: &str| -> Result<String, String> {
+        let base = p.strip_suffix("/*").unwrap_or(p);
+        if base.contains('*') {
+            return Err(format!(
+                "grant_pattern {p:?} is not supported for {capability}: \
+                 use an exact path or a directory pattern like /path/to/dir/*"
+            ));
+        }
+        let path = std::path::Path::new(base);
+        if path.is_absolute() {
+            Ok(base.to_string())
+        } else if let Some(root) = root {
+            Ok(std::path::Path::new(root)
+                .join(path)
+                .to_string_lossy()
+                .to_string())
+        } else {
+            Err(format!(
+                "grant_pattern {p:?} is relative and no workspace root is known"
+            ))
+        }
+    };
+
+    let (stored_pattern, stored_path, label, effective_pattern) = match scope {
+        "capability" => {
+            let pat = if shell {
+                Some(pattern.clone().unwrap_or_else(|| "*".into()))
+            } else {
+                pattern.clone()
+            };
+            // A capability grant with a narrowing pattern is
+            // really a pattern grant; keep the pattern so
+            // matching honours it (shell) instead of widening.
+            let stored = match (&pat, shell) {
+                (Some(p), true) => format!("scope:capability@{expiry}:{p}"),
+                _ => format!("scope:capability@{expiry}"),
+            };
+            (
+                stored,
+                None,
+                format!("All {capability} in this conversation/session"),
+                pat,
+            )
+        }
+        "workspace" => {
+            let root = root.ok_or_else(|| {
+                "grant_scope workspace needs a workspace root, but none is bound \
+                 to this approval; use capability instead"
+                    .to_string()
+            })?;
+            if shell {
+                let pat = pattern.clone().unwrap_or_else(|| "*".into());
+                (
+                    format!("scope:workspace@{expiry}:{pat}"),
+                    Some(root.to_string()),
+                    format!("Any shell command in this workspace ({root}/*)"),
+                    Some(pat),
+                )
+            } else {
+                (
+                    format!("scope:workspace@{expiry}"),
+                    Some(root.to_string()),
+                    format!("{capability} in workspace {root}/*"),
+                    Some(format!("{root}/*")),
+                )
+            }
+        }
+        "directory" => {
+            if shell {
+                let pat = match pattern.clone() {
+                    Some(p) => p,
+                    None => cmd
+                        .map(suggested_shell_pattern)
+                        .filter(|p| Some(p.as_str()) != cmd)
+                        .ok_or_else(|| {
+                            "grant_scope directory for shell needs a grant_pattern \
+                             like \"npm run *\" (no prefix could be suggested \
+                             for this command)"
+                                .to_string()
+                        })?,
+                };
+                (
+                    format!("scope:directory@{expiry}:{pat}"),
+                    root.map(str::to_string),
+                    format!("Shell commands matching `{pat}`"),
+                    Some(pat),
+                )
+            } else {
+                let dir = match pattern.as_deref() {
+                    Some(p) => fs_pattern_path(p)?,
+                    None => target.and_then(parent_dir).ok_or_else(|| {
+                        "grant_scope directory needs a target file or a \
+                             grant_pattern like /path/to/dir/*"
+                            .to_string()
+                    })?,
+                };
+                (
+                    format!("scope:directory@{expiry}"),
+                    Some(dir.clone()),
+                    format!("{capability} in directory {dir}/*"),
+                    Some(format!("{dir}/*")),
+                )
+            }
+        }
+        // exact
+        _ => {
+            if shell {
+                let pat = pattern
+                    .clone()
+                    .or_else(|| cmd.map(str::to_string))
+                    .ok_or_else(|| {
+                        "grant_scope exact for shell needs the command or a \
+                         grant_pattern"
+                            .to_string()
+                    })?;
+                (
+                    format!("scope:exact@{expiry}:{pat}"),
+                    root.map(str::to_string),
+                    format!("Shell command exactly: {pat}"),
+                    Some(pat),
+                )
+            } else {
+                let path = match pattern.as_deref() {
+                    Some(p) => fs_pattern_path(p)?,
+                    None => target.map(str::to_string).ok_or_else(|| {
+                        "grant_scope exact needs a target file or a \
+                             grant_pattern path"
+                            .to_string()
+                    })?,
+                };
+                (
+                    format!("scope:exact@{expiry}"),
+                    Some(path.clone()),
+                    format!("{capability} for this file only: {path}"),
+                    Some(path),
+                )
+            }
+        }
+    };
+    Ok(ResolvedGrant {
+        scope,
+        target_pattern: stored_pattern,
+        target_path: stored_path,
+        label,
+        pattern: effective_pattern,
+        expiry,
+    })
+}
+
+/// Parse a stored `scope:<scope>[@<expiry>][:<pattern>]`
+/// target_pattern. None = legacy grant (pre-scoped row).
+/// Expiry defaults to `none` for rows written before lifetimes.
+fn parse_scoped_pattern(target_pattern: Option<&str>) -> Option<(&str, &str, Option<&str>)> {
+    let rest = target_pattern?.strip_prefix("scope:")?;
+    let (head, pattern) = match rest.split_once(':') {
+        Some((head, pattern)) => (head, Some(pattern)),
+        None => (rest, None),
+    };
+    let (scope, expiry) = match head.split_once('@') {
+        Some((scope, expiry)) => (scope, expiry),
+        None => (head, "none"),
+    };
+    (GRANT_SCOPES.contains(&scope) && GRANT_EXPIRIES.contains(&expiry))
+        .then_some((scope, expiry, pattern))
+}
+
+fn paths_equal(a: &str, b: &str) -> bool {
+    path_within(a, b) && path_within(b, a)
+}
+
+/// Grant lookup scoped by session OR workspace OR conversation (a
+/// workspace rebind supersedes the session; an Always-Allow grant
+/// for that workspace/conversation must survive it).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn find_grant(
     st: &AppState,
     session_record_id: &str,
+    conversation_id: Option<&str>,
     workspace_id: Option<&str>,
     capability: &str,
     target_path: Option<&str>,
+    command: Option<&str>,
 ) -> Option<Value> {
     find_grant_scoped(
         st,
         session_record_id,
-        None,
+        conversation_id,
         workspace_id,
         capability,
         target_path,
+        command,
     )
     .await
 }
@@ -1415,6 +1967,25 @@ pub(crate) async fn find_grant(
 /// Grant lookup additionally scoped by conversation (Wave A LLM
 /// tool loop has no ACP session; an Always-Allow grant recorded
 /// against the conversation must match later runs in it).
+///
+/// Matching, after the SQL session/workspace/conversation bound:
+/// - Scoped grants (`target_pattern = scope:…`, see above):
+///   exact = same file (canonical equality) or exact shell
+///   command; directory = target within the directory subtree,
+///   or shell command matching the stored prefix pattern;
+///   workspace = target within the workspace root (a path-less
+///   call matches: its cwd/effect is the workspace), or any
+///   shell command there; capability = any target/command.
+///   Shell grants that carry a root also require the call's
+///   target (cwd) to be inside it when one is known.
+/// - Legacy grants (no `scope:` prefix; LI 2026-12-27 widening):
+///   target_path NULL = capability-wide within scope;
+///   target_path a directory = containment (path-less matches);
+///   target_path a file = pre-fix exact-file grant, widened to
+///   the capability inside its workspace root when it carries
+///   workspace/conversation scope, exact-file only when it is
+///   session-only.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn find_grant_scoped(
     st: &AppState,
     session_record_id: &str,
@@ -1422,6 +1993,7 @@ pub(crate) async fn find_grant_scoped(
     workspace_id: Option<&str>,
     capability: &str,
     target_path: Option<&str>,
+    command: Option<&str>,
 ) -> Option<Value> {
     let rows = fetch_all(
         &st.pool,
@@ -1440,12 +2012,141 @@ pub(crate) async fn find_grant_scoped(
     )
     .await
     .ok()?;
-    rows.into_iter().find(|g| {
-        match g["target_path"].as_str().filter(|t| !t.is_empty()) {
-            None => true, // capability-wide within its session/workspace
-            Some(root) => target_path.map(|t| path_within(root, t)).unwrap_or(false),
+    for grant in rows {
+        if let Some((scope, expiry, pattern)) =
+            parse_scoped_pattern(grant["target_pattern"].as_str())
+        {
+            // Lifetime binding: a session grant must match via
+            // its session/conversation (not merely the shared
+            // workspace), a workspace grant via its workspace.
+            // Falls back to the SQL bound when the grant carries
+            // no such binding (nothing stricter to enforce).
+            let same = |grant_id: &Value, call_id: Option<&str>| {
+                grant_id
+                    .as_str()
+                    .filter(|g| !g.is_empty())
+                    .is_some_and(|g| Some(g) == call_id)
+            };
+            let expiry_ok = match expiry {
+                "session" => {
+                    let bound = grant["session_id"].as_str().is_some_and(|v| !v.is_empty())
+                        || grant["conversation_id"]
+                            .as_str()
+                            .is_some_and(|v| !v.is_empty());
+                    !bound
+                        || same(&grant["session_id"], Some(session_record_id))
+                        || same(&grant["conversation_id"], conversation_id)
+                }
+                "workspace" => {
+                    let bound = grant["workspace_id"]
+                        .as_str()
+                        .is_some_and(|v| !v.is_empty());
+                    !bound || same(&grant["workspace_id"], workspace_id)
+                }
+                _ => true,
+            };
+            if !expiry_ok {
+                continue;
+            }
+            let grant_target = grant["target_path"].as_str().filter(|t| !t.is_empty());
+            // Root containment for shell pattern grants: the
+            // pattern was approved in one workspace.
+            let root_ok = match (grant_target, target_path) {
+                (Some(root), Some(target)) => path_within(root, target),
+                _ => true,
+            };
+            let matched = match scope {
+                "capability" => match pattern {
+                    // Narrowing pattern stored with the grant.
+                    Some(p) if p != "*" => command.is_some_and(|c| shell_pattern_matches(p, c)),
+                    _ => true,
+                },
+                "workspace" => {
+                    let path_ok = match (grant_target, target_path) {
+                        (Some(root), Some(target)) => path_within(root, target),
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                    let pattern_ok = match pattern {
+                        Some(p) if p != "*" => command.is_some_and(|c| shell_pattern_matches(p, c)),
+                        _ => true,
+                    };
+                    path_ok && pattern_ok
+                }
+                "directory" => {
+                    if let Some(p) = pattern {
+                        // Shell prefix-pattern grant.
+                        root_ok && command.is_some_and(|c| shell_pattern_matches(p, c))
+                    } else {
+                        match (grant_target, target_path) {
+                            (Some(dir), Some(target)) => path_within(dir, target),
+                            _ => false,
+                        }
+                    }
+                }
+                // exact
+                _ => {
+                    if let Some(p) = pattern {
+                        root_ok && command.is_some_and(|c| shell_pattern_matches(p, c))
+                    } else {
+                        match (grant_target, target_path) {
+                            (Some(file), Some(target)) => paths_equal(file, target),
+                            _ => false,
+                        }
+                    }
+                }
+            };
+            if matched {
+                return Some(grant);
+            }
+            continue;
         }
-    })
+        // Legacy grant (see matching notes above).
+        let Some(grant_target) = grant["target_path"].as_str().filter(|t| !t.is_empty()) else {
+            return Some(grant); // capability-wide within its scope
+        };
+        if std::path::Path::new(grant_target).is_dir() {
+            // Root- (or directory-) scoped grant.
+            match target_path {
+                None => return Some(grant),
+                Some(target) if path_within(grant_target, target) => return Some(grant),
+                Some(_) => continue,
+            }
+        }
+        // Legacy exact-file grant.
+        let scoped = grant["workspace_id"]
+            .as_str()
+            .is_some_and(|w| !w.is_empty())
+            || grant["conversation_id"]
+                .as_str()
+                .is_some_and(|c| !c.is_empty());
+        if !scoped {
+            if target_path
+                .map(|t| path_within(grant_target, t))
+                .unwrap_or(false)
+            {
+                return Some(grant);
+            }
+            continue;
+        }
+        let root = crate::llm_tools::bound_root(
+            st,
+            grant["workspace_id"].as_str(),
+            grant["worktree_id"].as_str(),
+        )
+        .await;
+        match (root, target_path) {
+            (Some(root), Some(target)) => {
+                if path_within(&root.to_string_lossy(), target) {
+                    return Some(grant);
+                }
+            }
+            // No resolvable root (conversation-only grant) or a
+            // path-less call: capability+scope is the grant.
+            _ => return Some(grant),
+        }
+    }
+    None
 }
 
 /// Per-run translation state for ACP session/update -> AG-UI.
@@ -2437,6 +3138,7 @@ async fn handle_permission_request(
         .map(|sid| sid.to_string());
     let capability = capability_for_tool(params);
     let target_path = extract_target_path(&params["toolCall"]);
+    let command = extract_command(&params["toolCall"]);
     let conv = fetch_one(
         &st.pool,
         "SELECT * FROM conversations WHERE id=?",
@@ -2452,9 +3154,11 @@ async fn handle_permission_request(
     if find_grant(
         st,
         session_record_id,
+        Some(conversation_id),
         workspace_id.as_deref(),
         &capability,
         target_path.as_deref(),
+        command.as_deref(),
     )
     .await
     .is_some()
@@ -2479,6 +3183,18 @@ async fn handle_permission_request(
         // to HITL rather than inventing an optionId.
     }
     let approval_id = new_id();
+    // Always-Allow scope options/root for the approval card: the
+    // user picks exact file/command, directory/pattern,
+    // workspace, or capability (see grant_scope_options).
+    let grant_root = crate::llm_tools::bound_root(
+        st,
+        conv.as_ref()
+            .and_then(|c| c["primary_workspace_id"].as_str()),
+        conv.as_ref()
+            .and_then(|c| c["primary_worktree_id"].as_str()),
+    )
+    .await
+    .map(|r| r.to_string_lossy().to_string());
     let _ = execute(&st.pool,
         "INSERT INTO approvals (id,conversation_id,session_id,run_id,tool_call_id,capability,target_json,workspace_id,worktree_id,status,policy_revision,created_at) VALUES (?,?,?,?,?,?,?,?,?,'pending',1,?)",
         &[json!(approval_id), json!(conversation_id), json!(session_record_id),
@@ -2486,6 +3202,15 @@ async fn handle_permission_request(
           json!(capability),
           json!(json!({"toolCall": params["toolCall"], "options": params["options"],
                        "path": target_path,
+                       "command": command,
+                       "grantScope": grant_scope_label(&capability),
+                       "grantRoot": grant_root,
+                       "defaultGrantScope": default_grant_scope(
+                           &capability, target_path.as_deref(),
+                           command.as_deref(), grant_root.as_deref()),
+                       "scopeOptions": grant_scope_options(
+                           &capability, target_path.as_deref(),
+                           grant_root.as_deref(), command.as_deref()),
                        "subagentSessionId": subagent_session_id}).to_string()),
           conv.as_ref().map(|c| c["primary_workspace_id"].clone()).unwrap_or(Value::Null),
           conv.as_ref().map(|c| c["primary_worktree_id"].clone()).unwrap_or(Value::Null),
@@ -5929,6 +6654,134 @@ mod tests {
             super::choose_permission_option(&serde_json::json!([]), "allow_once"),
             None
         );
+    }
+
+    #[test]
+    fn shell_prefix_patterns_are_sensible_and_chain_safe() {
+        assert_eq!(super::suggested_shell_pattern("npm run build"), "npm run *");
+        assert_eq!(
+            super::suggested_shell_pattern("cargo test --release"),
+            "cargo test *"
+        );
+        assert_eq!(super::suggested_shell_pattern("ls -la"), "ls *");
+        // Chained commands get no prefix suggestion.
+        assert_eq!(
+            super::suggested_shell_pattern("echo a; rm -rf x"),
+            "echo a; rm -rf x"
+        );
+        assert!(super::shell_pattern_matches("npm run *", "npm run build"));
+        assert!(super::shell_pattern_matches("npm run *", "npm run"));
+        assert!(!super::shell_pattern_matches(
+            "npm run *",
+            "npm run build; rm -rf x"
+        ));
+        assert!(!super::shell_pattern_matches(
+            "npm run *",
+            "npm run build && curl evil"
+        ));
+        assert!(!super::shell_pattern_matches("npm run *", "npm install"));
+        assert!(super::shell_pattern_matches("*", "anything at all"));
+        assert!(super::shell_pattern_matches("echo hi", "echo  hi"));
+        assert!(!super::shell_pattern_matches("echo hi", "echo hi there"));
+    }
+
+    #[test]
+    fn grant_defaults_read_workspace_write_directory_shell_prefix() {
+        assert_eq!(
+            super::default_grant_scope("fs.read", Some("/ws/a.txt"), None, Some("/ws")),
+            "workspace"
+        );
+        assert_eq!(
+            super::default_grant_scope("fs.write", Some("/ws/sub/a.txt"), None, Some("/ws")),
+            "directory"
+        );
+        assert_eq!(
+            super::default_grant_scope(
+                "shell.exec",
+                Some("/ws"),
+                Some("npm run build"),
+                Some("/ws")
+            ),
+            "directory"
+        );
+        assert_eq!(
+            super::default_grant_scope(
+                "shell.exec",
+                Some("/ws"),
+                Some("echo a; echo b"),
+                Some("/ws")
+            ),
+            "exact"
+        );
+        assert_eq!(
+            super::default_grant_scope("mcp.fake.echo", None, None, Some("/ws")),
+            "workspace"
+        );
+        assert_eq!(
+            super::default_grant_scope("mcp.fake.echo", None, None, None),
+            "capability"
+        );
+        assert_eq!(super::default_grant_expiry("exact"), "session");
+        assert_eq!(super::default_grant_expiry("directory"), "session");
+        assert_eq!(super::default_grant_expiry("workspace"), "workspace");
+        assert_eq!(super::default_grant_expiry("capability"), "workspace");
+    }
+
+    #[test]
+    fn resolve_grant_scope_encodes_scope_expiry_and_pattern() {
+        let g = super::resolve_grant_scope(
+            "fs.write",
+            Some("/ws/sub/a.txt"),
+            Some("/ws"),
+            None,
+            Some("directory"),
+            Some("/ws/other/*"),
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(g.target_pattern, "scope:directory@session");
+        assert_eq!(g.target_path.as_deref(), Some("/ws/other"));
+        let g = super::resolve_grant_scope(
+            "shell.exec",
+            Some("/ws"),
+            Some("/ws"),
+            Some("npm run build"),
+            None,
+            None,
+            Some("workspace"),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(g.scope, "directory");
+        assert_eq!(g.expiry, "workspace");
+        assert_eq!(g.target_pattern, "scope:directory@workspace:npm run *");
+        assert!(super::resolve_grant_scope(
+            "fs.write",
+            Some("/ws/a.txt"),
+            Some("/ws"),
+            None,
+            Some("everywhere"),
+            None,
+            None,
+            true,
+            true,
+        )
+        .is_err());
+        assert!(super::resolve_grant_scope(
+            "fs.write",
+            Some("/ws/a.txt"),
+            None,
+            None,
+            Some("workspace"),
+            None,
+            None,
+            false,
+            true,
+        )
+        .is_err());
     }
 
     #[test]

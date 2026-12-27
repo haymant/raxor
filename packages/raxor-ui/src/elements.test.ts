@@ -221,3 +221,55 @@ describe("background process result parsing", () => {
     expect(backgroundProcessInfo("plain output")).toBeNull();
   });
 });
+
+import { grantDisplay } from "./elements";
+
+describe("grants dialog scope/pattern/expiry", () => {
+  const now = new Date("2026-12-27T12:00:00Z");
+  it("parses scoped storage encoding", () => {
+    expect(grantDisplay({ capability: "fs.write",
+      target_pattern: "scope:directory@session", target_path: "/ws/src" }, now))
+      .toMatchObject({ scope: "directory", scopeLabel: "directory",
+        pattern: "/ws/src/*", lifetime: "session",
+        expiryLabel: "expires with session",
+        expired: false });
+    expect(grantDisplay({ capability: "fs.write",
+      target_pattern: "scope:exact@session", target_path: "/ws/src/a.rs" }, now)
+      .pattern).toBe("/ws/src/a.rs");
+    expect(grantDisplay({ capability: "fs.read",
+      target_pattern: "scope:workspace@workspace", target_path: "/ws" }, now))
+      .toMatchObject({ pattern: "/ws/*", lifetime: "workspace",
+        expiryLabel: "bound to workspace" });
+    expect(grantDisplay({ capability: "shell.exec",
+      target_pattern: "scope:directory@workspace:npm run *",
+      target_path: "/ws" }, now))
+      .toMatchObject({ scope: "directory",
+        pattern: "npm run *" });
+    expect(grantDisplay({ capability: "shell.exec",
+      target_pattern: "scope:exact@session:npm run build",
+      target_path: "/ws" }, now).pattern).toBe("npm run build");
+    expect(grantDisplay({ capability: "net.access",
+      target_pattern: "scope:capability@none", target_path: null }, now))
+      .toMatchObject({ scope: "capability",
+        scopeLabel: "capability-wide", pattern: "*" });
+  });
+  it("legacy rows + expiry", () => {
+    expect(grantDisplay({ capability: "fs.write",
+      target_pattern: null, target_path: "/ws" }, now))
+      .toMatchObject({ scope: "legacy", pattern: "/ws" });
+    expect(grantDisplay({ capability: "fs.write",
+      target_pattern: null, target_path: null }, now))
+      .toMatchObject({ scopeLabel: "legacy (capability-wide)",
+        pattern: "*" });
+    const future = grantDisplay({ capability: "fs.read",
+      target_pattern: "scope:workspace", target_path: "/ws",
+      expires_at: "2027-01-15T00:00:00Z" }, now);
+    expect(future.expired).toBe(false);
+    expect(future.expiryLabel).toContain("expires");
+    const past = grantDisplay({ capability: "fs.read",
+      target_pattern: "scope:workspace", target_path: "/ws",
+      expires_at: "2026-01-01T00:00:00Z" }, now);
+    expect(past).toMatchObject({ expired: true,
+      expiryLabel: "expired 2026-01-01" });
+  });
+});

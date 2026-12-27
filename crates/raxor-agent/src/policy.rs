@@ -57,7 +57,7 @@ impl ToolRisk {
         match base.as_str() {
             "read" | "glob" | "grep" | "search" | "list" | "skill" | "update_plan"
             | "update_todos" | "update_graph" | "set_model_budget" => Self::ReadOnly,
-            "write" | "edit" | "apply_patch" | "delete" | "move" | "create_file" => {
+            "write" | "edit" | "patch" | "apply_patch" | "delete" | "move" | "create_file" => {
                 Self::WorkspaceWrite
             }
             "bash" | "shell" | "execute" | "terminal" => Self::ProcessExecution,
@@ -109,8 +109,8 @@ pub fn tool_name_for_acp(kind: &str, title: &str) -> String {
             let title = title.trim().to_ascii_lowercase();
             let first = title.split_whitespace().next().unwrap_or("");
             match first {
-                "read" | "write" | "edit" | "bash" | "shell" | "grep" | "glob" | "webfetch"
-                | "websearch" => first.to_string(),
+                "read" | "write" | "edit" | "patch" | "bash" | "shell" | "grep" | "glob"
+                | "webfetch" | "websearch" => first.to_string(),
                 _ if title.is_empty() => "unknown".into(),
                 _ => title,
             }

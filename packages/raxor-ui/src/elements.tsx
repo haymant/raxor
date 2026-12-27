@@ -562,34 +562,121 @@ function usePoll<T>(fn: () => Promise<T>, deps: any[], ms = 8000): T | null {
   return value;
 }
 
+/** Display model for one capability_grants row: scope, pattern
+ *  and expiry, parsed from the server's storage encoding
+ *  (bridge::resolve_grant_scope): target_pattern is
+ *  "scope:<exact|directory|workspace|capability>[@<session|
+ *  workspace|none>][:<shell pattern>]" and target_path the
+ *  exact file / directory /
+ *  workspace root. Legacy rows (no scope: prefix) keep their
+ *  old meaning: target_path containment, or capability-wide
+ *  when target_path is NULL. */
+export interface GrantDisplay {
+  scope: string;
+  scopeLabel: string;
+  pattern: string;
+  /** Grant lifetime: session | workspace | none | legacy. */
+  lifetime: string;
+  expiryLabel: string;
+  expired: boolean;
+}
+
+export function grantDisplay(g: any, now: Date = new Date()): GrantDisplay {
+  const stored = typeof g?.target_pattern === "string"
+    ? g.target_pattern : "";
+  const targetPath = typeof g?.target_path === "string"
+    && g.target_path ? g.target_path : null;
+  let scope = "legacy";
+  let lifetime = "legacy";
+  let pattern: string;
+  const m = stored.match(
+    /^scope:(exact|directory|workspace|capability)(?:@(session|workspace|none))?(?::([\s\S]+))?$/);
+  if (m) {
+    scope = m[1];
+    lifetime = m[2] ?? "none";
+    const shellPattern = m[3];
+    pattern = shellPattern
+      ?? (scope === "capability" ? "*"
+        : targetPath
+          ? (scope === "exact" ? targetPath : `${targetPath}/*`)
+          : "*");
+  } else if (stored) {
+    // Pre-scoped pattern grant (e.g. package grants).
+    pattern = stored;
+  } else {
+    pattern = targetPath ?? "*";
+  }
+  const scopeLabel = {
+    exact: "exact", directory: "directory",
+    workspace: "workspace", capability: "capability-wide",
+    legacy: targetPath ? "legacy (path)" : "legacy (capability-wide)",
+  }[scope] ?? scope;
+  const expires = g?.expires_at ? new Date(g.expires_at) : null;
+  const expired = !!expires && !Number.isNaN(expires.getTime())
+    && expires.getTime() <= now.getTime();
+  const expiryLabel = expired
+    ? `expired ${String(g.expires_at).slice(0, 10)}`
+    : g?.expires_at
+      ? `expires ${expires && !Number.isNaN(expires.getTime())
+          ? expires.toLocaleString() : String(g.expires_at)}`
+      : lifetime === "session" ? "expires with session"
+      : lifetime === "workspace" ? "bound to workspace"
+      : "no expiry";
+  return { scope, scopeLabel, pattern, lifetime, expiryLabel, expired };
+}
+
 export function GrantsPanel({ rest, bare = false }: { rest: RestFn; bare?: boolean }) {
   const grants = usePoll(async () => {
     const r = await rest("/capability-grants");
     return r.ok ? items(await r.json()) : [];
   }, [rest]);
   const [revoked, setRevoked] = useState<Record<string, boolean>>({});
-  const active = (grants ?? []).filter((g) => !g.revoked_at && !revoked[g.id]);
+  const [busyId, setBusyId] = useState("");
+  const [error, setError] = useState("");
+  const active = (grants ?? []).filter((g) => !g.revoked_at
+    && !revoked[g.id] && !grantDisplay(g).expired);
   const revoke = async (id: string) => {
-    const r = await rest(`/capability-grants/${id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ revoked_at: new Date().toISOString(), revoked_reason: "revoked in UI" }),
-    });
-    if (r.ok) setRevoked((m) => ({ ...m, [id]: true }));
+    setBusyId(id);
+    setError("");
+    try {
+      const r = await rest(`/capability-grants/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ revoked_at: new Date().toISOString(), revoked_reason: "revoked in UI" }),
+      });
+      if (!r.ok) throw new Error(`revoke failed (${r.status})`);
+      setRevoked((m) => ({ ...m, [id]: true }));
+    } catch (e: any) {
+      setError(e?.message ?? String(e));
+    } finally {
+      setBusyId("");
+    }
   };
   return (
     <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Capability grants"}>
       {bare ? null : <h2>Capability grants</h2>}
-      {active.length ? active.map((g) => (
-        <div key={g.id} className="rx-panel-row">
-          <span><code>{g.capability}</code>
-            {g.target_pattern || g.target_path
-              ? <span className="muted"> · {g.target_pattern ?? g.target_path}</span> : null}
-            {g.expires_at ? <span className="muted"> · until {String(g.expires_at).slice(0, 10)}</span> : null}
-          </span>
-          <button type="button" className="ghost-btn" onClick={() => void revoke(g.id)}
-            aria-label={`Revoke ${g.capability}`}>Revoke</button>
-        </div>
-      )) : <p className="hint">No active “Always Allow” grants. Approvals you grant for a session appear here and can be revoked.</p>}
+      {active.length ? active.map((g) => {
+        const d = grantDisplay(g);
+        return (
+          <div key={g.id} className="rx-panel-row rx-grant-row"
+            data-slot="grant-row" data-scope={d.scope}>
+            <span className="rx-grant-main">
+              <code>{g.capability}</code>
+              <span className="rx-approval-badge"
+                data-slot="grant-scope">{d.scopeLabel}</span>
+              <code className="rx-grant-pattern"
+                data-slot="grant-pattern">{d.pattern}</code>
+              <span className="muted" data-slot="grant-expiry">
+                {d.expiryLabel}</span>
+            </span>
+            <button type="button" className="ghost-btn"
+              disabled={busyId === g.id}
+              onClick={() => void revoke(g.id)}
+              aria-label={`Revoke ${g.capability} ${d.scopeLabel} ${d.pattern}`}>
+              {busyId === g.id ? "Revoking…" : "Revoke"}</button>
+          </div>
+        );
+      }) : <p className="hint">No active “Always Allow” grants. Scoped approvals you grant appear here with their scope, pattern and expiry, and can be revoked.</p>}
+      {error ? <div className="rx-error" role="alert">{error}</div> : null}
     </section>
   );
 }

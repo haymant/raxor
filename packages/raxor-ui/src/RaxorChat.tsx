@@ -44,7 +44,7 @@ import {
 import {
   ApprovalDecisionProvider, ApprovalInterruptCards, ApprovalsQueue,
   ArtifactCard, ElicitationCards, LlmToolApprovalCard, RecommendationCards,
-  SubagentApprovalCards,
+  SubagentApprovalCards, type ApprovalGrant,
 } from "./agents.js";
 import {
   WorkflowPanel, WorkflowTitleControls, type WorkflowPromptOption,
@@ -78,7 +78,10 @@ import {
 } from "./workflows.js";
 import { HandlerRegistryPanel } from "./handlers.js";
 import {
-  AUTO_CONNECT_KEY, loadSelection, saveSelection, shouldAutoConnect,
+  AUTO_CONNECT_KEY, clearStoredToken, forgetRememberedToken,
+  hasSavedSelection, loadRememberPref, loadSelection, loadStoredToken,
+  persistToken, resolveRestoredSelection, saveSelection,
+  shouldAutoConnect,
 } from "./persistence.js";
 import { R3Panel } from "./r3.js";
 import { SandboxPanel } from "./sandbox.js";
@@ -111,6 +114,9 @@ export interface RaxorChatProps {
   agentId?: string;
   profileId?: string;
   serverUrl?: string;
+  /** Host-supplied API key. Never persisted to web storage; when
+   *  absent, the connection dialog's key is stored per the
+   *  remember-connection choice (see persistence.ts). */
   apiKey?: string;
   className?: string;
   theme?: Theme;
@@ -616,7 +622,8 @@ interface ChatContext {
   liveAcp?: any;
   onLiveAcp: (acp: any) => void;
   /** A6: mounted runtime's approval decider, for the queue dialog. */
-  onRegisterDecider: (decide: ((id: string, d: string) => Promise<void>) | null) => void;
+  onRegisterDecider: (decide: ((id: string, d: string,
+    grant?: ApprovalGrant) => Promise<void>) | null) => void;
   /** B7: mounted composer's text setter, for prompt-library insert. */
   onRegisterComposer: (setText: ((text: string) => void) | null) => void;
   /** C2 host frontend tools. */
@@ -1444,7 +1451,13 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   useEffect(() => { if (props.theme) setThemeState(props.theme); }, [props.theme]);
   const [serverUrl, setServerUrl] = useState(
     () => props.serverUrl ?? localStorage.getItem("raxor-server") ?? DEFAULT_SERVER);
-  const [token, setToken] = useState(() => props.apiKey ?? sessionStorage.getItem("raxor-token") ?? "");
+  // Remembered token (localStorage) survives new tab / browser
+  // restart / Tauri relaunch; session copy covers same-tab
+  // reload when remember is off. See persistence.ts.
+  const [token, setToken] = useState(
+    () => props.apiKey ?? loadStoredToken());
+  const [rememberConnection, setRememberConnection] = useState(
+    () => loadRememberPref());
   const [status, setStatus] = useState<ConnStatus>("disconnected");
   const [error, setError] = useState("");
   const [profiles, setProfiles] = useState<Profile[]>([]);
@@ -1486,7 +1499,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   // Popup card dialogs (no sidebar): open-order array = z-order,
   // last is topmost. Geometry persisted per dialog.
   const willAutoConnect = shouldAutoConnect({
-    token: props.apiKey ?? sessionStorage.getItem("raxor-token") ?? "",
+    token: props.apiKey ?? loadStoredToken(),
     autoConnectPref: (() => {
       try { return localStorage.getItem(AUTO_CONNECT_KEY); }
       catch { return null; }
@@ -1598,9 +1611,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   tokenRef.current = token;
   // A6 queue: pending count badge + mounted runtime's decider.
   const [pendingApprovals, setPendingApprovals] = useState(0);
-  const deciderRef = useRef<((id: string, d: string) => Promise<void>) | null>(null);
+  const deciderRef = useRef<((id: string, d: string,
+    grant?: ApprovalGrant) => Promise<void>) | null>(null);
   const registerDecider = useCallback(
-    (decide: ((id: string, d: string) => Promise<void>) | null) => {
+    (decide: ((id: string, d: string,
+      grant?: ApprovalGrant) => Promise<void>) | null) => {
       deciderRef.current = decide;
     }, []);
   // B7 prompt library: list for palette insert actions; composer
@@ -1788,6 +1803,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         rest("/conversations?limit=50").catch(() => null),
       ]);
       if (pRes.status === 401 || aRes.status === 401) {
+        // Stale/wrong key: forget stored copies so auto-connect
+        // cannot loop on it; the typed value stays in the field.
+        if (!props.apiKey) clearStoredToken();
         setStatus("error");
         setError("API key rejected (401). Paste the bootstrap key from RAXOR_LAKE_DIR/bootstrap-api-key.txt.");
         return;
@@ -1805,28 +1823,34 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       if (threadList.length) setThreads(threadList);
       // Restore this conversation's profile/workspace selection
       // (validated; server-bound workspace is the fallback).
-      const saved = loadSelection(conversationId);
-      const restoredProfile = [saved.profileId, profileId]
-        .find((id) => id && profs.some((p) => p.id === id))
-        ?? profs[0]?.id;
-      if (restoredProfile && restoredProfile !== profileId) {
-        setProfileId(restoredProfile);
+      // persist is null when the saved selection is merely
+      // invalid on this server — fall back in the UI without
+      // clobbering the stored selection.
+      const restored = resolveRestoredSelection({
+        saved: loadSelection(conversationId),
+        currentProfileId: profileId,
+        currentWorkspaceId: workspaceId,
+        profileIds: profs.map((p) => p.id),
+        workspaceIds: wsList.map((w) => w.id),
+        boundWorkspaceId: threadList
+          .find((t) => t.id === conversationId)
+          ?.primary_workspace_id ?? "",
+      });
+      if (restored.profileId && restored.profileId !== profileId) {
+        setProfileId(restored.profileId);
       }
-      const boundWorkspace = threadList
-        .find((t) => t.id === conversationId)?.primary_workspace_id ?? "";
-      const restoredWorkspace = [saved.workspaceId, boundWorkspace, workspaceId]
-        .find((id) => id && wsList.some((w) => w.id === id)) ?? "";
-      if (restoredWorkspace !== workspaceId) {
-        setWorkspaceId(restoredWorkspace);
+      if (restored.workspaceId !== workspaceId) {
+        setWorkspaceId(restored.workspaceId);
       }
-      if (restoredProfile) {
-        saveSelection(conversationId, {
-          profileId: restoredProfile, workspaceId: restoredWorkspace,
-        });
+      if (restored.persist) {
+        saveSelection(conversationId, restored.persist);
       }
       localStorage.setItem("raxor-server", serverUrl);
       try { localStorage.setItem(AUTO_CONNECT_KEY, "1"); } catch { /* */ }
-      sessionStorage.setItem("raxor-token", tokenRef.current);
+      // Host-supplied keys are never persisted (host owns them).
+      if (!props.apiKey) {
+        persistToken(tokenRef.current, rememberConnection);
+      }
       setSession((s) => s + 1);
       setStatus("connected");
       closeDialog("connection");
@@ -1836,11 +1860,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       setError(e?.message ?? String(e));
     }
   }, [serverUrl, rest, profileId, workspaceId, conversationId,
-    refreshThreads, closeDialog]);
+    refreshThreads, closeDialog, rememberConnection, props.apiKey]);
 
-  // Reload persistence: auto-reconnect with the tab's stored token
-  // (sessionStorage survives reload) instead of reopening the ACP
-  // service dialog (LI 2026-12-27). Explicit Disconnect opts out.
+  // Reload persistence: auto-reconnect with the stored token
+  // (remembered localStorage, or the tab's session copy) instead
+  // of reopening the ACP service dialog (LI 2026-12-27).
+  // Explicit Disconnect opts out and forgets the remembered copy.
   const autoConnectTried = useRef(false);
   useEffect(() => {
     if (autoConnectTried.current || !willAutoConnect) return;
@@ -1855,12 +1880,13 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Persist profile/workspace selection per conversation whenever
-  // it changes while connected (select, create, switch, new).
-  useEffect(() => {
-    if (status !== "connected") return;
-    saveSelection(conversationId, { profileId, workspaceId });
-  }, [status, conversationId, profileId, workspaceId]);
+  // Selection persistence is explicit at each mutation point
+  // (applyProfileSelection, selectWorkspace, newConversation,
+  // connect restore) — deliberately NOT a blanket effect on
+  // [status, conversationId, profileId, workspaceId]: switching
+  // to a conversation whose saved profile is absent/invalid
+  // would otherwise overwrite its stored selection with the
+  // previous conversation's profile.
 
   // Selected profile + workflow-profile composer params. For a
   // workflow profile, fetch its template's params (pinned revision
@@ -2012,11 +2038,23 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   }, [status, rest]);
 
   const disconnect = () => {
-    // Explicit disconnect opts out of reload auto-connect.
+    // Explicit disconnect opts out of reload auto-connect and
+    // forgets the remembered token; the tab's session copy stays
+    // for a one-click manual reconnect.
     try { localStorage.setItem(AUTO_CONNECT_KEY, "0"); } catch { /* */ }
+    if (!props.apiKey) forgetRememberedToken();
     setStatus("disconnected");
     setError("");
     openDialog("connection");
+  };
+
+  // Select + persist a profile for this conversation (explicit
+  // save; see the note where the blanket effect used to be).
+  const applyProfileSelection = (id: string) => {
+    setProfileId(id);
+    agent?.setProfileId(id);
+    saveSelection(conversationId,
+      { profileId: id, workspaceId });
   };
 
   const selectProfile = async (value: string) => {
@@ -2042,8 +2080,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       setProfiles((ps) => [...ps.filter((p) => p.id !== created.id), created]);
       value = created.id;
     }
-    setProfileId(value);
-    agent?.setProfileId(value);
+    applyProfileSelection(value);
     const chosen = profiles.find((p) => p.id === value);
     if (isWorkflowProfile(chosen) || isLlmProfile(chosen)) {
       // No ACP session behind a workflow/LLM profile: drop stale
@@ -2083,8 +2120,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     }
     const created = await res.json();
     setProfiles((ps) => [...ps.filter((p) => p.id !== created.id), created]);
-    setProfileId(created.id);
-    agent?.setProfileId(created.id);
+    applyProfileSelection(created.id);
     setLiveAcp(undefined);
     setAcpSeed(undefined);
   };
@@ -2120,8 +2156,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       }
       const created = await res.json();
       setProfiles((ps) => [...ps.filter((p) => p.id !== created.id), created]);
-      setProfileId(created.id);
-      agent?.setProfileId(created.id);
+      applyProfileSelection(created.id);
       setLiveAcp(undefined);
       setAcpSeed(undefined);
       setShowLlmForm(false);
@@ -2149,6 +2184,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   }, [status, refreshGitStatus]);
   const selectWorkspace = async (id: string) => {
     setWorkspaceId(id);
+    saveSelection(conversationId, { profileId, workspaceId: id });
     setWorkspaceFiles([]);
     agent?.setWorkspaceId(id || undefined);
     if (!id) { setWorkspaceNotice(""); return; }
@@ -2205,6 +2241,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     setLiveAcp(undefined);
     const id = crypto.randomUUID();
     localStorage.setItem("raxor-conversation", id);
+    // Inherit the current profile/workspace deliberately, so a
+    // reload in the new conversation restores the same selection.
+    saveSelection(id, { profileId, workspaceId });
     setConversationId(id);
   };
 
@@ -2220,6 +2259,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     setConversationId(id);
     setWorkspaceId(bound);
     agent?.setWorkspaceId(bound || undefined);
+    if (!hasSavedSelection(id)) {
+      // Never saved: inherit the current profile + bound
+      // workspace and persist that. A saved selection is never
+      // overwritten here, even if its profile is now invalid.
+      saveSelection(id, { profileId, workspaceId: bound });
+    }
     if (saved.profileId
         && profiles.some((p) => p.id === saved.profileId)
         && saved.profileId !== profileId) {
@@ -2306,6 +2351,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   const acpMerged = mergeAcpState(acpSeed?.acp ?? acpSeed ?? {}, liveAcp ?? {});
   const activityLog: any[] = Array.isArray(acpMerged?.activity)
     ? acpMerged.activity : [];
+  // Saved per-conversation selection, shown pre-connect so the
+  // restore target is visible before the server lists load.
+  const savedSelection = loadSelection(conversationId);
   const notConnected = (
     <p className="hint">Connect to the ACP service first — use the
       plug icon in the header.</p>
@@ -2337,8 +2385,46 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       </label>
       <p className="hint">
       Bootstrap key: <code>RAXOR_LAKE_DIR/bootstrap-api-key.txt</code> on the
-      server host. Kept in this tab's session storage only.
+      server host.
       </p>
+      {!props.apiKey ? (
+      <>
+      <label className="rx-check-field">
+      <input type="checkbox" checked={rememberConnection}
+      aria-label="Remember connection on this device"
+      disabled={status === "connecting"}
+      onChange={(e) => {
+        setRememberConnection(e.target.checked);
+        // Toggling while connected applies immediately.
+        if (status === "connected") {
+          persistToken(tokenRef.current, e.target.checked);
+        }
+      }} />
+      <span>Remember connection on this device</span>
+      </label>
+      <p className="hint">
+      {rememberConnection
+        ? "The API key is kept in this browser's local storage, so "
+          + "reload, a new tab and a browser restart reconnect "
+          + "automatically. Any script on this origin could read "
+          + "it — uncheck on a shared machine. Disconnect forgets it."
+        : "The API key is kept in this tab's session storage only: "
+          + "reload reconnects, a new tab or browser restart asks "
+          + "for the key again."}
+      </p>
+      </>
+      ) : null}
+      {status !== "connected"
+        && (savedSelection.profileId || savedSelection.workspaceId) ? (
+      <p className="hint" data-slot="saved-selection">
+      Saved selection for this conversation: profile{" "}
+      <code>{savedSelection.profileId ?? "(default)"}</code>
+      {savedSelection.workspaceId ? (
+        <> · workspace <code>{savedSelection.workspaceId}</code></>
+      ) : null}
+      {" "}— restored on connect.
+      </p>
+      ) : null}
       {status === "connected" ? (
       <>
       <label className="field">

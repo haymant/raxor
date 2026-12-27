@@ -14,7 +14,11 @@ export default function Page() {
 ```
 
 Props: `agentId`/`profileId` (initial profile), `serverUrl`
-(default `http://127.0.0.1:8787`, remembered), `apiKey`, `className`,
+(default `http://127.0.0.1:8787`, remembered), `apiKey` (host-supplied
+key, never persisted; without it the connection dialog stores the
+entered key per its remember-connection checkbox, default on =
+localStorage so reload/new tab/restart auto-reconnect — see
+`src/persistence.ts` for the tradeoff), `className`,
 `theme`/`defaultTheme`/`onThemeChange` (`"dark" | "light"`),
 `defaultOpenDialogs` (popup card dialogs open initially; default
 `["connection"]`, auto-closes on connect), `frontendTools`

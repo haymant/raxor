@@ -3020,6 +3020,9 @@ pub(crate) async fn execute_script_handler(
                             "effect_class": spec.effect_class,
                             "permissions": spec.permissions,
                             "language": spec.language,
+                            "defaultGrantScope": "capability",
+                            "scopeOptions": crate::bridge::grant_scope_options(
+                                "script_handler", None, None, None),
                         })
                         .to_string()),
                         run["workspace_id"].clone(),

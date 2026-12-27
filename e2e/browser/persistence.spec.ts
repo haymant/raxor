@@ -114,7 +114,7 @@ async function openDialog(page: import("@playwright/test").Page, name: string) {
 }
 
 test("reload: auto-connect, profile+workspace restored, ring 65,536, edit profile",
-  async ({ page }) => {
+  async ({ page, browser }) => {
     const wsRoot = mkdtempSync(join(tmpdir(), "raxor-pw-persist-ws-"));
     writeFileSync(join(wsRoot, "note.txt"), "persist\n");
     const created = await fetch(BASE + "/api/v1/profiles", {
@@ -136,9 +136,16 @@ test("reload: auto-connect, profile+workspace restored, ring 65,536, edit profil
     await expect(page.getByRole("dialog",
       { name: "ACP service", exact: true })).toBeVisible();
     await page.getByLabel("API key").fill(token);
+    // Remember-connection defaults on: token goes to
+    // localStorage so a new tab / browser restart reconnects
+    // (sessionStorage alone lost it — LI's reload failure).
+    await expect(page.getByLabel("Remember connection on this device"))
+      .toBeChecked();
     await page.getByRole("button", { name: "Connect" }).click();
     await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
     await expect(page.getByRole("status")).toContainText("Connected");
+    expect(await page.evaluate(
+      () => !!localStorage.getItem("raxor-token"))).toBe(true);
 
     const dlg = await openDialog(page, "ACP service");
     await dlg.getByLabel("Profile", { exact: true })
@@ -212,6 +219,42 @@ test("reload: auto-connect, profile+workspace restored, ring 65,536, edit profil
     await expect(breakdown).toContainText("65,536", { timeout: 15_000 });
     await expect(breakdown).not.toContainText("128,000");
 
+    // New tab (same context: shared localStorage, empty
+    // sessionStorage): auto-connects, no ACP dialog, same
+    // profile+workspace restored.
+    const page2 = await page.context().newPage();
+    await page2.goto("/");
+    await expect(page2.getByPlaceholder(/Send a message/))
+      .toBeVisible({ timeout: 15_000 });
+    await expect(page2.locator(".status-text"))
+      .toContainText("Connected · llm-persist-e2e", { timeout: 15_000 });
+    await expect(page2.getByRole("dialog",
+      { name: "ACP service", exact: true })).toHaveCount(0);
+    const dlg3 = await openDialog(page2, "ACP service");
+    await expect(dlg3.getByLabel("Profile", { exact: true }))
+      .toHaveValue("llm-persist-e2e");
+    await page2.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+    const wsDlg3 = await openDialog(page2, "Workspace");
+    await expect(wsDlg3.getByLabel("Workspace", { exact: true }))
+      .toHaveValue(workspaceId, { timeout: 15_000 });
+    await page2.close();
+
+    // Browser restart: a fresh context carrying only
+    // localStorage (storageState has no sessionStorage) must
+    // also auto-connect with the selection restored.
+    const state = await page.context().storageState();
+    const ctx2 = await browser.newContext({ storageState: state });
+    const page3 = await ctx2.newPage();
+    await page3.goto("/");
+    await expect(page3.getByPlaceholder(/Send a message/))
+      .toBeVisible({ timeout: 15_000 });
+    await expect(page3.locator(".status-text"))
+      .toContainText("Connected · llm-persist-e2e", { timeout: 15_000 });
+    await expect(page3.getByRole("dialog",
+      { name: "ACP service", exact: true })).toHaveCount(0);
+    await ctx2.close();
+
     await page.screenshot({
       path: join(root, "../your_files/raxor-persistence-2026-12-27.png"),
       fullPage: true,
@@ -258,7 +301,42 @@ test("background bash: detached, running bar, stop, no hang",
     await page.getByRole("button", { name: "Send" }).click();
     const card = page.locator('[data-slot="llm-tool-approval"]');
     await expect(card).toBeVisible({ timeout: 20_000 });
+    // Collapsed by default: one-line summary, raw input hidden
+    // behind Review details. Shell ladder: this is a compound
+    // command (&&), so no command-prefix rung is offered and
+    // Exact command is the default (no yolo / any-command rung).
+    await expect(card.locator('[data-slot="approval-summary"]'))
+      .toContainText("shell.exec");
+    const details = card.locator('[data-slot="approval-details"]');
+    expect(await details.evaluate((el: HTMLDetailsElement) => el.open))
+      .toBe(false);
+    await expect(card.locator(".rx-approval-raw")).toBeHidden();
+    const scopeSel = card.locator(
+      '[data-slot="approval-scope-selector"]');
+    await expect(scopeSel.getByRole("radio",
+      { name: "Exact command" })).toBeChecked();
+    await expect(scopeSel.getByRole("radio",
+      { name: /Command prefix/ })).toHaveCount(0);
+    await expect(scopeSel.getByRole("radio",
+      { name: "Any command in this workspace *" })).toBeVisible();
+    await expect(card.getByRole("button",
+      { name: "Always Allow (exact command)" })).toBeVisible();
+    await scopeSel.getByRole("radio",
+      { name: "Any command in this workspace *" }).click();
+    await expect(card.getByRole("button",
+      { name: "Always Allow (any command in this workspace)" }))
+      .toBeVisible();
+    await details.locator("summary").click();
+    expect(await details.evaluate((el: HTMLDetailsElement) => el.open))
+      .toBe(true);
+    await expect(card.locator(".rx-approval-raw"))
+      .toContainText("background");
     await card.getByRole("button", { name: "Allow Once" }).click();
+    // Decided: compact receipt, details auto-collapsed again.
+    await expect(card.locator(".rx-approval-receipt"))
+      .toContainText("Decided: allow once", { timeout: 15_000 });
+    expect(await details.evaluate((el: HTMLDetailsElement) => el.open))
+      .toBe(false);
     // Conversation completes promptly despite sleep 60.
     await expect(page.getByText(/Background started: \[background process\] pid=/))
       .toBeVisible({ timeout: 20_000 });

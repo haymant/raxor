@@ -8,7 +8,7 @@
 //! per-turn usage events, and cancellation/timeout.
 //!
 //! Tools:
-//! - Builtins `read`/`write`/`edit`/`grep`/`glob`/`bash`, executed
+//! - Builtins `read`/`write`/`edit`/`patch`/`grep`/`glob`/`bash`, executed
 //!   only against the bound workspace/worktree root. Every path is
 //!   resolved with `raxor_core::resolve_within` (canonical
 //!   containment: `..` traversal and symlink escapes rejected).
@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-pub const BUILTIN_TOOLS: [&str; 6] = ["read", "write", "edit", "grep", "glob", "bash"];
+pub const BUILTIN_TOOLS: [&str; 7] = ["read", "write", "edit", "patch", "grep", "glob", "bash"];
 
 const MAX_READ_BYTES: u64 = 1024 * 1024;
 const MAX_WRITE_BYTES: usize = 1024 * 1024;
@@ -540,7 +540,8 @@ fn builtin_def(name: &str) -> ToolDef {
         ),
         "write" => (
             "Write a whole UTF-8 text file inside the bound workspace, creating parent \
-             directories. Overwrites any existing file. Requires approval.",
+             directories. Overwrites any existing file — prefer edit/patch for \
+             existing files; use write for new files or full rewrites. Requires approval.",
             json!({"type": "object", "properties": {
                 "path": {"type": "string", "description": "Workspace-relative file path"},
                 "content": {"type": "string", "description": "Full file content"},
@@ -557,6 +558,17 @@ fn builtin_def(name: &str) -> ToolDef {
                 "new_text": {"type": "string"},
                 "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)"},
             }, "required": ["path", "old_text", "new_text"]}),
+            EffectClass::Mutating,
+            "fs.write",
+        ),
+        "patch" => (
+            "Apply a unified diff inside the bound workspace (multi-file, multi-hunk; \
+             git-style --- a/path / +++ b/path headers, /dev/null creates or deletes). \
+             Context lines must match exactly or nothing is changed (atomic across \
+             files). Prefer patch/edit over write for existing files. Requires approval.",
+            json!({"type": "object", "properties": {
+                "patch": {"type": "string", "description": "Unified diff text, e.g. --- a/src/x.rs\n+++ b/src/x.rs\n@@ -1,3 +1,3 @@\n context\n-old\n+new\n context"},
+            }, "required": ["patch"]}),
             EffectClass::Mutating,
             "fs.write",
         ),
@@ -1357,6 +1369,563 @@ fn tool_edit(root: &Path, args: &Value) -> ToolOutcome {
     ))
 }
 
+// ---------- patch (unified diff) ----------
+
+#[derive(Debug, Default)]
+struct PatchHunk {
+    old_start: usize,
+    old_lines: Vec<String>,
+    new_lines: Vec<String>,
+    /// `\ No newline at end of file` seen after an old/new line.
+    new_no_newline: bool,
+}
+
+#[derive(Debug, Default)]
+struct PatchFile {
+    old_path: Option<String>,
+    new_path: Option<String>,
+    hunks: Vec<PatchHunk>,
+}
+
+/// Strip a git `a/`/`b/` prefix, tab-separated timestamps, and
+/// quotes from a `---`/`+++` header path. `/dev/null` => None.
+fn patch_header_path(raw: &str) -> Option<String> {
+    let raw = raw
+        .split('\t')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"');
+    if raw == "/dev/null" || raw.is_empty() {
+        return None;
+    }
+    let stripped = raw
+        .strip_prefix("a/")
+        .or_else(|| raw.strip_prefix("b/"))
+        .unwrap_or(raw);
+    Some(stripped.to_string())
+}
+
+fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize), String> {
+    // @@ -old_start[,old_count] +new_start[,new_count] @@ [context]
+    let body = line
+        .strip_prefix("@@")
+        .and_then(|rest| rest.split("@@").next())
+        .ok_or_else(|| format!("malformed hunk header {line:?}"))?;
+    let mut old = None;
+    let mut new = None;
+    for part in body.split_whitespace() {
+        let (sign, nums) = part.split_at(1);
+        let (start, count) = match nums.split_once(',') {
+            Some((a, b)) => (
+                a.parse::<usize>()
+                    .map_err(|_| format!("malformed hunk header {line:?}"))?,
+                b.parse::<usize>()
+                    .map_err(|_| format!("malformed hunk header {line:?}"))?,
+            ),
+            None => (
+                nums.parse::<usize>()
+                    .map_err(|_| format!("malformed hunk header {line:?}"))?,
+                1,
+            ),
+        };
+        match sign {
+            "-" => old = Some((start, count)),
+            "+" => new = Some((start, count)),
+            _ => return Err(format!("malformed hunk header {line:?}")),
+        }
+    }
+    let (old_start, old_count) = old.ok_or_else(|| format!("malformed hunk header {line:?}"))?;
+    let (new_start, new_count) = new.ok_or_else(|| format!("malformed hunk header {line:?}"))?;
+    Ok((old_start, old_count, new_start, new_count))
+}
+
+/// Parse a unified diff (git-style or plain `---`/`+++`). Header
+/// lines between files (`diff --git`, `index`, mode lines) are
+/// skipped; renames/binary patches are rejected explicitly.
+fn parse_unified_diff(text: &str) -> Result<Vec<PatchFile>, String> {
+    let mut lines: Vec<&str> = text.lines().collect();
+    // Tolerate a markdown fence around the whole diff.
+    if lines
+        .first()
+        .map(|l| l.trim_start().starts_with("```"))
+        .unwrap_or(false)
+    {
+        lines.remove(0);
+        if lines.last().map(|l| l.trim() == "```").unwrap_or(false) {
+            lines.pop();
+        }
+    }
+    let mut files: Vec<PatchFile> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i].trim_end_matches('\r');
+        i += 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        if line.starts_with("diff --git ")
+            || line.starts_with("index ")
+            || line.starts_with("new file mode")
+            || line.starts_with("deleted file mode")
+            || line.starts_with("old mode")
+            || line.starts_with("new mode")
+            || line.starts_with("similarity index")
+            || line.starts_with("dissimilarity index")
+        {
+            continue;
+        }
+        if line.starts_with("rename from")
+            || line.starts_with("rename to")
+            || line.starts_with("copy from")
+            || line.starts_with("copy to")
+            || line.starts_with("Binary files")
+            || line.starts_with("GIT binary patch")
+        {
+            return Err(format!(
+                "patch: {line:?} is not supported (no renames/copies/binary); \
+                 use write/edit for that change"
+            ));
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            let mut file = PatchFile {
+                old_path: patch_header_path(rest),
+                ..Default::default()
+            };
+            // Next non-empty line must be the +++ header.
+            let mut plus = None;
+            while i < lines.len() {
+                let next = lines[i].trim_end_matches('\r');
+                i += 1;
+                if next.trim().is_empty() {
+                    continue;
+                }
+                plus = next.strip_prefix("+++ ").map(str::to_string);
+                if plus.is_none() {
+                    return Err(format!(
+                        "patch: expected '+++ <path>' after '---' header, got {next:?}"
+                    ));
+                }
+                break;
+            }
+            let plus = plus.ok_or("patch: diff ends after '---' header")?;
+            file.new_path = patch_header_path(&plus);
+            if file.old_path.is_none() && file.new_path.is_none() {
+                return Err("patch: both --- and +++ are /dev/null".into());
+            }
+            if let (Some(old), Some(new)) = (&file.old_path, &file.new_path) {
+                if old != new {
+                    return Err(format!(
+                        "patch: rename {old:?} -> {new:?} is not supported; \
+                         patch each path separately"
+                    ));
+                }
+            }
+            // Hunks for this file.
+            while i < lines.len() {
+                let next = lines[i].trim_end_matches('\r');
+                if !next.starts_with("@@") {
+                    break;
+                }
+                i += 1;
+                let (old_start, old_count, _new_start, new_count) = parse_hunk_header(next)?;
+                let mut hunk = PatchHunk {
+                    old_start,
+                    ..Default::default()
+                };
+                let (mut seen_old, mut seen_new) = (0usize, 0usize);
+                let mut last_was_new = false;
+                while seen_old < old_count || seen_new < new_count {
+                    if i >= lines.len() {
+                        return Err(format!(
+                            "patch: hunk @@ -{old_start},{old_count} truncated \
+                             (diff ended early)"
+                        ));
+                    }
+                    let body = lines[i].trim_end_matches('\r');
+                    i += 1;
+                    if let Some(marker) = body.strip_prefix('\\') {
+                        if marker.contains("No newline") {
+                            if last_was_new {
+                                hunk.new_no_newline = true;
+                            }
+                            continue;
+                        }
+                        return Err(format!("patch: unsupported diff line {body:?}"));
+                    }
+                    // An empty line is a context line whose leading
+                    // space was stripped by the generator.
+                    let (tag, content) = if body.is_empty() {
+                        (' ', "")
+                    } else {
+                        (body.chars().next().unwrap(), &body[1..])
+                    };
+                    match tag {
+                        ' ' => {
+                            hunk.old_lines.push(content.to_string());
+                            hunk.new_lines.push(content.to_string());
+                            seen_old += 1;
+                            seen_new += 1;
+                            last_was_new = true;
+                        }
+                        '-' => {
+                            hunk.old_lines.push(content.to_string());
+                            seen_old += 1;
+                            last_was_new = false;
+                        }
+                        '+' => {
+                            hunk.new_lines.push(content.to_string());
+                            seen_new += 1;
+                            last_was_new = true;
+                        }
+                        _ => {
+                            return Err(format!(
+                                "patch: hunk line must start with ' ', '-', or '+': {body:?}"
+                            ))
+                        }
+                    }
+                }
+                // A trailing `\ No newline` marker follows the hunk body.
+                if i < lines.len() && lines[i].starts_with('\\') {
+                    if lines[i].contains("No newline") && last_was_new {
+                        hunk.new_no_newline = true;
+                    }
+                    i += 1;
+                }
+                if seen_old != old_count || seen_new != new_count {
+                    return Err(format!(
+                        "patch: hunk @@ -{old_start},{old_count} +{new_count} \
+                         line counts do not match its body"
+                    ));
+                }
+                file.hunks.push(hunk);
+            }
+            if file.hunks.is_empty() {
+                return Err(format!(
+                    "patch: no hunks for {:?}",
+                    file.new_path
+                        .as_deref()
+                        .or(file.old_path.as_deref())
+                        .unwrap_or("?")
+                ));
+            }
+            files.push(file);
+            continue;
+        }
+        return Err(format!(
+            "patch: expected '--- <path>' file header, got {line:?} \
+             (send a unified diff)"
+        ));
+    }
+    if files.is_empty() {
+        return Err(
+            "patch: empty diff (send a unified diff with ---/+++ headers and @@ hunks)".into(),
+        );
+    }
+    Ok(files)
+}
+
+/// Target paths named by a patch argument (for approval display /
+/// grant lookup), without fully validating the diff.
+fn patch_target_paths(args: &Value) -> Vec<String> {
+    let Some(text) = args["patch"].as_str().or_else(|| args["diff"].as_str()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.trim_end_matches('\r').strip_prefix("+++ ") {
+            if let Some(path) = patch_header_path(rest) {
+                if !out.contains(&path) {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Apply one file's hunks to its current text, verifying every
+/// context/removed line exactly. The stated line number is tried
+/// first (adjusted by earlier hunks); on mismatch a unique exact
+/// occurrence of the old block elsewhere is accepted (line drift),
+/// anything else fails and the caller changes nothing.
+fn apply_patch_hunks(rel: &str, original: &str, file: &PatchFile) -> Result<String, String> {
+    let ends_newline = original.ends_with('\n');
+    let mut lines: Vec<String> = if original.is_empty() {
+        Vec::new()
+    } else {
+        let mut parts: Vec<String> = original.split('\n').map(str::to_string).collect();
+        if ends_newline {
+            parts.pop();
+        }
+        parts
+    };
+    let mut ends_newline = ends_newline;
+    let mut delta: i64 = 0;
+    for (n, hunk) in file.hunks.iter().enumerate() {
+        let stated = if hunk.old_lines.is_empty() {
+            // Pure insertion: @@ -N,0 +.. inserts after line N.
+            (hunk.old_start as i64 + delta).max(0) as usize
+        } else {
+            (hunk.old_start as i64 - 1 + delta).max(0) as usize
+        };
+        let matches_at = |at: usize, lines: &[String]| {
+            at + hunk.old_lines.len() <= lines.len()
+                && lines[at..at + hunk.old_lines.len()] == hunk.old_lines[..]
+        };
+        let at = if matches_at(stated, &lines) {
+            stated
+        } else if hunk.old_lines.is_empty() {
+            return Err(format!(
+                "patch: {rel} hunk {} insertion point line {} is past the end \
+                 of the file ({} lines); re-read the file and regenerate the diff",
+                n + 1,
+                hunk.old_start,
+                lines.len()
+            ));
+        } else {
+            let hits: Vec<usize> = (0..=lines.len().saturating_sub(hunk.old_lines.len()))
+                .filter(|&at| matches_at(at, &lines))
+                .collect();
+            match hits.as_slice() {
+                [only] => *only,
+                [] => {
+                    let expected = hunk.old_lines.first().cloned().unwrap_or_default();
+                    let found = lines.get(stated).cloned().unwrap_or_else(|| "<eof>".into());
+                    return Err(format!(
+                        "patch: context mismatch in {rel} hunk {} at line {}: \
+                         expected {expected:?}, found {found:?}; nothing was changed — \
+                         re-read the file and regenerate the diff",
+                        n + 1,
+                        hunk.old_start
+                    ));
+                }
+                many => {
+                    return Err(format!(
+                        "patch: context for {rel} hunk {} matches {} places and not \
+                         the stated line {}; add more context lines",
+                        n + 1,
+                        many.len(),
+                        hunk.old_start
+                    ));
+                }
+            }
+        };
+        let end = at + hunk.old_lines.len();
+        lines.splice(at..end, hunk.new_lines.iter().cloned());
+        if at + hunk.new_lines.len() == lines.len() {
+            ends_newline = !hunk.new_no_newline;
+        }
+        delta += hunk.new_lines.len() as i64 - hunk.old_lines.len() as i64;
+    }
+    if lines.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = lines.join("\n");
+    if ends_newline {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+struct PlannedPatch {
+    path: PathBuf,
+    rel: String,
+    original: Option<String>,
+    updated: Option<String>,
+    hunks: usize,
+}
+
+/// `patch` builtin: unified-diff apply, multi-file/multi-hunk,
+/// exact context verification, atomic across files (every file is
+/// validated and computed in memory before any write; a write
+/// failure rolls back files already replaced). fs.write approval
+/// is enforced by the gate like edit/write.
+fn tool_patch(root: &Path, args: &Value) -> ToolOutcome {
+    let text = match args["patch"].as_str().or_else(|| args["diff"].as_str()) {
+        Some(t) if !t.trim().is_empty() => t,
+        _ => return ToolOutcome::err("patch must be a non-empty unified diff string".into()),
+    };
+    if text.len() > MAX_WRITE_BYTES {
+        return ToolOutcome::err(format!(
+            "patch is {} bytes; cap is {MAX_WRITE_BYTES}",
+            text.len()
+        ));
+    }
+    let files = match parse_unified_diff(text) {
+        Ok(f) => f,
+        Err(e) => return ToolOutcome::err(e),
+    };
+    // Plan phase: compute every file's new content; touch nothing.
+    let mut planned: Vec<PlannedPatch> = Vec::new();
+    for file in &files {
+        let rel_arg = file
+            .new_path
+            .as_deref()
+            .or(file.old_path.as_deref())
+            .unwrap_or_default();
+        let path = match resolve(root, rel_arg) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        if path.is_dir() {
+            return ToolOutcome::err(format!("{rel_arg:?} is a directory"));
+        }
+        let rel = relative(root, &path);
+        // A path may appear twice (create then modify): plan on
+        // top of the earlier planned content.
+        let prior = planned.iter().position(|p: &PlannedPatch| p.path == path);
+        let current: Option<String> = match prior {
+            Some(idx) => planned[idx].updated.clone(),
+            None => {
+                if path.exists() {
+                    match read_text_capped(&path, 2 * MAX_READ_BYTES) {
+                        Ok((text, truncated)) => {
+                            if truncated {
+                                return ToolOutcome::err(format!(
+                                    "{rel} is larger than the {}-byte patch cap",
+                                    2 * MAX_READ_BYTES
+                                ));
+                            }
+                            Some(text)
+                        }
+                        Err(e) => return e,
+                    }
+                } else {
+                    None
+                }
+            }
+        };
+        let creating = file.old_path.is_none();
+        let deleting = file.new_path.is_none();
+        if creating && current.is_some() {
+            return ToolOutcome::err(format!(
+                "patch: {rel} already exists but the diff creates it (--- /dev/null)"
+            ));
+        }
+        if !creating && current.is_none() {
+            return ToolOutcome::err(format!(
+                "patch: {rel} does not exist (use --- /dev/null to create it)"
+            ));
+        }
+        let updated_text = match apply_patch_hunks(&rel, current.as_deref().unwrap_or(""), file) {
+            Ok(t) => t,
+            Err(e) => return ToolOutcome::err(e),
+        };
+        if deleting && !updated_text.is_empty() {
+            return ToolOutcome::err(format!(
+                "patch: {rel} delete diff (+++ /dev/null) leaves content behind"
+            ));
+        }
+        if updated_text.len() > MAX_WRITE_BYTES {
+            return ToolOutcome::err(format!(
+                "patched {rel} would be {} bytes; cap is {MAX_WRITE_BYTES}",
+                updated_text.len()
+            ));
+        }
+        let entry = PlannedPatch {
+            path,
+            rel,
+            original: match prior {
+                Some(idx) => planned[idx].original.clone(),
+                None => current.clone(),
+            },
+            updated: if deleting { None } else { Some(updated_text) },
+            hunks: file.hunks.len(),
+        };
+        match prior {
+            Some(idx) => {
+                let hunks = planned[idx].hunks + entry.hunks;
+                planned[idx] = PlannedPatch { hunks, ..entry };
+            }
+            None => planned.push(entry),
+        }
+    }
+    // Write phase: temp sibling + rename per file (permissions
+    // preserved), deletes last; roll back on any failure.
+    let mut done: Vec<usize> = Vec::new();
+    let mut failure: Option<String> = None;
+    for (idx, plan) in planned.iter().enumerate() {
+        let result = (|| -> Result<(), String> {
+            match &plan.updated {
+                Some(content) => {
+                    if let Some(parent) = plan.path.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("cannot create parent directories: {e}"))?;
+                        // Re-resolve after creating parents (symlink
+                        // components could redirect outside root).
+                        match resolve(root, &plan.rel) {
+                            Ok(recheck) if recheck == plan.path => {}
+                            _ => {
+                                return Err(format!(
+                                    "path {:?} resolved differently after creating \
+                                     parents; refusing",
+                                    plan.rel
+                                ))
+                            }
+                        }
+                    }
+                    let tmp = plan.path.with_file_name(format!(
+                        ".raxor-patch-{}",
+                        new_id().chars().take(8).collect::<String>()
+                    ));
+                    std::fs::write(&tmp, content)
+                        .map_err(|e| format!("cannot write {:?}: {e}", plan.rel))?;
+                    if let Ok(meta) = std::fs::metadata(&plan.path) {
+                        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+                    }
+                    if let Err(e) = std::fs::rename(&tmp, &plan.path) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(format!("cannot write {:?}: {e}", plan.rel));
+                    }
+                    Ok(())
+                }
+                None => std::fs::remove_file(&plan.path)
+                    .map_err(|e| format!("cannot delete {:?}: {e}", plan.rel)),
+            }
+        })();
+        match result {
+            Ok(()) => done.push(idx),
+            Err(e) => {
+                failure = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = failure {
+        // Best-effort rollback of files already replaced/deleted.
+        for idx in done.iter().rev() {
+            let plan = &planned[*idx];
+            match &plan.original {
+                Some(content) => {
+                    let _ = std::fs::write(&plan.path, content);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&plan.path);
+                }
+            }
+        }
+        return ToolOutcome::err(format!("{e} (patch rolled back)"));
+    }
+    let summary: Vec<String> = planned
+        .iter()
+        .map(|plan| {
+            let verb = match (&plan.original, &plan.updated) {
+                (None, Some(_)) => "created",
+                (Some(_), None) => "deleted",
+                _ => "patched",
+            };
+            format!(
+                "{verb} {} ({} hunk{})",
+                plan.rel,
+                plan.hunks,
+                if plan.hunks == 1 { "" } else { "s" }
+            )
+        })
+        .collect();
+    ToolOutcome::ok(summary.join(", "))
+}
+
 fn tool_glob(root: &Path, args: &Value, cancel: &AtomicBool) -> ToolOutcome {
     let pattern = match arg_str(args, "pattern") {
         Ok(p) => p,
@@ -2024,6 +2593,7 @@ fn tool_title(def: &ToolDef, args: &Value) -> String {
                 .chars()
                 .take(120)
                 .collect(),
+            "patch" => patch_target_paths(args).join(", "),
             _ => args["path"].as_str().unwrap_or("").to_string(),
         },
         ToolKind::Mcp {
@@ -2041,12 +2611,32 @@ fn tool_title(def: &ToolDef, args: &Value) -> String {
 fn target_path_for(def: &ToolDef, args: &Value, root: Option<&Path>) -> Option<String> {
     match &def.kind {
         ToolKind::Builtin(name) if name == "bash" => root.map(|r| r.to_string_lossy().to_string()),
-        ToolKind::Builtin(_) => {
-            let path = args["path"].as_str()?;
+        ToolKind::Builtin(name) => {
             let root = root?;
-            raxor_core::resolve_within(root, path)
-                .ok()
-                .map(|p| p.to_string_lossy().to_string())
+            // patch names its files in the diff headers, not `path`.
+            let path = if name == "patch" {
+                patch_target_paths(args).into_iter().next()?
+            } else {
+                args["path"].as_str()?.to_string()
+            };
+            // On containment failure still return the lexical target
+            // (root-joined, `..` unresolved): grant lookup then
+            // correctly fails path_within(grant_root, target) instead
+            // of treating an escape attempt as a path-less call a
+            // capability-wide grant would auto-allow. Execution
+            // itself re-checks containment and refuses.
+            Some(
+                raxor_core::resolve_within(root, &path)
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| {
+                        let cand = Path::new(&path);
+                        if cand.is_absolute() {
+                            path.clone()
+                        } else {
+                            root.join(cand).to_string_lossy().to_string()
+                        }
+                    }),
+            )
         }
         ToolKind::Mcp { .. } => None,
     }
@@ -2093,6 +2683,14 @@ async fn gate_tool(
         _ => {}
     }
     let target_path = target_path_for(def, args, root);
+    let command = match &def.kind {
+        ToolKind::Builtin(name) if name == "bash" => args["command"]
+            .as_str()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string),
+        _ => None,
+    };
     if let Some(_grant) = crate::bridge::find_grant_scoped(
         st,
         "",
@@ -2100,6 +2698,7 @@ async fn gate_tool(
         gate.workspace_id.as_deref(),
         &def.capability,
         target_path.as_deref(),
+        command.as_deref(),
     )
     .await
     {
@@ -2125,6 +2724,7 @@ async fn gate_tool(
         EffectClass::Shell => "execute",
     };
     let title = tool_title(def, args);
+    let grant_root = root.map(|r| r.to_string_lossy().to_string());
     let target_json = json!({
         "toolCall": {
             "toolCallId": external_call_id,
@@ -2140,6 +2740,27 @@ async fn gate_tool(
             {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
         ],
         "path": target_path,
+        "command": command,
+        // Always-Allow scopes the user can pick (exact file /
+        // directory /* / workspace * / capability-wide; shell:
+        // exact command / prefix pattern / any-in-workspace /
+        // any). Defaults: read=workspace, write=directory,
+        // shell=command-prefix.
+        // grantScope stays as the legacy summary label.
+        "grantScope": crate::bridge::grant_scope_label(&def.capability),
+        "grantRoot": grant_root,
+        "defaultGrantScope": crate::bridge::default_grant_scope(
+            &def.capability,
+            target_path.as_deref(),
+            command.as_deref(),
+            grant_root.as_deref(),
+        ),
+        "scopeOptions": crate::bridge::grant_scope_options(
+            &def.capability,
+            target_path.as_deref(),
+            grant_root.as_deref(),
+            command.as_deref(),
+        ),
         "llmTool": {
             "name": def.name,
             "effect": def.effect.label(),
@@ -3150,6 +3771,27 @@ fn first_json_object(text: &str) -> Option<Value> {
 /// Repair malformed tool-call text into structured calls. Only
 /// unambiguous shapes whose tool name is actually available;
 /// anything else returns None and the caller nudges the model.
+/// Models trained on other harnesses emit `apply_patch` (and a
+/// `diff`/`input` argument) for the patch builtin.
+fn canonical_tool_name(name: &str) -> &str {
+    if name == "apply_patch" {
+        "patch"
+    } else {
+        name
+    }
+}
+
+fn normalize_patch_args(name: &str, args: &mut serde_json::Map<String, Value>) {
+    if name == "patch" && !args.contains_key("patch") {
+        for key in ["diff", "input", "content"] {
+            if let Some(v) = args.remove(key) {
+                args.insert("patch".into(), v);
+                break;
+            }
+        }
+    }
+}
+
 pub fn recover_malformed_tool_calls(text: &str, available: &[String]) -> Option<Vec<LlmToolCall>> {
     let has = |name: &str| available.iter().any(|a| a == name);
     let params = extract_parameters(text);
@@ -3167,11 +3809,18 @@ pub fn recover_malformed_tool_calls(text: &str, available: &[String]) -> Option<
                 .chars()
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
                 .collect();
+            let name = canonical_tool_name(&name).to_string();
             if has(&name) && !params.is_empty() {
                 let mut args = serde_json::Map::new();
                 for (k, v) in &params {
                     // bash timeout parameter is milliseconds in the
                     // wild (LI's model: <parameter=timeout>100000).
+                    // A patch diff must stay a raw string (never
+                    // JSON-coerced).
+                    if name == "patch" && matches!(k.as_str(), "patch" | "diff" | "input") {
+                        args.insert("patch".into(), json!(v));
+                        continue;
+                    }
                     let key = if name == "bash" && k == "timeout" {
                         "timeout_ms"
                     } else {
@@ -3179,6 +3828,7 @@ pub fn recover_malformed_tool_calls(text: &str, available: &[String]) -> Option<
                     };
                     args.insert(key.to_string(), coerce_param_value(v));
                 }
+                normalize_patch_args(&name, &mut args);
                 return Some(vec![LlmToolCall {
                     id: "recovered-1".into(),
                     name,
@@ -3197,6 +3847,7 @@ pub fn recover_malformed_tool_calls(text: &str, available: &[String]) -> Option<
             .or_else(|| obj["tool"].as_str())
             .map(str::to_string);
         if let Some(name) = name {
+            let name = canonical_tool_name(&name).to_string();
             if has(&name) {
                 let args = obj
                     .get("arguments")
@@ -3208,15 +3859,25 @@ pub fn recover_malformed_tool_calls(text: &str, available: &[String]) -> Option<
                 } else {
                     args
                 };
-                if args.is_object() {
+                if let Value::Object(mut map) = args {
+                    normalize_patch_args(&name, &mut map);
                     return Some(vec![LlmToolCall {
                         id: "recovered-1".into(),
                         name,
-                        arguments: args.to_string(),
+                        arguments: Value::Object(map).to_string(),
                     }]);
                 }
             }
             return None;
+        }
+        if let Some(patch) = obj["patch"].as_str().or_else(|| obj["diff"].as_str()) {
+            if has("patch") && patch.contains("@@") {
+                return Some(vec![LlmToolCall {
+                    id: "recovered-1".into(),
+                    name: "patch".into(),
+                    arguments: json!({"patch": patch}).to_string(),
+                }]);
+            }
         }
         if let Some(command) = obj["command"].as_str() {
             if has("bash") && !command.trim().is_empty() {
@@ -3239,6 +3900,21 @@ pub fn recover_malformed_tool_calls(text: &str, available: &[String]) -> Option<
         }
     }
 
+    // Orphan parameters only, with a patch parameter -> patch.
+    if has("patch") {
+        if let Some((_, patch)) = params
+            .iter()
+            .find(|(k, _)| matches!(k.as_str(), "patch" | "diff" | "input"))
+        {
+            if patch.contains("@@") {
+                return Some(vec![LlmToolCall {
+                    id: "recovered-1".into(),
+                    name: "patch".into(),
+                    arguments: json!({"patch": patch}).to_string(),
+                }]);
+            }
+        }
+    }
     // Orphan parameters only, with a command parameter -> bash.
     if has("bash") {
         if let Some((_, command)) = params.iter().find(|(k, _)| k == "command") {
@@ -3544,7 +4220,9 @@ pub async fn run_loop(
              or watcher in the foreground (npm run dev, vite, uvicorn, …): use the \
              bash tool with background=true (auto-detected for known shapes); it \
              returns pid, log path and URL immediately. Check logs with tail, stop \
-             with kill -- -<pid>.",
+             with kill -- -<pid>. For existing files prefer edit (exact replace) or \
+             patch (unified diff, multi-file/multi-hunk, context verified) over \
+             write; reserve write for new files and full rewrites.",
             ctx.prepared.tool_names().join(", ")
         );
         let insert_at = if messages
@@ -4167,6 +4845,7 @@ async fn execute_tool(
                 "read" => tool_read(root, args),
                 "write" => tool_write(root, args),
                 "edit" => tool_edit(root, args),
+                "patch" => tool_patch(root, args),
                 "grep" => tool_grep(root, args, cancel),
                 "glob" => tool_glob(root, args, cancel),
                 "bash" => tool_bash(root, args, cfg, cancel, &prepared.sandbox).await,
@@ -4263,13 +4942,37 @@ mod tests {
             "I will write the files in batches now."
         ));
         assert!(looks_like_malformed_tool_call("done </parameter>"));
+        // patch recovery: apply_patch alias, bare {"patch": ...},
+        // orphan patch parameter. Diff stays a raw string.
+        let avail: Vec<String> = ["read", "patch", "bash"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let diff = "--- a/x.txt\n+++ b/x.txt\n@@ -1 +1 @@\n-old\n+new";
+        let calls = recover_malformed_tool_calls(
+            &format!("<function=apply_patch><parameter=diff>{diff}</parameter></function>"),
+            &avail,
+        )
+        .unwrap();
+        assert_eq!(calls[0].name, "patch");
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["patch"], json!(diff));
+        let calls =
+            recover_malformed_tool_calls(&json!({"patch": diff}).to_string(), &avail).unwrap();
+        assert_eq!(calls[0].name, "patch");
+        let calls = recover_malformed_tool_calls(
+            &format!("</parameter> <parameter=patch>{diff}</parameter>"),
+            &avail,
+        )
+        .unwrap();
+        assert_eq!(calls[0].name, "patch");
     }
 
     #[test]
     fn tools_config_defaults_and_validation() {
         let cfg = parse_tools_config(None).unwrap();
         assert!(cfg.enabled);
-        assert_eq!(cfg.builtin.len(), 6);
+        assert_eq!(cfg.builtin.len(), 7);
         assert_eq!(cfg.max_turns, 60);
         assert_eq!(cfg.execution_deadline_secs, 1800);
         assert_eq!(cfg.per_turn_timeout_secs, 600);
@@ -4290,6 +4993,8 @@ mod tests {
         })))
         .is_err());
         assert!(parse_tools_config(Some(&json!({"builtin": ["fly"]}))).is_err());
+        let cfg = parse_tools_config(Some(&json!({"builtin": ["patch", "read"]}))).unwrap();
+        assert_eq!(cfg.builtin, ["patch", "read"]);
         assert!(parse_tools_config(Some(&json!({"bogus": 1}))).is_err());
         assert!(parse_tools_config(Some(&json!({"max_turns": 0}))).is_err());
         assert!(parse_tools_config(Some(&json!({
@@ -4542,6 +5247,127 @@ mod tests {
         assert!(glob.content.contains("src/a.txt"), "{}", glob.content);
         std::fs::remove_dir_all(&dir).ok();
     }
+    #[test]
+    fn patch_apply_multi_file_multi_hunk_create_delete() {
+        let dir = std::env::temp_dir().join(format!("raxor-patch-test-{}", new_id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+        std::fs::write(dir.join("src/gone.txt"), "bye\n").unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let diff = "\
+diff --git a/src/a.txt b/src/a.txt
+--- a/src/a.txt
++++ b/src/a.txt
+@@ -1,3 +1,3 @@
+ one
+-two
++TWO
+ three
+@@ -4,2 +4,3 @@
+ four
++four-and-a-half
+ five
+--- /dev/null
++++ b/src/new.txt
+@@ -0,0 +1,2 @@
++fresh
++file
+--- a/src/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+";
+        let out = tool_patch(&root, &json!({"patch": diff}));
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("patched src/a.txt (2 hunks)"),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("created src/new.txt"),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("deleted src/gone.txt"),
+            "{}",
+            out.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/a.txt")).unwrap(),
+            "one\nTWO\nthree\nfour\nfour-and-a-half\nfive\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/new.txt")).unwrap(),
+            "fresh\nfile\n"
+        );
+        assert!(!root.join("src/gone.txt").exists());
+        // Line drift: stated line wrong, context unique -> applies.
+        let drift = "\
+--- a/src/a.txt
++++ b/src/a.txt
+@@ -40,3 +40,3 @@
+ three
+-four
++FOUR
+ four-and-a-half
+";
+        let out = tool_patch(&root, &json!({"patch": drift}));
+        assert!(!out.is_error, "{}", out.content);
+        assert!(std::fs::read_to_string(root.join("src/a.txt"))
+            .unwrap()
+            .contains("FOUR"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn patch_context_mismatch_is_atomic_and_contained() {
+        let dir = std::env::temp_dir().join(format!("raxor-patch-test-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "gamma\ndelta\n").unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
+        // Second file's context is wrong: NOTHING may change.
+        let diff = "\
+--- a/a.txt
++++ b/a.txt
+@@ -1,2 +1,2 @@
+ alpha
+-beta
++BETA
+--- a/b.txt
++++ b/b.txt
+@@ -1,2 +1,2 @@
+ gamma
+-WRONG
++DELTA
+";
+        let out = tool_patch(&root, &json!({"patch": diff}));
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("context mismatch"), "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "alpha\nbeta\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap(),
+            "gamma\ndelta\n"
+        );
+        // Escape path rejected, malformed diff rejected.
+        let escape = "--- a/../evil.txt\n+++ b/../evil.txt\n@@ -0,0 +1 @@\n+pwned\n";
+        assert!(tool_patch(&root, &json!({"patch": escape})).is_error);
+        assert!(
+            !dir.parent().unwrap().join("evil.txt").exists()
+                || std::fs::read_to_string(dir.parent().unwrap().join("evil.txt"))
+                    .map(|t| !t.contains("pwned"))
+                    .unwrap_or(true)
+        );
+        assert!(tool_patch(&root, &json!({"patch": "not a diff"})).is_error);
+        assert!(tool_patch(&root, &json!({"patch": ""})).is_error);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn long_running_detection_and_quote_repair() {
         assert!(is_long_running_command("npm run dev --host 0.0.0.0 2>&1 &"));

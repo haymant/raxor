@@ -1087,6 +1087,102 @@ pub async fn approval_decision(
             return Err(err(StatusCode::GONE, "approval expired"));
         }
     }
+    // Scoped Always Allow (LI 2026-12-27): the decision body may
+    // carry grant_scope exact|directory|workspace|capability and
+    // an optional grant_pattern (shell prefix like "npm run *",
+    // or a directory pattern like /path/to/dir/*). Resolve and
+    // validate BEFORE marking the approval decided, so a bad
+    // scope is a 400 that leaves the approval pending instead of
+    // a decided approval with a silently wrong grant. Defaults:
+    // read=workspace, write=directory, shell=command-prefix,
+    // capability for path-less capabilities (bridge::
+    // default_grant_scope). grantScope/grantPattern camelCase
+    // aliases are accepted for UI convenience.
+    let body_str = |keys: &[&str]| -> Result<Option<String>, ApiError> {
+        for key in keys {
+            match body.get(*key) {
+                None | Some(Value::Null) => continue,
+                Some(Value::String(s)) => return Ok(Some(s.clone())),
+                Some(_) => return Err(bad(format!("{key} must be a string"))),
+            }
+        }
+        Ok(None)
+    };
+    let requested_scope = body_str(&["grant_scope", "grantScope"])?;
+    let requested_pattern = body_str(&["grant_pattern", "grantPattern"])?;
+    let requested_expiry = body_str(&["grant_expiry", "grantExpiry"])?;
+    if let Some(scope) = requested_scope.as_deref() {
+        if !crate::bridge::GRANT_SCOPES.contains(&scope.trim()) {
+            return Err(bad(format!(
+                "grant_scope must be exact|directory|workspace|capability, got {scope:?}"
+            )));
+        }
+    }
+    if let Some(expiry) = requested_expiry.as_deref() {
+        if !crate::bridge::GRANT_EXPIRIES.contains(&expiry.trim()) {
+            return Err(bad(format!(
+                "grant_expiry must be session|workspace|none, got {expiry:?}"
+            )));
+        }
+    }
+    let capability = approval["capability"]
+        .as_str()
+        .unwrap_or("tool")
+        .to_string();
+    let target_json = &approval["target_json"];
+    let grant_root = match target_json
+        .get("grantRoot")
+        .and_then(|v| v.as_str())
+        .filter(|r| !r.is_empty())
+        .map(str::to_string)
+    {
+        Some(root) => Some(root),
+        None => crate::llm_tools::bound_root(
+            &st,
+            approval["workspace_id"].as_str(),
+            approval["worktree_id"].as_str(),
+        )
+        .await
+        .map(|r| r.to_string_lossy().to_string()),
+    };
+    let target_path = target_json
+        .get("path")
+        .and_then(|v| v.as_str())
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::bridge::extract_target_path(&target_json["toolCall"]));
+    let command = target_json
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .or_else(|| crate::bridge::extract_command(&target_json["toolCall"]));
+    let resolved = if decision == "always_allow" {
+        Some(
+            crate::bridge::resolve_grant_scope(
+                &capability,
+                target_path.as_deref(),
+                grant_root.as_deref(),
+                command.as_deref(),
+                requested_scope.as_deref(),
+                requested_pattern.as_deref(),
+                requested_expiry.as_deref(),
+                approval["workspace_id"]
+                    .as_str()
+                    .is_some_and(|w| !w.is_empty()),
+                approval["session_id"]
+                    .as_str()
+                    .is_some_and(|v| !v.is_empty())
+                    || approval["conversation_id"]
+                        .as_str()
+                        .is_some_and(|v| !v.is_empty()),
+            )
+            .map_err(bad)?,
+        )
+    } else {
+        None
+    };
     let status = if decision == "deny" {
         "denied"
     } else {
@@ -1096,19 +1192,88 @@ pub async fn approval_decision(
     execute(&st.pool,
         "UPDATE approvals SET status=?, scope=?, decided_at=?, decided_by=? WHERE id=? AND status='pending'",
         &[json!(status), json!(decision), json!(now), json!(body["decided_by"].as_str().unwrap_or("api")), json!(id.clone())]).await?;
-    if decision == "always_allow" {
+    if let Some(resolved) = resolved {
+        // Record the granted scope on the approval itself too
+        // (creators that did not label it at request time still
+        // leave an honest record for the UI/audit), including
+        // scopeOptions for approvals created before they existed.
+        if let Some(target) = approval["target_json"].as_object() {
+            let mut target = target.clone();
+            target.entry("scopeOptions".to_string()).or_insert_with(|| {
+                crate::bridge::grant_scope_options(
+                    &capability,
+                    target_path.as_deref(),
+                    grant_root.as_deref(),
+                    command.as_deref(),
+                )
+            });
+            target.insert("grantScope".into(), json!(resolved.label));
+            target.insert("grant_scope".into(), json!(resolved.scope));
+            target.insert("grant_expiry".into(), json!(resolved.expiry));
+            target.insert("grantExpiry".into(), json!(resolved.expiry));
+            target.insert(
+                "grantPattern".into(),
+                resolved
+                    .pattern
+                    .clone()
+                    .map(|p| json!(p))
+                    .unwrap_or(Value::Null),
+            );
+            target.insert(
+                "grantRoot".into(),
+                grant_root.clone().map(|r| json!(r)).unwrap_or(Value::Null),
+            );
+            let _ = execute(
+                &st.pool,
+                "UPDATE approvals SET target_json=? WHERE id=?",
+                &[json!(Value::Object(target).to_string()), json!(id.clone())],
+            )
+            .await;
+        }
+        // target_pattern carries scope:<scope>@<expiry>[:<shell pattern>],
+        // target_path the exact file / directory / workspace
+        // root (NULL = capability-wide); see bridge grant docs.
+        // Lifetime binding: session grants drop the workspace
+        // binding (they die with the conversation/session),
+        // workspace grants drop the session/conversation
+        // binding (they survive into other conversations in
+        // the workspace), none keeps both. Lookup enforces the
+        // same rule from the encoded expiry (bridge).
+        let (session_id, conversation_id, workspace_id, worktree_id) = match resolved.expiry {
+            "session" => (
+                approval["session_id"].clone(),
+                approval["conversation_id"].clone(),
+                Value::Null,
+                Value::Null,
+            ),
+            "workspace"
+                if approval["workspace_id"]
+                    .as_str()
+                    .is_some_and(|w| !w.is_empty()) =>
+            {
+                (
+                    Value::Null,
+                    Value::Null,
+                    approval["workspace_id"].clone(),
+                    approval["worktree_id"].clone(),
+                )
+            }
+            _ => (
+                approval["session_id"].clone(),
+                approval["conversation_id"].clone(),
+                approval["workspace_id"].clone(),
+                approval["worktree_id"].clone(),
+            ),
+        };
         let grant = json!({
             "id": new_id(),
-            "session_id": approval["session_id"],
-            "conversation_id": approval["conversation_id"],
-            "workspace_id": approval["workspace_id"],
-            "worktree_id": approval["worktree_id"],
+            "session_id": session_id,
+            "conversation_id": conversation_id,
+            "workspace_id": workspace_id,
+            "worktree_id": worktree_id,
             "capability": approval["capability"],
-            "target_pattern": approval["target_json"].get("pattern").cloned().unwrap_or(Value::Null),
-            "target_path": approval["target_json"].get("path").cloned()
-                .filter(|v| !v.is_null())
-                .or_else(|| crate::bridge::extract_target_path(&approval["target_json"]["toolCall"]).map(|p| json!(p)))
-                .unwrap_or(Value::Null),
+            "target_pattern": resolved.target_pattern,
+            "target_path": resolved.target_path.map(|p| json!(p)).unwrap_or(Value::Null),
             "policy_revision": approval["policy_revision"],
             "created_by": body["decided_by"].as_str().unwrap_or("api"),
         });

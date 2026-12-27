@@ -1052,18 +1052,37 @@ breakdown line + any recovery note.
   then the 64,000 server default. Stale ACP usage from an earlier
   agent in the same conversation never overrides it — a profile
   set to 65536 must show 65,536, never 128,000.
-- Reload: the tab auto-reconnects with its session-stored API key
-  (sessionStorage only, never localStorage) and does not reopen
-  the ACP service dialog; explicit Disconnect opts out of
-  auto-connect. The conversation's selected profile and workspace
-  are restored (per-conversation selection in localStorage,
-  validated against server lists; server-bound workspace is the
-  fallback).
+- Reload: with **Remember connection on this device** checked
+  (default), the API key is kept in localStorage and reload, a
+  new tab and a browser restart all auto-reconnect without
+  reopening the ACP service dialog. Tradeoff: any script on
+  this origin could read a localStorage token — uncheck on a
+  shared machine, which keeps the key in tab sessionStorage
+  only (same-tab reload still reconnects; new tab/restart asks
+  again). Explicit Disconnect opts out of auto-connect and
+  forgets the remembered key; a 401 clears stored copies. A
+  host-supplied `apiKey` prop is never persisted. Storage is
+  per-origin: Vite dev, server-served and Tauri origins each
+  remember separately. The conversation's selected profile and
+  workspace are restored (per-conversation selection in
+  localStorage, validated against server lists; server-bound
+  workspace is the fallback; a selection invalid on the
+  connected server falls back in the UI without being
+  overwritten in storage). Before connecting, the dialog shows
+  the saved profile/workspace ids it will restore.
+- Approval cards show a one-line summary (capability · path ·
+  content size/lines or truncated command) with capability /
+  target / diffs / full raw input behind a collapsed **Review
+  details**; deciding collapses to a compact receipt.
+  **Always Allow (this workspace)** records a capability grant
+  scoped to the conversation/workspace (path-scoped for file
+  tools); revoke in Grants.
 - LI Mac check (L3/L7): select the oMLX profile with
-  `context_window_tokens` 65536 + a workspace, reload the page,
-  confirm no ACP dialog, same profile/workspace selected, ring
-  breakdown 65,536 / "profile context_window_tokens". Paste back
-  the breakdown line.
+  `context_window_tokens` 65536 + a workspace, reload the page
+  AND open a new tab, confirm no ACP dialog in either, same
+  profile/workspace selected, ring breakdown 65,536 /
+  "profile context_window_tokens". Paste back the breakdown
+  line.
 
 ## Background bash / dev servers (2026-12-27)
 

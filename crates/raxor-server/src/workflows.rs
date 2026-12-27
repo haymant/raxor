@@ -6309,6 +6309,8 @@ async fn execute_agent_task(
                     let capability = crate::bridge::capability_for_tool(&params);
                     let target_path =
                         crate::bridge::extract_target_path(&params["toolCall"]);
+                    let command =
+                        crate::bridge::extract_command(&params["toolCall"]);
                     let external_tool =
                         params["toolCall"]["toolCallId"].as_str().unwrap_or("").to_string();
                     let tool_row_id = format!(
@@ -6384,8 +6386,10 @@ async fn execute_agent_task(
                     // Scoped grant auto-approves with a durable row so
                     // the anchor exists either way (§15.9).
                     let grant = crate::bridge::find_grant(
-                        st, &session_record_id, workspace_id.as_deref(),
-                        &capability, target_path.as_deref()).await;
+                        st, &session_record_id, Some(conversation_id.as_str()),
+                        workspace_id.as_deref(),
+                        &capability, target_path.as_deref(),
+                        command.as_deref()).await;
                     if grant.is_some() {
                         if let Some(option) = crate::bridge::choose_permission_option(
                             &params["options"], "allow_once")
@@ -6432,6 +6436,13 @@ async fn execute_agent_task(
                         Some("waiting_gate"),
                     )
                     .await;
+                    let grant_root = crate::llm_tools::bound_root(
+                        st,
+                        workspace_id.as_deref(),
+                        worktree_id.as_deref(),
+                    )
+                    .await
+                    .map(|r| r.to_string_lossy().to_string());
                     let _ = crate::db::execute(&st.pool,
                         "INSERT INTO approvals (id, conversation_id, session_id, \
                          run_id, workflow_run_id, task_id, transition_execution_id, \
@@ -6445,7 +6456,16 @@ async fn execute_agent_task(
                           json!(capability),
                           json!(json!({"toolCall": params["toolCall"],
                               "options": params["options"],
-                              "path": target_path}).to_string()),
+                              "path": target_path,
+                              "command": command,
+                              "grantScope": crate::bridge::grant_scope_label(&capability),
+                              "grantRoot": grant_root,
+                              "defaultGrantScope": crate::bridge::default_grant_scope(
+                                  &capability, target_path.as_deref(),
+                                  command.as_deref(), grant_root.as_deref()),
+                              "scopeOptions": crate::bridge::grant_scope_options(
+                                  &capability, target_path.as_deref(),
+                                  grant_root.as_deref(), command.as_deref())}).to_string()),
                           workspace_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
                           worktree_id.clone().map(|w| json!(w)).unwrap_or(Value::Null),
                           json!(now_rfc3339())]).await;

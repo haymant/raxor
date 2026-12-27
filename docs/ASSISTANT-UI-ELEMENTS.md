@@ -11,8 +11,8 @@ Date: 2026-12-24. Source: https://www.assistant-ui.com/elements (151 elements, 1
 ## Verdict counts (151 elements)
 
 - Exploit now (already used): 26
-- Implemented this pass: 23
-- Defer (reason in row): 71
+- Implemented this pass: 25 (incl. 2026-12-27 reviewable-diff + syntax-highlighter approval upgrade)
+- Defer (reason in row): 69
 - Not required (discussion): 31
 
 Dependency boundary unchanged: assistant-ui deps only in `apps/raxor-ui`; `@raxor.ai/react` stays headless; styling replicated with `--rx-*` CSS variables, no Tailwind/shadcn import.
@@ -58,8 +58,8 @@ Draft restore (per-conversation, silent), agent-status pill + thinking/typing do
 | [Tool call](https://www.assistant-ui.com/elements/tool-call) | §4/§5 tool events | used | exploit now (already) | always-open card vs one-line disclosure trigger |
 | [Tool timeline](https://www.assistant-ui.com/elements/tool-timeline) | §10 | absent | defer | needs verb/target/file-stats projection from tool events |
 | [Terminal block](https://www.assistant-ui.com/elements/terminal-block) | §4 shell tools | absent→added | implemented this pass | dark ink panel + exit status; no streaming lines/ANSI/copy |
-| [Code diff](https://www.assistant-ui.com/elements/code-diff) | §8 workspace | absent→added | implemented this pass | tinted +/- lines when diff detected; no filename/+n −n header |
-| [Reviewable diff](https://www.assistant-ui.com/elements/reviewable-diff) | §9 approvals | absent | defer | per-hunk keep/discard needs durable gate design |
+| [Code diff](https://www.assistant-ui.com/elements/code-diff) | §8 workspace | implemented | implemented (2026-12-27 approval upgrade) | per-file header: path + new/modified/deleted badge + `+n −n`; tinted +/- lines (hljs diff) in approval preview for edit/patch/ACP diff blocks |
+| [Reviewable diff](https://www.assistant-ui.com/elements/reviewable-diff) | §9 approvals | implemented (read-only review) | implemented (2026-12-27 approval upgrade) | capped ~180px preview + Expand/Collapse, sticky approve/deny bar, one-line receipt after decision (details expandable); per-hunk keep/discard still needs durable gate design — decision stays whole-tool-call |
 | [File tree](https://www.assistant-ui.com/elements/file-tree) | §8/§10 | absent | defer | run-touched-files projection not emitted |
 | [Elicitation form](https://www.assistant-ui.com/elements/elicitation-form) | §4/§9 (proposed §3.8) | absent | defer | durable elicitation gate design pending |
 | [Server panel](https://www.assistant-ui.com/elements/mcp-server-panel) | §3 MCP | absent | defer | server does not expose MCP server inventory to UI |
@@ -111,7 +111,7 @@ Draft restore (per-conversation, silent), agent-status pill + thinking/typing do
 | [Subagent list](https://www.assistant-ui.com/elements/subagent-list) | §13 delegation deferred | absent | defer | child runs exist in schema (parent_run_id); no dispatch UI |
 | [Task card](https://www.assistant-ui.com/elements/task-card) | §13 delegation | absent | defer | nested transcript lanes; snippet-evidence only |
 | [Agent status](https://www.assistant-ui.com/elements/agent-status) | §5/§13 | absent→added | implemented this pass | pill: pulsing dots + tool/thinking label + elapsed |
-| [Approval card](https://www.assistant-ui.com/elements/approval-card) | §9 | used | exploit now (already) | REST-first decision ✓; no receipt state/icon tile/command panel |
+| [Approval card](https://www.assistant-ui.com/elements/approval-card) | §9 | used | exploit now (already) | REST-first decision ✓; summary header + write/diff preview, sticky actions, one-line receipt after decision (2026-12-27) |
 | [Option list](https://www.assistant-ui.com/elements/option-list) | §9 (proposed §3.8) | absent | defer | human-tool question gate design pending |
 | [Question flow](https://www.assistant-ui.com/elements/question-flow) | §9 (proposed) | absent | defer | multi-question receipt; design pending |
 | [Recommendation card](https://www.assistant-ui.com/elements/recommendation-card) | §9 | absent | defer | propose-change gate; confidence bars are decorative |
@@ -203,7 +203,7 @@ Draft restore (per-conversation, silent), agent-status pill + thinking/typing do
 | Element | ADR feature | RAXOR state | Verdict | Visual / functional gap |
 |---|---|---|---|---|
 | [Markdown text](https://www.assistant-ui.com/elements/markdown-text) | §14 | used | exploit now (already) | react-markdown primitive; no code-header copy button |
-| [Syntax highlighter](https://www.assistant-ui.com/elements/syntax-highlighter) | §14 | absent | defer | Prism; code blocks unhighlighted |
+| [Syntax highlighter](https://www.assistant-ui.com/elements/syntax-highlighter) | §14 | implemented | implemented (highlight.js, lazy) | markdown code + write-tool approval preview highlighted by file extension (123); unknown language degrades to plain text; not Prism/Shiki |
 | [Shiki highlighter](https://www.assistant-ui.com/elements/shiki-highlighter) | §14 | absent | defer | preferred by upstream; bundle cost to weigh |
 | [Mermaid diagram](https://www.assistant-ui.com/elements/mermaid-diagram) | §10 workflow | absent | defer | diagram rendering incl. Petri visualisation candidate |
 | [Generative UI](https://www.assistant-ui.com/elements/generative-ui) | §14 static-only decision | partial: data parts | defer | own table/spec/chart renderer; no vocabulary/actions |

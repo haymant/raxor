@@ -135,6 +135,117 @@ async fn fake_chat(State(shared): State<Shared>, Json(body): Json<Value>) -> Res
                 text_reply(&model, "edit done", 20, 6)
             }
         }
+        "write-two-model" => {
+            let user = body["messages"]
+                .as_array()
+                .and_then(|m| m.iter().rev().find(|m| m["role"] == "user"))
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if user.contains("patch notes") {
+                if results.is_empty() {
+                    tool_reply(
+                        &model,
+                        &[(
+                            "call_patch",
+                            "patch",
+                            json!({"patch": "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,2 +1,2 @@\n-hello needle\n+patched needle\n second line\n"}),
+                        )],
+                        10,
+                    )
+                } else {
+                    text_reply(&model, "patch done", 20, 6)
+                }
+            } else if user.contains("third") {
+                if results.is_empty() {
+                    tool_reply(
+                        &model,
+                        &[(
+                            "call_write3",
+                            "write",
+                            json!({"path": "third.txt", "content": "third\n"}),
+                        )],
+                        10,
+                    )
+                } else {
+                    text_reply(&model, "third write done", 20, 6)
+                }
+            } else if results.is_empty() {
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_write1",
+                        "write",
+                        json!({"path": "first.txt", "content": "first\n"}),
+                    )],
+                    10,
+                )
+            } else if results.len() == 1 {
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_write2",
+                        "write",
+                        json!({"path": "sub/second.txt", "content": "second\n"}),
+                    )],
+                    10,
+                )
+            } else {
+                text_reply(&model, "two writes done", 20, 6)
+            }
+        }
+        "scoped-write-model" => {
+            let user = body["messages"]
+                .as_array()
+                .and_then(|m| m.iter().rev().find(|m| m["role"] == "user"))
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if results.is_empty() {
+                let path = user
+                    .split("write-path:")
+                    .nth(1)
+                    .map(|p| p.trim().to_string())
+                    .unwrap_or_else(|| "scoped.txt".into());
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_scoped_write",
+                        "write",
+                        json!({"path": path, "content": "scoped\n"}),
+                    )],
+                    10,
+                )
+            } else if results[0].contains("denied") {
+                text_reply(&model, "scoped write denied", 20, 6)
+            } else {
+                text_reply(&model, "scoped write done", 20, 6)
+            }
+        }
+        "scoped-bash-model" => {
+            let user = body["messages"]
+                .as_array()
+                .and_then(|m| m.iter().rev().find(|m| m["role"] == "user"))
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if results.is_empty() {
+                let command = user
+                    .split("bash-cmd:")
+                    .nth(1)
+                    .map(|c| c.trim().to_string())
+                    .unwrap_or_else(|| "echo scoped".into());
+                tool_reply(
+                    &model,
+                    &[("call_scoped_bash", "bash", json!({"command": command}))],
+                    10,
+                )
+            } else if results[0].contains("denied") {
+                text_reply(&model, "scoped bash denied", 20, 6)
+            } else {
+                text_reply(&model, "scoped bash done", 20, 6)
+            }
+        }
         "bash-model" => {
             if results.is_empty() {
                 tool_reply(
@@ -630,6 +741,38 @@ async fn decide(app: &Router, token: &str, approval_id: &str, decision: &str) {
     assert_eq!(s, StatusCode::OK, "{v}");
 }
 
+async fn decide_body(
+    app: &Router,
+    token: &str,
+    approval_id: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    call(
+        app,
+        "POST",
+        &format!("/api/v1/approvals/{approval_id}/decision"),
+        token,
+        Some(body),
+    )
+    .await
+}
+
+async fn decide_scoped(
+    app: &Router,
+    token: &str,
+    approval_id: &str,
+    grant_scope: &str,
+    grant_pattern: Option<&str>,
+) {
+    let mut body = json!({"decision": "always_allow", "grant_scope": grant_scope});
+    if let Some(pattern) = grant_pattern {
+        body["grant_pattern"] = json!(pattern);
+    }
+    let (s, v) = decide_body(app, token, approval_id, body).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["target_json"]["grant_scope"], json!(grant_scope), "{v}");
+}
+
 // ---------- tests ----------
 
 #[tokio::test(flavor = "multi_thread")]
@@ -655,7 +798,7 @@ async fn read_tool_loop_streams_persists_and_records_usage_per_turn() {
         "hello needle",
         "read done",
         "RUN_FINISHED",
-        "\"offered\":[\"read\",\"write\",\"edit\",\"grep\",\"glob\",\"bash\"]",
+        "\"offered\":[\"read\",\"write\",\"edit\",\"patch\",\"grep\",\"glob\",\"bash\"]",
     ] {
         assert!(raw.contains(needle), "missing {needle} in {raw}");
     }
@@ -664,7 +807,7 @@ async fn read_tool_loop_streams_persists_and_records_usage_per_turn() {
         let rec = shared.lock().unwrap();
         assert_eq!(rec.chat_bodies.len(), 2);
         let tools = rec.chat_bodies[0]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 7);
         assert_eq!(rec.chat_bodies[0]["tool_choice"], json!("auto"));
         let msgs = rec.chat_bodies[1]["messages"].as_array().unwrap();
         let tool_msg = msgs.iter().find(|m| m["role"] == "tool").unwrap();
@@ -812,6 +955,481 @@ async fn edit_approval_denied_approved_and_always_allow_grant() {
     .await
     .unwrap();
     assert!(pending.is_empty(), "{pending:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn always_allow_grant_covers_other_files_and_patch() {
+    // LI 2026-12-27: Always Allow on one fs.write re-asked for
+    // every other file (grant target was the exact file). The
+    // grant is the capability in this workspace/conversation.
+    let (app, token, state, dir) = setup().await;
+    let (base_url, _shared) = spawn_fake_provider().await;
+    create_profile(
+        &app,
+        &token,
+        "write-llm",
+        &base_url,
+        "write-two-model",
+        json!({}),
+    )
+    .await;
+    let (conv, ws) = workspace_conversation(&app, &token, &dir).await;
+    let ws_root = std::fs::canonicalize(&ws)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+
+    let handle = chat_spawn(
+        app.clone(),
+        token.clone(),
+        conv.clone(),
+        "run-write-two".into(),
+        "write-llm".into(),
+        "write two files".into(),
+    );
+    let approval = wait_pending_approval(&state, &conv).await;
+    assert_eq!(approval["capability"], json!("fs.write"));
+    // Card can label the Always-Allow scope honestly.
+    assert_eq!(
+        approval["target_json"]["grantScope"],
+        json!("fs.write in this workspace/conversation")
+    );
+    assert_eq!(approval["target_json"]["grantRoot"], json!(ws_root));
+    assert!(approval["target_json"]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("first.txt"));
+    decide(
+        &app,
+        &token,
+        approval["id"].as_str().unwrap(),
+        "always_allow",
+    )
+    .await;
+    let raw = handle.await.unwrap();
+    assert!(raw.contains("two writes done"), "{raw}");
+    // Second write (different file, subdir) auto-granted: no re-ask.
+    assert!(raw.contains("raxor.approval.auto_granted"), "{raw}");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("first.txt")).unwrap(),
+        "first\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("sub/second.txt")).unwrap(),
+        "second\n"
+    );
+    let grants = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT * FROM capability_grants WHERE capability = 'fs.write'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    assert_eq!(grants[0]["target_path"], json!(ws_root), "{grants:?}");
+
+    // Legacy exact-file grant (pre-fix shape) is widened at
+    // lookup: a third file still auto-grants, no migration.
+    raxor_server::db::execute(
+        &state.pool,
+        "UPDATE capability_grants SET target_path = ?, target_pattern = NULL",
+        &[json!(ws.join("first.txt").to_string_lossy())],
+    )
+    .await
+    .unwrap();
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-write-third",
+        "write-llm",
+        "write third",
+    )
+    .await;
+    assert!(raw.contains("third write done"), "{raw}");
+    assert!(raw.contains("raxor.approval.auto_granted"), "{raw}");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("third.txt")).unwrap(),
+        "third\n"
+    );
+
+    // The same fs.write grant covers the patch builtin.
+    let raw = chat(&app, &token, &conv, "run-patch", "write-llm", "patch notes").await;
+    assert!(raw.contains("patch done"), "{raw}");
+    assert!(raw.contains("raxor.approval.auto_granted"), "{raw}");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("notes.txt")).unwrap(),
+        "patched needle\nsecond line\n"
+    );
+    let pending = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT id FROM approvals WHERE status = 'pending'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(pending.is_empty(), "{pending:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_grants_exact_directory_workspace_ladder() {
+    // LI 2026-12-27: Always Allow scope is chosen per approval:
+    // exact file -> directory /* -> workspace * -> capability.
+    // Write defaults to directory; exact/directory grants expire
+    // with the session/conversation, workspace grants bind to
+    // the workspace.
+    let (app, token, state, dir) = setup().await;
+    let (base_url, _shared) = spawn_fake_provider().await;
+    create_profile(
+        &app,
+        &token,
+        "scoped-write-llm",
+        &base_url,
+        "scoped-write-model",
+        json!({}),
+    )
+    .await;
+    let (conv, ws) = workspace_conversation(&app, &token, &dir).await;
+    let ws_root = std::fs::canonicalize(&ws)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let write = |run: &str, path: &str| {
+        chat_spawn(
+            app.clone(),
+            token.clone(),
+            conv.clone(),
+            run.into(),
+            "scoped-write-llm".into(),
+            format!("write-path:{path}"),
+        )
+    };
+
+    // 1. Exact: scopeOptions offer the ladder, write defaults
+    // to directory, an invalid scope is a 400 that leaves the
+    // approval pending.
+    let handle = write("run-scoped-1", "sub/first.txt");
+    let approval = wait_pending_approval(&state, &conv).await;
+    let options = approval["target_json"]["scopeOptions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let scopes: Vec<&str> = options
+        .iter()
+        .map(|o| o["scope"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        scopes,
+        ["exact", "directory", "workspace", "capability"],
+        "{options:?}"
+    );
+    assert_eq!(
+        approval["target_json"]["defaultGrantScope"],
+        json!("directory")
+    );
+    let directory_option = &options[1];
+    assert_eq!(directory_option["default"], json!(true));
+    assert_eq!(directory_option["expiry"], json!("session"));
+    assert!(
+        directory_option["pattern"]
+            .as_str()
+            .unwrap()
+            .ends_with("/sub/*"),
+        "{directory_option}"
+    );
+    assert_eq!(options[2]["expiry"], json!("workspace"));
+    let approval_id = approval["id"].as_str().unwrap().to_string();
+    let (s, v) = decide_body(
+        &app,
+        &token,
+        &approval_id,
+        json!({"decision": "always_allow", "grant_scope": "everywhere"}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let still_pending = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT id FROM approvals WHERE id = ? AND status = 'pending'",
+        &[json!(approval_id)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(still_pending.len(), 1, "bad scope must not decide");
+    decide_scoped(&app, &token, &approval_id, "exact", None).await;
+    let raw = handle.await.unwrap();
+    assert!(raw.contains("scoped write done"), "{raw}");
+
+    // Exact matches only the same file.
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-scoped-2",
+        "scoped-write-llm",
+        "write-path:sub/first.txt",
+    )
+    .await;
+    assert!(raw.contains("scoped write done"), "{raw}");
+    assert!(raw.contains("raxor.approval.auto_granted"), "{raw}");
+
+    // 2. A sibling re-asks; grant directory /* there.
+    let handle = write("run-scoped-3", "sub/sibling.txt");
+    let approval = wait_pending_approval(&state, &conv).await;
+    decide_scoped(
+        &app,
+        &token,
+        approval["id"].as_str().unwrap(),
+        "directory",
+        None,
+    )
+    .await;
+    assert!(handle.await.unwrap().contains("scoped write done"));
+
+    // Directory matches siblings (and below), not elsewhere.
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-scoped-4",
+        "scoped-write-llm",
+        "write-path:sub/another.txt",
+    )
+    .await;
+    assert!(raw.contains("raxor.approval.auto_granted"), "{raw}");
+    let handle = write("run-scoped-5", "elsewhere.txt");
+    let approval = wait_pending_approval(&state, &conv).await;
+    decide_scoped(
+        &app,
+        &token,
+        approval["id"].as_str().unwrap(),
+        "workspace",
+        None,
+    )
+    .await;
+    assert!(handle.await.unwrap().contains("scoped write done"));
+
+    // 3. Workspace matches everywhere under the root.
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-scoped-6",
+        "scoped-write-llm",
+        "write-path:deep/nested/x.txt",
+    )
+    .await;
+    assert!(raw.contains("scoped write done"), "{raw}");
+    assert!(raw.contains("raxor.approval.auto_granted"), "{raw}");
+
+    // Stored grants: scope+expiry encoded, bindings per expiry.
+    let grants = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT * FROM capability_grants WHERE capability = 'fs.write' \
+         ORDER BY created_at",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(grants.len(), 3, "{grants:?}");
+    assert_eq!(grants[0]["target_pattern"], json!("scope:exact@session"));
+    assert!(grants[0]["target_path"]
+        .as_str()
+        .unwrap()
+        .ends_with("sub/first.txt"));
+    assert_eq!(grants[0]["workspace_id"], Value::Null, "{grants:?}");
+    assert_eq!(grants[0]["conversation_id"], json!(conv));
+    assert_eq!(
+        grants[1]["target_pattern"],
+        json!("scope:directory@session")
+    );
+    assert!(grants[1]["target_path"].as_str().unwrap().ends_with("/sub"));
+    assert_eq!(
+        grants[2]["target_pattern"],
+        json!("scope:workspace@workspace")
+    );
+    assert_eq!(grants[2]["target_path"], json!(ws_root));
+    assert_eq!(grants[2]["conversation_id"], Value::Null, "{grants:?}");
+    assert!(grants[2]["workspace_id"].is_string(), "{grants:?}");
+
+    // Grants are visible and revocable through the entity API:
+    // revoking the workspace grant makes a new write re-ask
+    // (exact/directory grants do not cover it).
+    let (s, listed) = call(&app, "GET", "/api/v1/capability-grants", &token, None).await;
+    assert_eq!(s, StatusCode::OK, "{listed}");
+    let listed_text = listed.to_string();
+    assert!(
+        listed_text.contains("scope:workspace@workspace"),
+        "{listed}"
+    );
+    let workspace_grant_id = grants[2]["id"].as_str().unwrap();
+    let (s, v) = call(
+        &app,
+        "PATCH",
+        &format!("/api/v1/capability-grants/{workspace_grant_id}"),
+        &token,
+        Some(json!({"revoked_at": "2999-01-01T00:00:00Z",
+                    "revoked_reason": "test revoke"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let handle = write("run-scoped-7", "deep/nested/y.txt");
+    let approval = wait_pending_approval(&state, &conv).await;
+    decide(&app, &token, approval["id"].as_str().unwrap(), "deny").await;
+    assert!(handle.await.unwrap().contains("scoped write denied"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_shell_grants_exact_prefix_and_capability() {
+    // Shell ladder: exact command -> command-prefix pattern
+    // (default) -> any in workspace -> capability-wide. A
+    // prefix grant never covers a chained command.
+    let (app, token, state, dir) = setup().await;
+    let (base_url, _shared) = spawn_fake_provider().await;
+    create_profile(
+        &app,
+        &token,
+        "scoped-bash-llm",
+        &base_url,
+        "scoped-bash-model",
+        json!({}),
+    )
+    .await;
+    let (conv, _ws) = workspace_conversation(&app, &token, &dir).await;
+    let bash = |run: &str, command: &str| {
+        chat_spawn(
+            app.clone(),
+            token.clone(),
+            conv.clone(),
+            run.into(),
+            "scoped-bash-llm".into(),
+            format!("bash-cmd:{command}"),
+        )
+    };
+
+    // Suggested prefix for a subcommand tool; deny so npm
+    // itself never runs.
+    let handle = bash("run-shell-1", "npm run build");
+    let approval = wait_pending_approval(&state, &conv).await;
+    assert_eq!(approval["capability"], json!("shell.exec"));
+    assert_eq!(
+        approval["target_json"]["defaultGrantScope"],
+        json!("directory"),
+        "{approval}"
+    );
+    let options = approval["target_json"]["scopeOptions"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let by_scope = |scope: &str| {
+        options
+            .iter()
+            .find(|o| o["scope"] == scope)
+            .unwrap_or_else(|| panic!("no {scope} option in {options:?}"))
+            .clone()
+    };
+    assert_eq!(by_scope("exact")["pattern"], json!("npm run build"));
+    assert_eq!(by_scope("directory")["pattern"], json!("npm run *"));
+    assert_eq!(by_scope("directory")["default"], json!(true));
+    assert_eq!(by_scope("workspace")["pattern"], json!("*"));
+    assert_eq!(by_scope("capability")["pattern"], json!("*"));
+    decide(&app, &token, approval["id"].as_str().unwrap(), "deny").await;
+    assert!(handle.await.unwrap().contains("scoped bash denied"));
+
+    // Default decision (no grant_scope) = command-prefix:
+    // `echo scoped one` remembers `echo scoped *` for this session.
+    let handle = bash("run-shell-2", "echo scoped one");
+    let approval = wait_pending_approval(&state, &conv).await;
+    decide(
+        &app,
+        &token,
+        approval["id"].as_str().unwrap(),
+        "always_allow",
+    )
+    .await;
+    assert!(handle.await.unwrap().contains("scoped bash done"));
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-shell-3",
+        "scoped-bash-llm",
+        "bash-cmd:echo scoped two",
+    )
+    .await;
+    assert!(raw.contains("scoped bash done"), "{raw}");
+    assert!(raw.contains("raxor.approval.auto_granted"), "{raw}");
+
+    // The prefix does not cover chaining; grant that exact
+    // chained command instead.
+    let handle = bash("run-shell-4", "echo scoped three; echo chained");
+    let approval = wait_pending_approval(&state, &conv).await;
+    decide_scoped(
+        &app,
+        &token,
+        approval["id"].as_str().unwrap(),
+        "exact",
+        None,
+    )
+    .await;
+    assert!(handle.await.unwrap().contains("scoped bash done"));
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-shell-5",
+        "scoped-bash-llm",
+        "bash-cmd:echo scoped three; echo chained",
+    )
+    .await;
+    assert!(raw.contains("raxor.approval.auto_granted"), "{raw}");
+
+    // A different program re-asks; capability covers any shell
+    // command in the conversation/session scope.
+    let handle = bash("run-shell-6", "printf hi");
+    let approval = wait_pending_approval(&state, &conv).await;
+    decide_scoped(
+        &app,
+        &token,
+        approval["id"].as_str().unwrap(),
+        "capability",
+        None,
+    )
+    .await;
+    assert!(handle.await.unwrap().contains("scoped bash done"));
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-shell-7",
+        "scoped-bash-llm",
+        "bash-cmd:printf again",
+    )
+    .await;
+    assert!(raw.contains("scoped bash done"), "{raw}");
+    assert!(raw.contains("raxor.approval.auto_granted"), "{raw}");
+
+    let grants = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT * FROM capability_grants WHERE capability = 'shell.exec' \
+         ORDER BY created_at",
+        &[],
+    )
+    .await
+    .unwrap();
+    let patterns: Vec<&str> = grants
+        .iter()
+        .map(|g| g["target_pattern"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        patterns,
+        [
+            "scope:directory@session:echo scoped *",
+            "scope:exact@session:echo scoped three; echo chained",
+            "scope:capability@workspace:*",
+        ],
+        "{grants:?}"
+    );
+    assert_eq!(grants[2]["target_path"], Value::Null, "{grants:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

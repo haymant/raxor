@@ -117,7 +117,13 @@ export function CodeBlock({ code, language, className }: {
     loadHljs().then((hljs) => {
       if (!live || !hljs.getLanguage(lang)) return;
       try {
-        setHtml(hljs.highlight(code, { language: lang }).value);
+        let value = hljs.highlight(code, { language: lang }).value;
+        // Diff +/- spans render display:block (full-width tint);
+        // drop the newline after them or it adds a blank line.
+        if (lang === "diff")
+          value = value.replace(
+            /(hljs-(?:addition|deletion)">[^<]*<\/span>)\n/g, "$1");
+        setHtml(value);
       } catch { /* plain-text fallback */ }
     }).catch(() => undefined);
     return () => { live = false; };
