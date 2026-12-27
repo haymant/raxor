@@ -194,7 +194,8 @@ tools) that later matching calls reuse with an
 `raxor.approval.auto_granted` note. Denied/timed-out calls return
 an error tool result so the model can adapt; they never execute.
 Approval wait (default cap 3600s) does not consume the execution
-deadline (chat 300s, workflow transition timeout). If
+deadline (chat: profile `execution_deadline_secs`, default 1800s;
+workflow: transition timeout). If
 raxor-server restarts while a chat approval is pending, the loop
 task is gone: the approval row remains decidable but nothing
 resumes that run (re-send the prompt) — the same in-process limit
@@ -221,22 +222,66 @@ are not supported yet.
 
 `llm_tools_json` fields (all optional): `enabled` (default true),
 `builtin` (array subset, `"all"`, or `"none"`), `mcp_servers`,
-`max_turns` (default 25, model turns), `max_tool_calls` (default
-100), `context_budget_chars` (default 200000),
-`tool_result_max_chars` (default 30000), `bash_timeout_ms`
-(default 120000), `approval_timeout_secs` (default 3600).
-Unknown keys/tools and out-of-range values are rejected at save
-time. Hitting a cap fails the run visibly
-(`llm_iteration_cap`); pending calls at the turn cap are not
-executed. When the estimated context exceeds the budget,
-compaction is deterministic (no LLM summary): older tool results
-become labelled head excerpts, older prose is truncated with a
-label, and oldest message groups (assistant tool_calls + their
-results together) drop behind a labelled summary message; the
-event surfaces as a `raxor.compaction` note in chat and a
-`ContextCompacted` workflow event. Usage is recorded per provider
-request (`request_order` = turn); the workflow output aggregate
-is present only when every turn reported usage.
+`max_turns` (default **60**, model turns), `max_tool_calls`
+(default 300), `execution_deadline_secs` (default **1800**, whole
+chat run, approval waits excluded), `per_turn_timeout_secs`
+(default **600**, one provider response), `context_window_tokens`
+(default 64000), `compaction_trigger_percent` (default 80),
+`compaction_enabled` (default true), `output_reserve_tokens`
+(default 4096), `max_retries` (default 2), `context_budget_chars`
+(legacy explicit cap), `tool_result_max_chars` (default 30000),
+`bash_timeout_ms` (default 120000), `approval_timeout_secs`
+(default 3600). All are per-profile and editable in the profile
+editor; unknown keys/tools and out-of-range values are rejected at
+save time. Workflow `agent_task` runs keep the transition timeout
+as their execution cap; the autonomous reviser keeps its bound.
+
+Timeout and cap stops are human and **resumable**: progress (text,
+tool parts, approvals) stays in the conversation, the error says
+which limit was hit and how to raise it, and a Continue button /
+sending "continue" resumes in a fresh run. Pending calls at the
+turn cap are not executed.
+
+Best-practice choices (2026-12-27):
+
+- **Loop / no-progress detection**: an identical tool call returning
+  an identical result 3 times injects a labelled nudge to change
+  approach; 5 times stops resumably. Three consecutive all-error
+  tool turns nudge; five stop resumably.
+- **Tool-result truncation**: head+tail (70/30) with a labelled
+  elision, so structure and trailing errors both survive.
+- **Context budget allocation**: output tokens are reserved first
+  (`output_reserve_tokens`), then the trigger percent applies to
+  the usable input window; an explicitly set legacy
+  `context_budget_chars` caps it further. Estimation is ~4
+  chars/token, labelled as an estimate.
+- **Structured compaction** (OpenCode format): at the trigger,
+  older messages are replaced by one labelled summary with
+  headings Objective / Requirements / Decisions / Work State
+  (Completed / Active / Blocked) / Next Move / Relevant Files /
+  Important Context. Recent turns stay verbatim (last 6 messages,
+  expanded to the whole last user turn within 40% of the trigger).
+  The summarizer is the same provider; on failure or invalid shape
+  a deterministic structured fallback (mechanically extracted
+  objective/requirements/tool calls/errors/files) is used and
+  labelled as such. Provenance (method, messages compacted, chars
+  before/after, trigger) rides in the summary header, the chat
+  `raxor.compaction` note (expandable summary), the Petri
+  compaction transition (context version unchanged, provenance
+  append), and workflow `ContextCompacted` events. Exact prior
+  tool outputs are not retained — the model re-reads files.
+- **Prompt-cache-friendly prefix stability**: system instructions
+  and the tools note are fixed at run start (no timestamps/random
+  ids), tool definitions are sorted by name, and history order is
+  append-only between compactions.
+- **Retry/backoff**: transient provider errors (429/5xx/transport)
+  retry per turn with exponential backoff + jitter
+  (`max_retries`, default 2), only when nothing was emitted that
+  turn, so a retry never duplicates text or tool calls. Retries
+  surface as `raxor.retry` notes. Auth/config errors never retry.
+- **Token accounting**: usage is recorded per provider request
+  (`request_order` = turn; compaction summarizer = order 0);
+  absent usage stays unknown, never estimated or zero-filled.
 
 Example profile with tools + one MCP server:
 
@@ -252,7 +297,7 @@ POST /api/v1/profiles
   "llm_tools_json": {
     "enabled": true,
     "builtin": ["read", "write", "edit", "grep", "glob", "bash"],
-    "max_turns": 25,
+    "max_turns": 60,
     "mcp_servers": [
       {"name": "fs", "command": "mcp-server-filesystem", "args": ["."],
        "env": {"TOKEN": "env:MY_MCP_TOKEN"}}
@@ -262,7 +307,9 @@ POST /api/v1/profiles
 ```
 
 The profile editor exposes the same surface: enable checkbox,
-builtin tool checkboxes, max turns, and the MCP servers JSON.
+builtin tool checkboxes, max turns, execution/per-turn deadlines,
+context window + compaction trigger/enable, max retries, and the
+MCP servers JSON.
 
 ## Usage accounting
 
@@ -292,8 +339,9 @@ derived (no pricing table).
   do not apply; an LLM chat run uses the bounded persisted history
   described above.
 - A provider that ignores `stream: true` and answers one JSON
-  body is read whole (tool calls included). Chat runs have a 300s
-  execution ceiling (approval waits excluded);
+  body is read whole (tool calls included). Chat runs use the
+  profile execution deadline (default 1800s, approval waits
+  excluded);
   `POST /runs/{id}/cancel` aborts the loop. Workflow tasks use
   the transition timeout the same way.
 - `bash`/MCP are not OS-sandboxed (see above); grep is literal

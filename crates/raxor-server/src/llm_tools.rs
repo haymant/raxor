@@ -106,7 +106,24 @@ pub struct LlmToolsConfig {
     pub mcp_servers: Vec<McpServerConfig>,
     pub max_turns: usize,
     pub max_tool_calls: usize,
+    /// Whole-run execution deadline for chat runs (approval waits
+    /// excluded). Workflow agent_task runs keep the transition
+    /// timeout as their cap; autonomous reviser keeps its bound.
+    pub execution_deadline_secs: u64,
+    /// Single provider-turn timeout (one model response).
+    pub per_turn_timeout_secs: u64,
     pub context_budget_chars: usize,
+    /// True only when context_budget_chars was set explicitly;
+    /// otherwise the window/trigger pair below governs.
+    pub context_budget_explicit: bool,
+    pub context_window_tokens: usize,
+    pub compaction_trigger_percent: usize,
+    pub compaction_enabled: bool,
+    /// Transient provider-error retries per turn (backoff).
+    pub max_retries: usize,
+    /// Output tokens reserved from the context window when
+    /// computing the compaction trigger (budget allocation).
+    pub output_reserve_tokens: usize,
     pub tool_result_max_chars: usize,
     pub bash_timeout_ms: u64,
     pub approval_timeout_secs: u64,
@@ -118,12 +135,43 @@ impl Default for LlmToolsConfig {
             enabled: true,
             builtin: BUILTIN_TOOLS.iter().map(|s| s.to_string()).collect(),
             mcp_servers: Vec::new(),
-            max_turns: 25,
-            max_tool_calls: 100,
+            max_turns: 60,
+            max_tool_calls: 300,
+            execution_deadline_secs: 1800,
+            per_turn_timeout_secs: 600,
             context_budget_chars: 200_000,
+            context_budget_explicit: false,
+            context_window_tokens: 64_000,
+            compaction_trigger_percent: 80,
+            compaction_enabled: true,
+            max_retries: 2,
+            output_reserve_tokens: 4096,
             tool_result_max_chars: 30_000,
             bash_timeout_ms: 120_000,
             approval_timeout_secs: 3600,
+        }
+    }
+}
+
+impl LlmToolsConfig {
+    /// Estimated chars (~4/token) at which structured compaction
+    /// triggers: trigger% of the configured context window, capped
+    /// by an explicitly-set legacy char budget when present.
+    pub fn compaction_trigger_chars(&self) -> usize {
+        // Budget allocation: reserve output tokens first, then the
+        // trigger percent applies to the usable input window.
+        let usable_tokens = self
+            .context_window_tokens
+            .saturating_sub(self.output_reserve_tokens)
+            .max(1_000);
+        let window_chars = usable_tokens
+            .saturating_mul(4)
+            .saturating_mul(self.compaction_trigger_percent)
+            / 100;
+        if self.context_budget_explicit {
+            window_chars.min(self.context_budget_chars)
+        } else {
+            window_chars
         }
     }
 }
@@ -185,7 +233,14 @@ pub fn parse_tools_config(raw: Option<&Value>) -> Result<LlmToolsConfig, String>
                 | "mcpServers"
                 | "max_turns"
                 | "max_tool_calls"
+                | "execution_deadline_secs"
+                | "per_turn_timeout_secs"
                 | "context_budget_chars"
+                | "context_window_tokens"
+                | "compaction_trigger_percent"
+                | "compaction_enabled"
+                | "max_retries"
+                | "output_reserve_tokens"
                 | "tool_result_max_chars"
                 | "bash_timeout_ms"
                 | "approval_timeout_secs"
@@ -315,8 +370,47 @@ pub fn parse_tools_config(raw: Option<&Value>) -> Result<LlmToolsConfig, String>
             });
         }
     }
-    cfg.max_turns = bounded_usize(obj, "max_turns", cfg.max_turns, 1..=100)?;
-    cfg.max_tool_calls = bounded_usize(obj, "max_tool_calls", cfg.max_tool_calls, 1..=500)?;
+    cfg.max_turns = bounded_usize(obj, "max_turns", cfg.max_turns, 1..=500)?;
+    cfg.max_tool_calls = bounded_usize(obj, "max_tool_calls", cfg.max_tool_calls, 1..=2000)?;
+    cfg.execution_deadline_secs = bounded_usize(
+        obj,
+        "execution_deadline_secs",
+        cfg.execution_deadline_secs as usize,
+        5..=86_400,
+    )? as u64;
+    cfg.per_turn_timeout_secs = bounded_usize(
+        obj,
+        "per_turn_timeout_secs",
+        cfg.per_turn_timeout_secs as usize,
+        1..=86_400,
+    )? as u64;
+    if let Some(enabled) = obj.get("compaction_enabled").filter(|v| !v.is_null()) {
+        cfg.compaction_enabled = enabled
+            .as_bool()
+            .ok_or_else(|| "llm_tools.compaction_enabled must be a boolean".to_string())?;
+    }
+    cfg.context_window_tokens = bounded_usize(
+        obj,
+        "context_window_tokens",
+        cfg.context_window_tokens,
+        4_000..=2_000_000,
+    )?;
+    cfg.compaction_trigger_percent = bounded_usize(
+        obj,
+        "compaction_trigger_percent",
+        cfg.compaction_trigger_percent,
+        50..=95,
+    )?;
+    cfg.max_retries = bounded_usize(obj, "max_retries", cfg.max_retries, 0..=5)?;
+    cfg.output_reserve_tokens = bounded_usize(
+        obj,
+        "output_reserve_tokens",
+        cfg.output_reserve_tokens,
+        256..=128_000,
+    )?;
+    cfg.context_budget_explicit = obj
+        .get("context_budget_chars")
+        .is_some_and(|v| !v.is_null());
     cfg.context_budget_chars = bounded_usize(
         obj,
         "context_budget_chars",
@@ -739,7 +833,12 @@ impl PreparedTools {
         self.defs.is_empty()
     }
     pub fn provider_tools(&self) -> Vec<Value> {
-        self.defs.iter().map(|d| d.provider_json()).collect()
+        // Sorted by name: stable tool-definition prefix across
+        // turns/runs (prompt-cache friendly), independent of
+        // config/MCP discovery order.
+        let mut defs: Vec<&ToolDef> = self.defs.iter().collect();
+        defs.sort_by(|a, b| a.name.cmp(&b.name));
+        defs.iter().map(|d| d.provider_json()).collect()
     }
     pub fn tool_names(&self) -> Vec<String> {
         self.defs.iter().map(|d| d.name.clone()).collect()
@@ -2028,6 +2127,392 @@ pub fn compact_messages(messages: &mut Vec<Value>, budget_chars: usize) -> Optio
     ))
 }
 
+// ---------- structured context compaction (OpenCode format) ----------
+
+pub const COMPACTION_HEADINGS: [&str; 10] = [
+    "Objective",
+    "Requirements",
+    "Decisions",
+    "Work State",
+    "Completed",
+    "Active",
+    "Blocked",
+    "Next Move",
+    "Relevant Files",
+    "Important Context",
+];
+
+pub fn estimate_context_chars(messages: &[Value]) -> usize {
+    messages.iter().map(message_chars).sum()
+}
+
+/// A usable structured summary carries every heading (markdown
+/// hashes/bold tolerated) and some body text.
+pub fn structured_summary_valid(text: &str) -> bool {
+    if text.trim().len() < 80 {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    COMPACTION_HEADINGS
+        .iter()
+        .all(|h| lower.contains(&h.to_lowercase()))
+}
+
+fn excerpt(text: &str, cap: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= cap {
+        flat
+    } else {
+        format!("{}…", flat.chars().take(cap).collect::<String>())
+    }
+}
+
+/// Deterministic structured summary (fallback when the LLM
+/// summarizer fails or returns an invalid shape): facts extracted
+/// mechanically from the messages being compacted — first user
+/// objective, user requirements, tool calls completed, error
+/// results as blocked, file paths from tool arguments. Labelled
+/// deterministic; never presented as an LLM summary.
+pub fn deterministic_structured_summary(head: &[Value]) -> String {
+    let users: Vec<String> = head
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str().map(|t| excerpt(t, 300)))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut completed: Vec<String> = Vec::new();
+    let mut blocked: Vec<String> = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    for m in head {
+        if let Some(calls) = m["tool_calls"].as_array() {
+            for call in calls {
+                let name = call["function"]["name"].as_str().unwrap_or("tool");
+                let args = call["function"]["arguments"].as_str().unwrap_or("{}");
+                completed.push(format!("{name}({})", excerpt(args, 120)));
+                if let Ok(v) = serde_json::from_str::<Value>(args) {
+                    for key in ["path", "file", "cwd"] {
+                        if let Some(p) = v[key].as_str() {
+                            if !files.iter().any(|f| f == p) {
+                                files.push(p.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if m["role"] == "tool" {
+            if let Some(content) = m["content"].as_str() {
+                let lower = content.to_lowercase();
+                if lower.contains("error")
+                    || lower.contains("denied")
+                    || lower.contains("failed")
+                    || lower.contains("timed out")
+                {
+                    blocked.push(format!(
+                        "{}: {}",
+                        m["name"].as_str().unwrap_or("tool"),
+                        excerpt(content, 160)
+                    ));
+                }
+            }
+        }
+    }
+    let last_assistant = head
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "assistant")
+        .and_then(|m| m["content"].as_str())
+        .map(|t| excerpt(t, 300))
+        .filter(|t| !t.is_empty());
+    let bullet = |items: &[String], empty: &str| -> String {
+        if items.is_empty() {
+            format!("- {empty}")
+        } else {
+            items
+                .iter()
+                .take(20)
+                .map(|i| format!("- {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    };
+    format!(
+        "Objective\n- {}\nRequirements\n{}\nDecisions\n- (none recorded deterministically)\n\
+         Work State\nCompleted\n{}\nActive\n- {}\nBlocked\n{}\n\
+         Next Move\n1. Continue the task from the retained recent messages; re-read files with tools when exact contents matter.\n\
+         Relevant Files\n{}\nImportant Context\n- Deterministic compaction fallback: {} older message(s) summarized mechanically (no LLM summary); exact tool outputs were not retained.",
+        users.first().cloned().unwrap_or_else(|| "(not recorded)".into()),
+        bullet(&users, "(none recorded)"),
+        bullet(&completed, "(no tool calls recorded)"),
+        last_assistant.unwrap_or_else(|| "(in progress)".into()),
+        bullet(&blocked, "(none)"),
+        bullet(&files, "(none recorded)"),
+        head.len(),
+    )
+}
+
+fn render_transcript(head: &[Value]) -> String {
+    let mut out = String::new();
+    for m in head {
+        let role = m["role"].as_str().unwrap_or("?");
+        if let Some(content) = m["content"].as_str() {
+            if !content.trim().is_empty() {
+                out.push_str(&format!("[{role}] {}\n", excerpt(content, 2000)));
+            }
+        }
+        if let Some(calls) = m["tool_calls"].as_array() {
+            for call in calls {
+                out.push_str(&format!(
+                    "[tool_call {}] {}\n",
+                    call["function"]["name"].as_str().unwrap_or("tool"),
+                    excerpt(call["function"]["arguments"].as_str().unwrap_or(""), 300)
+                ));
+            }
+        }
+        if out.len() > 100_000 {
+            out.push_str("[transcript truncated for summarizer]\n");
+            break;
+        }
+    }
+    out
+}
+
+async fn summarize_with_llm(
+    cfg: &LlmConfig,
+    head: &[Value],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(String, Option<LlmUsage>), String> {
+    let prompt = format!(
+        "Summarize the conversation transcript below for context compaction. \
+         Use EXACTLY these headings, in this order, each on its own line: \
+         Objective / Requirements / Decisions / Work State / Completed / \
+         Active / Blocked / Next Move / Relevant Files / Important Context. \
+         Completed/Active/Blocked are subsections under Work State. \
+         Preserve concrete facts: file paths, commands, decisions, errors, \
+         exact identifiers, and what remains to do. Use '- (none)' for empty \
+         sections. Do not invent facts not in the transcript.\n\nTranscript:\n{}",
+        render_transcript(head)
+    );
+    let messages = vec![
+        json!({"role": "system", "content": "You produce structured context-compaction summaries."}),
+        json!({"role": "user", "content": prompt}),
+    ];
+    let (mut rx, handle) = crate::llm::stream_chat(cfg, messages)?;
+    let deadline = Instant::now() + timeout;
+    let mut text = String::new();
+    let mut usage: Option<LlmUsage> = None;
+    loop {
+        tokio::select! {
+            event = rx.recv() => match event {
+                Some(LlmStreamEvent::Delta(d)) => text.push_str(&d),
+                Some(LlmStreamEvent::Done { usage: u, .. }) => {
+                    usage = u;
+                    break;
+                }
+                Some(LlmStreamEvent::Error(e)) => return Err(e),
+                None => break,
+            },
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                if cancel.load(Ordering::SeqCst) {
+                    handle.abort();
+                    return Err("cancelled".into());
+                }
+                if Instant::now() >= deadline {
+                    handle.abort();
+                    return Err("summarizer timed out".into());
+                }
+            }
+        }
+    }
+    if structured_summary_valid(&text) {
+        Ok((text.trim().to_string(), usage))
+    } else {
+        Err("summarizer returned an invalid structured summary".into())
+    }
+}
+
+/// Hard budget backstop: truncate the largest message contents
+/// (head+tail, labelled, pairing preserved) until the estimate
+/// fits. Without this a verbatim tail of huge tool results stays
+/// over the trigger and compaction re-fires every turn.
+pub fn enforce_context_budget(messages: &mut [Value], budget_chars: usize) -> usize {
+    let mut truncated = 0usize;
+    // Bounded: label overhead must never spin this loop.
+    for _ in 0..200 {
+        let total = estimate_context_chars(messages);
+        if total <= budget_chars {
+            break;
+        }
+        let excess = total - budget_chars;
+        let Some((index, len)) = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| {
+                m["content"]
+                    .as_str()
+                    .map(|c| (i, c.len()))
+                    .filter(|(_, len)| *len > 800)
+            })
+            .max_by_key(|(_, len)| *len)
+        else {
+            break;
+        };
+        let target = len.saturating_sub(excess + 160).max(400);
+        if target >= len {
+            break;
+        }
+        let content = messages[index]["content"].as_str().unwrap().to_string();
+        messages[index]["content"] = json!(format!(
+            "{}\n[raxor compaction: content truncated from {len} chars to fit budget]",
+            truncate_result(content, target)
+        ));
+        truncated += 1;
+    }
+    truncated
+}
+
+pub struct CompactionInfo {
+    pub detail: String,
+    pub summary: String,
+    pub method: &'static str,
+    pub before_chars: usize,
+    pub after_chars: usize,
+    pub messages_compacted: usize,
+    /// Summarizer provider usage (token accounting); None for
+    /// deterministic fallback / unreported usage.
+    pub summarizer_usage: Option<LlmUsage>,
+}
+
+/// Structured compaction when estimated context exceeds the
+/// trigger: older messages (system prefix and the last 6 retained,
+/// tool pairing preserved) are replaced by one labelled summary
+/// message in the OpenCode format. LLM summary first; deterministic
+/// structured fallback on any summarizer failure. Provenance
+/// (method, counts, chars before/after) rides in the summary
+/// message header and the returned info for chat/Petri events.
+pub async fn maybe_compact_structured(
+    cfg: &LlmConfig,
+    tools_cfg: &LlmToolsConfig,
+    messages: &mut Vec<Value>,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Option<CompactionInfo> {
+    if !tools_cfg.compaction_enabled {
+        return None;
+    }
+    let trigger = tools_cfg.compaction_trigger_chars();
+    let before = estimate_context_chars(messages);
+    if before <= trigger {
+        return None;
+    }
+    let system_prefix = messages
+        .iter()
+        .take_while(|m| m["role"] == "system")
+        .count();
+    // Retain recent turns verbatim: at least the last 6 messages,
+    // expanded to include the last user turn whole when that tail
+    // stays within 40% of the trigger budget. Expand backwards so
+    // the tail never starts with an orphan tool result.
+    let mut tail_start = messages.len().saturating_sub(6).max(system_prefix);
+    if let Some(last_user) = messages.iter().rposition(|m| m["role"] == "user") {
+        if last_user >= system_prefix && last_user < tail_start {
+            let tail_chars: usize = messages[last_user..].iter().map(message_chars).sum();
+            if tail_chars <= trigger * 2 / 5 {
+                tail_start = last_user;
+            }
+        }
+    }
+    while tail_start > system_prefix && messages[tail_start]["role"] == "tool" {
+        tail_start -= 1;
+    }
+    if tail_start <= system_prefix {
+        // Nothing summarizable: deterministic truncation only.
+        let mut detail = compact_messages(messages, trigger)
+            .unwrap_or_else(|| "context compacted (deterministic truncation)".into());
+        let enforced = enforce_context_budget(messages, trigger);
+        if enforced > 0 {
+            detail.push_str(&format!(
+                "; budget enforced by truncating {enforced} large message(s)"
+            ));
+        }
+        return Some(CompactionInfo {
+            detail,
+            summary: String::new(),
+            method: "deterministic_truncation",
+            before_chars: before,
+            after_chars: estimate_context_chars(messages),
+            messages_compacted: 0,
+            summarizer_usage: None,
+        });
+    }
+    let head: Vec<Value> = messages[system_prefix..tail_start].to_vec();
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let timeout = Duration::from_secs(tools_cfg.per_turn_timeout_secs)
+        .min(remaining)
+        .min(Duration::from_secs(300));
+    let (summary, method, summarizer_usage) = if timeout.is_zero() {
+        (
+            deterministic_structured_summary(&head),
+            "deterministic_fallback",
+            None,
+        )
+    } else {
+        match summarize_with_llm(cfg, &head, timeout, cancel).await {
+            Ok((summary, usage)) => (summary, "llm_summary", usage),
+            Err(_) => (
+                deterministic_structured_summary(&head),
+                "deterministic_fallback",
+                None,
+            ),
+        }
+    };
+    let compacted = head.len();
+    let header = format!(
+        "[raxor compaction: {compacted} older message(s) compacted at ~{before} chars \
+         (trigger {trigger} chars = {}% of {}-token context window, ~4 chars/token estimate); \
+         method={method}; structured summary follows — exact prior tool outputs are not \
+         retained, re-read files with tools when needed]",
+        tools_cfg.compaction_trigger_percent, tools_cfg.context_window_tokens
+    );
+    let summary_message = json!({
+        "role": "system",
+        "content": format!("{header}\n{summary}"),
+    });
+    let tail: Vec<Value> = messages[tail_start..].to_vec();
+    messages.truncate(system_prefix);
+    messages.push(summary_message);
+    messages.extend(tail);
+    // Still over (huge verbatim tail): deterministic truncation,
+    // then hard budget enforcement so compaction does not re-fire
+    // every turn.
+    let mut extra = String::new();
+    if estimate_context_chars(messages) > trigger {
+        if let Some(d) = compact_messages(messages, trigger) {
+            extra = format!("; {d}");
+        }
+        let enforced = enforce_context_budget(messages, trigger);
+        if enforced > 0 {
+            extra.push_str(&format!(
+                "; budget enforced by truncating {enforced} large message(s)"
+            ));
+        }
+    }
+    let after = estimate_context_chars(messages);
+    Some(CompactionInfo {
+        detail: format!(
+            "context compacted ({method}): {compacted} message(s), ~{before} -> ~{after} chars \
+             (trigger {trigger}){extra}"
+        ),
+        summary,
+        method,
+        before_chars: before,
+        after_chars: after,
+        messages_compacted: compacted,
+        summarizer_usage,
+    })
+}
+
 // ---------- the loop ----------
 
 #[derive(Debug, Clone)]
@@ -2066,6 +2551,16 @@ pub enum LoopEvent {
         target_path: Option<String>,
     },
     Compaction {
+        detail: String,
+        summary: String,
+        method: &'static str,
+        before_chars: usize,
+        after_chars: usize,
+        messages_compacted: usize,
+    },
+    Retry {
+        turn: usize,
+        attempt: usize,
         detail: String,
     },
     TurnUsage {
@@ -2107,6 +2602,11 @@ impl LoopError {
             LoopError::IterationCap(_) => "llm_iteration_cap",
         }
     }
+    /// Timeout / iteration-cap stops keep progress in the
+    /// conversation; the user can resume with "continue".
+    pub fn resumable(&self) -> bool {
+        matches!(self, LoopError::Timeout(_) | LoopError::IterationCap(_))
+    }
     pub fn retryable(&self) -> bool {
         matches!(self, LoopError::Provider(_))
     }
@@ -2134,17 +2634,26 @@ pub struct LoopContext {
     pub gate: GateContext,
     /// Execution deadline; approval waits extend it.
     pub deadline: Instant,
+    /// Human label for the deadline in timeout messages (profile
+    /// execution deadline vs workflow transition timeout).
+    pub deadline_label: String,
     pub cancel: Arc<AtomicBool>,
 }
 
+/// Head+tail truncation: beginnings carry structure, endings
+/// carry errors/summaries — keep both, label the elision.
 fn truncate_result(content: String, cap: usize) -> String {
-    if content.chars().count() <= cap {
+    let total = content.chars().count();
+    if total <= cap {
         return content;
     }
-    let head: String = content.chars().take(cap).collect();
+    let head_cap = cap * 7 / 10;
+    let tail_cap = cap - head_cap;
+    let head: String = content.chars().take(head_cap).collect();
+    let tail: String = content.chars().skip(total - tail_cap).collect();
     format!(
-        "{head}\n[tool result truncated at {cap} chars of {}]",
-        content.chars().count()
+        "{head}\n[tool result truncated: {} of {total} chars elided]\n{tail}",
+        total - cap
     )
 }
 
@@ -2211,6 +2720,32 @@ async fn finish_tool_row(
 /// (text deltas, tool start/finish, approvals, compaction, usage);
 /// the caller owns persistence of the assistant message / output
 /// anchors and records per-turn usage from `TurnUsage`.
+/// Transient provider failures worth retrying (rate limit, 5xx,
+/// transport): matched on the provider error text, which carries
+/// the HTTP status / transport cause. Auth/config/unsupported
+/// errors are never retried.
+pub fn retryable_provider_error(message: &str) -> bool {
+    let m = message.to_lowercase();
+    [
+        "429",
+        "500",
+        "502",
+        "503",
+        "504",
+        "rate limit",
+        "timed out",
+        "timeout",
+        "connection",
+        "temporarily",
+        "overloaded",
+        "eof",
+    ]
+    .iter()
+    .any(|needle| m.contains(needle))
+        && !m.contains("401")
+        && !m.contains("403")
+}
+
 pub async fn run_loop(
     mut ctx: LoopContext,
     mut messages: Vec<Value>,
@@ -2257,6 +2792,10 @@ pub async fn run_loop(
     };
     let mut usage_turns: Vec<Option<LlmUsage>> = Vec::new();
     let mut total_tool_calls = 0usize;
+    // Loop / no-progress detection: identical tool call + identical
+    // result signatures, and consecutive all-error tool turns.
+    let mut call_signatures: HashMap<String, usize> = HashMap::new();
+    let mut error_turn_streak = 0usize;
     let max_turns = ctx.tools_cfg.max_turns;
     for turn in 1..=max_turns {
         if ctx.cancel.load(Ordering::SeqCst) {
@@ -2264,12 +2803,43 @@ pub async fn run_loop(
         }
         if Instant::now() >= ctx.deadline {
             return Err(LoopError::Timeout(format!(
-                "LLM tool loop timed out: execution deadline exceeded before turn {turn}"
+                "Stopped before turn {turn}: timed out at the {}. Progress so \
+                 far is kept — send \"continue\" to resume, or raise the limit.",
+                ctx.deadline_label
             )));
         }
-        if let Some(detail) = compact_messages(&mut messages, ctx.tools_cfg.context_budget_chars) {
+        if let Some(info) = maybe_compact_structured(
+            &ctx.cfg,
+            &ctx.tools_cfg,
+            &mut messages,
+            ctx.deadline,
+            &ctx.cancel,
+        )
+        .await
+        {
             outcome.compactions += 1;
-            let _ = events.send(LoopEvent::Compaction { detail }).await;
+            if info.summarizer_usage.is_some() {
+                // Token accounting: summarizer request recorded
+                // with request_order 0 (compaction), distinct from
+                // model turns 1..=max_turns.
+                let _ = events
+                    .send(LoopEvent::TurnUsage {
+                        turn: 0,
+                        usage: info.summarizer_usage,
+                        model: None,
+                    })
+                    .await;
+            }
+            let _ = events
+                .send(LoopEvent::Compaction {
+                    detail: info.detail,
+                    summary: info.summary,
+                    method: info.method,
+                    before_chars: info.before_chars,
+                    after_chars: info.after_chars,
+                    messages_compacted: info.messages_compacted,
+                })
+                .await;
         }
         outcome.turns = turn;
         let tools = if tools_offered {
@@ -2277,10 +2847,6 @@ pub async fn run_loop(
         } else {
             None
         };
-        let (mut stream_rx, handle) =
-            crate::llm::stream_chat_with_tools(&ctx.cfg, messages.clone(), tools)
-                .map_err(LoopError::Config)?;
-        let mut turn_text = String::new();
         // (usage, finish_reason, model, tool_calls) of this turn.
         type TurnDone = (
             Option<LlmUsage>,
@@ -2288,49 +2854,96 @@ pub async fn run_loop(
             Option<String>,
             Vec<LlmToolCall>,
         );
-        let mut done: Option<TurnDone> = None;
-        loop {
-            tokio::select! {
-                event = stream_rx.recv() => {
-                    match event {
-                        Some(LlmStreamEvent::Delta(delta)) => {
-                            turn_text.push_str(&delta);
-                            let _ = events.send(LoopEvent::Delta(delta)).await;
+        let mut turn_text = String::new();
+        let mut attempt = 0usize;
+        let (usage, finish_reason, model, tool_calls): TurnDone = loop {
+            let (mut stream_rx, handle) =
+                crate::llm::stream_chat_with_tools(&ctx.cfg, messages.clone(), tools.clone())
+                    .map_err(LoopError::Config)?;
+            let turn_deadline =
+                Instant::now() + Duration::from_secs(ctx.tools_cfg.per_turn_timeout_secs);
+            let mut done: Option<TurnDone> = None;
+            let mut stream_error: Option<String> = None;
+            loop {
+                tokio::select! {
+                    event = stream_rx.recv() => {
+                        match event {
+                            Some(LlmStreamEvent::Delta(delta)) => {
+                                turn_text.push_str(&delta);
+                                let _ = events.send(LoopEvent::Delta(delta)).await;
+                            }
+                            Some(LlmStreamEvent::Done { usage, finish_reason, model, tool_calls }) => {
+                                done = Some((usage, finish_reason, model, tool_calls));
+                                break;
+                            }
+                            Some(LlmStreamEvent::Error(message)) => {
+                                stream_error = Some(message);
+                                break;
+                            }
+                            None => break,
                         }
-                        Some(LlmStreamEvent::Done { usage, finish_reason, model, tool_calls }) => {
-                            done = Some((usage, finish_reason, model, tool_calls));
-                            break;
-                        }
-                        Some(LlmStreamEvent::Error(message)) => {
-                            return Err(if message == crate::llm::TOOL_CALLS_UNSUPPORTED {
-                                LoopError::Unsupported(message)
-                            } else {
-                                LoopError::Provider(message)
-                            });
-                        }
-                        None => break,
                     }
-                }
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                    if ctx.cancel.load(Ordering::SeqCst) {
-                        handle.abort();
-                        return Err(LoopError::Cancelled);
-                    }
-                    if Instant::now() >= ctx.deadline {
-                        handle.abort();
-                        return Err(LoopError::Timeout(format!(
-                            "LLM provider at {} timed out: did not finish turn {turn} \
-                             within the execution deadline",
-                            ctx.cfg.base_url
-                        )));
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if ctx.cancel.load(Ordering::SeqCst) {
+                            handle.abort();
+                            return Err(LoopError::Cancelled);
+                        }
+                        if Instant::now() >= ctx.deadline {
+                            handle.abort();
+                            return Err(LoopError::Timeout(format!(
+                                "Stopped at turn {turn}: timed out at the {} while \
+                                 waiting for the model at {}. Progress so far is kept \
+                                 in this conversation — send \"continue\" to resume, \
+                                 or raise the limit.",
+                                ctx.deadline_label, ctx.cfg.base_url
+                            )));
+                        }
+                        if Instant::now() >= turn_deadline {
+                            handle.abort();
+                            return Err(LoopError::Timeout(format!(
+                                "Stopped at turn {turn}: the model at {} did not finish \
+                                 this turn within the per-turn timeout ({}s). Progress \
+                                 so far is kept — send \"continue\" to resume, or raise \
+                                 per_turn_timeout_secs on the profile.",
+                                ctx.cfg.base_url, ctx.tools_cfg.per_turn_timeout_secs
+                            )));
+                        }
                     }
                 }
             }
-        }
-        let Some((usage, finish_reason, model, tool_calls)) = done else {
-            return Err(LoopError::Provider(
-                "LLM provider stream ended without a result".into(),
-            ));
+            if let Some(done) = done {
+                break done;
+            }
+            let message =
+                stream_error.unwrap_or_else(|| "LLM provider stream ended without a result".into());
+            if message == crate::llm::TOOL_CALLS_UNSUPPORTED {
+                return Err(LoopError::Unsupported(message));
+            }
+            // Retry transient failures with exponential backoff +
+            // jitter, only when nothing was emitted this turn (a
+            // retry can never duplicate visible text or tool calls).
+            if turn_text.is_empty()
+                && attempt < ctx.tools_cfg.max_retries
+                && retryable_provider_error(&message)
+                && Instant::now() < ctx.deadline
+            {
+                attempt += 1;
+                let backoff_ms =
+                    500u64 * (1 << (attempt - 1)) + (turn as u64 * 37 + attempt as u64 * 91) % 250;
+                let _ = events
+                    .send(LoopEvent::Retry {
+                        turn,
+                        attempt,
+                        detail: format!(
+                            "provider error at turn {turn} ({message}); retrying                              attempt {attempt}/{} after {backoff_ms}ms",
+                            ctx.tools_cfg.max_retries
+                        ),
+                    })
+                    .await;
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                continue;
+            }
+            return Err(LoopError::Provider(message));
         };
         usage_turns.push(usage);
         let _ = events
@@ -2351,9 +2964,9 @@ pub async fn run_loop(
         }
         if turn == max_turns {
             return Err(LoopError::IterationCap(format!(
-                "LLM tool loop hit the max_turns cap ({max_turns}) with the model \
-                 still requesting tools ({}); raise llm_tools.max_turns on the \
-                 profile or narrow the task. The pending calls were not executed.",
+                "Stopped at the max-turns limit ({max_turns}) with the model still \
+                 requesting tools ({}). The pending calls were not executed. \
+                 Send \"continue\" to resume, or raise max_turns on the profile.",
                 tool_calls
                     .iter()
                     .map(|c| c.name.as_str())
@@ -2370,12 +2983,15 @@ pub async fn run_loop(
                 "function": {"name": call.name, "arguments": call.arguments},
             })).collect::<Vec<_>>(),
         }));
+        let mut turn_all_error = true;
+        let mut loop_stop: Option<String> = None;
+        let mut loop_nudge: Option<String> = None;
         for call in &tool_calls {
             total_tool_calls += 1;
             if total_tool_calls > ctx.tools_cfg.max_tool_calls {
                 return Err(LoopError::IterationCap(format!(
-                    "LLM tool loop hit the max_tool_calls cap ({}) at {}; raise \
-                     llm_tools.max_tool_calls on the profile or narrow the task",
+                    "Stopped at the max tool-calls limit ({}) at {}. Send \
+                     \"continue\" to resume, or raise max_tool_calls on the profile",
                     ctx.tools_cfg.max_tool_calls, call.name
                 )));
             }
@@ -2553,12 +3169,70 @@ pub async fn run_loop(
                 "is_error": is_error,
                 "approval_id": approval_id,
             }));
+            if !is_error {
+                turn_all_error = false;
+            }
+            let signature = format!(
+                "{}|{}|{}|{}",
+                call.name,
+                call.arguments,
+                content.len(),
+                content.chars().take(200).collect::<String>()
+            );
+            let count = {
+                let entry = call_signatures.entry(signature).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+            if count == 3 {
+                loop_nudge = Some(format!(
+                    "[raxor loop detection] The identical {} call has returned the \
+                     identical result 3 times. Do not repeat it unchanged: change \
+                     approach, use different arguments, or answer with what you have.",
+                    call.name
+                ));
+            }
+            if count >= 5 {
+                loop_stop = Some(format!(
+                    "Stopped: loop detected — the identical {} call returned the \
+                     identical result {count} times with no progress. Progress is \
+                     kept; send \"continue\" with guidance to resume differently.",
+                    call.name
+                ));
+            }
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": call.id,
                 "name": call.name,
                 "content": content,
             }));
+        }
+        if let Some(stop) = loop_stop {
+            return Err(LoopError::IterationCap(stop));
+        }
+        if turn_all_error {
+            error_turn_streak += 1;
+        } else {
+            error_turn_streak = 0;
+        }
+        if error_turn_streak == 3 && loop_nudge.is_none() {
+            loop_nudge = Some(
+                "[raxor no-progress detection] The last 3 tool turns all returned \
+                 errors. Stop and reassess: inspect the errors, change approach, \
+                 or explain the blocker instead of retrying unchanged."
+                    .into(),
+            );
+        }
+        if error_turn_streak >= 5 {
+            return Err(LoopError::IterationCap(
+                "Stopped: no progress — 5 consecutive tool turns returned only \
+                 errors. Progress is kept; send \"continue\" with guidance to \
+                 resume differently."
+                    .into(),
+            ));
+        }
+        if let Some(nudge) = loop_nudge {
+            messages.push(json!({"role": "system", "content": nudge}));
         }
     }
     unreachable!("loop returns on text turn or cap")
@@ -2637,7 +3311,10 @@ mod tests {
         let cfg = parse_tools_config(None).unwrap();
         assert!(cfg.enabled);
         assert_eq!(cfg.builtin.len(), 6);
-        assert_eq!(cfg.max_turns, 25);
+        assert_eq!(cfg.max_turns, 60);
+        assert_eq!(cfg.execution_deadline_secs, 1800);
+        assert_eq!(cfg.per_turn_timeout_secs, 600);
+        assert_eq!(cfg.compaction_trigger_chars(), 191_692);
         let cfg = parse_tools_config(Some(&json!({
             "enabled": false, "builtin": ["read", "grep"], "max_turns": 3,
             "mcp_servers": [{"name": "fs", "command": "mcp-fs", "args": ["--root", "."],
@@ -2706,6 +3383,42 @@ mod tests {
         // Under budget: untouched.
         let mut small = vec![json!({"role": "user", "content": "hi"})];
         assert!(compact_messages(&mut small, 4000).is_none());
+    }
+
+    #[test]
+    fn structured_summary_validation_and_deterministic_fallback() {
+        let head = vec![
+            json!({"role": "user", "content": "build the dashboard"}),
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function":
+                    {"name": "read", "arguments": "{\"path\":\"src/types.ts\"}"}}]}),
+            json!({"role": "tool", "name": "read",
+                   "content": "error: file locked"}),
+        ];
+        let summary = deterministic_structured_summary(&head);
+        assert!(structured_summary_valid(&summary), "{summary}");
+        for heading in COMPACTION_HEADINGS {
+            assert!(summary.contains(heading), "missing {heading}");
+        }
+        assert!(summary.contains("build the dashboard"));
+        assert!(summary.contains("src/types.ts"));
+        assert!(summary.contains("file locked"));
+        assert!(!structured_summary_valid(
+            "just a paragraph of prose ".repeat(10).as_str()
+        ));
+        // Config: trigger math + explicit budget cap + validation.
+        let cfg = parse_tools_config(Some(&json!({
+            "context_window_tokens": 10000, "compaction_trigger_percent": 80,
+        })))
+        .unwrap();
+        assert_eq!(cfg.compaction_trigger_chars(), 18_892);
+        let cfg = parse_tools_config(Some(&json!({
+            "context_window_tokens": 10000, "context_budget_chars": 6000,
+        })))
+        .unwrap();
+        assert_eq!(cfg.compaction_trigger_chars(), 6_000);
+        assert!(parse_tools_config(Some(&json!({"compaction_trigger_percent": 99}))).is_err());
+        assert!(parse_tools_config(Some(&json!({"per_turn_timeout_secs": 0}))).is_err());
     }
 
     #[test]

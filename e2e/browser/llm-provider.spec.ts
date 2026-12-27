@@ -25,6 +25,7 @@ let providerBaseUrl = "";
 let token = "";
 const chatRequests: any[] = [];
 const modelRequests: string[] = [];
+let compactReadsIssued = 0;
 
 test.beforeAll(async () => {
   test.skip(!existsSync(serverBin) || !existsSync(fakeBin),
@@ -56,6 +57,47 @@ test.beforeAll(async () => {
           .find((m: any) => m.role === "user")?.content ?? "";
         const toolResult = [...messages].reverse()
           .find((m: any) => m.role === "tool");
+        const isSummarizer = String(messages[0]?.content ?? "")
+          .includes("structured context-compaction");
+        if (isSummarizer || String(lastUser).includes("compacttest")
+            || JSON.stringify(messages).includes("raxor compaction")) {
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache", connection: "keep-alive",
+          });
+          const frame = (delta: any, finish: string | null = null) =>
+            `data: ${JSON.stringify({
+              id: "chatcmpl-fake-compact", object: "chat.completion.chunk",
+              created: 0, model: MODEL,
+              choices: [{ index: 0, delta, finish_reason: finish }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            })}\n\n`;
+          const toolResults = messages.filter((m: any) => m.role === "tool");
+          if (isSummarizer) {
+            res.write(frame({ role: "assistant", content:
+              "Objective\n- read big.txt\nRequirements\n- compact context\n"
+              + "Decisions\n- (none)\nWork State\nCompleted\n- big reads\n"
+              + "Active\n- finishing\nBlocked\n- (none)\nNext Move\n"
+              + "1. answer\nRelevant Files\n- big.txt\nImportant Context\n"
+              + "- fake e2e summary" }));
+            res.write(frame({}, "stop"));
+          } else if (compactReadsIssued < 3) {
+            compactReadsIssued += 1;
+            res.write(frame({ role: "assistant", tool_calls: [{
+              index: 0, id: `call_big_${toolResults.length}`, type: "function",
+              function: { name: "read", arguments: JSON.stringify(
+                { path: "big.txt", limit: 5000 + toolResults.length }) },
+            }] }));
+            res.write(frame({}, "tool_calls"));
+          } else {
+            res.write(frame({ role: "assistant",
+              content: "Compaction e2e done" }));
+            res.write(frame({}, "stop"));
+          }
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
         if (String(lastUser).includes("tooltest")) {
           res.writeHead(200, {
             "content-type": "text/event-stream",
@@ -342,4 +384,75 @@ test("direct LLM tool loop: read step, edit approval card, reload",
       .toBeVisible({ timeout: 15_000 });
     await expect(page.getByText(/Tool result seen:/).first())
       .toBeVisible({ timeout: 15_000 });
+  });
+
+test("structured compaction note + profile limit fields + screenshot",
+  async ({ page }) => {
+    const wsRoot = mkdtempSync(join(tmpdir(), "raxor-pw-compact-ws-"));
+    writeFileSync(join(wsRoot, "big.txt"),
+      Array.from({ length: 3000 }, (_, i) =>
+        `line ${i} padding padding`).join("\n"));
+    const created = await fetch(BASE + "/api/v1/profiles", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`,
+        "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "llm-compact-e2e", name: "Fake LLM compaction",
+        executor_kind: "llm", agent_id: "", llm_preset: "generic",
+        llm_base_url: providerBaseUrl, llm_model: MODEL,
+        approval_policy_id: "default",
+        llm_tools_json: { enabled: true,
+          builtin: ["read"], mcp_servers: [],
+          max_turns: 60, execution_deadline_secs: 1800,
+          per_turn_timeout_secs: 600, context_window_tokens: 4000,
+          compaction_trigger_percent: 50, tool_result_max_chars: 20000 },
+      }),
+    });
+    expect(created.ok).toBeTruthy();
+
+    await page.goto("/");
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toBeVisible();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+    const dlg = await openDialog(page, "ACP service");
+    await dlg.getByLabel("Profile", { exact: true })
+      .selectOption("llm-compact-e2e");
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+
+    // Profile editor shows the configurable limits.
+    const agentDlg = await openDialog(page, "Agent");
+    await expect(agentDlg.getByLabel("LLM max tool turns"))
+      .toHaveValue("60", { timeout: 15_000 });
+    await expect(agentDlg.getByLabel("LLM execution deadline seconds"))
+      .toHaveValue("1800");
+    await expect(agentDlg.getByLabel("LLM context window tokens"))
+      .toHaveValue("4000");
+    await page.getByRole("button", { name: "Close Agent", exact: true })
+      .click();
+
+    await openDialog(page, "Workspace");
+    await page.getByLabel("Workspace root path").fill(wsRoot);
+    await page.getByRole("button", { name: "Register workspace" }).click();
+    await page.getByRole("button", { name: "Close Workspace", exact: true })
+      .click().catch(() => undefined);
+
+    await page.getByPlaceholder(/Send a message/)
+      .fill("compacttest read big.txt");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByText("Compaction e2e done"))
+      .toBeVisible({ timeout: 30_000 });
+    const note = page.locator('[data-slot="compaction-note"]')
+      .filter({ hasText: "llm_summary" }).first();
+    await expect(note).toBeVisible();
+    await expect(note).toContainText("llm_summary");
+    await note.locator('[data-slot="compaction-summary"] summary').click();
+    await expect(note).toContainText("Objective");
+    await expect(note).toContainText("Next Move");
+    await page.screenshot({
+      path: join(root, "../your_files/raxor-compaction-2026-12-27.png"),
+      fullPage: true,
+    });
   });

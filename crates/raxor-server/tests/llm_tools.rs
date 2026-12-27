@@ -251,6 +251,76 @@ async fn fake_chat(State(shared): State<Shared>, Json(body): Json<Value>) -> Res
                 .into_response()
             }
         }
+        "long-model" => {
+            if results.len() < 30 {
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_long",
+                        "read",
+                        json!({"path": "notes.txt", "limit": turn + 1}),
+                    )],
+                    10 + turn,
+                )
+            } else {
+                text_reply(&model, "long done", 20, 6)
+            }
+        }
+        "flaky-model" => {
+            let seen = shared
+                .lock()
+                .unwrap()
+                .chat_bodies
+                .iter()
+                .filter(|b| b["model"] == "flaky-model")
+                .count();
+            if seen <= 1 {
+                Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"error": {"message": "overloaded 503"}}).to_string(),
+                    ))
+                    .unwrap()
+            } else {
+                text_reply(&model, "flaky recovered", 10, 5)
+            }
+        }
+        "loopdetect-model" => tool_reply(
+            &model,
+            &[("call_ld", "read", json!({"path": "notes.txt"}))],
+            10 + turn,
+        ),
+        "slow-model" => {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            text_reply(&model, "slow done", 10, 5)
+        }
+        "summary-model" | "badsummary-model" => {
+            let is_summarizer = body["messages"]
+                .as_array()
+                .and_then(|m| m.first())
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|t| t.contains("structured context-compaction"));
+            if is_summarizer {
+                if model == "summary-model" {
+                    text_reply(&model, "Objective\n- read big file\nRequirements\n- thrice\nDecisions\n- (none)\nWork State\nCompleted\n- reads\nActive\n- summarizing\nBlocked\n- (none)\nNext Move\n1. finish\nRelevant Files\n- big.txt\nImportant Context\n- fake summary", 30, 40)
+                } else {
+                    text_reply(&model, "no headings here at all, just prose", 30, 5)
+                }
+            } else if results.len() < 3 {
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_big",
+                        "read",
+                        json!({"path": "big.txt", "limit": 5000}),
+                    )],
+                    10 + turn,
+                )
+            } else {
+                text_reply(&model, "summary compact done", 20, 6)
+            }
+        }
         _ => text_reply(&model, "plain reply", 10, 5),
     }
 }
@@ -784,7 +854,7 @@ async fn containment_escape_denied_and_iteration_cap() {
     let raw = chat(&app, &token, &conv, "run-loop", "loop-llm", "loop forever").await;
     assert!(raw.contains("RUN_ERROR"), "{raw}");
     assert!(raw.contains("llm_iteration_cap"), "{raw}");
-    assert!(raw.contains("max_turns cap (3)"), "{raw}");
+    assert!(raw.contains("max-turns limit (3)"), "{raw}");
     let run = raxor_server::db::fetch_one(
         &state.pool,
         "SELECT status FROM runs WHERE id = 'run-loop'",
@@ -889,7 +959,7 @@ for line in sys.stdin:
             .iter()
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
-        assert_eq!(names, ["mcp__fake__ping", "mcp__fake__echo"]);
+        assert_eq!(names, ["mcp__fake__echo", "mcp__fake__ping"]); // sorted: cache-stable prefix
     }
 }
 
@@ -1131,4 +1201,106 @@ async fn workflow_agent_task_tool_loop_and_approval_gate() {
         1,
         "{task}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_loop_defaults_per_turn_timeout_and_structured_compaction() {
+    let (app, token, _state, dir) = setup().await;
+    let (base_url, shared) = spawn_fake_provider().await;
+    let (conv, ws) = workspace_conversation(&app, &token, &dir).await;
+
+    // Default max_turns=60: a 30-tool-turn loop completes (old cap 25).
+    create_profile(&app, &token, "long-llm", &base_url, "long-model", json!({})).await;
+    let raw = chat(&app, &token, &conv, "run-long", "long-llm", "loop long").await;
+    assert!(raw.contains("long done"), "{raw}");
+    assert!(raw.contains("RUN_FINISHED"), "{raw}");
+
+    // Per-turn timeout: human, resumable error + Continue part.
+    create_profile(
+        &app,
+        &token,
+        "slow-llm",
+        &base_url,
+        "slow-model",
+        json!({"llm_tools_json": {"per_turn_timeout_secs": 1,
+                                  "execution_deadline_secs": 60}}),
+    )
+    .await;
+    let raw = chat(&app, &token, &conv, "run-slow", "slow-llm", "slow").await;
+    assert!(raw.contains("per-turn timeout (1s)"), "{raw}");
+    assert!(raw.contains("continue"), "{raw}");
+    assert!(raw.contains("raxor.resume"), "{raw}");
+
+    // Retry/backoff: transient 503 then success, retry note visible.
+    create_profile(
+        &app,
+        &token,
+        "flaky-llm",
+        &base_url,
+        "flaky-model",
+        json!({}),
+    )
+    .await;
+    let raw = chat(&app, &token, &conv, "run-flaky", "flaky-llm", "hi").await;
+    assert!(raw.contains("flaky recovered"), "{raw}");
+    assert!(raw.contains("raxor.retry"), "{raw}");
+
+    // Loop detection: identical call+result stops resumably at 5.
+    create_profile(
+        &app,
+        &token,
+        "ld-llm",
+        &base_url,
+        "loopdetect-model",
+        json!({}),
+    )
+    .await;
+    let raw = chat(&app, &token, &conv, "run-ld", "ld-llm", "loop").await;
+    assert!(raw.contains("loop detected"), "{raw}");
+    assert!(raw.contains("raxor.resume"), "{raw}");
+
+    // Structured compaction via LLM summarizer.
+    let big: String = (0..3000)
+        .map(|i| format!("line {i} padding padding\n"))
+        .collect();
+    std::fs::write(ws.join("big.txt"), &big).unwrap();
+    for (id, model, method) in [
+        ("summary-llm", "summary-model", "llm_summary"),
+        (
+            "badsummary-llm",
+            "badsummary-model",
+            "deterministic_fallback",
+        ),
+    ] {
+        create_profile(
+            &app,
+            &token,
+            id,
+            &base_url,
+            model,
+            json!({"llm_tools_json": {"context_window_tokens": 4000,
+                                      "compaction_trigger_percent": 50,
+                                      "tool_result_max_chars": 20000}}),
+        )
+        .await;
+        let raw = chat(
+            &app,
+            &token,
+            &conv,
+            &format!("run-{id}"),
+            id,
+            "read big thrice",
+        )
+        .await;
+        assert!(raw.contains("summary compact done"), "{id}: {raw}");
+        assert!(raw.contains("raxor.compaction"), "{id}: {raw}");
+        assert!(raw.contains(method), "{id} method {method}: {raw}");
+        assert!(raw.contains("Objective"), "{id} headings: {raw}");
+        assert!(raw.contains("Next Move"), "{id} headings: {raw}");
+    }
+    // Provider's final request carried the labelled structured summary.
+    let rec = shared.lock().unwrap();
+    let last = rec.chat_bodies.last().unwrap().to_string();
+    assert!(last.contains("[raxor compaction"), "{last}");
+    assert!(last.contains("method=deterministic_fallback"), "{last}");
 }

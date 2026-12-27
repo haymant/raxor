@@ -364,6 +364,7 @@ async fn reviser_text(
             workflow: None,
         },
         deadline: std::time::Instant::now() + LLM_TIMEOUT,
+        deadline_label: format!("autonomous reviser deadline ({}s)", LLM_TIMEOUT.as_secs()),
         cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let mut handle = tokio::spawn(crate::llm_tools::run_loop(ctx, messages, event_tx));

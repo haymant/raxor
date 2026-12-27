@@ -151,6 +151,30 @@ interface WorkspaceInfo { id: string; name?: string; root_path?: string; vcs_kin
 
 const items = (d: any): any[] => (Array.isArray(d) ? d : (d?.items ?? []));
 
+
+/** Resumable-stop affordance: progress is in history, sending
+ *  "continue" starts a fresh run that picks it up. */
+function ResumeContinueButton({ detail }: { detail?: string }) {
+  const aui = useAui();
+  return (
+    <div className="rx-approval-note" role="note" data-slot="resume-note">
+      {detail ? <span>{detail} </span> : null}
+      <button type="button" className="btn btn-ghost"
+        data-slot="resume-continue"
+        onClick={() => {
+          try {
+            (aui as any).thread.append({
+              role: "user",
+              content: [{ type: "text", text: "continue" }],
+            });
+          } catch { /* runtime not ready */ }
+        }}>
+        Continue
+      </button>
+    </div>
+  );
+}
+
 function initialTheme(fallback?: Theme): Theme {
   if (fallback) return fallback;
   const q = new URLSearchParams(location.search).get("theme");
@@ -426,7 +450,20 @@ function MessageView() {
                     return <div className="rx-approval-note" role="note"
                       data-slot="compaction-note">
                       {part.data?.detail ?? "Context compacted"}
+                      {part.data?.summary ? (
+                        <details data-slot="compaction-summary">
+                          <summary>Structured summary</summary>
+                          <pre>{part.data.summary}</pre>
+                        </details>
+                      ) : null}
                     </div>;
+                  if (part.name === "raxor.retry")
+                    return <div className="rx-approval-note" role="note"
+                      data-slot="retry-note">
+                      {part.data?.detail ?? "Retrying provider request"}
+                    </div>;
+                  if (part.name === "raxor.resume")
+                    return <ResumeContinueButton detail={part.data?.detail} />;
                   // C1 labelled branch/session-mode note.
                   if (part.name === "raxor.branch")
                     return <div className="rx-branch-note" role="note"

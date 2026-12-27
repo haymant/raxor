@@ -102,6 +102,12 @@ export interface LlmDraft {
    *  [{name, command, args?, env?: {VAR: "env:REF"}}]. */
   mcpServersJson: string;
   maxTurns: string;
+  executionDeadlineSecs: string;
+  perTurnTimeoutSecs: string;
+  contextWindowTokens: string;
+  compactionTriggerPercent: string;
+  compactionEnabled: boolean;
+  maxRetries: string;
 }
 
 export const EMPTY_LLM_DRAFT: LlmDraft = {
@@ -109,6 +115,9 @@ export const EMPTY_LLM_DRAFT: LlmDraft = {
   temperature: "", maxTokens: "",
   toolsEnabled: true, builtinTools: [...BUILTIN_LLM_TOOLS],
   mcpServersJson: "", maxTurns: "",
+  executionDeadlineSecs: "", perTurnTimeoutSecs: "",
+  contextWindowTokens: "", compactionTriggerPercent: "",
+  compactionEnabled: true, maxRetries: "",
 };
 
 /** Profile row -> editable draft (nulls read as blank). */
@@ -136,6 +145,16 @@ export function llmDraftFromProfile(profile: any): LlmDraft {
     mcpServersJson: Array.isArray(servers) && servers.length
       ? JSON.stringify(servers, null, 2) : "",
     maxTurns: tools?.max_turns == null ? "" : String(tools.max_turns),
+    executionDeadlineSecs: tools?.execution_deadline_secs == null
+      ? "" : String(tools.execution_deadline_secs),
+    perTurnTimeoutSecs: tools?.per_turn_timeout_secs == null
+      ? "" : String(tools.per_turn_timeout_secs),
+    contextWindowTokens: tools?.context_window_tokens == null
+      ? "" : String(tools.context_window_tokens),
+    compactionTriggerPercent: tools?.compaction_trigger_percent == null
+      ? "" : String(tools.compaction_trigger_percent),
+    compactionEnabled: tools?.compaction_enabled !== false,
+    maxRetries: tools?.max_retries == null ? "" : String(tools.max_retries),
   };
 }
 
@@ -214,10 +233,22 @@ export function llmDraftError(draft: LlmDraft): string {
     if (!Number.isInteger(n) || n <= 0)
       return "Max tokens must be a positive integer.";
   }
-  if (draft.maxTurns.trim()) {
-    const n = Number(draft.maxTurns);
-    if (!Number.isInteger(n) || n < 1 || n > 100)
-      return "Max tool turns must be an integer between 1 and 100.";
+  const intField = (value: string, label: string, min: number, max: number) => {
+    if (!value?.trim()) return "";
+    const n = Number(value);
+    return Number.isInteger(n) && n >= min && n <= max
+      ? "" : `${label} must be an integer between ${min} and ${max}.`;
+  };
+  for (const [value, label, min, max] of [
+    [draft.maxTurns, "Max tool turns", 1, 500],
+    [draft.executionDeadlineSecs, "Execution deadline (seconds)", 5, 86400],
+    [draft.perTurnTimeoutSecs, "Per-turn timeout (seconds)", 1, 86400],
+    [draft.contextWindowTokens, "Context window (tokens)", 4000, 2000000],
+    [draft.compactionTriggerPercent, "Compaction trigger (%)", 50, 95],
+    [draft.maxRetries, "Max provider retries", 0, 5],
+  ] as const) {
+    const error = intField(value, label, min, max);
+    if (error) return error;
   }
   if (draft.mcpServersJson.trim()) {
     let servers: any;
@@ -264,6 +295,18 @@ export function llmExecutorFields(
         ? JSON.parse(draft.mcpServersJson) : [],
       ...(draft.maxTurns.trim()
         ? { max_turns: Number(draft.maxTurns) } : {}),
+      ...(draft.executionDeadlineSecs?.trim()
+        ? { execution_deadline_secs: Number(draft.executionDeadlineSecs) } : {}),
+      ...(draft.perTurnTimeoutSecs?.trim()
+        ? { per_turn_timeout_secs: Number(draft.perTurnTimeoutSecs) } : {}),
+      ...(draft.contextWindowTokens?.trim()
+        ? { context_window_tokens: Number(draft.contextWindowTokens) } : {}),
+      ...(draft.compactionTriggerPercent?.trim()
+        ? { compaction_trigger_percent: Number(draft.compactionTriggerPercent) } : {}),
+      ...(draft.compactionEnabled === false
+        ? { compaction_enabled: false } : {}),
+      ...(draft.maxRetries?.trim()
+        ? { max_retries: Number(draft.maxRetries) } : {}),
     },
   };
 }
@@ -449,11 +492,59 @@ export function LlmFields({ rest, value, onChange }: {
               ))}
             </div>
             <label className="field">
-              <span>Max tool turns (blank = 25)</span>
+              <span>Max tool turns (blank = 60)</span>
               <input value={value.maxTurns} aria-label="LLM max tool turns"
-                type="number" min="1" max="100" step="1" placeholder="25"
+                type="number" min="1" max="500" step="1" placeholder="60"
                 onChange={(e) => set({ maxTurns: e.target.value })} />
             </label>
+            <label className="field">
+              <span>Execution deadline seconds (blank = 1800)</span>
+              <input value={value.executionDeadlineSecs}
+                aria-label="LLM execution deadline seconds"
+                type="number" min="5" max="86400" step="1" placeholder="1800"
+                onChange={(e) => set({ executionDeadlineSecs: e.target.value })} />
+            </label>
+            <label className="field">
+              <span>Per-turn timeout seconds (blank = 600)</span>
+              <input value={value.perTurnTimeoutSecs}
+                aria-label="LLM per-turn timeout seconds"
+                type="number" min="1" max="86400" step="1" placeholder="600"
+                onChange={(e) => set({ perTurnTimeoutSecs: e.target.value })} />
+            </label>
+            <label className="field">
+              <span>Context window tokens (blank = 64000)</span>
+              <input value={value.contextWindowTokens}
+                aria-label="LLM context window tokens"
+                type="number" min="4000" max="2000000" step="1" placeholder="64000"
+                onChange={(e) => set({ contextWindowTokens: e.target.value })} />
+            </label>
+            <label className="field">
+              <span>Compaction trigger % of window (blank = 80)</span>
+              <input value={value.compactionTriggerPercent}
+                aria-label="LLM compaction trigger percent"
+                type="number" min="50" max="95" step="1" placeholder="80"
+                onChange={(e) => set({ compactionTriggerPercent: e.target.value })} />
+            </label>
+            <label className="field rx-check-field">
+              <input type="checkbox" checked={value.compactionEnabled}
+                aria-label="Enable structured context compaction"
+                onChange={(e) => set({ compactionEnabled: e.target.checked })} />
+              <span>Structured context compaction</span>
+            </label>
+            <label className="field">
+              <span>Max provider retries (blank = 2)</span>
+              <input value={value.maxRetries}
+                aria-label="LLM max provider retries"
+                type="number" min="0" max="5" step="1" placeholder="2"
+                onChange={(e) => set({ maxRetries: e.target.value })} />
+            </label>
+            <p className="hint">
+              Limits are per profile. Timeout/cap stops keep progress
+              in the conversation — send “continue” to resume.
+              Compaction summarizes older messages into the structured
+              Objective/Requirements/Decisions/Work State format,
+              keeping recent turns verbatim.
+            </p>
             <label className="field">
               <span>MCP servers (JSON array, stdio)</span>
               <textarea value={value.mcpServersJson}

@@ -46,7 +46,10 @@ describe("workflow profile executor fields", () => {
         apiKeySecretRef: "", temperature: "", maxTokens: "",
         toolsEnabled: true,
         builtinTools: ["read", "write", "edit", "grep", "glob", "bash"],
-        mcpServersJson: "", maxTurns: "" },
+        mcpServersJson: "", maxTurns: "",
+        executionDeadlineSecs: "", perTurnTimeoutSecs: "",
+        contextWindowTokens: "", compactionTriggerPercent: "",
+        compactionEnabled: true, maxRetries: "" },
     });
     expect(profileOptionLabel(seeded)).toBe(
       "Workflow · Latest file first row · workflow (latest-file-first-row)");

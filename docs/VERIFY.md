@@ -1004,3 +1004,22 @@ evidence, not green.
   export + reinstall one real package through the Packages
   dialog grant review (VERIFY R5 section). R5 also inherits the
   R4 L4 escape gate above.
+
+
+## LLM limits + structured compaction (2026-12-27)
+
+VM evidence (fake provider): `cargo test -p raxor-server --test
+llm_tools long_loop` — 30-turn loop completes under default
+max_turns=60; per-turn timeout is human + resumable with Continue;
+transient 503 retries with backoff; identical call+result loop
+detection stops resumably; structured compaction via LLM summary
+and deterministic fallback both carry Objective…Important Context
+headings and method provenance.
+
+LI Mac evidence (L3): with a real oMLX/MLX-LM profile, run a long
+coding task; confirm it passes turn 12 without the old 300s
+deadline, compaction note appears near the configured trigger with
+a usable structured summary, and Continue resumes after a limit
+stop. Paste back: profile limits used, turns reached, compaction
+detail line, and whether the summary preserved objective/files/
+next move.

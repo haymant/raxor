@@ -3777,7 +3777,8 @@ fn rewrite_last_user_text(input: &mut Value, literal: &str) {
 /// the same run. Provider-reported usage is recorded per turn;
 /// absent usage stays unknown. Cancellation (`POST
 /// /runs/{id}/cancel` -> `cancel_requested`) sets the loop cancel
-/// flag; the 300s ceiling is execution time, approval waits
+/// flag; the profile execution deadline (default 1800s) is
+/// execution time, approval waits
 /// excluded.
 #[allow(clippy::too_many_arguments)]
 async fn run_llm_profile_ag_ui(
@@ -3990,17 +3991,24 @@ async fn run_llm_profile_ag_ui(
                 rules,
                 workflow: None,
             },
-            deadline: tokio::time::Instant::now().into_std() + std::time::Duration::from_secs(300),
+            deadline: tokio::time::Instant::now().into_std()
+                + std::time::Duration::from_secs(tools_cfg.execution_deadline_secs),
+            deadline_label: format!(
+                "execution deadline ({}s, execution_deadline_secs)",
+                tools_cfg.execution_deadline_secs
+            ),
             cancel: cancel.clone(),
         };
         let mut loop_handle =
             tokio::spawn(crate::llm_tools::run_loop(loop_ctx, messages, event_tx));
         let mut upd_state = UpdateState::default();
         let mut text = String::new();
-        // Backstop: execution deadline (300s) + one approval wait +
+        // Backstop: profile execution deadline + one approval wait +
         // slack. The loop itself enforces the real bounds.
         let hard_deadline = tokio::time::Instant::now()
-            + std::time::Duration::from_secs(300 + tools_cfg.approval_timeout_secs + 120);
+            + std::time::Duration::from_secs(
+                tools_cfg.execution_deadline_secs + tools_cfg.approval_timeout_secs + 120,
+            );
         let outcome = loop {
             tokio::select! {
                 event = event_rx.recv() => {
@@ -4067,11 +4075,23 @@ async fn run_llm_profile_ag_ui(
                             emitter.emit(json!({"type":"CUSTOM",
                                 "name":"raxor.approval.auto_granted","value":note})).await;
                         }
-                        Some(crate::llm_tools::LoopEvent::Compaction { detail }) => {
-                            let note = json!({"detail":detail});
+                        Some(crate::llm_tools::LoopEvent::Compaction {
+                            detail, summary, method, before_chars, after_chars,
+                            messages_compacted,
+                        }) => {
+                            let note = json!({"detail":detail, "summary":summary,
+                                "method":method, "beforeChars":before_chars,
+                                "afterChars":after_chars,
+                                "messagesCompacted":messages_compacted});
                             upd_state.push_data_part("raxor.compaction", note.clone());
                             emitter.emit(json!({"type":"CUSTOM",
                                 "name":"raxor.compaction","value":note})).await;
+                        }
+                        Some(crate::llm_tools::LoopEvent::Retry { detail, .. }) => {
+                            let note = json!({"detail":detail});
+                            upd_state.push_data_part("raxor.retry", note.clone());
+                            emitter.emit(json!({"type":"CUSTOM",
+                                "name":"raxor.retry","value":note})).await;
                         }
                         Some(crate::llm_tools::LoopEvent::TurnUsage { turn, usage, model }) => {
                             crate::llm::record_llm_usage_ordered(
@@ -4166,6 +4186,17 @@ async fn run_llm_profile_ag_ui(
                     .await;
             }
             Err(error) => {
+                if error.resumable() {
+                    // Persisted Continue affordance: progress is in
+                    // history, a fresh run with "continue" resumes.
+                    let note = json!({"detail": error.message(),
+                               "prompt": "continue"});
+                    upd_state.push_data_part("raxor.resume", note.clone());
+                    emitter
+                        .emit(json!({"type":"CUSTOM","name":"raxor.resume",
+                                     "value":note}))
+                        .await;
+                }
                 finish_llm_run(
                     &st,
                     &emitter,

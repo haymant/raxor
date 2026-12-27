@@ -5513,6 +5513,7 @@ async fn execute_llm_agent_task(
             }),
         },
         deadline: Instant::now() + Duration::from_millis(timeout_ms),
+        deadline_label: format!("workflow transition timeout ({timeout_ms}ms)"),
         cancel: cancel.clone(),
     };
     let mut loop_handle = tokio::spawn(crate::llm_tools::run_loop(loop_ctx, messages, event_tx));
@@ -5593,12 +5594,22 @@ async fn execute_llm_agent_task(
                         )
                         .await;
                     }
-                    Some(crate::llm_tools::LoopEvent::Compaction { detail }) => {
+                    Some(crate::llm_tools::LoopEvent::Compaction {
+                        detail, summary, method, before_chars, after_chars,
+                        messages_compacted,
+                    }) => {
                         parts.push(json!({"type": "data", "name": "raxor.compaction",
-                                          "data": {"detail": detail}}));
+                                          "data": {"detail": detail, "summary": summary,
+                                                   "method": method,
+                                                   "beforeChars": before_chars,
+                                                   "afterChars": after_chars,
+                                                   "messagesCompacted": messages_compacted}}));
                         let _ = append_event_standalone(
                             st, run_id, "ContextCompacted",
-                            json!({"detail": detail,
+                            json!({"detail": detail, "method": method,
+                                   "before_chars": before_chars,
+                                   "after_chars": after_chars,
+                                   "messages_compacted": messages_compacted,
                                    "provider_run_id": provider_run_id,
                                    "executor_key": crate::llm::LLM_EXECUTOR_KEY}),
                             Some(&claim.execution_id), Some(&claim.task_id)).await;

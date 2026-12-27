@@ -771,7 +771,7 @@ const approvalTarget = (a: any): string => {
  *  tool-call parts in stream order (data parts ride with tools).
  *  The last non-empty text segment is the final response. */
 export interface HistorySegment {
-  kind: "reasoning" | "text" | "tool";
+  kind: "reasoning" | "text" | "tool" | "compaction";
   part: any; final?: boolean;
 }
 export function historySegments(parts: any[]): HistorySegment[] {
@@ -784,6 +784,8 @@ export function historySegments(parts: any[]): HistorySegment[] {
     } else if (part?.type === "tool-call"
       && !String(part.toolName ?? "").startsWith("acp.")) {
       segs.push({ kind: "tool", part });
+    } else if (part?.type === "data" && part.name === "raxor.compaction") {
+      segs.push({ kind: "compaction", part });
     }
   }
   for (let i = segs.length - 1; i >= 0; i--) {
@@ -1113,6 +1115,32 @@ export function buildToolNet(parts: any[], approvals: any[],
             bound: [["plans", String(
               segments[j].part.args?.title ?? "tool call")]] } });
       }
+      return;
+    }
+    if (seg.kind === "compaction") {
+      // Compaction transforms context representation, not its
+      // semantic version: provenance append, version unchanged.
+      const detail = String(part.data?.detail ?? "context compacted");
+      provenance.push(`compaction: ${detail}`);
+      const tid = `compaction${i}`;
+      const anchors = [`message:${part.__messageId ?? ""}`];
+      transitions.push({
+        id: tid, name: "Context compaction", class: "semantic",
+        action: "compaction", seq: i + 2,
+        inputs: [cur], outputs: [cur],
+        description: `${detail} · method=${part.data?.method ?? "?"} · `
+          + `context v${version} unchanged, structured summary in provenance`,
+        detail: { anchors, count: 1,
+          provenance: [String(part.data?.summary ?? detail).slice(0, 2000)] },
+      });
+      arcs.push({ from: cur, to: tid,
+        label: `compact · v${version} unchanged`, arc_kind: "read",
+        detail: { anchors, bound: [["context", `v${version} unchanged`],
+          ["method", String(part.data?.method ?? "?")]] } });
+      arcs.push({ from: tid, to: cur,
+        label: `OUT context v${version} · provenance +summary`,
+        arc_kind: "read", detail: { anchors } });
+      causalArc(tid, anchors);
       return;
     }
     if (seg.kind === "text") {

@@ -134,6 +134,9 @@ describe("LLM profile payloads", () => {
       maxTokens: "", toolsEnabled: true,
       builtinTools: ["read", "write", "edit", "grep", "glob", "bash"],
       mcpServersJson: "", maxTurns: "",
+      executionDeadlineSecs: "", perTurnTimeoutSecs: "",
+      contextWindowTokens: "", compactionTriggerPercent: "",
+      compactionEnabled: true, maxRetries: "",
     });
     expect(llmExecutorFields(llmDraftFromProfile(profile)))
       .toEqual(expect.objectContaining({
