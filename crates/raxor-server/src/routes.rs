@@ -771,6 +771,28 @@ pub async fn patch_entity(
     // A3 user-title-wins: a REST rename marks the title user-owned so
     // later agent session_info titles cannot clobber it. Clearing the
     // title hands ownership back (agent may fill it again).
+    // Branch head must be a persisted message in this conversation:
+    // a client optimistic id stored here matches no row and reload
+    // silently falls back to the newest branch.
+    if e.table == "conversations" {
+        if let Some(head) = obj
+            .get("active_head_message_id")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+        {
+            let row = fetch_one(
+                &st.pool,
+                "SELECT id FROM messages WHERE id = ? AND conversation_id = ?",
+                &[json!(head), json!(id.clone())],
+            )
+            .await?;
+            if row.is_none() {
+                return Err(bad(
+                    "active_head_message_id is not a message in this conversation",
+                ));
+            }
+        }
+    }
     if e.table == "conversations" && obj.contains_key("title") {
         let user_owned = obj["title"]
             .as_str()

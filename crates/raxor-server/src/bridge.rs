@@ -3773,6 +3773,53 @@ pub(crate) fn format_workflow_output(output: &Value) -> String {
     serde_json::to_string_pretty(output).unwrap_or_else(|_| output.to_string())
 }
 
+/// Parent for a new user message: the conversation's active head
+/// when it is a real message other than this prompt (retry keeps
+/// its original parent via ON CONFLICT DO NOTHING), else the
+/// newest persisted message. Null parent broke the branch tree on
+/// LLM/workflow paths (fallback chaining inverted on reload).
+async fn user_prompt_parent(
+    st: &AppState,
+    conversation_id: &str,
+    user_msg_id: &str,
+) -> Option<String> {
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT active_head_message_id FROM conversations WHERE id=?",
+        &[json!(conversation_id)],
+    )
+    .await
+    .ok()
+    .flatten();
+    if let Some(head) = conv
+        .as_ref()
+        .and_then(|c| c["active_head_message_id"].as_str())
+        .filter(|h| *h != user_msg_id)
+    {
+        let exists = fetch_one(
+            &st.pool,
+            "SELECT id FROM messages WHERE id=? AND conversation_id=?",
+            &[json!(head), json!(conversation_id)],
+        )
+        .await
+        .ok()
+        .flatten();
+        if exists.is_some() {
+            return Some(head.to_string());
+        }
+    }
+    fetch_one(
+        &st.pool,
+        "SELECT id FROM messages WHERE conversation_id=? AND id<>? \
+         ORDER BY sequence DESC LIMIT 1",
+        &[json!(conversation_id), json!(user_msg_id)],
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|r| r["id"].as_str().map(str::to_string))
+}
+
 /// Persist the user prompt message for a workflow/slash chat run
 /// (same shape as an ACP run's user message). Returns its id.
 async fn persist_user_prompt(
@@ -3784,14 +3831,17 @@ async fn persist_user_prompt(
 ) -> Result<String, ApiError> {
     let user_msg_id = prompt.id.clone().unwrap_or_else(new_id);
     if !prompt.text.is_empty() || !prompt.parts.is_empty() {
+        let parent = user_prompt_parent(st, conversation_id, &user_msg_id).await;
         execute(&st.pool,
-            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,branch_id,created_at) \
-             VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),'main',?) \
+            "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,parent_message_id,branch_id,created_at) \
+             VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?,'main',?) \
              ON CONFLICT(id) DO NOTHING",
             &[json!(user_msg_id), json!(conversation_id), json!(run_id),
               json!(json!({"text": prompt.text}).to_string()),
               json!(Value::Array(prompt.parts.clone()).to_string()),
-              json!(conversation_id), json!(now)]).await?;
+              json!(conversation_id),
+              parent.map(|v| json!(v)).unwrap_or(Value::Null),
+              json!(now)]).await?;
     }
     Ok(user_msg_id)
 }
@@ -4610,14 +4660,17 @@ async fn run_llm_profile_ag_ui(
           profile["id"].clone(), profile["revision"].clone(),
           conv["primary_workspace_id"].clone(), conv["primary_worktree_id"].clone(),
           json!("running"), json!(now), json!(now)]).await?;
+    let parent = user_prompt_parent(&st, &conversation_id, &user_msg_id).await;
     execute(&st.pool,
-        "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,branch_id,created_at) \
-         VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),'main',?) \
+        "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,parent_message_id,branch_id,created_at) \
+         VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?,'main',?) \
          ON CONFLICT(id) DO NOTHING",
         &[json!(user_msg_id), json!(conversation_id), json!(run_id),
           json!(json!({"text": prompt.text}).to_string()),
           json!(Value::Array(prompt.parts.clone()).to_string()),
-          json!(conversation_id), json!(now)]).await?;
+          json!(conversation_id),
+          parent.map(|v| json!(v)).unwrap_or(Value::Null),
+          json!(now)]).await?;
     // Petri projection like an ACP run, so the Workflow dialog
     // populates and emitted events carry the workflow id.
     let workflow_id = stamp_run_projection(&st, &run_id, "running", "active").await?;

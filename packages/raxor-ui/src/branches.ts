@@ -21,7 +21,17 @@ export interface BranchRow {
  *  linear chain (previous row) for pre-branching history. A parent
  *  outside the visible row set falls back to the previous row so the
  *  repository never sees an orphan. */
-export function branchParents(rows: BranchRow[]): Map<string, string | null> {
+/** Chronological order regardless of API order: the generic list
+ *  endpoint returns created_at DESC (newest first), so unsorted
+ *  fallback parents/head pointed at NEWER messages and the
+ *  BranchPicker tree was inverted (clicks no-oped). */
+export function sortBranchRows(rows: BranchRow[]): BranchRow[] {
+  return [...rows].sort((a, b) =>
+    (a.sequence ?? 0) - (b.sequence ?? 0));
+}
+
+export function branchParents(input: BranchRow[]): Map<string, string | null> {
+  const rows = sortBranchRows(input);
   const ids = new Set(rows.map((r) => r.id));
   const parents = new Map<string, string | null>();
   rows.forEach((row, i) => {
@@ -52,7 +62,8 @@ export function branchHeadId(
   if (activeHeadId && rows.some((r) => r.id === activeHeadId)) {
     return activeHeadId;
   }
-  return rows.length ? rows[rows.length - 1].id : null;
+  const sorted = sortBranchRows(rows);
+  return sorted.length ? sorted[sorted.length - 1].id : null;
 }
 
 /** Visible path (root..head) for a head message. */

@@ -95,7 +95,7 @@ import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
 } from "./frontendTools.js";
 import {
-  branchHeadId, branchParents, branchSessionLabel,
+  branchHeadId, branchParents, branchSessionLabel, sortBranchRows,
 } from "./branches.js";
 import {
   SLASH_WORKFLOW_ENTRY, publishedSlashWorkflows,
@@ -699,7 +699,14 @@ function BranchHeadBridge({ agent, conversationId }: {
   const headKey = useAuiState((st: any) => {
     const msgs = st.thread?.messages ?? [];
     const last = msgs[msgs.length - 1];
-    return `${st.thread?.isRunning ? "run" : "idle"}|${last?.id ?? ""}`;
+    // Live assistant ids are client-generated optimistic ids; the
+    // persisted server id is the AG-UI wire id in metadata. PATCHing
+    // the local id stored a head that matches no row, so reload
+    // always fell back to the newest branch (navigator appeared
+    // broken). Skip optimistic messages with no wire id yet.
+    const wireId = last?.metadata?.custom?.agui?.messageId;
+    const headId = wireId ?? (last?.metadata?.isOptimistic ? "" : last?.id ?? "");
+    return `${st.thread?.isRunning ? "run" : "idle"}|${headId}`;
   });
   const lastSent = useRef("");
   useEffect(() => {
@@ -1140,7 +1147,9 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               activeHeadId = (await cr.json())?.active_head_message_id ?? null;
             }
           } catch { /* newest head fallback */ }
-          const visibleRows = rows
+          // API lists newest-first; repository/branch logic is
+          // chronological (sequence ascending).
+          const visibleRows = sortBranchRows(rows)
             .filter((r: any) => {
               const c = r.content_json ?? r.content ?? {};
               const text = String(c.text ?? "");

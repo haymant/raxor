@@ -52,6 +52,23 @@ describe("C1 branch history tree", () => {
     expect(wf.get("agent")).toBe("wa");
   });
 
+  it("newest-first API order does not invert the tree", () => {
+    const desc = [...rows].reverse();
+    const parents = branchParents(desc);
+    expect(parents.get("u1")).toBeNull();
+    expect(parents.get("u2e")).toBe("a1");
+    expect(branchHeadId(desc, null)).toBe("a2e");
+    expect(branchHeadId(desc, "bogus-optimistic-id")).toBe("a2e");
+    // Retry siblings + legacy null parents, descending.
+    const retry = [
+      { id: "a2", role: "assistant", sequence: 3, parent_message_id: "u1" },
+      { id: "a1", role: "assistant", sequence: 2, parent_message_id: "u1" },
+      { id: "u1", role: "user", sequence: 1 },
+    ];
+    expect(branchParents(retry).get("u1")).toBeNull();
+    expect(branchPathIds(retry, "a1")).toEqual(["u1", "a1"]);
+  });
+
   it("session labels are honest about seed/resume fidelity", () => {
     expect(branchSessionLabel("seeded-history")).toContain("summary");
     expect(branchSessionLabel("resumed")).toContain("may include the original");

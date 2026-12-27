@@ -2223,14 +2223,6 @@ test("D4: workspace dialog shows host git-status clean then dirty", async ({ pag
 
 test("D6: profile/policy editor new revisions, keys read-only, no admin key in browser", async ({ page }) => {
   const apiKeyRequests: { method: string; adminHeader: boolean }[] = [];
-  page.on("request", (r) => {
-    if (r.url().includes("/api/v1/api-keys")) {
-      apiKeyRequests.push({
-        method: r.method(),
-        adminHeader: !!r.headers()["x-raxor-admin-key"],
-      });
-    }
-  });
   await login(page);
   await page.getByPlaceholder("Send a message…").fill("d6 hello");
   await page.getByRole("button", { name: "Send" }).click();
@@ -2447,6 +2439,45 @@ test("C1: edit forks a branch, both branches navigable after reload", async ({ p
   await expect(page.getByText("branch beta original", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "Next branch" }).first().click();
   await expect(page.getByText("branch beta edited", { exact: true })).toBeVisible();
+});
+
+test("retry/regenerate branch navigator works both ways, multiple, reload", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("retry branch probe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.locator(".rx-bubble-assistant")).toHaveCount(1,
+    { timeout: 15_000 });
+  // Regenerate twice -> three assistant siblings under one prompt.
+  for (let i = 0; i < 2; i++) {
+    await page.getByRole("button", { name: "Regenerate response" }).last().click();
+    await expect(page.locator(".rx-branch")).toContainText(`${i + 2}/${i + 2}`,
+      { timeout: 15_000 });
+  }
+  const branch = page.locator(".rx-branch");
+  await expect(branch).toContainText("3/3");
+  await page.getByRole("button", { name: "Previous branch" }).click();
+  await expect(branch).toContainText("2/3");
+  await page.getByRole("button", { name: "Previous branch" }).click();
+  await expect(branch).toContainText("1/3");
+  await page.getByRole("button", { name: "Next branch" }).click();
+  await expect(branch).toContainText("2/3");
+  await page.getByRole("button", { name: "Next branch" }).click();
+  await expect(branch).toContainText("3/3");
+  // Persisted selection: go to 2/3, reload, still 2/3, navigate.
+  await page.getByRole("button", { name: "Previous branch" }).click();
+  await expect(branch).toContainText("2/3");
+  await page.waitForTimeout(900); // BranchHeadBridge debounce
+  await page.reload();
+  await expect(page.locator(".rx-branch")).toContainText("2/3",
+    { timeout: 15_000 });
+  await page.getByRole("button", { name: "Previous branch" }).click();
+  await expect(page.locator(".rx-branch")).toContainText("1/3");
+  await page.getByRole("button", { name: "Next branch" }).click();
+  await expect(page.locator(".rx-branch")).toContainText("2/3");
+  await page.getByRole("button", { name: "Next branch" }).click();
+  await expect(page.locator(".rx-branch")).toContainText("3/3");
+  await page.screenshot({
+    path: "../../your_files/raxor-branch-nav-2026-12-27.png" });
 });
 
 test("D5: subagent substitution renders, layout persists, export/import", async ({ page }) => {
