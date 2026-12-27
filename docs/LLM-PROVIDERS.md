@@ -72,7 +72,7 @@ profile create/patch-revision API (snake_case or camelCase):
 | `llm_model` | **Required for `llm`.** Model id as reported by `/models`. Mirrored into `model_id` for existing model-pill reads. |
 | `llm_api_key_secret_ref` | Optional reference to the API key: `env:NAME` or bare `NAME`, naming an environment variable in the **raxor-server** process environment. The key itself is never stored, returned, or logged. |
 | `llm_temperature` | Optional, 0–2. Omitted from the request when unset (server default applies). |
-| `llm_max_tokens` | Optional positive integer (`max_tokens`). Omitted when unset. |
+| `llm_max_tokens` | Optional positive integer (`max_tokens`). When unset: 4096 in local mode (below), otherwise omitted (provider default). |
 | `llm_tools_json` | Optional tool-loop config (migration 0020); see "Agent tool loop" below. Null = defaults. |
 | `agent_id` | Optional/empty for `llm` (stored `''`), as for workflow profiles. |
 | `instructions` | Existing profile field; sent as the system message. |
@@ -231,7 +231,9 @@ chat run, approval waits excluded), `per_turn_timeout_secs`
 (default 4096), `max_retries` (default 2), `context_budget_chars`
 (legacy explicit cap), `tool_result_max_chars` (default 30000),
 `bash_timeout_ms` (default 120000), `approval_timeout_secs`
-(default 3600). All are per-profile and editable in the profile
+(default 3600), plus the local-mode keys `local_mode`,
+`prefill_watchdog_secs`, `heartbeat_secs`, `adaptive_context`
+(next section). All are per-profile and editable in the profile
 editor; unknown keys/tools and out-of-range values are rejected at
 save time. Workflow `agent_task` runs keep the transition timeout
 as their execution cap; the autonomous reviser keeps its bound.
@@ -308,8 +310,83 @@ POST /api/v1/profiles
 
 The profile editor exposes the same surface: enable checkbox,
 builtin tool checkboxes, max turns, execution/per-turn deadlines,
-context window + compaction trigger/enable, max retries, and the
-MCP servers JSON.
+context window + compaction trigger/enable, max retries, the
+local-mode toggle + prefill watchdog / heartbeat / adaptive
+context fields, and the MCP servers JSON.
+
+## Local-mode robustness: oMLX under a memory guard
+
+The shape this is built for (LI's Mac, 2026-12-27):
+
+```sh
+omlx serve --port 8080 --memory-guard safe --memory-guard-gb 25
+```
+
+with a model whose context window is 64k (e.g. `"context": 65536`
+in `/v1/models`). Under a memory guard, prefilling a large KV
+cache is slow and — the nasty part — *silent*: the request is
+accepted, then no token arrives for minutes, so a client with an
+ordinary first-token/idle timeout kills a healthy run, and a user
+watching a static spinner cannot tell "prefilling" from "hung".
+
+RAXOR's answer is **local mode**, on by default for the local
+presets (`omlx`, `mlx-lm`, `ollama`, `lm-studio`) and opt-in for
+`generic`/`openai` via `llm_tools_json.local_mode`. When a key is
+unset, local mode changes these server defaults (an explicit
+profile value always wins; `local_mode: false` opts out entirely):
+
+| Knob | Local default | Normal default |
+| --- | --- | --- |
+| `compaction_trigger_percent` | 60 | 80 |
+| `tool_result_max_chars` | 12000 | 30000 |
+| `output_reserve_tokens` | 2048 | 4096 |
+| `llm_max_tokens` (when unset) | 4096 | omitted |
+| `prefill_watchdog_secs` | 240 | — |
+| `heartbeat_secs` | 10 | — |
+| `adaptive_context` | true | — |
+
+What that buys, per turn, while waiting for the first token:
+
+- **Heartbeat, not silence.** Every `heartbeat_secs` the server
+  emits a transient AG-UI `CUSTOM` event named `raxor.prefill`
+  with `{detail, phase, elapsedSecs, estimatedInputTokens, turn}`
+  (`phase` is `connecting` | `prefill` | `generating`). The chat
+  renders the latest one as a single muted status line
+  ("Prefilling prompt on local model… · 42s elapsed · ~38,000
+  input tokens (est.) · turn 3") and clears it on the first
+  text/tool output or when the run finishes. Heartbeats are
+  **transient only** — never persisted to history, so a reload
+  shows no heartbeat clutter.
+- **A watchdog sized for prefill, not for streaming.** Only if no
+  first token arrives within `prefill_watchdog_secs` does the turn
+  give up (resumably, like other limit stops — progress stays in
+  the conversation, "continue" resumes). Raise it for very large
+  contexts under a tight memory guard; lower it if you would
+  rather fail fast. It does not replace `per_turn_timeout_secs`,
+  which still bounds the whole provider response.
+- **Less to prefill.** Compacting at 60% instead of 80%, capping
+  tool results at 12000 chars, reserving only 2048 output tokens,
+  and defaulting `max_tokens` to 4096 all keep the prompt (and
+  therefore the KV cache the guard must hold) smaller.
+  `adaptive_context` (default on in local mode) lets the server
+  adapt the context budget for local prefill behaviour; turn it
+  off to pin the static budget.
+
+Tuning knobs (profile editor → LLM fields, or `llm_tools_json`):
+**Local mode** toggle, **Prefill watchdog seconds**,
+**Heartbeat interval seconds**, **Adaptive context** toggle.
+Blank/unset means "server default for the preset"; an explicit
+value — including local mode off on an oMLX profile — is saved and
+round-trips. The max-tokens field shows the 4096 local default as
+its placeholder hint.
+
+Honest limits: the heartbeat proves RAXOR is still waiting, not
+that the model server is making progress — a genuinely wedged
+server still burns the full watchdog. Estimated input tokens are
+the usual ~4-chars/token estimate, labelled as such. This is
+VM/fake-provider verified only; the real oMLX memory-guard run is
+LI's Mac evidence (L3, see docs/VERIFY.md) and is **not**
+Mac-verified yet.
 
 ## Usage accounting
 

@@ -1104,3 +1104,46 @@ breakdown line + any recovery note.
   dev server; expect a prompt return with pid/url/log, the page
   loading at the URL, and Stop ending it. Paste back the
   background-process line.
+
+## oMLX memory-guard robustness / slow prefill (2026-12-27)
+
+VM evidence (fake provider): `e2e/browser/llm-provider.spec.ts`
+"slow local prefill" — the fake provider holds the first token
+~3s, the profile sets `heartbeat_secs: 1`, and the chat must show
+exactly one transient `prefill-status` line while waiting, clear
+it when the reply lands, and show none after reload. Unit:
+`llm.test.ts` local-mode defaults/opt-out/round-trip/validation,
+`dataparts.test.ts` prefill parse/label/visibility. Screenshot:
+`your_files/raxor-omlx-robust-2026-12-27.png`. **Not Mac-verified**
+— that is the L3 check below.
+
+LI Mac check (L3, paste back):
+
+1. Start oMLX exactly as you run it:
+   `omlx serve --port 8080 --memory-guard safe --memory-guard-gb 25`
+   and confirm `curl http://127.0.0.1:8080/v1/models` lists your
+   model (note its reported context, expected 65536).
+2. In RAXOR, open the oMLX LLM profile in the editor. Expected:
+   **Local mode** checked (preset default), watchdog/heartbeat
+   blank with 240/10 placeholders, **Adaptive context** checked,
+   max-tokens placeholder 4096, compaction-trigger placeholder
+   60. Paste back anything that differs.
+3. Bind a workspace and send a prompt that needs a big context
+   (e.g. ask it to read several large files, then a follow-up
+   question), so prefill is genuinely slow. Expected: within
+   ~10s a single muted status line appears in the assistant
+   message ("Prefilling prompt on local model… · Ns elapsed ·
+   ~N input tokens (est.)"), updating about every 10s, never
+   stacking up; it disappears the moment text or a tool step
+   starts. The run must **not** die with a silent/first-token
+   timeout before the 240s watchdog.
+4. Reload the page after the reply. Expected: history intact, no
+   prefill status lines anywhere (heartbeats are transient).
+5. Optional stress: set **Prefill watchdog seconds** to a value
+   shorter than your observed prefill (e.g. 20), repeat step 3,
+   and confirm the stop is human/resumable (names the watchdog,
+   progress kept, Continue resumes); then clear it back to blank.
+6. Paste back: the oMLX command line, model + reported context,
+   the longest prefill you saw (status-line elapsed), estimated
+   input tokens shown, whether the reply completed, and any
+   timeout/watchdog message verbatim.

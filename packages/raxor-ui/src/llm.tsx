@@ -57,6 +57,31 @@ const SHORT_PRESET_LABELS: Record<string, string> = {
   "lm-studio": "LM Studio", openai: "OpenAI",
   generic: "Generic OpenAI-compatible",
 };
+/** Presets that run on the user's own machine: the server applies
+ *  local-mode defaults to them (see LOCAL_LLM_DEFAULTS) unless the
+ *  profile explicitly turns local mode off. */
+export const LOCAL_LLM_PRESETS = [
+  "omlx", "mlx-lm", "ollama", "lm-studio",
+] as const;
+export function isLocalLlmPreset(presetId?: string | null): boolean {
+  return (LOCAL_LLM_PRESETS as readonly string[]).includes(presetId ?? "");
+}
+
+/** Server defaults in local mode (llm_tools_json unset keys): a
+ *  memory-guarded local server (e.g. oMLX --memory-guard) prefills
+ *  a large KV cache slowly and silently, so compact earlier, cap
+ *  tool results/output harder, heartbeat while waiting for the
+ *  first token, and only give up after the prefill watchdog. */
+export const LOCAL_LLM_DEFAULTS = {
+  compactionTriggerPercent: 60,
+  toolResultMaxChars: 12_000,
+  outputReserveTokens: 2048,
+  maxTokens: 4096,
+  prefillWatchdogSecs: 240,
+  heartbeatSecs: 10,
+  adaptiveContext: true,
+} as const;
+
 export function llmPresetLabel(presetId?: string | null): string {
   if (!presetId) return "Generic OpenAI-compatible";
   return SHORT_PRESET_LABELS[presetId] ?? presetId;
@@ -108,6 +133,15 @@ export interface LlmDraft {
   compactionTriggerPercent: string;
   compactionEnabled: boolean;
   maxRetries: string;
+  /** Local-mode robustness (llm_tools_json local_mode /
+   *  prefill_watchdog_secs / heartbeat_secs / adaptive_context).
+   *  null = unset: the server default applies (on for local
+   *  presets omlx/mlx-lm/ollama/lm-studio). An explicit false is
+   *  saved and round-trips, so opting out sticks. */
+  localMode: boolean | null;
+  prefillWatchdogSecs: string;
+  heartbeatSecs: string;
+  adaptiveContext: boolean | null;
 }
 
 export const EMPTY_LLM_DRAFT: LlmDraft = {
@@ -118,7 +152,25 @@ export const EMPTY_LLM_DRAFT: LlmDraft = {
   executionDeadlineSecs: "", perTurnTimeoutSecs: "",
   contextWindowTokens: "", compactionTriggerPercent: "",
   compactionEnabled: true, maxRetries: "",
+  localMode: null, prefillWatchdogSecs: "", heartbeatSecs: "",
+  adaptiveContext: null,
 };
+
+/** Effective local mode: explicit profile choice wins, else the
+ *  preset decides (local presets default on). */
+export function effectiveLocalMode(
+  draft: Pick<LlmDraft, "preset" | "localMode">,
+): boolean {
+  return draft.localMode ?? isLocalLlmPreset(draft.preset);
+}
+
+/** Effective adaptive context: explicit choice wins, else it
+ *  follows local mode (server default on for local presets). */
+export function effectiveAdaptiveContext(
+  draft: Pick<LlmDraft, "preset" | "localMode" | "adaptiveContext">,
+): boolean {
+  return draft.adaptiveContext ?? effectiveLocalMode(draft);
+}
 
 /** Profile row -> editable draft (nulls read as blank). */
 export function llmDraftFromProfile(profile: any): LlmDraft {
@@ -155,6 +207,14 @@ export function llmDraftFromProfile(profile: any): LlmDraft {
       ? "" : String(tools.compaction_trigger_percent),
     compactionEnabled: tools?.compaction_enabled !== false,
     maxRetries: tools?.max_retries == null ? "" : String(tools.max_retries),
+    localMode: typeof tools?.local_mode === "boolean"
+      ? tools.local_mode : null,
+    prefillWatchdogSecs: tools?.prefill_watchdog_secs == null
+      ? "" : String(tools.prefill_watchdog_secs),
+    heartbeatSecs: tools?.heartbeat_secs == null
+      ? "" : String(tools.heartbeat_secs),
+    adaptiveContext: typeof tools?.adaptive_context === "boolean"
+      ? tools.adaptive_context : null,
   };
 }
 
@@ -285,6 +345,8 @@ export function llmDraftError(draft: LlmDraft): string {
     [draft.contextWindowTokens, "Context window (tokens)", 4000, 2000000],
     [draft.compactionTriggerPercent, "Compaction trigger (%)", 50, 95],
     [draft.maxRetries, "Max provider retries", 0, 5],
+    [draft.prefillWatchdogSecs, "Prefill watchdog (seconds)", 5, 3600],
+    [draft.heartbeatSecs, "Heartbeat interval (seconds)", 1, 300],
   ] as const) {
     const error = intField(value, label, min, max);
     if (error) return error;
@@ -346,6 +408,16 @@ export function llmExecutorFields(
         ? { compaction_enabled: false } : {}),
       ...(draft.maxRetries?.trim()
         ? { max_retries: Number(draft.maxRetries) } : {}),
+      // Unset (null/blank) keys are omitted so server preset
+      // defaults apply; explicit false/values round-trip.
+      ...(typeof draft.localMode === "boolean"
+        ? { local_mode: draft.localMode } : {}),
+      ...(draft.prefillWatchdogSecs?.trim()
+        ? { prefill_watchdog_secs: Number(draft.prefillWatchdogSecs) } : {}),
+      ...(draft.heartbeatSecs?.trim()
+        ? { heartbeat_secs: Number(draft.heartbeatSecs) } : {}),
+      ...(typeof draft.adaptiveContext === "boolean"
+        ? { adaptive_context: draft.adaptiveContext } : {}),
     },
   };
 }
@@ -505,11 +577,68 @@ export function LlmFields({ rest, value, onChange }: {
           onChange={(e) => set({ temperature: e.target.value })} />
       </label>
       <label className="field">
-        <span>Max tokens (blank = provider default)</span>
+        <span>Max tokens (blank = {effectiveLocalMode(value)
+          ? `${LOCAL_LLM_DEFAULTS.maxTokens} local-mode default`
+          : "provider default"})</span>
         <input value={value.maxTokens} aria-label="LLM max tokens"
           type="number" min="1" step="1" placeholder="4096"
           onChange={(e) => set({ maxTokens: e.target.value })} />
       </label>
+      <div className="rx-llm-local" data-slot="llm-local-fields">
+        <label className="field rx-check-field">
+          <input type="checkbox" checked={effectiveLocalMode(value)}
+            aria-label="LLM local mode"
+            onChange={(e) => set({ localMode: e.target.checked })} />
+          <span>Local mode (slow-prefill robustness)</span>
+        </label>
+        <p className="hint">
+          {isLocalLlmPreset(value.preset)
+            ? "On by default for local presets (oMLX, MLX-LM, Ollama, "
+              + "LM Studio); uncheck to opt out. "
+            : "Off by default for hosted/generic presets; check it for "
+              + "a local server behind a generic preset. "}
+          Local defaults: compaction at{" "}
+          {LOCAL_LLM_DEFAULTS.compactionTriggerPercent}% of the window,
+          tool results capped at{" "}
+          {LOCAL_LLM_DEFAULTS.toolResultMaxChars.toLocaleString("en-US")}{" "}
+          chars, {LOCAL_LLM_DEFAULTS.outputReserveTokens} output tokens
+          reserved, max tokens {LOCAL_LLM_DEFAULTS.maxTokens} when
+          blank, a prefill heartbeat every{" "}
+          {LOCAL_LLM_DEFAULTS.heartbeatSecs}s while waiting for the
+          first token, and a {LOCAL_LLM_DEFAULTS.prefillWatchdogSecs}s
+          prefill watchdog. Built for oMLX under a memory guard
+          (e.g. <code>omlx serve --port 8080 --memory-guard safe
+          --memory-guard-gb 25</code>), where a large KV prefill at a
+          64k context can run silently for minutes — the chat shows
+          the heartbeat instead of looking hung, and only the
+          watchdog gives up. Explicit values below override the
+          defaults.
+        </p>
+        <label className="field">
+          <span>Prefill watchdog seconds (blank ={" "}
+            {LOCAL_LLM_DEFAULTS.prefillWatchdogSecs} local)</span>
+          <input value={value.prefillWatchdogSecs}
+            aria-label="LLM prefill watchdog seconds"
+            type="number" min="5" max="3600" step="1"
+            placeholder={String(LOCAL_LLM_DEFAULTS.prefillWatchdogSecs)}
+            onChange={(e) => set({ prefillWatchdogSecs: e.target.value })} />
+        </label>
+        <label className="field">
+          <span>Heartbeat interval seconds (blank ={" "}
+            {LOCAL_LLM_DEFAULTS.heartbeatSecs} local)</span>
+          <input value={value.heartbeatSecs}
+            aria-label="LLM heartbeat seconds"
+            type="number" min="1" max="300" step="1"
+            placeholder={String(LOCAL_LLM_DEFAULTS.heartbeatSecs)}
+            onChange={(e) => set({ heartbeatSecs: e.target.value })} />
+        </label>
+        <label className="field rx-check-field">
+          <input type="checkbox" checked={effectiveAdaptiveContext(value)}
+            aria-label="LLM adaptive context"
+            onChange={(e) => set({ adaptiveContext: e.target.checked })} />
+          <span>Adaptive context (local-mode context budgeting)</span>
+        </label>
+      </div>
       <div className="rx-llm-tools" data-slot="llm-tools-fields">
         <label className="field rx-check-field">
           <input type="checkbox" checked={value.toolsEnabled}
@@ -598,10 +727,14 @@ export function LlmFields({ rest, value, onChange }: {
               onChange={(e) => set({ contextWindowTokens: e.target.value })} />
           </label>
           <label className="field">
-            <span>Compaction trigger % of window (blank = 80)</span>
+            <span>Compaction trigger % of window (blank ={" "}
+              {effectiveLocalMode(value)
+                ? LOCAL_LLM_DEFAULTS.compactionTriggerPercent : 80})</span>
             <input value={value.compactionTriggerPercent}
               aria-label="LLM compaction trigger percent"
-              type="number" min="50" max="95" step="1" placeholder="80"
+              type="number" min="50" max="95" step="1"
+              placeholder={String(effectiveLocalMode(value)
+                ? LOCAL_LLM_DEFAULTS.compactionTriggerPercent : 80)}
               onChange={(e) => set({ compactionTriggerPercent: e.target.value })} />
           </label>
           <label className="field rx-check-field">

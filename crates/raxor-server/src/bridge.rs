@@ -4818,6 +4818,19 @@ async fn run_llm_profile_ag_ui(
                             emitter.emit(json!({"type":"CUSTOM",
                                 "name":"raxor.retry","value":note})).await;
                         }
+                        Some(crate::llm_tools::LoopEvent::Status {
+                            turn, phase, detail, elapsed_secs,
+                            estimated_input_tokens,
+                        }) => {
+                            // Transient prefill heartbeat: emitted
+                            // live, never persisted as a data part.
+                            emitter.emit(json!({"type":"CUSTOM",
+                                "name":"raxor.prefill",
+                                "value":{"detail":detail,"phase":phase,
+                                    "elapsedSecs":elapsed_secs,
+                                    "estimatedInputTokens":estimated_input_tokens,
+                                    "turn":turn}})).await;
+                        }
                         Some(crate::llm_tools::LoopEvent::TurnUsage { turn, usage, model }) => {
                             crate::llm::record_llm_usage_ordered(
                                 &st.pool,

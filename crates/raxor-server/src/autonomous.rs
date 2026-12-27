@@ -250,6 +250,7 @@ async fn llm_text(
         let mut model = None;
         while let Some(event) = rx.recv().await {
             match event {
+                crate::llm::LlmStreamEvent::Connected => {}
                 crate::llm::LlmStreamEvent::Delta(d) => text.push_str(&d),
                 crate::llm::LlmStreamEvent::Done {
                     usage: u, model: m, ..

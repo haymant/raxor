@@ -67,3 +67,54 @@ describe("C3 raxor.generative allowlist parsing", () => {
       rows: Array.from({ length: 101 }, () => [1]) })).toBeNull();
   });
 });
+
+import {
+  parsePrefillStatus, prefillStatusLabel, visiblePrefillIndex,
+} from "./dataparts";
+describe("raxor.prefill transient heartbeat", () => {
+  const hb = (elapsedSecs: number) => ({ type: "data",
+    name: "raxor.prefill",
+    data: { phase: "prefill", elapsedSecs,
+      estimatedInputTokens: 38000, turn: 2 } });
+  it("parses the contracted payload, rejects malformed", () => {
+    expect(parsePrefillStatus({ detail: "Prefilling…", phase: "prefill",
+      elapsedSecs: 12.4, estimatedInputTokens: 38000.2, turn: 2 }))
+      .toEqual({ detail: "Prefilling…", phase: "prefill",
+        elapsedSecs: 12.4, estimatedInputTokens: 38000, turn: 2 });
+    expect(parsePrefillStatus({ phase: "connecting" }))
+      .toEqual({ phase: "connecting" });
+    expect(parsePrefillStatus({ phase: "bogus" })).toBeNull();
+    expect(parsePrefillStatus(null)).toBeNull();
+    expect(parsePrefillStatus("prefill")).toBeNull();
+    // Negative/non-numeric fields drop instead of rendering junk.
+    expect(parsePrefillStatus({ phase: "generating", elapsedSecs: -1,
+      estimatedInputTokens: "many", turn: 0 }))
+      .toEqual({ phase: "generating" });
+  });
+  it("labels phase/detail + elapsed + estimated tokens + turn", () => {
+    expect(prefillStatusLabel(parsePrefillStatus(hb(12).data)!))
+      .toBe("Prefilling prompt on local model… · 12s elapsed · "
+        + "~38,000 input tokens (est.) · turn 2");
+    expect(prefillStatusLabel({ phase: "connecting" }))
+      .toBe("Connecting to local model…");
+    expect(prefillStatusLabel({ detail: "Server detail", phase: "prefill",
+      elapsedSecs: 3, turn: 1 })).toBe("Server detail · 3s elapsed");
+  });
+  it("only the latest heartbeat shows, only while streaming pre-output", () => {
+    const parts = [hb(1), hb(2)];
+    expect(visiblePrefillIndex(parts, true)).toBe(1);
+    expect(visiblePrefillIndex(parts, false)).toBe(-1); // finished
+    expect(visiblePrefillIndex(
+      [...parts, { type: "text", text: "Hello" }], true)).toBe(-1);
+    expect(visiblePrefillIndex(
+      [...parts, { type: "tool-call", toolName: "read" }], true)).toBe(-1);
+    expect(visiblePrefillIndex(
+      [...parts, { type: "reasoning", text: "hm" }], true)).toBe(-1);
+    // Empty text placeholder does not clear it; no heartbeat -> -1.
+    expect(visiblePrefillIndex(
+      [...parts, { type: "text", text: "" }], true)).toBe(1);
+    expect(visiblePrefillIndex([{ type: "text", text: "hi" }], true))
+      .toBe(-1);
+    expect(visiblePrefillIndex(undefined, true)).toBe(-1);
+  });
+});

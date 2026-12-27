@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  EMPTY_LLM_DRAFT, FALLBACK_LLM_PRESETS, applyLlmPreset,
-  isLlmProfile, llmDraftError, llmDraftFromProfile,
+  EMPTY_LLM_DRAFT, FALLBACK_LLM_PRESETS, LOCAL_LLM_DEFAULTS,
+  applyLlmPreset, effectiveAdaptiveContext, effectiveLocalMode,
+  isLlmProfile, isLocalLlmPreset, llmDraftError, llmDraftFromProfile,
   llmExecutorFields, llmHealthPayload, llmPresetLabel,
   llmProfileCreatePayload, llmProfileId, normalizeLlmHealth,
   normalizeLlmPresets, resolveContextWindow,
@@ -153,6 +154,8 @@ describe("LLM profile payloads", () => {
       executionDeadlineSecs: "", perTurnTimeoutSecs: "",
       contextWindowTokens: "", compactionTriggerPercent: "",
       compactionEnabled: true, maxRetries: "",
+      localMode: null, prefillWatchdogSecs: "", heartbeatSecs: "",
+      adaptiveContext: null,
     });
     expect(llmExecutorFields(llmDraftFromProfile(profile)))
       .toEqual(expect.objectContaining({
@@ -214,5 +217,71 @@ describe("LLM tool-loop config", () => {
       .toContain("JSON array");
     expect(llmDraftError({ ...base, maxTurns: "0" }))
       .toContain("Max tool turns");
+  });
+});
+
+describe("LLM local mode (oMLX memory-guard robustness)", () => {
+  const base = { ...EMPTY_LLM_DRAFT, baseUrl: "http://127.0.0.1:8080/v1",
+    model: "qwen" };
+  it("local presets default on; unset keys omitted for server defaults", () => {
+    for (const id of ["omlx", "mlx-lm", "ollama", "lm-studio"])
+      expect(isLocalLlmPreset(id)).toBe(true);
+    for (const id of ["openai", "generic", null, undefined])
+      expect(isLocalLlmPreset(id)).toBe(false);
+    expect(effectiveLocalMode({ ...base, preset: "omlx" })).toBe(true);
+    expect(effectiveLocalMode({ ...base, preset: "generic" })).toBe(false);
+    expect(effectiveAdaptiveContext({ ...base, preset: "omlx" })).toBe(true);
+    expect(LOCAL_LLM_DEFAULTS).toEqual({
+      compactionTriggerPercent: 60, toolResultMaxChars: 12000,
+      outputReserveTokens: 2048, maxTokens: 4096,
+      prefillWatchdogSecs: 240, heartbeatSecs: 10, adaptiveContext: true,
+    });
+    // Untouched oMLX draft: no local keys saved, so the server
+    // preset defaults (60% / 12000 / 2048 / 4096 / 240s / 10s /
+    // adaptive) apply instead of a frozen copy.
+    const tools = llmExecutorFields({ ...base, preset: "omlx" })
+      .llm_tools_json as Record<string, unknown>;
+    expect(tools).not.toHaveProperty("local_mode");
+    expect(tools).not.toHaveProperty("prefill_watchdog_secs");
+    expect(tools).not.toHaveProperty("heartbeat_secs");
+    expect(tools).not.toHaveProperty("adaptive_context");
+  });
+  it("explicit opt-out and knobs round-trip through the profile", () => {
+    const profile = {
+      executor_kind: "llm", llm_preset: "omlx",
+      llm_base_url: "http://127.0.0.1:8080/v1", llm_model: "qwen",
+      llm_tools_json: { enabled: true, local_mode: false,
+        prefill_watchdog_secs: 300, heartbeat_secs: 5,
+        adaptive_context: false },
+    };
+    const draft = llmDraftFromProfile(profile);
+    expect(draft.localMode).toBe(false);
+    expect(draft.prefillWatchdogSecs).toBe("300");
+    expect(draft.heartbeatSecs).toBe("5");
+    expect(draft.adaptiveContext).toBe(false);
+    // Explicit false beats the oMLX preset default.
+    expect(effectiveLocalMode(draft)).toBe(false);
+    expect(effectiveAdaptiveContext(draft)).toBe(false);
+    expect(llmExecutorFields(draft).llm_tools_json)
+      .toMatchObject({ local_mode: false, prefill_watchdog_secs: 300,
+        heartbeat_secs: 5, adaptive_context: false });
+    // Generic preset + explicit local mode on also round-trips.
+    const on = { ...base, preset: "generic", localMode: true,
+      heartbeatSecs: "1" };
+    expect(effectiveLocalMode(on)).toBe(true);
+    expect(llmExecutorFields(on).llm_tools_json)
+      .toMatchObject({ local_mode: true, heartbeat_secs: 1 });
+  });
+  it("validation bounds watchdog/heartbeat", () => {
+    expect(llmDraftError({ ...base, preset: "omlx",
+      prefillWatchdogSecs: "240", heartbeatSecs: "10" })).toBe("");
+    expect(llmDraftError({ ...base, prefillWatchdogSecs: "4" }))
+      .toContain("Prefill watchdog");
+    expect(llmDraftError({ ...base, prefillWatchdogSecs: "1.5" }))
+      .toContain("Prefill watchdog");
+    expect(llmDraftError({ ...base, heartbeatSecs: "0" }))
+      .toContain("Heartbeat interval");
+    expect(llmDraftError({ ...base, heartbeatSecs: "301" }))
+      .toContain("Heartbeat interval");
   });
 });

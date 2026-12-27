@@ -49,7 +49,9 @@ describe("workflow profile executor fields", () => {
         mcpServersJson: "", maxTurns: "",
         executionDeadlineSecs: "", perTurnTimeoutSecs: "",
         contextWindowTokens: "", compactionTriggerPercent: "",
-        compactionEnabled: true, maxRetries: "" },
+        compactionEnabled: true, maxRetries: "",
+        localMode: null, prefillWatchdogSecs: "", heartbeatSecs: "",
+        adaptiveContext: null },
     });
     expect(profileOptionLabel(seeded)).toBe(
       "Workflow · Latest file first row · workflow (latest-file-first-row)");

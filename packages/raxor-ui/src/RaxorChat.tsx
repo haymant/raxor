@@ -88,7 +88,9 @@ import { SandboxPanel } from "./sandbox.js";
 import { PackagesPanel } from "./packages.js";
 import { ServicesPanel } from "./services.js";
 import { MarketplacePanel } from "./marketplace.js";
-import { GenerativeView, SourcesView } from "./dataparts.js";
+import {
+  GenerativeView, PrefillStatusView, SourcesView, visiblePrefillIndex,
+} from "./dataparts.js";
 import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
 } from "./frontendTools.js";
@@ -246,6 +248,19 @@ function MessageView() {
     branchKey.split("\u0001");
   const parentId = parentIdRaw || null;
   const messageId = useAuiState((st: any) => String(st.message?.id ?? ""));
+  // Transient raxor.prefill heartbeat (local-model KV prefill):
+  // CUSTOM events fold into live data parts; show only the latest,
+  // only while streaming and before any text/tool output follows.
+  // Finish clears it (not running); it is never persisted.
+  // Rendered once below the parts (data parts carry no index to
+  // dedupe by), so identical heartbeats can never stack.
+  const visiblePrefillKey = useAuiState((st: any) => {
+    const msgs = st.thread?.messages ?? [];
+    const mine = msgs.find((m: any) => m.id === st.message?.id)
+      ?? st.message;
+    const idx = visiblePrefillIndex(mine?.content, !!st.thread?.isRunning);
+    return idx >= 0 ? JSON.stringify(mine.content[idx]?.data ?? {}) : "";
+  });
   const saveEdit = () => {
     const text = editText.trim();
     if (!text || isRunning) return;
@@ -468,6 +483,10 @@ function MessageView() {
                         </details>
                       ) : null}
                     </div>;
+                  // Transient prefill heartbeat parts never render
+                  // inline (they would stack); the latest one is
+                  // shown once below the parts while streaming.
+                  if (part.name === "raxor.prefill") return null;
                   if (part.name === "raxor.retry")
                     return <div className="rx-approval-note" role="note"
                       data-slot="retry-note">
@@ -513,6 +532,9 @@ function MessageView() {
               }
             }}
           </MessagePrimitive.GroupedParts>
+          {visiblePrefillKey ? (
+            <PrefillStatusView data={JSON.parse(visiblePrefillKey)} />
+          ) : null}
           <MessagePrimitive.Error>
             <ErrorPrimitive.Root className="rx-error">
               <ErrorPrimitive.Message />

@@ -213,20 +213,44 @@ impl LlmConfig {
         let base_url =
             text("llm_base_url").ok_or_else(|| "llm profile has no llm_base_url".to_string())?;
         let model = text("llm_model").ok_or_else(|| "llm profile has no llm_model".to_string())?;
+        let preset = text("llm_preset");
         Ok(Self {
-            preset: text("llm_preset"),
+            // Sane output cap when the profile leaves it unset:
+            // local servers otherwise default huge (oMLX reported
+            // max_tokens=32768), which inflates KV reservation
+            // under a memory guard and invites runaway decode.
+            // Explicit profile values always win.
+            max_tokens: profile["llm_max_tokens"]
+                .as_i64()
+                .filter(|n| *n > 0)
+                .or(Some(if is_local_preset(preset.as_deref()) {
+                    4096
+                } else {
+                    8192
+                })),
+            preset,
             base_url: normalize_base_url(&base_url)?,
             model,
             api_key_secret_ref: text("llm_api_key_secret_ref"),
             temperature: profile["llm_temperature"].as_f64(),
-            max_tokens: profile["llm_max_tokens"].as_i64(),
         })
+    }
+
+    pub fn is_local(&self) -> bool {
+        is_local_preset(self.preset.as_deref())
     }
 
     /// Usage `provider_id`: the preset when known, else generic.
     pub fn provider_id(&self) -> &str {
         self.preset.as_deref().unwrap_or("openai-compatible")
     }
+}
+
+/// Standalone local servers: large KV prefill runs on the user's
+/// own memory budget (e.g. oMLX `--memory-guard-gb 25`), so the
+/// tool loop applies local robustness defaults for these presets.
+pub fn is_local_preset(preset: Option<&str>) -> bool {
+    matches!(preset, Some("omlx" | "mlx-lm" | "ollama" | "lm-studio"))
 }
 
 fn http_client(timeout: Option<Duration>) -> Result<reqwest::Client, String> {
@@ -462,6 +486,10 @@ pub struct LlmToolCall {
 
 #[derive(Debug, Clone)]
 pub enum LlmStreamEvent {
+    /// Response headers arrived; the provider accepted the
+    /// request and is prefilling (no token yet). Lets callers
+    /// distinguish slow KV prefill from a connection hang.
+    Connected,
     Delta(String),
     Done {
         usage: Option<LlmUsage>,
@@ -629,6 +657,9 @@ async fn stream_chat_inner(
         .await
         .map_err(|e| transport_error(&cfg.base_url, &e))?;
     let status = resp.status();
+    if status.is_success() {
+        let _ = tx.send(LlmStreamEvent::Connected).await;
+    }
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
         return Err(provider_error(status, &text));

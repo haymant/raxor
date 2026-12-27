@@ -406,6 +406,21 @@ async fn fake_chat(State(shared): State<Shared>, Json(body): Json<Value>) -> Res
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             text_reply(&model, "slow done", 10, 5)
         }
+        "prefill-model" => {
+            // Slow KV prefill: headers/token delayed, then fine.
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            text_reply(&model, "prefill done", 10, 5)
+        }
+        "stall-model" => {
+            // Stalls at large context; succeeds once RAXOR retries
+            // with a compacted (reduced) context.
+            if body.to_string().contains("[raxor compaction") {
+                text_reply(&model, "stall recovered", 10, 5)
+            } else {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                text_reply(&model, "stall late", 10, 5)
+            }
+        }
         "summary-model" | "badsummary-model" => {
             let is_summarizer = body["messages"]
                 .as_array()
@@ -798,7 +813,7 @@ async fn read_tool_loop_streams_persists_and_records_usage_per_turn() {
         "hello needle",
         "read done",
         "RUN_FINISHED",
-        "\"offered\":[\"read\",\"write\",\"edit\",\"patch\",\"grep\",\"glob\",\"bash\"]",
+        "\"offered\":[\"bash\",\"edit\",\"glob\",\"grep\",\"patch\",\"read\",\"write\"]",
     ] {
         assert!(raw.contains(needle), "missing {needle} in {raw}");
     }
@@ -2180,4 +2195,56 @@ async fn malformed_text_tool_call_recovered_nudged_or_stopped_visibly() {
     .await;
     assert!(raw.contains("repeatedly emitted"), "{raw}");
     assert!(raw.contains("raxor.resume"), "{raw}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_prefill_heartbeat_watchdog_and_reduced_context_retry() {
+    let (app, token, _state, dir) = setup().await;
+    let (base_url, shared) = spawn_fake_provider().await;
+    let (conv, _ws) = workspace_conversation(&app, &token, &dir).await;
+
+    // oMLX preset + slow prefill: visible heartbeat status, sane
+    // max_tokens default (4096, not the server's 32768).
+    create_profile(
+        &app,
+        &token,
+        "omlx-llm",
+        &base_url,
+        "prefill-model",
+        json!({"llm_preset": "omlx",
+               "llm_tools_json": {"heartbeat_secs": 1,
+                                  "prefill_watchdog_secs": 30}}),
+    )
+    .await;
+    let raw = chat(&app, &token, &conv, "run-prefill", "omlx-llm", "hi").await;
+    assert!(raw.contains("prefill done"), "{raw}");
+    assert!(raw.contains("raxor.prefill"), "{raw}");
+    {
+        let rec = shared.lock().unwrap();
+        let body = rec.chat_bodies.last().unwrap();
+        assert_eq!(body["max_tokens"], json!(4096), "{body}");
+    }
+
+    // No-token stall at large context: watchdog fires, RAXOR
+    // compacts and retries once with reduced context.
+    create_profile(
+        &app,
+        &token,
+        "stall-llm",
+        &base_url,
+        "stall-model",
+        json!({"llm_preset": "omlx",
+               "llm_tools_json": {"heartbeat_secs": 1,
+                                  "prefill_watchdog_secs": 1,
+                                  "compaction_trigger_percent": 95,
+                                  "context_window_tokens": 64000,
+                                  "per_turn_timeout_secs": 60,
+                                  "execution_deadline_secs": 120}}),
+    )
+    .await;
+    let long = format!("summarize this {}", "padding ".repeat(3000));
+    let raw = chat(&app, &token, &conv, "run-stall", "stall-llm", &long).await;
+    assert!(raw.contains("stall recovered"), "{raw}");
+    assert!(raw.contains("raxor.prefill"), "{raw}");
+    assert!(raw.contains("reduced context"), "{raw}");
 }

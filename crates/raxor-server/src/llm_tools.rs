@@ -125,6 +125,22 @@ pub struct LlmToolsConfig {
     /// computing the compaction trigger (budget allocation).
     pub output_reserve_tokens: usize,
     pub tool_result_max_chars: usize,
+    /// Local-server robustness (oMLX/MLX-LM/Ollama/LM Studio under
+    /// a memory guard): smaller compaction trigger, chunked tool
+    /// results, prefill watchdog/heartbeat, adaptive budget.
+    /// Effective when set explicitly or the profile preset is a
+    /// local server (see tools_config_from_profile).
+    pub local_mode: bool,
+    /// No-token watchdog: abort a turn that produced no token
+    /// within this many seconds (0 = off). Distinct from the
+    /// per-turn timeout, which bounds the whole response.
+    pub prefill_watchdog_secs: u64,
+    /// Emit a visible prefill/generating status this often while
+    /// waiting (0 = off).
+    pub heartbeat_secs: u64,
+    /// Lower the compaction trigger for later turns when observed
+    /// prefill latency is high for the context size sent.
+    pub adaptive_context: bool,
     pub bash_timeout_ms: u64,
     pub approval_timeout_secs: u64,
 }
@@ -147,6 +163,10 @@ impl Default for LlmToolsConfig {
             max_retries: 2,
             output_reserve_tokens: 4096,
             tool_result_max_chars: 30_000,
+            local_mode: false,
+            prefill_watchdog_secs: 0,
+            heartbeat_secs: 15,
+            adaptive_context: true,
             bash_timeout_ms: 120_000,
             approval_timeout_secs: 3600,
         }
@@ -260,6 +280,10 @@ pub fn parse_tools_config(raw: Option<&Value>) -> Result<LlmToolsConfig, String>
                 | "max_retries"
                 | "output_reserve_tokens"
                 | "tool_result_max_chars"
+                | "local_mode"
+                | "prefill_watchdog_secs"
+                | "heartbeat_secs"
+                | "adaptive_context"
                 | "bash_timeout_ms"
                 | "approval_timeout_secs"
         ) {
@@ -441,6 +465,24 @@ pub fn parse_tools_config(raw: Option<&Value>) -> Result<LlmToolsConfig, String>
         cfg.tool_result_max_chars,
         1_000..=200_000,
     )?;
+    for (key, slot) in [
+        ("local_mode", &mut cfg.local_mode),
+        ("adaptive_context", &mut cfg.adaptive_context),
+    ] {
+        if let Some(v) = obj.get(key).filter(|v| !v.is_null()) {
+            *slot = v
+                .as_bool()
+                .ok_or_else(|| format!("llm_tools.{key} must be a boolean"))?;
+        }
+    }
+    cfg.prefill_watchdog_secs = bounded_usize(
+        obj,
+        "prefill_watchdog_secs",
+        cfg.prefill_watchdog_secs as usize,
+        0..=86_400,
+    )? as u64;
+    cfg.heartbeat_secs =
+        bounded_usize(obj, "heartbeat_secs", cfg.heartbeat_secs as usize, 0..=600)? as u64;
     cfg.bash_timeout_ms = bounded_usize(
         obj,
         "bash_timeout_ms",
@@ -457,7 +499,44 @@ pub fn parse_tools_config(raw: Option<&Value>) -> Result<LlmToolsConfig, String>
 }
 
 pub fn tools_config_from_profile(profile: &Value) -> Result<LlmToolsConfig, String> {
-    parse_tools_config(profile.get("llm_tools_json"))
+    let mut cfg = parse_tools_config(profile.get("llm_tools_json"))?;
+    // Local preset (oMLX memory guard etc.): robustness defaults
+    // for any knob the profile did not set explicitly. A 64k
+    // window is not a 64k *working* budget when KV prefill is
+    // memory-throttled: compact earlier, chunk tool results,
+    // watch for no-token stalls, adapt from observed prefill.
+    let raw = profile.get("llm_tools_json");
+    let obj = raw.and_then(|v| {
+        if let Some(text) = v.as_str() {
+            serde_json::from_str::<Value>(text).ok()
+        } else {
+            Some(v.clone())
+        }
+    });
+    let absent = |key: &str| {
+        obj.as_ref()
+            .and_then(|v| v.as_object())
+            .is_none_or(|o| o.get(key).is_none_or(|v| v.is_null()))
+    };
+    if cfg.local_mode || crate::llm::is_local_preset(profile["llm_preset"].as_str()) {
+        cfg.local_mode = true;
+        if absent("compaction_trigger_percent") {
+            cfg.compaction_trigger_percent = 60;
+        }
+        if absent("tool_result_max_chars") {
+            cfg.tool_result_max_chars = 12_000;
+        }
+        if absent("output_reserve_tokens") {
+            cfg.output_reserve_tokens = 2_048;
+        }
+        if absent("prefill_watchdog_secs") {
+            cfg.prefill_watchdog_secs = 240;
+        }
+        if absent("heartbeat_secs") {
+            cfg.heartbeat_secs = 10;
+        }
+    }
+    Ok(cfg)
 }
 
 /// Canonical bound root for a workspace/worktree pair, when bound
@@ -877,7 +956,12 @@ impl PreparedTools {
         defs.iter().map(|d| d.provider_json()).collect()
     }
     pub fn tool_names(&self) -> Vec<String> {
-        self.defs.iter().map(|d| d.name.clone()).collect()
+        // Sorted: the system note listing tools is part of the
+        // prompt prefix; a stable order keeps local prefix/KV
+        // cache reuse (oMLX boundary cache) across turns/runs.
+        let mut names: Vec<String> = self.defs.iter().map(|d| d.name.clone()).collect();
+        names.sort();
+        names
     }
     fn def(&self, name: &str) -> Option<&ToolDef> {
         self.defs.iter().find(|d| d.name == name)
@@ -3330,6 +3414,7 @@ async fn summarize_with_llm(
     loop {
         tokio::select! {
             event = rx.recv() => match event {
+                Some(LlmStreamEvent::Connected) => {}
                 Some(LlmStreamEvent::Delta(d)) => text.push_str(&d),
                 Some(LlmStreamEvent::Done { usage: u, .. }) => {
                     usage = u;
@@ -3988,6 +4073,16 @@ pub enum LoopEvent {
         attempt: usize,
         detail: String,
     },
+    /// Transient waiting status (prefill heartbeat): visible in
+    /// chat while a local model prefills a large KV cache, never
+    /// persisted as conversation content.
+    Status {
+        turn: usize,
+        phase: &'static str,
+        detail: String,
+        elapsed_secs: u64,
+        estimated_input_tokens: usize,
+    },
     TurnUsage {
         turn: usize,
         usage: Option<LlmUsage>,
@@ -4077,7 +4172,7 @@ fn truncate_result(content: String, cap: usize) -> String {
     let head: String = content.chars().take(head_cap).collect();
     let tail: String = content.chars().skip(total - tail_cap).collect();
     format!(
-        "{head}\n[tool result truncated: {} of {total} chars elided]\n{tail}",
+        "{head}\n[tool result truncated: {} of {total} chars elided;          re-read in chunks (offset/limit) or narrow the query instead of          requesting the whole output]\n{tail}",
         total - cap
     )
 }
@@ -4193,6 +4288,25 @@ async fn send_compaction_events(events: &mpsc::Sender<LoopEvent>, info: &Compact
             messages_compacted: info.messages_compacted,
         })
         .await;
+}
+
+/// Adaptive context budget: when observed prefill (request ->
+/// first token) is slow for the context size sent, lower the
+/// compaction trigger for later turns so the working set shrinks
+/// before the memory guard throttles harder. Pure for tests.
+pub fn adaptive_trigger_percent(
+    current: usize,
+    prefill_secs: f64,
+    estimated_input_tokens: usize,
+) -> Option<usize> {
+    let slow = prefill_secs >= 30.0
+        || (prefill_secs >= 15.0 && estimated_input_tokens >= 16_000)
+        || (prefill_secs >= 8.0 && estimated_input_tokens >= 32_000);
+    if slow && current > 40 {
+        Some(current.saturating_sub(10).max(40))
+    } else {
+        None
+    }
 }
 
 pub async fn run_loop(
@@ -4323,9 +4437,32 @@ pub async fn run_loop(
         let mut turn_text = String::new();
         let mut attempt = 0usize;
         let mut overflow_retried = false;
+        let mut reduced_context_retried = false;
+        let mut turn_prefill_secs: Option<f64> = None;
         let mut request_message_chars: usize;
         let (usage, finish_reason, model, mut tool_calls): TurnDone = loop {
             request_message_chars = estimate_context_chars(&messages);
+            let estimated_input_tokens = (request_message_chars + overhead_chars) / 4;
+            let request_started = Instant::now();
+            let mut connected = false;
+            let mut first_token_at: Option<Instant> = None;
+            let mut last_token_at: Option<Instant> = None;
+            let mut last_heartbeat =
+                Instant::now() - Duration::from_secs(ctx.tools_cfg.heartbeat_secs.max(1));
+            if ctx.tools_cfg.heartbeat_secs > 0 {
+                let _ = events
+                    .send(LoopEvent::Status {
+                        turn,
+                        phase: "connecting",
+                        detail: format!(
+                            "Sending ~{estimated_input_tokens} tokens to {}…",
+                            ctx.cfg.model
+                        ),
+                        elapsed_secs: 0,
+                        estimated_input_tokens,
+                    })
+                    .await;
+            }
             let (mut stream_rx, handle) =
                 crate::llm::stream_chat_with_tools(&ctx.cfg, messages.clone(), tools.clone())
                     .map_err(LoopError::Config)?;
@@ -4333,15 +4470,31 @@ pub async fn run_loop(
                 Instant::now() + Duration::from_secs(ctx.tools_cfg.per_turn_timeout_secs);
             let mut done: Option<TurnDone> = None;
             let mut stream_error: Option<String> = None;
+            let mut stall_phase: Option<&'static str> = None;
             loop {
                 tokio::select! {
                     event = stream_rx.recv() => {
                         match event {
+                            Some(LlmStreamEvent::Connected) => {
+                                connected = true;
+                            }
                             Some(LlmStreamEvent::Delta(delta)) => {
+                                if first_token_at.is_none() {
+                                    first_token_at = Some(Instant::now());
+                                    turn_prefill_secs = Some(
+                                        request_started.elapsed().as_secs_f64(),
+                                    );
+                                }
+                                last_token_at = Some(Instant::now());
                                 turn_text.push_str(&delta);
                                 let _ = events.send(LoopEvent::Delta(delta)).await;
                             }
                             Some(LlmStreamEvent::Done { usage, finish_reason, model, tool_calls }) => {
+                                if turn_prefill_secs.is_none() {
+                                    turn_prefill_secs = Some(
+                                        request_started.elapsed().as_secs_f64(),
+                                    );
+                                }
                                 done = Some((usage, finish_reason, model, tool_calls));
                                 break;
                             }
@@ -4367,21 +4520,145 @@ pub async fn run_loop(
                                 ctx.deadline_label, ctx.cfg.base_url
                             )));
                         }
+                        // No-token watchdog: distinguish slow KV
+                        // prefill (connected, no token) from a
+                        // connection hang, and from a decode stall.
+                        let phase = if first_token_at.is_some() {
+                            "generating"
+                        } else if connected {
+                            "prefill"
+                        } else {
+                            "connecting"
+                        };
+                        if ctx.tools_cfg.heartbeat_secs > 0
+                            && last_heartbeat.elapsed()
+                                >= Duration::from_secs(ctx.tools_cfg.heartbeat_secs)
+                            && (first_token_at.is_none()
+                                || last_token_at.is_some_and(|t| {
+                                    t.elapsed()
+                                        >= Duration::from_secs(
+                                            ctx.tools_cfg.heartbeat_secs,
+                                        )
+                                }))
+                        {
+                            last_heartbeat = Instant::now();
+                            let elapsed = request_started.elapsed().as_secs();
+                            let detail = match phase {
+                                "prefill" => format!(
+                                    "Prefilling ~{estimated_input_tokens} tokens on {}… \
+                                     {elapsed}s elapsed, no token yet (large KV prefill \
+                                     under a memory guard can be slow)",
+                                    ctx.cfg.model
+                                ),
+                                "generating" => format!(
+                                    "Generating on {}… {elapsed}s elapsed, waiting for \
+                                     the next token",
+                                    ctx.cfg.model
+                                ),
+                                _ => format!(
+                                    "Connecting to {}… {elapsed}s elapsed",
+                                    ctx.cfg.base_url
+                                ),
+                            };
+                            let _ = events
+                                .send(LoopEvent::Status {
+                                    turn,
+                                    phase,
+                                    detail,
+                                    elapsed_secs: elapsed,
+                                    estimated_input_tokens,
+                                })
+                                .await;
+                        }
+                        if first_token_at.is_none()
+                            && ctx.tools_cfg.prefill_watchdog_secs > 0
+                            && request_started.elapsed()
+                                >= Duration::from_secs(
+                                    ctx.tools_cfg.prefill_watchdog_secs,
+                                )
+                        {
+                            handle.abort();
+                            stall_phase = Some(phase);
+                            break;
+                        }
                         if Instant::now() >= turn_deadline {
                             handle.abort();
-                            return Err(LoopError::Timeout(format!(
-                                "Stopped at turn {turn}: the model at {} did not finish \
-                                 this turn within the per-turn timeout ({}s). Progress \
-                                 so far is kept — send \"continue\" to resume, or raise \
-                                 per_turn_timeout_secs on the profile.",
-                                ctx.cfg.base_url, ctx.tools_cfg.per_turn_timeout_secs
-                            )));
+                            stall_phase = Some(phase);
+                            break;
                         }
                     }
                 }
             }
             if let Some(done) = done {
                 break done;
+            }
+            if let Some(phase) = stall_phase {
+                // Stall/timeout with nothing emitted: retry once
+                // with reduced context (forced compaction) before
+                // giving up — large prefill under a memory guard
+                // often succeeds at half the working set.
+                if turn_text.is_empty()
+                    && !reduced_context_retried
+                    && !ctx.cancel.load(Ordering::SeqCst)
+                    && Instant::now() < ctx.deadline
+                {
+                    reduced_context_retried = true;
+                    if let Some(info) = maybe_compact_structured_with(
+                        &ctx.cfg,
+                        &ctx.tools_cfg,
+                        &mut messages,
+                        ctx.deadline,
+                        &ctx.cancel,
+                        overhead_chars,
+                        Some("provider stall/timeout: retrying with reduced context"),
+                    )
+                    .await
+                    {
+                        outcome.compactions += 1;
+                        let shrank = info.after_chars < info.before_chars;
+                        send_compaction_events(&events, &info).await;
+                        if shrank {
+                            let _ = events
+                                .send(LoopEvent::Retry {
+                                    turn,
+                                    attempt: 1,
+                                    detail: format!(
+                                        "model stalled in {phase} at turn {turn} with no \
+                                         token; compacted to a smaller context and \
+                                         retrying the turn once"
+                                    ),
+                                })
+                                .await;
+                            continue;
+                        }
+                    }
+                }
+                let waited = if phase == "generating" {
+                    format!(
+                        "did not finish this turn within the per-turn timeout ({}s)",
+                        ctx.tools_cfg.per_turn_timeout_secs
+                    )
+                } else if ctx.tools_cfg.prefill_watchdog_secs > 0 {
+                    format!(
+                        "produced no token within the prefill watchdog ({}s) \
+                         during {phase} of ~{estimated_input_tokens} tokens — \
+                         likely KV-prefill/memory pressure, not a dead server",
+                        ctx.tools_cfg.prefill_watchdog_secs
+                    )
+                } else {
+                    format!(
+                        "did not finish this turn within the per-turn timeout ({}s) \
+                         during {phase}",
+                        ctx.tools_cfg.per_turn_timeout_secs
+                    )
+                };
+                return Err(LoopError::Timeout(format!(
+                    "Stopped at turn {turn}: the model at {} {waited}. Progress \
+                     so far is kept — send \"continue\" to resume, lower the \
+                     compaction trigger / context window on the profile, or \
+                     raise per_turn_timeout_secs / prefill_watchdog_secs.",
+                    ctx.cfg.base_url
+                )));
             }
             let message =
                 stream_error.unwrap_or_else(|| "LLM provider stream ended without a result".into());
@@ -4458,6 +4735,28 @@ pub async fn run_loop(
             }
             return Err(LoopError::Provider(message));
         };
+        if ctx.tools_cfg.adaptive_context {
+            if let Some(prefill) = turn_prefill_secs {
+                let est = (request_message_chars + overhead_chars) / 4;
+                if let Some(next) =
+                    adaptive_trigger_percent(ctx.tools_cfg.compaction_trigger_percent, prefill, est)
+                {
+                    let _ = events
+                        .send(LoopEvent::Retry {
+                            turn,
+                            attempt: 0,
+                            detail: format!(
+                                "prefill took {prefill:.1}s for ~{est} tokens; \
+                                 adaptive context budget lowers the compaction \
+                                 trigger {}% -> {next}% for later turns",
+                                ctx.tools_cfg.compaction_trigger_percent
+                            ),
+                        })
+                        .await;
+                    ctx.tools_cfg.compaction_trigger_percent = next;
+                }
+            }
+        }
         last_input_tokens = usage.and_then(|u| u.input_tokens);
         last_request_message_chars = request_message_chars;
         usage_turns.push(usage);
@@ -5108,6 +5407,44 @@ mod tests {
         assert_eq!(projected_input_tokens(1_000, 4_000, 8_000), 2_000);
         assert_eq!(projected_input_tokens(1_000, 8_000, 4_000), 0);
         assert_eq!(projected_input_tokens(1_000, 4_000, 4_000), 1_000);
+    }
+
+    #[test]
+    fn local_preset_defaults_and_adaptive_trigger() {
+        // oMLX preset: robustness defaults for unset knobs only.
+        let cfg = tools_config_from_profile(&json!({
+            "llm_preset": "omlx", "llm_tools_json": {}
+        }))
+        .unwrap();
+        assert!(cfg.local_mode);
+        assert_eq!(cfg.compaction_trigger_percent, 60);
+        assert_eq!(cfg.tool_result_max_chars, 12_000);
+        assert_eq!(cfg.output_reserve_tokens, 2_048);
+        assert_eq!(cfg.prefill_watchdog_secs, 240);
+        assert_eq!(cfg.heartbeat_secs, 10);
+        // Explicit values win over local defaults.
+        let cfg = tools_config_from_profile(&json!({
+            "llm_preset": "omlx",
+            "llm_tools_json": {"compaction_trigger_percent": 80,
+                               "prefill_watchdog_secs": 0}
+        }))
+        .unwrap();
+        assert_eq!(cfg.compaction_trigger_percent, 80);
+        assert_eq!(cfg.prefill_watchdog_secs, 0);
+        // Generic preset keeps the hosted defaults.
+        let cfg = tools_config_from_profile(&json!({
+            "llm_preset": "generic", "llm_tools_json": {}
+        }))
+        .unwrap();
+        assert!(!cfg.local_mode);
+        assert_eq!(cfg.compaction_trigger_percent, 80);
+        assert_eq!(cfg.prefill_watchdog_secs, 0);
+        // Adaptive budget: slow prefill lowers, floor 40.
+        assert_eq!(adaptive_trigger_percent(60, 31.0, 4_000), Some(50));
+        assert_eq!(adaptive_trigger_percent(60, 16.0, 20_000), Some(50));
+        assert_eq!(adaptive_trigger_percent(60, 9.0, 40_000), Some(50));
+        assert_eq!(adaptive_trigger_percent(60, 2.0, 40_000), None);
+        assert_eq!(adaptive_trigger_percent(40, 60.0, 40_000), None);
     }
 
     #[test]

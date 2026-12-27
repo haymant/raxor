@@ -300,6 +300,12 @@ body {
 .rx-typing-dots i:nth-child(3) { animation-delay: .3s; }
 @keyframes rx-bounce { 0%, 60%, 100% { transform: translateY(0); opacity: .4; }
   30% { transform: translateY(-4px); opacity: 1; } }
+/* Transient raxor.prefill heartbeat: one muted line, latest only,
+   cleared by first text/tool/finish; never persisted. */
+.rx-prefill-status { display: flex; align-items: center; gap: 8px;
+  color: var(--rx-muted); font-size: 12.5px; padding: 3px 6px; }
+.rx-llm-local { display: grid; gap: 8px; border-top: 1px solid var(--rx-border);
+  padding-top: 8px; }
 .rx-agent-status { align-self: center; display: inline-flex; gap: 8px; align-items: center;
   border: 1px solid var(--rx-border); background: var(--rx-surface); color: var(--rx-muted);
   border-radius: 999px; padding: 5px 14px; font-size: 13px; }

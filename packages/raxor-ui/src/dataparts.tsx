@@ -222,3 +222,105 @@ export function GenerativeView({ data }: { data: any }) {
     </div>
   );
 }
+
+// ---------- raxor.prefill (transient local-model heartbeat) ----------
+/**
+ * While a direct-LLM turn waits for its first token (a large KV
+ * prefill on a memory-guarded local server can be silent for
+ * minutes), the server emits AG-UI CUSTOM `raxor.prefill`
+ * heartbeats. They are transient only — never persisted — but the
+ * AG-UI runtime still folds each one into the live message as a
+ * data part, so the chat renders only the latest one, only while
+ * the run is streaming and no text/tool part has followed it.
+ * Finish/text/tool therefore clears it with no extra state, and a
+ * reload shows nothing (no persisted clutter).
+ */
+export type PrefillPhase = "connecting" | "prefill" | "generating";
+export interface PrefillStatus {
+  detail?: string;
+  phase: PrefillPhase;
+  elapsedSecs?: number;
+  estimatedInputTokens?: number;
+  turn?: number;
+}
+
+const finiteNonNegative = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+
+/** Parse a raxor.prefill payload; null = malformed (state-only). */
+export function parsePrefillStatus(data: any): PrefillStatus | null {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const phase = data.phase;
+  if (phase !== "connecting" && phase !== "prefill"
+      && phase !== "generating") return null;
+  const turn = finiteNonNegative(data.turn);
+  return {
+    phase,
+    ...(typeof data.detail === "string" && data.detail.trim()
+      ? { detail: data.detail.trim().slice(0, 300) } : {}),
+    ...(finiteNonNegative(data.elapsedSecs) !== undefined
+      ? { elapsedSecs: finiteNonNegative(data.elapsedSecs) } : {}),
+    ...(finiteNonNegative(data.estimatedInputTokens) !== undefined
+      ? { estimatedInputTokens:
+          Math.round(finiteNonNegative(data.estimatedInputTokens)!) }
+      : {}),
+    ...(turn !== undefined && turn >= 1
+      ? { turn: Math.floor(turn) } : {}),
+  };
+}
+
+const PREFILL_PHASE_LABEL: Record<PrefillPhase, string> = {
+  connecting: "Connecting to local model…",
+  prefill: "Prefilling prompt on local model…",
+  generating: "Generating on local model…",
+};
+
+/** One neat status line: server detail (or phase label) + elapsed,
+ *  estimated input size, and turn when past the first. */
+export function prefillStatusLabel(status: PrefillStatus): string {
+  const bits = [status.detail ?? PREFILL_PHASE_LABEL[status.phase]];
+  if (status.elapsedSecs !== undefined)
+    bits.push(`${Math.round(status.elapsedSecs)}s elapsed`);
+  if (status.estimatedInputTokens !== undefined
+      && status.estimatedInputTokens > 0)
+    bits.push(`~${status.estimatedInputTokens.toLocaleString("en-US")} `
+      + "input tokens (est.)");
+  if (status.turn !== undefined && status.turn > 1)
+    bits.push(`turn ${status.turn}`);
+  return bits.join(" · ");
+}
+
+/**
+ * Index of the one prefill part to show in a message's content, or
+ * -1: the latest `raxor.prefill` data part, only while running and
+ * only until a text/reasoning/tool-call part follows it.
+ */
+export function visiblePrefillIndex(
+  parts: readonly any[] | undefined, isRunning: boolean,
+): number {
+  if (!isRunning || !Array.isArray(parts)) return -1;
+  let latest = -1;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part?.type === "data" && part?.name === "raxor.prefill")
+      latest = i;
+    else if (latest >= 0 && (part?.type === "tool-call"
+        || part?.type === "reasoning"
+        || (part?.type === "text" && String(part.text ?? "").length > 0)))
+      return -1; // output started: heartbeat status is done
+  }
+  return latest;
+}
+
+/** Transient prefill heartbeat line (data-slot="prefill-status"). */
+export function PrefillStatusView({ data }: { data: any }) {
+  const status = parsePrefillStatus(data);
+  if (!status) return null;
+  return (
+    <div className="rx-prefill-status" role="status" aria-live="polite"
+      data-slot="prefill-status" data-phase={status.phase}>
+      <span className="rx-typing-dots" aria-hidden><i /><i /><i /></span>
+      <span>{prefillStatusLabel(status)}</span>
+    </div>
+  );
+}

@@ -128,6 +128,35 @@ test.beforeAll(async () => {
           res.end();
           return;
         }
+        if (String(lastUser).includes("slowprefilltest")) {
+          // oMLX memory-guard shape: the request is accepted but
+          // the first token is ~3s away (silent KV prefill). With
+          // heartbeat_secs=1 the server must emit transient
+          // raxor.prefill CUSTOM heartbeats meanwhile.
+          // Headers immediately (request accepted), first token
+          // delayed: the prefill phase, not a connection hang.
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache", connection: "keep-alive",
+          });
+          res.flushHeaders();
+          setTimeout(() => {
+            const frame = (content: string, finish: string | null = null) =>
+              `data: ${JSON.stringify({
+                id: "chatcmpl-fake-slow-prefill",
+                object: "chat.completion.chunk", created: 0, model: MODEL,
+                choices: [{ index: 0,
+                  delta: { role: "assistant", content },
+                  finish_reason: finish }],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              })}\n\n`;
+            res.write(frame("Slow prefill reply done"));
+            res.write(frame("", "stop"));
+            res.write("data: [DONE]\n\n");
+            res.end();
+          }, 3000);
+          return;
+        }
         if (String(lastUser).includes("tooltest")) {
           res.writeHead(200, {
             "content-type": "text/event-stream",
@@ -738,4 +767,78 @@ test("context ring uses provider metadata; malformed tool call recovered",
       path: join(root, "../your_files/raxor-context-malformed-2026-12-27.png"),
       fullPage: true,
     });
+  });
+
+test("slow local prefill: transient heartbeat status, then reply",
+  async ({ page }) => {
+    // oMLX preset + explicit local-mode knobs via API: 1s heartbeat
+    // so the ~3s fake prefill produces visible status updates.
+    const created = await fetch(BASE + "/api/v1/profiles", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`,
+        "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "llm-slow-prefill-e2e", name: "Fake oMLX slow prefill",
+        executor_kind: "llm", agent_id: "", llm_preset: "omlx",
+        llm_base_url: providerBaseUrl, llm_model: MODEL,
+        approval_policy_id: "default",
+        llm_tools_json: { enabled: true, builtin: [], mcp_servers: [],
+          local_mode: true, prefill_watchdog_secs: 30,
+          heartbeat_secs: 1, adaptive_context: true },
+      }),
+    });
+    expect(created.ok, await created.clone().text()).toBeTruthy();
+
+    await page.goto("/");
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toBeVisible();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+    const dlg = await openDialog(page, "ACP service");
+    await dlg.getByLabel("Profile", { exact: true })
+      .selectOption("llm-slow-prefill-e2e");
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+
+    // Profile editor round-trips the local-mode fields.
+    const agentDlg = await openDialog(page, "Agent");
+    await expect(agentDlg.getByLabel("LLM local mode"))
+      .toBeChecked({ timeout: 15_000 });
+    await expect(agentDlg.getByLabel("LLM prefill watchdog seconds"))
+      .toHaveValue("30");
+    await expect(agentDlg.getByLabel("LLM heartbeat seconds"))
+      .toHaveValue("1");
+    await expect(agentDlg.getByLabel("LLM adaptive context"))
+      .toBeChecked();
+    await expect(agentDlg.getByLabel("LLM max tokens"))
+      .toHaveAttribute("placeholder", "4096");
+    await page.getByRole("button", { name: "Close Agent", exact: true })
+      .click();
+
+    await page.getByPlaceholder(/Send a message/)
+      .fill("slowprefilltest hello");
+    await page.getByRole("button", { name: "Send" }).click();
+
+    // While the provider is still prefilling (first token ~3s
+    // out), exactly one transient status line is visible.
+    const status = page.locator('[data-slot="prefill-status"]');
+    await expect(status).toBeVisible({ timeout: 10_000 });
+    await expect(status).toHaveCount(1);
+    await expect(status).toContainText(/Prefilling/, { timeout: 10_000 });
+    await page.screenshot({
+      path: join(root,
+        "../your_files/raxor-omlx-robust-2026-12-27.png"),
+    });
+
+    // Reply lands and the heartbeat status clears (transient only:
+    // nothing persisted, reload shows no prefill note).
+    await expect(page.getByText("Slow prefill reply done"))
+      .toBeVisible({ timeout: 20_000 });
+    await expect(status).toHaveCount(0);
+    await page.reload();
+    await expect(page.getByText("Slow prefill reply done"))
+      .toBeVisible({ timeout: 15_000 });
+    await expect(page.locator('[data-slot="prefill-status"]'))
+      .toHaveCount(0);
   });
