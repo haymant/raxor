@@ -7,8 +7,12 @@
   --rx-radius-xs: 4px; --rx-radius-sm: 6px; --rx-radius-md: 8px;
   --rx-radius-lg: 12px; --rx-radius-xl: 16px; --rx-radius-2xl: 24px;
   --rx-radius-full: 999px; --rx-radius: var(--rx-radius-md);
+  --rx-radius-button: var(--rx-radius-md); /* 8px, every button */
   --rx-text-caption: 11px; --rx-text-xs: 12px; --rx-text-sm: 13px;
   --rx-text-base: 14px; --rx-text-lg: 16px; --rx-text-xl: 18px;
+  --rx-font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --rx-button-font-size: var(--rx-text-base); /* 14px, assistant-ui text-sm */
+  --rx-button-font-weight: 500;
   --rx-control-sm: 28px; --rx-control-md: 32px; --rx-control-lg: 36px;
   --rx-shadow-xs: 0 1px 2px rgb(0 0 0 / .05);
   --rx-shadow-md: 0 8px 28px rgb(0 0 0 / .25);
@@ -42,7 +46,7 @@
 .rx-message-assistant { align-self: flex-start; }
 .rx-composer { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--rx-border); }
 .rx-composer textarea { flex: 1; resize: vertical; border: 1px solid var(--rx-border); border-radius: var(--rx-radius-md); padding: 8px 12px; box-shadow: var(--rx-shadow-xs); font-size: var(--rx-text-base); background: var(--rx-bg); color: var(--rx-text); }
-.rx-send, .rx-stop { border: 1px solid var(--rx-text); min-height: var(--rx-control-lg); border-radius: var(--rx-radius-md); padding: 7px 16px; background: var(--rx-text); color: var(--rx-bg); font-size: var(--rx-text-sm); font-weight: 500; cursor: pointer; }
+.rx-send, .rx-stop { border: 1px solid var(--rx-text); min-height: var(--rx-control-lg); border-radius: var(--rx-radius-md); padding: 7px 16px; background: var(--rx-text); color: var(--rx-bg); font-size: var(--rx-button-font-size); font-weight: var(--rx-button-font-weight); cursor: pointer; }
 .rx-stop { background: var(--rx-danger); color: #fff; }
 .rx-tool, .rx-approval { border: 1px solid var(--rx-border); border-radius: var(--rx-radius-lg); padding: 10px 14px; background: var(--rx-surface); }
 .rx-approval-actions { display: flex; gap: 8px; margin-top: 10px; }
@@ -50,9 +54,23 @@
 .rx-approval-actions .rx-danger { color: var(--rx-danger); }
 .rx-code { overflow-x: auto; background: var(--rx-bg); border: 1px solid var(--rx-border); border-radius: var(--rx-radius-md); padding: 8px; font-size: var(--rx-text-xs); }
 .rx-suggestions { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 12px 8px; }
-.rx-suggestions button { border: 1px solid var(--rx-border); background: transparent; color: var(--rx-text); border-radius: var(--rx-radius-full); min-height: var(--rx-control-md); padding: 5px 14px; font-size: var(--rx-text-sm); font-weight: 500; cursor: pointer; }
+.rx-suggestions button { border: 1px solid var(--rx-border); background: transparent; color: var(--rx-text); border-radius: var(--rx-radius-button); min-height: var(--rx-control-md); padding: 5px 14px; font-size: var(--rx-button-font-size); font-weight: var(--rx-button-font-weight); cursor: pointer; }
 .rx-error { color: var(--rx-danger); }
 .rx-sidebar { position: fixed; right: 0; top: 0; bottom: 0; width: min(420px, 100vw); border-left: 1px solid var(--rx-border); background: var(--rx-bg); z-index: 50; }
 .rx-popup { position: fixed; right: 16px; bottom: 72px; width: min(400px, calc(100vw - 32px)); height: min(560px, calc(100vh - 96px)); border: 1px solid var(--rx-border); border-radius: var(--rx-radius-lg); overflow: hidden; background: var(--rx-bg); z-index: 50; box-shadow: var(--rx-shadow-lg); }
-.rx-popup-launcher { position: fixed; right: 16px; bottom: 16px; z-index: 51; border: 0; border-radius: var(--rx-radius-full); padding: 10px 18px; background: var(--rx-text); color: var(--rx-bg); cursor: pointer; font-size: var(--rx-text-sm); font-weight: 500; }
+.rx-popup-launcher { position: fixed; right: 16px; bottom: 16px; z-index: 51; border: 0; border-radius: var(--rx-radius-button); padding: 10px 18px; background: var(--rx-text); color: var(--rx-bg); cursor: pointer; font-size: var(--rx-text-sm); font-weight: 500; }
 .rx-reasoning { color: var(--rx-muted); font-size: var(--rx-text-sm); }
+
+/* One button radius + font (LI 2026-12-28): every button in this
+   sheet — suggestions, send/stop, approval actions, popup
+   launcher — rounded-md 8px, system sans 14px/500, matching
+   @raxor.ai/ui. */
+.rx-chat button, .rx-popup button, .rx-popup-launcher,
+.rx-suggestions button, .rx-send, .rx-stop,
+.rx-approval-actions button {
+  border-radius: var(--rx-radius-button);
+  font-family: var(--rx-font-sans);
+  font-size: var(--rx-button-font-size);
+  font-weight: var(--rx-button-font-weight);
+  line-height: 1.25;
+}

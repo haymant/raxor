@@ -1281,10 +1281,18 @@ in `packages/raxor-ui/src/styles.css` (mirrored in
 `packages/raxor-react/src/styles.css`), assistant-ui/elements
 (shadcn) conventions: radius sm/md/lg/xl/2xl/full, dense text
 caption/xs/sm/base, control heights 28/32/36, shadow xs/md/lg,
-one focus ring. Suggestion/composer pills are the rounded-full
-variant of the secondary button (same font/weight/hover, sm/md
-heights); dialog buttons/inputs share radius-md at lg height.
-Verify: welcome suggestion pill vs ACP-service dialog buttons +
-Server URL input + composer MODE pill — same family, pill shape
-only where rounded-full. Playwright `style alignment` spec asserts
-computed radius/font/height.
+one focus ring. ONE button radius + font (LI 2026-12-28): every button —
+suggestions, composer attach/dictate/send/stop, dialog/dock,
+ribbon, header, icon, info, menu items, segmented — is
+rounded-md 8px (`--rx-radius-button`) in system sans 14px/500
+(assistant-ui text-sm/font-medium; `--rx-button-font-*`, enforced
+by the final rule in styles.css, primary inner labels included:
+ribbon label, composer select label/value). Rounded-full only on
+badges/non-button chips and semantic dots; caption/xs only for
+non-button meta. Dialog buttons/inputs share radius-md at lg
+height. Verify: welcome suggestions vs ACP-service dialog
+buttons + Server URL input + composer MODE control + send +
+ribbon labels — all 8px, 14px/500. Playwright `style alignment`
+spec asserts computed radius/font/height and that every visible
+button computes to 8px + one font; screenshot
+`raxor-radius-2026-12-28.png`.

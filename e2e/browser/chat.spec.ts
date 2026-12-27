@@ -2831,16 +2831,24 @@ test("style alignment: one token system chat+dialog", async ({ page }) => {
     loc.first().evaluate((el) => {
       const s = getComputedStyle(el);
       return { h: el.getBoundingClientRect().height, r: s.borderRadius,
-        fs: s.fontSize, fw: s.fontWeight, bg: s.backgroundColor };
+        fs: s.fontSize, fw: s.fontWeight, ff: s.fontFamily,
+        bg: s.backgroundColor };
     });
-  // Suggestion pill = secondary button, rounded-full variant.
+  // Suggestion = secondary button, same 8px radius (LI 2026-12-28:
+  // rounded-full suggestions vs rounded-md dialog buttons differed
+  // too much; one button radius everywhere).
   const sugg = await styleOf(page.locator(".rx-suggestion"));
-  expect(sugg.r).toBe("999px");
-  expect(sugg.fs).toBe("13px");
+  expect(sugg.r).toBe("8px");
+  // One button font: assistant-ui text-sm/font-medium 14px/500.
+  expect(sugg.fs).toBe("14px");
+  expect(sugg.fw).toBe("500");
   expect(sugg.h).toBeGreaterThanOrEqual(32);
-  // Composer pill = sm variant, same family.
+  // Composer control = sm variant, same 8px radius.
   const pill = await styleOf(page.locator(".rx-select-wrap"));
-  expect(pill.r).toBe("999px");
+  expect(pill.r).toBe("8px");
+  expect(pill.fs).toBe("14px");
+  expect(pill.fw).toBe("500");
+  expect(pill.ff).toBe(sugg.ff);
   expect(pill.h).toBe(28);
   const dlg = await openDialog(page, "ACP service");
   // Dialog secondary button: same font/weight, radius-md, lg height.
@@ -2853,6 +2861,26 @@ test("style alignment: one token system chat+dialog", async ({ page }) => {
   const input = await styleOf(dlg.getByLabel("Server URL"));
   expect(input.r).toBe(btn.r);
   expect(input.h).toBeGreaterThanOrEqual(36);
+  // Every visible button on screen (ribbon, header, suggestions,
+  // composer attach/send/more, dialog controls/buttons, info)
+  // computes to the one 8px radius + one font (family/14px/500).
+  const btnStyles = await page.locator("button:visible").evaluateAll(
+    (els) => els.map((el) => {
+      const st = getComputedStyle(el);
+      return [st.borderRadius, st.fontFamily, st.fontSize,
+        st.fontWeight].join("|");
+    }));
+  expect(btnStyles.length).toBeGreaterThan(10);
+  expect([...new Set(btnStyles)]).toEqual(
+    [`8px|${sugg.ff}|14px|500`]);
+  // Primary inner labels match too: ribbon label, composer
+  // select label (was 11px/600) — same font, uppercase kept.
+  for (const sel of [".rx-ribbon-btn-label", ".rx-select-label"]) {
+    const lab = await styleOf(page.locator(sel));
+    expect(lab.fs, sel).toBe("14px");
+    expect(lab.fw, sel).toBe("500");
+    expect(lab.ff, sel).toBe(sugg.ff);
+  }
   await page.screenshot(
-    { path: "../../your_files/raxor-style-align-2026-12-28.png" });
+    { path: "../../your_files/raxor-radius-2026-12-28.png" });
 });

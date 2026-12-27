@@ -5,16 +5,26 @@
   --rx-muted: #6b7280; --rx-border: #e2e4ea; --rx-accent: #4f46e5;
   --rx-on-accent: #ffffff; --rx-danger: #b91c1c;
   /* Single design-token set (LI 2026-12-28), assistant-ui/elements
-     (shadcn) conventions: radius sm=chips/menu-items, md=buttons/
-     inputs, lg=cards/popovers, xl=dialogs/bubbles, 2xl=composer,
-     full=pills/badges. Dense text scale (sm 13 vs shadcn 14) for
+     (shadcn) conventions: radius sm=small non-button chips,
+     md=ALL buttons/inputs (one button radius, LI 2026-12-28),
+     lg=cards/popovers, xl=dialogs/bubbles, 2xl=composer,
+     full=badges/non-button chips only. Dense text scale
+     (sm 13 vs shadcn 14) for
      dialog/panel density; chat body stays base 14. Control heights
      sm/md/lg = 28/32/36 (shadcn h-7/h-8/h-9). */
   --rx-radius-xs: 4px; --rx-radius-sm: 6px; --rx-radius-md: 8px;
   --rx-radius-lg: 12px; --rx-radius-xl: 16px; --rx-radius-2xl: 24px;
   --rx-radius-full: 999px; --rx-radius: var(--rx-radius-md);
+  --rx-radius-button: var(--rx-radius-md); /* 8px, every button */
   --rx-text-caption: 11px; --rx-text-xs: 12px; --rx-text-sm: 13px;
   --rx-text-base: 14px; --rx-text-lg: 16px; --rx-text-xl: 18px;
+  /* One button font (LI 2026-12-28): assistant-ui elements button
+     text-sm/font-medium = 14px/500, system sans everywhere —
+     chat, dialog, composer, ribbon, icon, menu. No dense-button
+     exception; caption/xs remain for non-button meta/badges. */
+  --rx-font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --rx-button-font-size: var(--rx-text-base);
+  --rx-button-font-weight: 500;
   --rx-control-sm: 28px; --rx-control-md: 32px; --rx-control-lg: 36px;
   --rx-shadow-xs: 0 1px 2px rgb(0 0 0 / .05);
   --rx-shadow-md: 0 8px 28px rgb(0 0 0 / .25);
@@ -218,8 +228,9 @@ body {
 
 /* assistant-ui default (shadcn registry) look, replicated with CSS vars:
    rounded-3xl composer container, textarea on top, internal toolbar,
-   circular foreground send button; user bubble rounded-3xl muted,
-   assistant plain; suggestion chips rounded-full. No Tailwind import. */
+   foreground send button; user bubble rounded-3xl muted,
+   assistant plain. LI 2026-12-28: every button rounded-md (8px),
+   see canonical layer at end of file. No Tailwind import. */
 .rx-composer {
   display: flex; flex-direction: column; gap: 4px; position: relative;
   border: 1px solid var(--rx-border); border-radius: var(--rx-radius-2xl);
@@ -1786,7 +1797,7 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-dialog-content .btn, .rx-popup .btn, .rx-dock-panel .btn,
 .rx-dialog-actions .btn {
   min-height: 36px; padding: 7px 16px; border-radius: var(--rx-radius-md);
-  font-size: var(--rx-text-sm); font-weight: 500;
+  font-size: var(--rx-button-font-size); font-weight: var(--rx-button-font-weight);
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   transition: background .12s, border-color .12s, opacity .12s;
 }
@@ -1795,7 +1806,7 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .btn-ghost, .ghost-btn {
   background: var(--rx-bg); color: var(--rx-text);
   border: 1px solid var(--rx-border); border-radius: var(--rx-radius-md);
-  min-height: 32px; padding: 5px 12px; font-size: var(--rx-text-sm); font-weight: 500;
+  min-height: 32px; padding: 5px 12px; font-size: var(--rx-button-font-size); font-weight: var(--rx-button-font-weight);
 }
 .btn-ghost:hover:not(:disabled), .ghost-btn:hover:not(:disabled) {
   background: var(--rx-surface); border-color: var(--rx-muted);
@@ -1818,10 +1829,12 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
    composer pills rounded-full/white, inputs rounded-md — same
    "secondary action" role, four treatments. assistant-ui/elements
    (shadcn) convention: one button system (primary=foreground fill,
-   secondary=outline, ghost=transparent+hover surface), pill shape
-   only as the rounded-full variant of the same heights/fonts,
+   secondary=outline, ghost=transparent+hover surface), ONE button
+   radius rounded-md 8px for every button (LI 2026-12-28: suggestion/
+   composer pills were rounded-full vs dialog rounded-md — too
+   different; rounded-full now only badges/non-button chips),
    inputs h-9 rounded-md shadow-xs + ring, cards rounded-lg/xl,
-   menus/popovers rounded-lg shadow-md with rounded-sm items,
+   menus/popovers rounded-lg shadow-md with rounded-md items,
    badges rounded-full caption. Everything below uses only the
    token set defined at the top; no new literal radii/fonts. */
 
@@ -1832,7 +1845,7 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   min-height: var(--rx-control-md); padding: 5px 14px;
   border-radius: var(--rx-radius-md); border: 1px solid var(--rx-border);
   background: transparent; color: var(--rx-text);
-  font: inherit; font-size: var(--rx-text-sm); font-weight: 500;
+  font: inherit; font-size: var(--rx-button-font-size); font-weight: var(--rx-button-font-weight);
   line-height: 1.25; cursor: pointer; white-space: nowrap;
   transition: background .12s, border-color .12s, opacity .12s;
 }
@@ -1854,32 +1867,36 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-dialog-actions .btn {
   min-height: var(--rx-control-lg); padding: 7px 16px;
 }
-/* Pill variant: suggestions/chips are secondary buttons, rounded-full,
-   same height/font/hover as .btn — shape is the only difference. */
+/* Suggestions/chips are secondary buttons: same height/font/hover
+   AND same 8px radius as .btn. Handler pill is a non-button badge
+   (rounded-full kept); workflow pill sits in the composer control
+   row, so it takes the button radius too. */
 .rx-suggestion, .rx-chip, .rx-handler-pill, .rx-workflow-pill {
   display: inline-flex; align-items: center; gap: 6px;
   min-height: var(--rx-control-md); padding: 5px 14px;
-  border-radius: var(--rx-radius-full); border: 1px solid var(--rx-border);
+  border-radius: var(--rx-radius-button); border: 1px solid var(--rx-border);
   background: transparent; color: var(--rx-text);
-  font: inherit; font-size: var(--rx-text-sm); font-weight: 500;
+  font: inherit; font-size: var(--rx-button-font-size); font-weight: var(--rx-button-font-weight);
   cursor: pointer; transition: background .12s, border-color .12s;
 }
+.rx-handler-pill { border-radius: var(--rx-radius-full); cursor: default; }
 .rx-suggestion:hover, .rx-chip:hover {
   background: var(--rx-hover); border-color: var(--rx-muted);
 }
 .rx-chip-active { background: var(--rx-text); color: var(--rx-bg);
   border-color: var(--rx-text); }
-/* Composer pills: sm size of the pill variant */
+/* Composer controls: sm size, button radius (select-wrap/mode-chip
+   are label/span wrappers, not <button>, so named explicitly) */
 .rx-select-wrap, .rx-more-settings-btn, .rx-mode-chip {
   height: var(--rx-control-sm); min-height: var(--rx-control-sm);
-  border-radius: var(--rx-radius-full); border: 1px solid var(--rx-border);
-  background: var(--rx-bg); font-size: var(--rx-text-xs); font-weight: 500;
+  border-radius: var(--rx-radius-button); border: 1px solid var(--rx-border);
+  background: var(--rx-bg); font-size: var(--rx-button-font-size); font-weight: var(--rx-button-font-weight);
 }
 .rx-select-wrap:hover, .rx-more-settings-btn:hover {
   background: var(--rx-hover); border-color: var(--rx-muted);
 }
-/* Icon buttons: ghost, sm square, radius-md (composer send stays
-   circular foreground per assistant-ui composer convention) */
+/* Icon buttons incl. composer send/stop: ghost/foreground, sm
+   square, same 8px button radius — no circular buttons. */
 .rx-action, .rx-wf-icon-btn, .rx-info-btn, .rx-toast-close {
   border-radius: var(--rx-radius-md); background: transparent;
   color: var(--rx-muted); cursor: pointer;
@@ -1887,7 +1904,7 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 }
 .rx-action:hover, .rx-wf-icon-btn:hover:not(:disabled),
 .rx-info-btn:hover { background: var(--rx-hover); color: var(--rx-text); }
-.rx-icon-btn { border-radius: var(--rx-radius-full); }
+.rx-icon-btn, .rx-send, .rx-stop { border-radius: var(--rx-radius-button); }
 .rx-send, .rx-stop { background: var(--rx-text); color: var(--rx-bg); }
 
 /* Inputs/selects/textareas: one treatment in chat, dialogs, panels */
@@ -1940,7 +1957,8 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 }
 .rx-more-item, .rx-dock-menu-item, .rx-trigger-item, .rx-palette-item,
 .rx-overflow-item, .thread {
-  border-radius: var(--rx-radius-sm); font-size: var(--rx-text-sm);
+  border-radius: var(--rx-radius-button); font-size: var(--rx-button-font-size);
+  font-weight: var(--rx-button-font-weight);
   padding: 6px 10px; color: var(--rx-text);
 }
 .rx-more-item:hover, .rx-dock-menu-item:hover:not(:disabled),
@@ -1960,11 +1978,11 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 }
 
 /* Toggles: segmented + ribbon + pressed states share hover/selected */
-.rx-ribbon-btn { border-radius: var(--rx-radius-md); font-size: var(--rx-text-sm); }
-/* Segmented toggle: pill container, caption buttons, foreground active */
-.rx-seg { border-radius: var(--rx-radius-full); background: var(--rx-bg); }
-.rx-seg button { border-radius: var(--rx-radius-full);
-  font-size: var(--rx-text-caption); font-weight: 500; }
+.rx-ribbon-btn { border-radius: var(--rx-radius-button); font-size: var(--rx-button-font-size); font-weight: var(--rx-button-font-weight); }
+/* Segmented toggle: rounded-md container + buttons, foreground active */
+.rx-seg { border-radius: var(--rx-radius-button); background: var(--rx-bg); }
+.rx-seg button { border-radius: var(--rx-radius-button);
+  font-size: var(--rx-button-font-size); font-weight: var(--rx-button-font-weight); }
 .rx-seg button:hover { background: var(--rx-hover); color: var(--rx-text); }
 .rx-seg button.rx-seg-active { background: var(--rx-text); color: var(--rx-bg); }
 .rx-ribbon-btn:hover, .rx-ribbon-btn[aria-pressed="true"],
@@ -1972,7 +1990,7 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   background: var(--rx-hover); color: var(--rx-text);
   border-color: var(--rx-border);
 }
-.rx-ribbon-btn-label { font-size: var(--rx-text-caption); }
+.rx-ribbon-btn-label { font-size: var(--rx-button-font-size); font-weight: var(--rx-button-font-weight); }
 
 /* Unified focus-visible + disabled for every interactive element */
 .rx-root button:focus-visible, .rx-root a:focus-visible,
@@ -1980,3 +1998,43 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   outline: 2px solid var(--rx-accent); outline-offset: 1px;
 }
 .rx-root button:disabled { cursor: default; }
+
+/* One button radius + font, enforced last (LI 2026-12-28):
+   EVERY button —
+   chat suggestions, composer (attach/dictate/send/stop/queue),
+   dialog/dock controls, ribbon, header, icon, info, menu/palette/
+   overflow/dock items, segmented, quote, scroll-to-bottom,
+   react-flow controls — computes to rounded-md 8px. Earlier
+   per-component radii (full/sm/lg) are superseded here; do not add
+   button radius rules after this block. Rounded-full survives only
+   on badges/non-button chips (status/tool/branch/handler pills,
+   citation links) and semantic dots (traffic-light span, Petri
+   places/tokens, status dots); the traffic-light button hit area
+   itself is 8px. Button-like non-<button> controls (composer
+   select wrappers, workflow prompt select, quote toolbar) match.
+   Font likewise one: system sans 14px/500 (assistant-ui text-sm
+   font-medium) for every button and its primary label (ribbon
+   label, composer select label/value, option label) — screenshot
+   audit had dialog/suggestion 13px, composer 12px + 11px label,
+   ribbon/segmented 11px, icon/action 12-18px, weights 400-700.
+   Secondary meta inside composite buttons (subtitle, time, badge,
+   mono summary) keeps its hierarchy; selected states (segmented/
+   dock-menu) no longer bolden. */
+.rx-root button, .rx-root [role="button"],
+.rx-root input[type="button"], .rx-root input[type="submit"],
+.rx-root input[type="reset"], .rx-info-popover button,
+.rx-root .btn, .rx-root .ghost-btn,
+.rx-wf-proposal-banner .btn, .rx-llm-models .ghost-btn,
+.rx-seg button.rx-seg-active,
+.rx-dock-menu-item[aria-checked="true"],
+.rx-popup-window-controls[data-window-controls="mac"] .rx-popup-control,
+.rx-select-wrap, .rx-mode-chip, .rx-workflow-pill,
+.rx-wf-prompt-select, .rx-quote-toolbar,
+.rx-ribbon-btn-label, .rx-select-label, .rx-select-value,
+.rx-mode-select, .rx-option-label {
+  border-radius: var(--rx-radius-button);
+  font-family: var(--rx-font-sans);
+  font-size: var(--rx-button-font-size);
+  font-weight: var(--rx-button-font-weight);
+  line-height: 1.25;
+}

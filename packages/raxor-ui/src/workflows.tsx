@@ -753,7 +753,7 @@ export function buildExecutableNet(
           label: `${truncateNodeLabel(transition.key, 28)}\n${truncateNodeLabel(transition.handler_key, 28)} · ${status}`,
         },
         style: {
-          borderRadius: 6,
+          borderRadius: 8,
           width: 170,
           border: `2px solid ${color}`,
           background: status === "completed"
