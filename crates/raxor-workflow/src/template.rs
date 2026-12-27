@@ -559,6 +559,44 @@ pub fn handler_registry() -> Vec<HandlerSpec> {
             ],
         },
         HandlerSpec {
+            // Wave 4: pinned-revision sub-workflow dispatch,
+            // server-dispatched. Child may have external effects,
+            // so conservatively external_non_idempotent; a child
+            // failure is a typed subworkflow_failed, never retried
+            // blindly.
+            handler_key: "raxor.subworkflow".into(),
+            schema_version: 1,
+            input_schema: obj.clone(),
+            output_schema: obj.clone(),
+            effect_class: EffectClass::ExternalNonIdempotent,
+            supports_cancel: true,
+            retryable_error_classes: vec![],
+        },
+        HandlerSpec {
+            // Wave 4 token lake: append-only typed token write,
+            // server-dispatched, tier-guarded. Idempotent only in
+            // the append sense (a retry appends a new token), so
+            // local_idempotent is the honest class.
+            handler_key: "raxor.lake_put".into(),
+            schema_version: 1,
+            input_schema: obj.clone(),
+            output_schema: json!({"type":"object","required":["token_id","color"]}),
+            effect_class: EffectClass::LocalIdempotent,
+            supports_cancel: true,
+            retryable_error_classes: vec![],
+        },
+        HandlerSpec {
+            // Wave 4 token lake: point-in-time query
+            // (known_at <= as_of), server-dispatched, pure.
+            handler_key: "raxor.lake_query".into(),
+            schema_version: 1,
+            input_schema: obj.clone(),
+            output_schema: json!({"type":"object","required":["tokens","count"]}),
+            effect_class: EffectClass::Pure,
+            supports_cancel: true,
+            retryable_error_classes: vec![],
+        },
+        HandlerSpec {
             // Wave R2: bounded concurrent subagent dispatch
             // (raxor-agent dispatcher over the ACP executor).
             // Children are external effects; unknown outcomes
@@ -1240,6 +1278,11 @@ pub fn execute_builtin(
             error_class: "internal".into(),
             message: "raxor.subagent_dispatch is dispatched by the server subagent dispatcher"
                 .into(),
+            retryable: false,
+        }),
+        "raxor.subworkflow" | "raxor.lake_put" | "raxor.lake_query" => Err(HandlerFailure {
+            error_class: "internal".into(),
+            message: format!("{handler_key} is dispatched by the server"),
             retryable: false,
         }),
         other => Err(HandlerFailure {

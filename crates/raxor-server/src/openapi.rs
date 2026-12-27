@@ -46,6 +46,11 @@ pub fn document() -> Value {
         "/api/v1/workflows/dsl/check",
         "/api/v1/workflows/dsl/decompile",
         "/api/v1/workflows/dsl/publish",
+        "/api/v1/token-lake/colors",
+        "/api/v1/token-lake/tokens",
+        "/api/v1/token-lake/tokens/{id}",
+        "/api/v1/token-lake/tokens/{id}/lineage",
+        "/api/v1/token-lake/export",
         "/api/v1/handler-repos",
         "/api/v1/handler-repos/drafts",
         "/api/v1/handler-repos/{id}",
@@ -433,6 +438,37 @@ pub fn document() -> Value {
                 "422": {"description": "DSL compile, analysis, or contract gate failure (findings embedded)"}
             }
         }));
+    }
+    // RSI Wave 4 typed token lake (docs/RSI-PLAN.md §5):
+    // append-only, tier-guarded, point-in-time queries.
+    for (path, method, summary) in [
+        ("/api/v1/token-lake/colors", "get",
+         "List color-set schemas (Source/TranscriptSpan/Claim/Entity/FeatureRow/Artifact, versioned)"),
+        ("/api/v1/token-lake/tokens", "get",
+         "Query tokens: color/as_of (known_at<=as_of, reconstructed excluded unless include_reconstructed)/tier/entity_id/limit"),
+        ("/api/v1/token-lake/tokens", "post",
+         "Append a typed token {color,payload,known_at?,producer?,links?,supersedes?}; schema + tier guards (no laundering); append-only, correction = supersedes"),
+        ("/api/v1/token-lake/tokens/{id}", "get", "One token by id (owner-scoped)"),
+        ("/api/v1/token-lake/tokens/{id}/lineage", "get",
+         "Bounded lineage BFS over token links (claim->span->source, feature->claims, supersedes)"),
+        ("/api/v1/token-lake/export", "post",
+         "Export jsonl|csv|qlib (Qlib narr frame) with manifest {export_id,as_of,tier_filter,row_count,content_hash,workflow_revisions}; text excluded unless include_text; parquet NOT produced (no dep, labelled)"),
+    ] {
+        if let Some(entry) = map.get_mut(path).and_then(|v| v.as_object_mut()) {
+            if method == "post" {
+                entry.remove("get");
+            }
+            entry.insert(method.into(), json!({
+                "summary": summary,
+                "responses": {
+                    "200": {"description": "OK"},
+                    "201": {"description": "Token appended"},
+                    "401": {"description": "Authenticated identity required"},
+                    "404": {"description": "Workflows disabled or token not found"},
+                    "422": {"description": "Payload schema or tier-guard violation"}
+                }
+            }));
+        }
     }
     json!({
         "openapi": "3.1.0",

@@ -1197,3 +1197,28 @@ LI evidence owed:
    handler workflow with declared effects. Expected:
    `ContractEffectAudit` event names the backend (not
    `partial_declared_not_enforced`). Paste the payload.
+
+## RSI Wave 4 — sub-workflow + token lake (2026-12-27, L5/L6/L7)
+
+VM evidence: `token_lake` units, `workflow_token_lake` server
+tests, Playwright `token-lake.spec.ts`.
+LI evidence owed:
+
+1. L5/L7: publish a child + parent DSL workflow using
+   `subworkflow child(...)`, run the parent. Expected: output
+   carries `_subworkflow` (child run id/revision/hash), child
+   run shows `parent_run_id`; cancel a slow parent and confirm
+   the child cancels too.
+2. L5: put real extracted claims via a workflow
+   (`raxor.lake_put`), review-raise one, query
+   `GET /api/v1/token-lake/tokens?color=Claim&as_of=…` before
+   and after the review. Expected: point-in-time tiers differ;
+   a fast-glance claim cannot be put at `tier2_llm` by an
+   extract transition (422 tier guard). Human-reviewed
+   precision sample still owed before any feature claim.
+3. L6: run migrations + lake put/query/export against live
+   Postgres. Expected: append-only trigger rejects UPDATE;
+   Qlib export manifest hash matches content.
+4. L7: workflow inspector → Token lake: query + Export qlib,
+   screenshot at your width; manifest must label parquet as
+   not produced.

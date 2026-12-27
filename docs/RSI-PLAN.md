@@ -770,9 +770,9 @@ back per TEST-PROFILE format. Nothing below is claimed green by this plan.
 | **1** | DSL v1 core: lexer/parser/compiler/decompiler, contracts sidecar, IR JSON schema, Python SDK stub (§2) | Wave 0 | `cargo test -p raxor-workflow` round-trip/error tests, clippy, Python unittest | L7 only if LI eyeballs syntax (optional) | **this wave** |
 | 2 | Editor: highlighting, completion/hover/lint API, diagram sync, source spans (§4) | Wave 1 | JS unit + Playwright prefill→error→fix→diagram+sync; server API tests | **L7** Mac UX widths | VM-green / awaiting LI evidence (StreamLanguage, not Lezer; TS builder stub deferred) |
 | 3 | Contracts in publish path: effect cross-check vs registry, tier-guard lint, runtime monitoring (§3.2, §7), `$param` resolution, contracts-in-schema decision | Wave 1; server executor change review | executor/API tests, violation routing, dry-run contract gate | L3 real-model ensures; L4 sandbox-observed effects | VM-green / awaiting LI evidence (contracts stay revision sidecar, not in template schema; see record below) |
-| 4 | Sub-workflow dispatch (`raxor.subworkflow` handler: pinned revision invocation or publish-time inlining — decide in ADR) | Wave 3 | nested run tests, bounds/depth, cancellation | L5 real nested demo workflow | not built |
+| 4 | Sub-workflow dispatch (`raxor.subworkflow` handler: pinned revision invocation or publish-time inlining — decide in ADR) | Wave 3 | nested run tests, bounds/depth, cancellation | L5 real nested demo workflow | VM-green / awaiting LI evidence (pinned-revision invocation; delivered together with token lake below) |
 | 5 | NIP seed handlers local (§6.2) + fixtures + fake-handler demo workflow | Wave 1 (DSL demo skeleton); LI scope OK | handler fixture tests, demo workflow dry-run | **LI push approval**, then repo registration confirm; L3/L4/L5 real engines on Mac | not built |
-| 6 | Token lake (§5): color schemas, append-only store, tier guards, query MCP/API, Parquet/Qlib export | Wave 3 (tier lint), Wave 5 (producers) | schema/as_of/export round-trip tests | L5 real corpus + precision sample; L6 live Postgres | not built |
+| 6 | Token lake (§5): color schemas, append-only store, tier guards, query MCP/API, Parquet/Qlib export | Wave 3 (tier lint), Wave 5 (producers) | schema/as_of/export round-trip tests | L5 real corpus + precision sample; L6 live Postgres | VM-green / awaiting LI evidence (delivered as Wave 4 second half; JSONL/CSV/Qlib, parquet labelled not produced; MCP tool surface deferred, API + workflow handlers instead) |
 | 7 | Demo execution Phases 0–3 (§8) | Waves 2,3,5 (+6 for Phase 3) | Phase 1 conversion/dry-run on pinned fixtures | **L3/L5** Phase 0 + Phase 2 second episode; X for YouTube OAuth if upload demoed | not built |
 | R-track | Existing RSI R1–R7 gates unchanged (R4 L4 escape, R5 X6 custody, R3/R7 L5) | — | as TEST-PROFILE | as TEST-PROFILE | VM-green / awaiting LI evidence |
 
@@ -979,3 +979,76 @@ Filled in by the implementing change; kept factual, counts exact.
   publish does not yet emit contracts (dry-run ensures check
   applies when contracts exist); package export/import does not
   carry contracts yet.
+
+### Wave 4 implementation record (2026-12-27, VM-green / awaiting LI evidence)
+
+Delivered as one wave: sub-workflow dispatch (plan Wave 4) +
+typed token lake (plan Wave 6, pulled forward per LI direction).
+
+- **Sub-workflow**: `raxor.subworkflow` registered
+  (external_non_idempotent, server-dispatched). Decision:
+  pinned-revision invocation, not publish-time inlining — child
+  template resolved by name (owner copy preferred, ambiguous
+  duplicates error) or `template_id` (+ optional
+  `template_revision_id`) at dispatch, created through the
+  identical `create_run_inner` path with deterministic
+  idempotency key (parent retry reattaches), recorded via
+  `parent_run_id`/`parent_transition_execution_id`/
+  `subworkflow_depth` (migration 0028), `SubworkflowDispatched`
+  event, `_subworkflow` output anchor. Child params from args /
+  `args.params`, filled from input token + parent params.
+  Output = active end-place token payload(s). Bounds: depth
+  ≤ 4, ancestor-template cycle rejected
+  (`subworkflow_cycle`), transition `timeout_ms` caps wait
+  (default 30 min, child left running on timeout, labelled).
+  Child failure = `subworkflow_failed` routed via error_place;
+  child needs-reconciliation parks parent
+  (`unknown_external_effect`); parent cancel propagates to
+  child (poll + cancel-endpoint propagation). DSL
+  `subworkflow name(args)` now executes.
+- **Token lake**: pure core `raxor-workflow/src/token_lake.rs`
+  (color schemas Source/TranscriptSpan/Claim/Entity/FeatureRow/
+  Artifact v1, payload validation, tier guards, export
+  rendering), storage/API `raxor-server/src/token_lake.rs`,
+  migration `0028_token_lake_subworkflow` (sqlite+postgres;
+  append-only enforced by DB triggers, dialect-specific trigger
+  mechanism only). Tables `lake_color_schemas`, `lake_tokens`,
+  `lake_token_links`, `lake_exports`. API:
+  `GET /token-lake/colors`, `POST|GET /token-lake/tokens`
+  (`color/as_of/tier/entity_id/include_reconstructed/limit`;
+  `known_at <= as_of` always, reconstructed excluded from as_of
+  unless requested), `GET /token-lake/tokens/{id}` +
+  `/lineage` (bounded BFS), `POST /token-lake/export`.
+  Tier guards: verified-tier Claim only from review transition
+  or human; supersedes raise needs named `tier_raise_by`;
+  FeatureRow tier ≤ min linked claim tier. API cannot forge
+  `review_transition` provenance. Producers:
+  `raxor.lake_put` (local_idempotent; review kind only when
+  contract ensures verified tier or transition named review) and
+  `raxor.lake_query` (pure) workflow handlers — the panel is fed
+  by real transitions. Minimal UI panel in the workflow
+  inspector (color/as_of query, token list with tier/producer,
+  export buttons + manifest).
+- **Export**: JSONL/CSV + Qlib narr frame
+  (`datetime,instrument,$narr_*`, absence notes), manifest
+  `{export_id, format_label, as_of, tier_filter, row_count,
+  content_hash, workflow_revisions, redaction}` stored in
+  `lake_exports`. **Parquet is not produced** (no parquet
+  dependency; labelled in manifest + API error). Text fields
+  (quote/text/transcript/body/title) excluded unless
+  `include_text`; redaction best-effort, never proven clean.
+- Evidence (V): `token_lake.rs` units,
+  `workflow_token_lake.rs` server tests (schema/tier/as_of/
+  reconstructed/lineage/append-only triggers, export
+  jsonl/qlib/manifest/parquet-refusal, lake handlers from a DSL
+  workflow, subworkflow nested output/cycle/child-failure/
+  depth-cap/cancel-propagation), UI unit tests
+  `tokenLake.test.ts`, Playwright `token-lake.spec.ts`.
+  L5 (real corpus/precision, nested demo), L6 (live Postgres),
+  L7 owed; nothing claimed green.
+- Gaps: no MCP `lake_query` tool (direct-LLM builtin tools have
+  no owner/AppState context; agents reach the lake via
+  `raxor.lake_query` transitions or API — labelled, not hidden);
+  export capped at 1000 rows; color-schema evolution is
+  version-column only (no v2 yet); human curation UI is
+  read/export only (writes via API/workflow).

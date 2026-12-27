@@ -15,6 +15,7 @@ pub mod package;
 pub mod r3;
 pub mod script_handler;
 pub mod template;
+pub mod token_lake;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;

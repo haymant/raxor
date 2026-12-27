@@ -23,6 +23,7 @@ pub mod sandbox;
 pub mod services;
 pub mod slash_workflow;
 pub mod telemetry;
+pub mod token_lake;
 pub mod workflows;
 
 use axum::http::{header, HeaderValue, Method};
@@ -306,6 +307,18 @@ pub fn router(state: AppState) -> Router {
             post(dsl_api::decompile_dsl),
         )
         .route("/api/v1/workflows/dsl/publish", post(dsl_api::publish_dsl))
+        // RSI Wave 4 typed token lake (docs/RSI-PLAN.md §5).
+        .route("/api/v1/token-lake/colors", get(token_lake::list_colors))
+        .route(
+            "/api/v1/token-lake/tokens",
+            get(token_lake::list_tokens).post(token_lake::create_token),
+        )
+        .route("/api/v1/token-lake/tokens/{id}", get(token_lake::get_token))
+        .route(
+            "/api/v1/token-lake/tokens/{id}/lineage",
+            get(token_lake::token_lineage),
+        )
+        .route("/api/v1/token-lake/export", post(token_lake::export_tokens))
         // Git handler registry (docs/HANDLER-REGISTRY.md).
         .route(
             "/api/v1/handler-repos",

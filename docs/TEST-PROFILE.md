@@ -78,6 +78,7 @@ Status vocabulary: **green** (all required evidence present) ·
 | RSI R7 marketplace | pass (index/trust/filter units, bare-git+file+http acceptance, JS, Playwright marketplace-r7 discovery→preview→install) | L5 one real external package; X7 only if centralised (federated needs none) | VM-green / awaiting L5 |
 | RSI Wave 1 DSL core | pass (parser/compiler/decompiler round-trip, IR schema, Python SDK) | optional L7 syntax eyeball | VM-green / awaiting LI evidence |
 | RSI Wave 2 DSL editor | pass (server check/decompile API tests, JS completion/hover/diagnostic units, Playwright workflow-dsl prefill→diagnostic→fix→diagram+sync) | L7 Mac UX widths (split view, completion/hover feel) | VM-green / awaiting LI evidence |
+| RSI Wave 4 sub-workflow + token lake | pass (token_lake units, workflow_token_lake server tests: append-only/tier/as_of/lineage/export, lake handlers, subworkflow nested/cycle/failure/depth/cancel; UI units; Playwright token-lake) | L5 real corpus + nested demo, L6 live Postgres, L7 | VM-green / awaiting LI evidence |
 | RSI Wave 3 contracts | pass (contracts unit tests, workflow_contracts API/executor tests: DSL publish persists contracts, $param, ensures→error_place, requires pre-check, publish gates; Playwright workflow-dsl publish) | L3 real-model ensures, L4 sandbox-observed effects, L7 | VM-green / awaiting LI evidence |
 
 Nothing above is claimed green today except closed items. That is

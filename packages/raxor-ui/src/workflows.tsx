@@ -12,6 +12,7 @@ import {
 import {
   WorkflowAnalysisPanel, type AnalysisReport,
 } from "./analysis.js";
+import { TokenLakePanel } from "./tokenLake.js";
 import {
   Archive, ArchiveRestore, Bot, CirclePlus, CodeXml, FlaskConical,
   Import, Palette, PanelRight, PanelRightClose, Pencil, Play, Rocket,
@@ -4585,6 +4586,11 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
                 A color set types the tokens a place holds; assign it
                 from the place's Selection section.
               </p>
+            </details>
+
+            <details className="rx-wf-inspector-section">
+              <summary>Token lake</summary>
+              <TokenLakePanel rest={rest} />
             </details>
 
             {run ? (

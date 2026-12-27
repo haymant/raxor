@@ -1271,6 +1271,8 @@ pub(crate) fn run_response(run: &Value) -> Value {
         "template_revision_id": run["workflow_template_revision_id"],
         "workflow_template_revision_id": run["workflow_template_revision_id"],
         "template_revision": run["template_revision"],
+        "parent_run_id": run["parent_run_id"],
+        "subworkflow_depth": run["subworkflow_depth"].as_i64().unwrap_or(0),
         "template_hash": run["template_hash"],
         "status": run["status"],
         // Wave B: 'live' | 'dry_run' (migration 0021). Older rows /
@@ -2655,6 +2657,17 @@ pub async fn cancel_run(
             &[json!(now_rfc3339()), json!(id)],
         )
         .await?;
+        // Wave 4: propagate to sub-workflow child runs.
+        exec_conn(
+            &st,
+            &mut conn,
+            "UPDATE workflow_runs SET status = 'cancel_requested', \
+             cancel_requested_at = COALESCE(cancel_requested_at, ?) \
+             WHERE parent_run_id = ? AND status NOT IN \
+             ('completed','failed','cancelled','cancel_requested')",
+            &[json!(now_rfc3339()), json!(id)],
+        )
+        .await?;
         // Durable propagation to active children (§15.12): child
         // tasks, provider runs and tool calls record the request now;
         // confirmation waits until executors actually terminate.
@@ -3714,7 +3727,7 @@ pub async fn override_admission(
 /// Wave 3 contract for one claimed transition, loaded from the
 /// run's pinned revision sidecar (migration 0027). Absent row /
 /// unparseable sidecar = no contract (pre-Wave-3 revisions).
-async fn contract_for_claim(
+pub(crate) async fn contract_for_claim_pub(
     st: &AppState,
     run_id: &str,
     transition_key: &str,
@@ -3783,7 +3796,7 @@ async fn execute_handler(
     }
     let claim = &resolved_claim;
     let transition = &claim.transition;
-    let contract = contract_for_claim(st, run_id, &transition.key).await;
+    let contract = contract_for_claim_pub(st, run_id, &transition.key).await;
     let input_hash = raxor_workflow::contracts::value_hash(&json!({
         "params": ctx.params,
         "inputs": claim.inputs.iter().map(|(p, v)| json!([p, v])).collect::<Vec<_>>(),
@@ -4005,6 +4018,339 @@ async fn execute_handler(
     Ok(mapped)
 }
 
+/// Wave 4 sub-workflow dispatch (`raxor.subworkflow`, plan §9
+/// Wave 4; decision: pinned-revision invocation, not publish-time
+/// inlining — the child revision is resolved at dispatch and
+/// recorded on the child run + output anchor, so a republish
+/// between parent publish and run is visible, never silent).
+/// Args: {workflow: <name>} or {template_id, template_revision_id?};
+/// remaining args (or args.params) become child params, with
+/// input-token fields filling declared params not in args.
+/// Bounds: nesting depth <= 4, ancestor template cycle rejected,
+/// transition timeout_ms caps the wait (default 30 min).
+/// Cancellation: parent cancel propagates to the child run.
+const MAX_SUBWORKFLOW_DEPTH: i64 = 4;
+
+async fn execute_subworkflow(
+    st: &AppState,
+    run_id: &str,
+    claim: &Claim,
+    ctx: &EvalContext<'_>,
+) -> Result<Value, HandlerFailure> {
+    let fail = |class: &str, message: String| HandlerFailure {
+        error_class: class.into(),
+        message,
+        retryable: false,
+    };
+    let args = &claim.transition.args;
+    let parent = fetch_one(
+        &st.pool,
+        "SELECT * FROM workflow_runs WHERE id = ?",
+        &[json!(run_id)],
+    )
+    .await
+    .map_err(|e| fail("internal", e.to_string()))?
+    .ok_or_else(|| fail("internal", "parent run vanished".into()))?;
+    let owner_id = parent["owner_id"].as_str().unwrap_or_default().to_string();
+    let depth = parent["subworkflow_depth"].as_i64().unwrap_or(0);
+    if depth >= MAX_SUBWORKFLOW_DEPTH {
+        return Err(fail(
+            "subworkflow_depth_exceeded",
+            format!("sub-workflow nesting depth {depth} reached cap {MAX_SUBWORKFLOW_DEPTH}"),
+        ));
+    }
+    let template_id = if let Some(id) = args["template_id"].as_str() {
+        owned_template(st, &owner_id, id)
+            .await
+            .map_err(|e| fail("subworkflow_not_found", e.1))?;
+        id.to_string()
+    } else if let Some(name) = args["workflow"].as_str() {
+        let rows = fetch_all(
+            &st.pool,
+            "SELECT * FROM workflow_templates WHERE name = ? \
+             AND (owner_id = ? OR owner_id = 'system') AND archived_at IS NULL",
+            &[json!(name), json!(owner_id)],
+        )
+        .await
+        .map_err(|e| fail("internal", e.to_string()))?;
+        let owned: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r["owner_id"].as_str() == Some(owner_id.as_str()))
+            .collect();
+        let chosen = if owned.len() == 1 {
+            Some(owned[0])
+        } else if owned.len() > 1 {
+            return Err(fail(
+                "subworkflow_ambiguous",
+                format!(
+                    "sub-workflow name {name:?} matches {} owner templates; \
+                     rename/archive duplicates or use template_id",
+                    owned.len()
+                ),
+            ));
+        } else {
+            rows.iter().find(|r| r["owner_id"] == "system")
+        };
+        chosen
+            .and_then(|r| r["id"].as_str().map(str::to_string))
+            .ok_or_else(|| {
+                fail(
+                    "subworkflow_not_found",
+                    format!("no workflow template named {name:?}"),
+                )
+            })?
+    } else {
+        return Err(fail(
+            "validation",
+            "raxor.subworkflow needs args.workflow (name) or args.template_id".into(),
+        ));
+    };
+    // Cycle check over the ancestor template chain.
+    {
+        let mut cursor = Some(parent.clone());
+        let mut hops = 0;
+        while let Some(run) = cursor {
+            if run["workflow_template_id"].as_str() == Some(template_id.as_str()) {
+                return Err(fail(
+                    "subworkflow_cycle",
+                    format!(
+                        "sub-workflow template {template_id} already in the \
+                         ancestor chain; refusing recursive dispatch"
+                    ),
+                ));
+            }
+            hops += 1;
+            if hops > MAX_SUBWORKFLOW_DEPTH + 2 {
+                break;
+            }
+            cursor = match run["parent_run_id"].as_str() {
+                Some(parent_id) => fetch_one(
+                    &st.pool,
+                    "SELECT * FROM workflow_runs WHERE id = ?",
+                    &[json!(parent_id)],
+                )
+                .await
+                .ok()
+                .flatten(),
+                None => None,
+            };
+        }
+    }
+    let mut params = match args.get("params") {
+        Some(p) if p.is_object() => p.clone(),
+        _ => {
+            let mut map = Map::new();
+            if let Some(obj) = args.as_object() {
+                for (k, v) in obj {
+                    if !["workflow", "template_id", "template_revision_id"].contains(&k.as_str()) {
+                        map.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            Value::Object(map)
+        }
+    };
+    if let Some(obj) = params.as_object_mut() {
+        for (_place, payload) in &claim.inputs {
+            if let Some(fields) = payload.as_object() {
+                for (k, v) in fields {
+                    obj.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        if let Some(parent_params) = ctx.params.as_object() {
+            for (k, v) in parent_params {
+                obj.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    let mut body = json!({
+        "conversation_id": parent["conversation_id"],
+        "template_id": template_id,
+        "params": params,
+    });
+    if let Some(revision_id) = args["template_revision_id"].as_str() {
+        body["template_revision_id"] = json!(revision_id);
+    }
+    if !parent["workspace_id"].is_null() {
+        body["workspace_id"] = parent["workspace_id"].clone();
+    }
+    if !parent["worktree_id"].is_null() {
+        body["worktree_id"] = parent["worktree_id"].clone();
+    }
+    // Deterministic idempotency: a parent retry reattaches to the
+    // same child instead of dispatching twice.
+    let idempotency_key = format!(
+        "subworkflow:{run_id}:{}:{}",
+        claim.transition.key, claim.attempt
+    );
+    let (_status, child) = create_run_inner(st.clone(), owner_id.clone(), idempotency_key, body)
+        .await
+        .map_err(|e| fail("subworkflow_create_failed", e.1))?;
+    let child_run_id = child["workflow_run_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE workflow_runs SET parent_run_id = ?, \
+         parent_transition_execution_id = ?, subworkflow_depth = ? \
+         WHERE id = ?",
+        &[
+            json!(run_id),
+            json!(claim.execution_id),
+            json!(depth + 1),
+            json!(child_run_id),
+        ],
+    )
+    .await;
+    let _ = append_event_standalone(
+        st,
+        run_id,
+        "SubworkflowDispatched",
+        json!({
+            "transition_key": claim.transition.key,
+            "child_run_id": child_run_id,
+            "child_template_id": template_id,
+            "child_template_revision": child["template_revision"],
+            "child_template_hash": child["template_hash"],
+            "depth": depth + 1,
+        }),
+        Some(&claim.execution_id),
+        Some(&claim.task_id),
+    )
+    .await;
+    let timeout_ms = claim.transition.timeout_ms.unwrap_or(30 * 60 * 1000).max(1);
+    let started = Instant::now();
+    loop {
+        if is_cancel_requested(st, run_id).await {
+            let _ = crate::db::execute(
+                &st.pool,
+                "UPDATE workflow_runs SET status = 'cancel_requested', \
+                 cancel_requested_at = COALESCE(cancel_requested_at, ?) \
+                 WHERE id = ? AND status NOT IN \
+                 ('completed','failed','cancelled','cancel_requested')",
+                &[json!(now_rfc3339()), json!(child_run_id)],
+            )
+            .await;
+            spawn_workflow_worker(st.clone(), child_run_id.clone());
+            return Err(fail(
+                "cancelled",
+                "parent run cancelled; child sub-workflow cancel requested".into(),
+            ));
+        }
+        let child_row = fetch_one(
+            &st.pool,
+            "SELECT * FROM workflow_runs WHERE id = ?",
+            &[json!(child_run_id)],
+        )
+        .await
+        .map_err(|e| fail("internal", e.to_string()))?
+        .ok_or_else(|| fail("internal", "child run vanished".into()))?;
+        match child_row["status"].as_str().unwrap_or("") {
+            "completed" => {
+                let revision = fetch_one(
+                    &st.pool,
+                    "SELECT definition_json FROM workflow_template_revisions WHERE id = ?",
+                    &[child_row["workflow_template_revision_id"].clone()],
+                )
+                .await
+                .ok()
+                .flatten();
+                let end_places: Vec<String> = revision
+                    .as_ref()
+                    .and_then(|r| {
+                        serde_json::from_value::<TemplateDefinition>(r["definition_json"].clone())
+                            .ok()
+                    })
+                    .map(|def| {
+                        def.places
+                            .iter()
+                            .filter(|p| p.is_end)
+                            .map(|p| p.key.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let tokens = fetch_all(
+                    &st.pool,
+                    "SELECT place_key, payload_json FROM workflow_tokens \
+                     WHERE workflow_run_id = ? AND state = 'active' \
+                     ORDER BY created_at",
+                    &[json!(child_run_id)],
+                )
+                .await
+                .unwrap_or_default();
+                let end_tokens: Vec<&Value> = tokens
+                    .iter()
+                    .filter(|t| {
+                        t["place_key"]
+                            .as_str()
+                            .is_some_and(|p| end_places.iter().any(|e| e == p))
+                    })
+                    .collect();
+                let mut output = match end_tokens.as_slice() {
+                    [only] => only["payload_json"].clone(),
+                    [] => json!({}),
+                    many => json!({
+                        "results": many
+                            .iter()
+                            .map(|t| t["payload_json"].clone())
+                            .collect::<Vec<_>>()
+                    }),
+                };
+                if !output.is_object() {
+                    output = json!({"value": output});
+                }
+                if let Some(obj) = output.as_object_mut() {
+                    obj.insert(
+                        "_subworkflow".into(),
+                        json!({
+                            "child_run_id": child_run_id,
+                            "child_template_id": template_id,
+                            "child_template_revision": child_row["template_revision"],
+                            "child_template_hash": child_row["template_hash"],
+                            "depth": depth + 1,
+                        }),
+                    );
+                }
+                return Ok(output);
+            }
+            "failed" | "cancelled" => {
+                return Err(fail(
+                    "subworkflow_failed",
+                    format!(
+                        "child sub-workflow run {child_run_id} {}: {}",
+                        child_row["status"].as_str().unwrap_or("failed"),
+                        child_row["failure_json"]
+                    ),
+                ));
+            }
+            "needs_reconciliation" => {
+                return Err(fail(
+                    "unknown_external_effect",
+                    format!(
+                        "child sub-workflow run {child_run_id} needs reconciliation; \
+                         parent parks rather than replaying"
+                    ),
+                ));
+            }
+            _ => {
+                if started.elapsed().as_millis() as u64 > timeout_ms {
+                    return Err(fail(
+                        "subworkflow_timeout",
+                        format!(
+                            "child sub-workflow run {child_run_id} did not finish \
+                             within {timeout_ms}ms (child left running; cancel \
+                             it from the run inspector if unwanted)"
+                        ),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
 async fn execute_handler_live(
     st: &AppState,
     run_id: &str,
@@ -4023,6 +4369,12 @@ async fn execute_handler_live(
         execute_agent_task_via_executor(st, run_id, claim, ctx).await?
     } else if transition.handler_key == "raxor.subagent_dispatch" {
         execute_subagent_dispatch(st, run_id, claim, ctx).await?
+    } else if transition.handler_key == "raxor.subworkflow" {
+        execute_subworkflow(st, run_id, claim, ctx).await?
+    } else if transition.handler_key == "raxor.lake_put" {
+        crate::token_lake::execute_lake_put(st, run_id, claim).await?
+    } else if transition.handler_key == "raxor.lake_query" {
+        crate::token_lake::execute_lake_query(st, run_id, claim).await?
     } else if transition.handler_key == "builtin.copy_artifact" {
         copy_artifact(st, run_id, claim).await?
     } else if transition.handler_key == "builtin.latest_file" {
