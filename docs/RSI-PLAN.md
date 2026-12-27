@@ -771,7 +771,7 @@ back per TEST-PROFILE format. Nothing below is claimed green by this plan.
 | 2 | Editor: highlighting, completion/hover/lint API, diagram sync, source spans (§4) | Wave 1 | JS unit + Playwright prefill→error→fix→diagram+sync; server API tests | **L7** Mac UX widths | VM-green / awaiting LI evidence (StreamLanguage, not Lezer; TS builder stub deferred) |
 | 3 | Contracts in publish path: effect cross-check vs registry, tier-guard lint, runtime monitoring (§3.2, §7), `$param` resolution, contracts-in-schema decision | Wave 1; server executor change review | executor/API tests, violation routing, dry-run contract gate | L3 real-model ensures; L4 sandbox-observed effects | VM-green / awaiting LI evidence (contracts stay revision sidecar, not in template schema; see record below) |
 | 4 | Sub-workflow dispatch (`raxor.subworkflow` handler: pinned revision invocation or publish-time inlining — decide in ADR) | Wave 3 | nested run tests, bounds/depth, cancellation | L5 real nested demo workflow | VM-green / awaiting LI evidence (pinned-revision invocation; delivered together with token lake below) |
-| 5 | NIP seed handlers local (§6.2) + fixtures + fake-handler demo workflow | Wave 1 (DSL demo skeleton); LI scope OK | handler fixture tests, demo workflow dry-run | **LI push approval**, then repo registration confirm; L3/L4/L5 real engines on Mac | not built |
+| 5 | NIP seed handlers local (§6.2) + fixtures + fake-handler demo workflow | Wave 1 (DSL demo skeleton); LI scope OK | handler fixture tests, demo workflow dry-run | **LI push approval**, then repo registration confirm; L3/L4/L5 real engines on Mac | VM-green / awaiting LI evidence (local seed only, not pushed; see record at end) |
 | 6 | Token lake (§5): color schemas, append-only store, tier guards, query MCP/API, Parquet/Qlib export | Wave 3 (tier lint), Wave 5 (producers) | schema/as_of/export round-trip tests | L5 real corpus + precision sample; L6 live Postgres | VM-green / awaiting LI evidence (delivered as Wave 4 second half; JSONL/CSV/Qlib, parquet labelled not produced; MCP tool surface deferred, API + workflow handlers instead) |
 | 7 | Demo execution Phases 0–3 (§8) | Waves 2,3,5 (+6 for Phase 3) | Phase 1 conversion/dry-run on pinned fixtures | **L3/L5** Phase 0 + Phase 2 second episode; X for YouTube OAuth if upload demoed | not built |
 | R-track | Existing RSI R1–R7 gates unchanged (R4 L4 escape, R5 X6 custody, R3/R7 L5) | — | as TEST-PROFILE | as TEST-PROFILE | VM-green / awaiting LI evidence |
@@ -1052,3 +1052,42 @@ typed token lake (plan Wave 6, pulled forward per LI direction).
   export capped at 1000 rows; color-schema evolution is
   version-column only (no v2 yet); human curation UI is
   read/export only (writes via API/workflow).
+
+### Wave 5 implementation record (2026-12-27, VM-green / awaiting LI evidence)
+
+- **Local seed only, not pushed:** `~/workspace/raxor-nip-handlers-seed/`
+  (git-init local, outside this repo) — 14 Python handlers under
+  `handlers/ai/raxor/nip/<name>/` (`preflight`, `gather_sources`,
+  `fetch_transcript`, `asr`, `extract_claims`, `resolve_entities`,
+  `make_beats`, `visual_plan`, `tts`, `render`, `make_cover`, `qa_check`,
+  `publish_pack`, `entity_features`), each `handler.toml` + `main.py` +
+  `README.md` + exact `test_input.json`/`test_output.json` fixtures.
+  Stdin envelope → stdout JSON; deterministic over provided input;
+  absent engines return labelled stubs (`could_not_fetch`,
+  `could_not_run`, `stub_no_engine`, `stub_no_render`, spec-only cover) —
+  no fabricated audio/MP4/image/transcript. `extract_claims` is
+  `tier0_lexicon` fast-glance only; `entity_features` consumes only
+  `tier2_llm`/`human_verified` point-in-time claims else
+  `could_not_derive`; `publish_pack` blocked unless `qa_pass`, never
+  uploads. Declared effects/permissions match seed code.
+- **In this repo:** `docs/NIP-HANDLERS.md` (seed table, registration
+  procedure, approval points), `examples/nip-handler-repo.json`
+  (registration payloads, remote-after-push + local-seed-for-review),
+  `examples/dsl/commentary-episode-full.raxor` (all 14 handlers +
+  agent_task select/review/script, parallel beats+cover, QA-gated
+  publish choice).
+- Evidence (V): seed `python3 -m unittest discover -s tests` (fixture
+  exactness + honesty gates); `cargo test -p raxor-workflow` incl.
+  `nip_demo_compiles_validates_with_fixture_handlers_and_round_trips`
+  (compile + `validate_template_with_handlers` with fixture
+  RegisteredHandlers/pins + decompile round-trip + publish contract);
+  live local registration check vs throwaway-lake server (seed →
+  `pending_review` 14 added → confirm → active/14 handlers; DSL check
+  on full demo: info/warning diagnostics only). Playwright
+  handler-registry spec not run (no playwright bin in VM checkout).
+- **Not done / owed:** LI seed review → explicit push approval →
+  push to `haymant/raxor-nip-handlers` → register in UI/API → confirm
+  `pending_review` diff → pin in demo revision. L3 real-model
+  agent_task stages, L4 sandbox-observed effects, L5 real
+  fetch/ASR/TTS/render engines + episode + precision sample. Fixture
+  validation proves shape only; nothing claimed green.

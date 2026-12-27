@@ -1,0 +1,76 @@
+// Full demo skeleton (docs/RSI-PLAN.md §6/§8, docs/NIP-HANDLERS.md).
+// Every ai.raxor.nip.* handler is a seed handler in the local seed repo
+// (~/workspace/raxor-nip-handlers-seed, NOT pushed; LI approval required
+// before push to haymant/raxor-nip-handlers and registration).
+// Judgement stages stay agent_task; upload is never a handler.
+workflow commentary_episode_full {
+  param topic: string required "episode topic / source hint";
+  param style: string = "plain";
+  param tone: string = "measured";
+  param publish: boolean = false;
+  param as_of: string = "2026-12-27";
+
+  seq {
+    step preflight = handler ai.raxor.nip.preflight()
+      ensures exists(output.ok)
+      effects [local_idempotent, fs.read];
+    step gather = handler ai.raxor.nip.gather_sources(as_of = params.as_of)
+      ensures exists(output.sources)
+      effects [pure];
+    step select = agent_task(profile_id = "default",
+        instruction = "Select one fresh episode; consult used-episodes ledger")
+      ensures exists(output.source_id)
+      effects [external_non_idempotent];
+    step fetch = handler ai.raxor.nip.fetch_transcript()
+      ensures exists(output.status)
+      effects [external_non_idempotent, network, fs.write];
+    step asr = handler ai.raxor.nip.asr()
+      ensures exists(output.status)
+      effects [local_idempotent, fs.write, gpu];
+    step extract = handler ai.raxor.nip.extract_claims()
+      ensures exists(output.claims)
+      effects [pure];
+    step review = agent_task(profile_id = "default",
+        instruction = "Verify claims against transcript spans; set tier")
+      requires exists(tokens.after_extract.claims)
+      ensures output.tier == "tier2_llm"
+      effects [external_non_idempotent];
+    step resolve = handler ai.raxor.nip.resolve_entities()
+      ensures exists(output.entities)
+      effects [pure];
+    step script = agent_task(profile_id = "default",
+        instruction = "Write narration script lines from reviewed claims only")
+      ensures exists(output.script_lines)
+      effects [external_non_idempotent];
+    parallel {
+      step beats = handler ai.raxor.nip.make_beats() effects [pure];
+      step cover = handler ai.raxor.nip.make_cover()
+        effects [local_idempotent, fs.write];
+    };
+    step visual = handler ai.raxor.nip.visual_plan()
+      ensures exists(output.scenes)
+      effects [pure];
+    step tts = handler ai.raxor.nip.tts()
+      ensures exists(output.segments)
+      effects [local_idempotent, fs.write, gpu];
+    step render = handler ai.raxor.nip.render()
+      ensures exists(output.status)
+      effects [local_idempotent, fs.write];
+    step features = handler ai.raxor.nip.entity_features(as_of = params.as_of)
+      ensures exists(output.feature_rows)
+      effects [pure];
+    step qa = handler ai.raxor.nip.qa_check()
+      ensures exists(output.qa_pass)
+      effects [pure, fs.read];
+    choice {
+      when params.publish == true =>
+        step publish_pack = handler ai.raxor.nip.publish_pack()
+          requires tokens.after_qa.qa_pass == true
+          ensures output.upload == "not_performed_manual"
+          effects [local_idempotent, fs.write, approval];
+      else =>
+        step draft_pack = handler builtin.map(set = {draft: true})
+          effects [pure];
+    };
+  }
+}

@@ -2090,7 +2090,10 @@ pub fn decompile(name: &str, def: &TemplateDefinition, contracts: &[TransitionCo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::template::{latest_file_first_row_definition, validate_template};
+    use crate::template::{
+        latest_file_first_row_definition, validate_template, validate_template_with_handlers,
+        EffectClass, HandlerSpec, RegisteredHandler,
+    };
 
     const DEMO: &str = r#"
 workflow commentary_episode {
@@ -2394,6 +2397,91 @@ workflow commentary_episode {
         let src = include_str!("../../../examples/dsl/commentary-episode.raxor");
         let cw = compile(src).unwrap();
         assert_eq!(cw.name, "commentary_episode");
+        let text = decompile(&cw.name, &cw.definition, &cw.contracts);
+        assert_eq!(cw.definition, compile(&text).unwrap().definition);
+    }
+
+    #[test]
+    fn nip_demo_compiles_validates_with_fixture_handlers_and_round_trips() {
+        // Wave 5: full demo DSL over the ai.raxor.nip.* seed family.
+        // Fixture RegisteredHandlers stand in for the (not yet pushed /
+        // registered) seed repo; pins are injected as save-time auto-pin
+        // would. This proves compile+validate shape only — real handler
+        // execution awaits LI push approval + registration (L3/L5).
+        const SEED: [&str; 14] = [
+            "preflight",
+            "gather_sources",
+            "fetch_transcript",
+            "asr",
+            "extract_claims",
+            "resolve_entities",
+            "make_beats",
+            "visual_plan",
+            "tts",
+            "render",
+            "make_cover",
+            "qa_check",
+            "publish_pack",
+            "entity_features",
+        ];
+        let src = include_str!("../../../examples/dsl/commentary-episode-full.raxor");
+        let mut cw = compile(src).unwrap();
+        assert_eq!(cw.name, "commentary_episode_full");
+        let used: std::collections::HashSet<&str> = cw
+            .definition
+            .transitions
+            .iter()
+            .filter_map(|t| t.handler_key.strip_prefix("ai.raxor.nip."))
+            .collect();
+        assert_eq!(
+            used,
+            SEED.iter().copied().collect(),
+            "demo must use every seed handler"
+        );
+        // Publish gate is contractual: publish_pack requires qa_pass.
+        let publish = cw
+            .contracts
+            .iter()
+            .find(|c| c.transition == "publish_pack")
+            .unwrap();
+        assert!(publish.requires.is_some() && publish.ensures.is_some());
+        let pin = |key: &str| HandlerPin {
+            registry_id: "fixture-nip".into(),
+            version: "0.1.0".into(),
+            commit_sha: "fixture".into(),
+            source_hash: format!("fixture-{key}"),
+        };
+        let fixture: Vec<RegisteredHandler> = SEED
+            .iter()
+            .map(|name| {
+                let key = format!("ai.raxor.nip.{name}");
+                RegisteredHandler {
+                    spec: HandlerSpec {
+                        handler_key: key.clone(),
+                        schema_version: 1,
+                        input_schema: json!({"type": "object"}),
+                        output_schema: json!({"type": "object"}),
+                        effect_class: EffectClass::LocalIdempotent,
+                        supports_cancel: true,
+                        retryable_error_classes: vec![],
+                    },
+                    pin: Some(pin(&key)),
+                    mutating: false,
+                    name: (*name).into(),
+                    description: "fixture".into(),
+                    tags: vec!["nip".into()],
+                    workspace_permission: "write".into(),
+                    network: true,
+                }
+            })
+            .collect();
+        for t in &mut cw.definition.transitions {
+            if t.handler_key.starts_with("ai.raxor.nip.") {
+                t.handler_pin = Some(pin(&t.handler_key.clone()));
+            }
+        }
+        validate_template_with_handlers(&cw.definition, &fixture)
+            .unwrap_or_else(|e| panic!("demo must validate with fixture handlers: {e:?}"));
         let text = decompile(&cw.name, &cw.definition, &cw.contracts);
         assert_eq!(cw.definition, compile(&text).unwrap().definition);
     }

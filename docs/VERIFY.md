@@ -1222,3 +1222,27 @@ LI evidence owed:
 4. L7: workflow inspector → Token lake: query + Export qlib,
    screenshot at your width; manifest must label parquet as
    not produced.
+
+## RSI Wave 5 — NIP seed handlers + demo (2026-12-27, LI approval + L3/L5)
+
+VM evidence: seed unittests in `~/workspace/raxor-nip-handlers-seed`
+(`python3 -m unittest discover -s tests -v`); raxor-workflow test
+`nip_demo_compiles_validates_with_fixture_handlers_and_round_trips`.
+Seed is local only — **not pushed** to `haymant/raxor-nip-handlers`.
+LI steps owed (detail: `docs/NIP-HANDLERS.md`):
+
+1. Review the seed (14 `ai.raxor.nip.*` handlers, stub labels honest:
+   no fabricated audio/MP4/cover/transcript; extract is tier0 only).
+2. Explicitly approve (or decline) pushing the seed to
+   `haymant/raxor-nip-handlers`. No push before this.
+3. After push: register `{"source":"https://github.com/haymant/raxor-nip-handlers","branch":"main"}`
+   via UI/`POST /api/v1/handler-repos`, review the `pending_review`
+   diff, confirm. Expected: 14 current handlers, none auto-activated
+   before confirm.
+4. L3/L5 demo: paste `examples/dsl/commentary-episode-full.raxor` in
+   the DSL editor (lint resolves all `ai.raxor.nip.*`), publish, run
+   `/r[commentary_episode_full](topic="…", publish=false)`. Expected:
+   stub stages report labelled stub status; review raises tier to
+   `tier2_llm`; `publish=true` prepares a pack only when QA passes
+   and never uploads. Real fetch/ASR/TTS/render evidence is yours
+   on Mac; paste run id + stage outputs back.
