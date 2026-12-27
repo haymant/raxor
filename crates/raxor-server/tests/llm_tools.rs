@@ -321,6 +321,47 @@ async fn fake_chat(State(shared): State<Shared>, Json(body): Json<Value>) -> Res
                 text_reply(&model, "summary compact done", 20, 6)
             }
         }
+        "overflow-model" | "overflow-always-model" => {
+            // Provider whose real window is far smaller than the
+            // configured default: generic human message, the only
+            // signal is error.code (must survive to the loop).
+            let overflow = || {
+                Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"error": {"message": "request rejected",
+                                         "code": "context_length_exceeded",
+                                         "type": "invalid_request_error"}})
+                        .to_string(),
+                    ))
+                    .unwrap()
+            };
+            let is_summarizer = body["messages"]
+                .as_array()
+                .and_then(|m| m.first())
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|t| t.contains("structured context-compaction"));
+            if is_summarizer {
+                text_reply(&model, "Objective\n- read big file\nRequirements\n- thrice\nDecisions\n- (none)\nWork State\nCompleted\n- reads\nActive\n- summarizing\nBlocked\n- (none)\nNext Move\n1. finish\nRelevant Files\n- big.txt\nImportant Context\n- fake summary", 30, 40)
+            } else if model == "overflow-always-model" {
+                overflow()
+            } else if body.to_string().contains("[raxor compaction") {
+                text_reply(&model, "overflow recovered", 20, 6)
+            } else if results.len() < 3 {
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_big",
+                        "read",
+                        json!({"path": "big.txt", "limit": 5000}),
+                    )],
+                    10 + turn,
+                )
+            } else {
+                overflow()
+            }
+        }
         _ => text_reply(&model, "plain reply", 10, 5),
     }
 }
@@ -1303,4 +1344,94 @@ async fn long_loop_defaults_per_turn_timeout_and_structured_compaction() {
     let last = rec.chat_bodies.last().unwrap().to_string();
     assert!(last.contains("[raxor compaction"), "{last}");
     assert!(last.contains("method=deterministic_fallback"), "{last}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn context_overflow_compacts_and_retries_once() {
+    let (app, token, _state, dir) = setup().await;
+    let (base_url, shared) = spawn_fake_provider().await;
+    let (conv, ws) = workspace_conversation(&app, &token, &dir).await;
+    let big: String = (0..3000)
+        .map(|i| format!("line {i} padding padding\n"))
+        .collect();
+    std::fs::write(ws.join("big.txt"), &big).unwrap();
+
+    // Default 64k configured window: pre-turn compaction never
+    // fires, the provider rejects with context_length_exceeded,
+    // and the loop must force-compact and retry the turn once.
+    create_profile(
+        &app,
+        &token,
+        "overflow-llm",
+        &base_url,
+        "overflow-model",
+        json!({"llm_tools_json": {"tool_result_max_chars": 20000}}),
+    )
+    .await;
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-overflow",
+        "overflow-llm",
+        "read big thrice",
+    )
+    .await;
+    assert!(raw.contains("overflow recovered"), "{raw}");
+    assert!(raw.contains("raxor.compaction"), "{raw}");
+    assert!(
+        raw.contains("forced compaction: provider reported context overflow"),
+        "{raw}"
+    );
+    assert!(raw.contains("context_length_exceeded"), "{raw}");
+    {
+        let rec = shared.lock().unwrap();
+        let bodies: Vec<&Value> = rec
+            .chat_bodies
+            .iter()
+            .filter(|b| b["model"] == "overflow-model")
+            .collect();
+        // 3 tool turns + 1 overflowed + 1 summarizer + 1 retry.
+        assert_eq!(bodies.len(), 6, "{bodies:?}");
+        let overflowed = bodies[3].to_string();
+        let retry = bodies[5].to_string();
+        assert!(retry.contains("[raxor compaction"), "{retry}");
+        assert!(
+            retry.len() < overflowed.len(),
+            "retry {} !< overflowed {}",
+            retry.len(),
+            overflowed.len()
+        );
+    }
+
+    // Always-overflow provider: exactly one compact-and-retry,
+    // then the original provider error (code preserved) surfaces.
+    let (conv2, _ws2) = workspace_conversation(&app, &token, &dir).await;
+    create_profile(
+        &app,
+        &token,
+        "overflow-always-llm",
+        &base_url,
+        "overflow-always-model",
+        json!({}),
+    )
+    .await;
+    let raw = chat(
+        &app,
+        &token,
+        &conv2,
+        "run-overflow-always",
+        "overflow-always-llm",
+        &"x".repeat(20_000),
+    )
+    .await;
+    assert!(raw.contains("RUN_ERROR"), "{raw}");
+    assert!(raw.contains("context_length_exceeded"), "{raw}");
+    let rec = shared.lock().unwrap();
+    let bodies = rec
+        .chat_bodies
+        .iter()
+        .filter(|b| b["model"] == "overflow-always-model")
+        .count();
+    assert_eq!(bodies, 2, "one overflow + one bounded retry");
 }

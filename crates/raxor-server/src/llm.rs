@@ -239,19 +239,32 @@ fn http_client(timeout: Option<Duration>) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("could not build HTTP client: {e}"))
 }
 
+/// Provider error text with the machine-readable `code`/`type`
+/// preserved when present: callers classify failures (e.g.
+/// `context_length_exceeded` -> compact-and-retry) on this text,
+/// and some servers put the only useful signal in the code while
+/// the human message stays generic.
+fn provider_error_message(v: &Value) -> Option<String> {
+    let message = v["error"]["message"]
+        .as_str()
+        .or_else(|| v["error"].as_str())
+        .or_else(|| v["message"].as_str())?;
+    let mut out = message.to_string();
+    for key in ["code", "type"] {
+        if let Some(code) = v["error"][key].as_str().filter(|c| !c.is_empty()) {
+            out.push_str(&format!(" [{key}={code}]"));
+        }
+    }
+    Some(out)
+}
+
 /// Humanized provider error: status + the provider's own
 /// `error.message` when it sent one, else a bounded body excerpt.
 /// Never includes request headers (the key cannot leak here).
 fn provider_error(status: reqwest::StatusCode, body: &str) -> String {
     let message = serde_json::from_str::<Value>(body)
         .ok()
-        .and_then(|v| {
-            v["error"]["message"]
-                .as_str()
-                .or_else(|| v["error"].as_str())
-                .or_else(|| v["message"].as_str())
-                .map(str::to_string)
-        })
+        .and_then(|v| provider_error_message(&v))
         .unwrap_or_else(|| body.trim().chars().take(300).collect());
     if message.is_empty() {
         format!("LLM provider returned HTTP {status}")
@@ -597,7 +610,7 @@ async fn stream_chat_inner(
                 text.trim().chars().take(300).collect::<String>()
             )
         })?;
-        if let Some(message) = v["error"]["message"].as_str() {
+        if let Some(message) = provider_error_message(&v) {
             return Err(format!("LLM provider error: {message}"));
         }
         let choice = &v["choices"][0];
@@ -645,10 +658,7 @@ async fn stream_chat_inner(
             let Ok(v) = serde_json::from_str::<Value>(data) else {
                 continue; // keep-alive / partial frame noise
             };
-            if let Some(message) = v["error"]["message"]
-                .as_str()
-                .or_else(|| v["error"].as_str())
-            {
+            if let Some(message) = provider_error_message(&v) {
                 return Err(format!("LLM provider error: {message}"));
             }
             if model.is_none() {

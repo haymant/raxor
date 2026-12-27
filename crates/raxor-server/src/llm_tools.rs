@@ -157,14 +157,20 @@ impl LlmToolsConfig {
     /// Estimated chars (~4/token) at which structured compaction
     /// triggers: trigger% of the configured context window, capped
     /// by an explicitly-set legacy char budget when present.
+    /// Input tokens usable after reserving output space (floored
+    /// so a reserve larger than a small local window still leaves
+    /// a workable budget instead of zero).
+    pub fn usable_input_tokens(&self) -> usize {
+        self.context_window_tokens
+            .saturating_sub(self.output_reserve_tokens)
+            .max(1_000)
+    }
+
     pub fn compaction_trigger_chars(&self) -> usize {
         // Budget allocation: reserve output tokens first, then the
         // trigger percent applies to the usable input window.
-        let usable_tokens = self
-            .context_window_tokens
-            .saturating_sub(self.output_reserve_tokens)
-            .max(1_000);
-        let window_chars = usable_tokens
+        let window_chars = self
+            .usable_input_tokens()
             .saturating_mul(4)
             .saturating_mul(self.compaction_trigger_percent)
             / 100;
@@ -173,6 +179,18 @@ impl LlmToolsConfig {
         } else {
             window_chars
         }
+    }
+
+    /// Char cap for the transcript sent to the LLM summarizer:
+    /// half the usable input window at ~4 chars/token (the other
+    /// half leaves room for the summarizer prompt and its structured
+    /// output), floored so tiny windows still get a usable excerpt
+    /// and capped at the historical 100k so large windows behave
+    /// exactly as before. A fixed 100k cap overflowed small-window
+    /// local models, so their summarizer always fell back
+    /// deterministically.
+    pub fn summarizer_transcript_cap_chars(&self) -> usize {
+        (self.usable_input_tokens().saturating_mul(2)).clamp(4_000, 100_000)
     }
 }
 
@@ -2146,6 +2164,62 @@ pub fn estimate_context_chars(messages: &[Value]) -> usize {
     messages.iter().map(message_chars).sum()
 }
 
+/// Serialized size of the tool definitions sent with every
+/// provider request. They occupy context exactly like messages,
+/// so a messages-only estimate under-counts by this much on
+/// every turn (material with many MCP tools / a small window).
+pub fn estimate_tool_schema_chars(tools: &[Value]) -> usize {
+    tools.iter().map(|t| t.to_string().len()).sum()
+}
+
+/// Estimated request size: messages plus tool schemas.
+pub fn estimate_request_chars(messages: &[Value], tools: Option<&[Value]>) -> usize {
+    estimate_context_chars(messages) + tools.map(estimate_tool_schema_chars).unwrap_or(0)
+}
+
+/// Provider rejected the request because the prompt exceeds the
+/// model's real context window. Matched on the provider error
+/// text (which now preserves `error.code`/`error.type`, see
+/// `llm::provider_error_message`): OpenAI-compatible servers use
+/// `context_length_exceeded`, local servers (oMLX/MLX-LM/Ollama/
+/// LM Studio) variously say prompt-too-long / maximum context /
+/// too many tokens. This is the one provider failure compaction
+/// can fix, so it gets a compact-and-retry instead of killing
+/// the run; auth/rate-limit/transport errors never match.
+pub fn context_overflow_provider_error(message: &str) -> bool {
+    let m = message.to_lowercase();
+    [
+        "context_length_exceeded",
+        "context length exceeded",
+        "maximum context length",
+        "max context length",
+        "exceeds the context",
+        "context window",
+        "prompt is too long",
+        "prompt too long",
+        "input is too long",
+        "input too long",
+        "too many tokens",
+        "request too large for model",
+    ]
+    .iter()
+    .any(|needle| m.contains(needle))
+}
+
+/// Project this turn's provider input tokens from the last turn's
+/// reported `input_tokens` (ground truth: includes tool schemas
+/// and the provider's real tokenizer) adjusted by the estimated
+/// char delta of the messages since that request (~4 chars/token,
+/// signed so a compaction shrink counts too).
+pub fn projected_input_tokens(
+    last_input_tokens: u64,
+    last_request_message_chars: usize,
+    current_message_chars: usize,
+) -> u64 {
+    let delta_chars = current_message_chars as i128 - last_request_message_chars as i128;
+    (last_input_tokens as i128 + delta_chars / 4).max(0) as u64
+}
+
 /// A usable structured summary carries every heading (markdown
 /// hashes/bold tolerated) and some body text.
 pub fn structured_summary_valid(text: &str) -> bool {
@@ -2251,7 +2325,7 @@ pub fn deterministic_structured_summary(head: &[Value]) -> String {
     )
 }
 
-fn render_transcript(head: &[Value]) -> String {
+fn render_transcript(head: &[Value], cap_chars: usize) -> String {
     let mut out = String::new();
     for m in head {
         let role = m["role"].as_str().unwrap_or("?");
@@ -2269,8 +2343,14 @@ fn render_transcript(head: &[Value]) -> String {
                 ));
             }
         }
-        if out.len() > 100_000 {
-            out.push_str("[transcript truncated for summarizer]\n");
+        if out.len() > cap_chars {
+            let label = "[transcript truncated for summarizer]\n";
+            let mut cut = cap_chars.saturating_sub(label.len());
+            while cut > 0 && !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+            out.push_str(label);
             break;
         }
     }
@@ -2279,6 +2359,7 @@ fn render_transcript(head: &[Value]) -> String {
 
 async fn summarize_with_llm(
     cfg: &LlmConfig,
+    tools_cfg: &LlmToolsConfig,
     head: &[Value],
     timeout: Duration,
     cancel: &AtomicBool,
@@ -2292,7 +2373,7 @@ async fn summarize_with_llm(
          Preserve concrete facts: file paths, commands, decisions, errors, \
          exact identifiers, and what remains to do. Use '- (none)' for empty \
          sections. Do not invent facts not in the transcript.\n\nTranscript:\n{}",
-        render_transcript(head)
+        render_transcript(head, tools_cfg.summarizer_transcript_cap_chars())
     );
     let messages = vec![
         json!({"role": "system", "content": "You produce structured context-compaction summaries."}),
@@ -2398,14 +2479,53 @@ pub async fn maybe_compact_structured(
     deadline: Instant,
     cancel: &AtomicBool,
 ) -> Option<CompactionInfo> {
+    maybe_compact_structured_with(cfg, tools_cfg, messages, deadline, cancel, 0, None).await
+}
+
+/// `maybe_compact_structured` with the two signals the plain
+/// messages-only estimate misses:
+/// - `overhead_chars`: serialized tool schemas sent with every
+///   request, counted against the trigger. Counted up to a
+///   quarter of the trigger: beyond that the configured window
+///   is infeasible for the toolset, and counting the full schema
+///   would compact (thrash) every turn without ever making the
+///   request fit — the overflow retry below is the backstop.
+/// - `force_reason`: compact even below the estimate, to half
+///   the current size. Used when the provider itself reported a
+///   context overflow (its real window is smaller than the
+///   configured one, so the normal trigger budget is known-wrong)
+///   or when the last turn's reported input tokens project over
+///   the trigger. Still respects `compaction_enabled`.
+#[allow(clippy::too_many_arguments)]
+pub async fn maybe_compact_structured_with(
+    cfg: &LlmConfig,
+    tools_cfg: &LlmToolsConfig,
+    messages: &mut Vec<Value>,
+    deadline: Instant,
+    cancel: &AtomicBool,
+    overhead_chars: usize,
+    force_reason: Option<&str>,
+) -> Option<CompactionInfo> {
     if !tools_cfg.compaction_enabled {
         return None;
     }
     let trigger = tools_cfg.compaction_trigger_chars();
     let before = estimate_context_chars(messages);
-    if before <= trigger {
+    let message_budget = trigger - overhead_chars.min(trigger / 4);
+    if force_reason.is_none() && before <= message_budget {
         return None;
     }
+    // Forced: the configured trigger just proved too optimistic
+    // (or usage says it will), so target half the current size —
+    // a retry at ~the same size would overflow again.
+    let budget = if force_reason.is_some() {
+        message_budget.min((before / 2).max(1_000))
+    } else {
+        message_budget
+    };
+    let forced_note = force_reason
+        .map(|r| format!("; forced compaction: {r}"))
+        .unwrap_or_default();
     let system_prefix = messages
         .iter()
         .take_while(|m| m["role"] == "system")
@@ -2418,7 +2538,7 @@ pub async fn maybe_compact_structured(
     if let Some(last_user) = messages.iter().rposition(|m| m["role"] == "user") {
         if last_user >= system_prefix && last_user < tail_start {
             let tail_chars: usize = messages[last_user..].iter().map(message_chars).sum();
-            if tail_chars <= trigger * 2 / 5 {
+            if tail_chars <= budget * 2 / 5 {
                 tail_start = last_user;
             }
         }
@@ -2428,9 +2548,10 @@ pub async fn maybe_compact_structured(
     }
     if tail_start <= system_prefix {
         // Nothing summarizable: deterministic truncation only.
-        let mut detail = compact_messages(messages, trigger)
+        let mut detail = compact_messages(messages, budget)
             .unwrap_or_else(|| "context compacted (deterministic truncation)".into());
-        let enforced = enforce_context_budget(messages, trigger);
+        detail.push_str(&forced_note);
+        let enforced = enforce_context_budget(messages, budget);
         if enforced > 0 {
             detail.push_str(&format!(
                 "; budget enforced by truncating {enforced} large message(s)"
@@ -2458,7 +2579,7 @@ pub async fn maybe_compact_structured(
             None,
         )
     } else {
-        match summarize_with_llm(cfg, &head, timeout, cancel).await {
+        match summarize_with_llm(cfg, tools_cfg, &head, timeout, cancel).await {
             Ok((summary, usage)) => (summary, "llm_summary", usage),
             Err(_) => (
                 deterministic_structured_summary(&head),
@@ -2470,7 +2591,8 @@ pub async fn maybe_compact_structured(
     let compacted = head.len();
     let header = format!(
         "[raxor compaction: {compacted} older message(s) compacted at ~{before} chars \
-         (trigger {trigger} chars = {}% of {}-token context window, ~4 chars/token estimate); \
+         (trigger {trigger} chars = {}% of {}-token context window, ~4 chars/token estimate, \
+         budget {budget} chars{forced_note}); \
          method={method}; structured summary follows — exact prior tool outputs are not \
          retained, re-read files with tools when needed]",
         tools_cfg.compaction_trigger_percent, tools_cfg.context_window_tokens
@@ -2487,11 +2609,11 @@ pub async fn maybe_compact_structured(
     // then hard budget enforcement so compaction does not re-fire
     // every turn.
     let mut extra = String::new();
-    if estimate_context_chars(messages) > trigger {
-        if let Some(d) = compact_messages(messages, trigger) {
+    if estimate_context_chars(messages) > budget {
+        if let Some(d) = compact_messages(messages, budget) {
             extra = format!("; {d}");
         }
-        let enforced = enforce_context_budget(messages, trigger);
+        let enforced = enforce_context_budget(messages, budget);
         if enforced > 0 {
             extra.push_str(&format!(
                 "; budget enforced by truncating {enforced} large message(s)"
@@ -2502,7 +2624,7 @@ pub async fn maybe_compact_structured(
     Some(CompactionInfo {
         detail: format!(
             "context compacted ({method}): {compacted} message(s), ~{before} -> ~{after} chars \
-             (trigger {trigger}){extra}"
+             (trigger {trigger}, budget {budget}){forced_note}{extra}"
         ),
         summary,
         method,
@@ -2746,6 +2868,30 @@ pub fn retryable_provider_error(message: &str) -> bool {
         && !m.contains("403")
 }
 
+/// Emit the usual compaction provenance: summarizer usage as a
+/// turn-0 usage row, then the Compaction event (chat/Petri).
+async fn send_compaction_events(events: &mpsc::Sender<LoopEvent>, info: &CompactionInfo) {
+    if info.summarizer_usage.is_some() {
+        let _ = events
+            .send(LoopEvent::TurnUsage {
+                turn: 0,
+                usage: info.summarizer_usage,
+                model: None,
+            })
+            .await;
+    }
+    let _ = events
+        .send(LoopEvent::Compaction {
+            detail: info.detail.clone(),
+            summary: info.summary.clone(),
+            method: info.method,
+            before_chars: info.before_chars,
+            after_chars: info.after_chars,
+            messages_compacted: info.messages_compacted,
+        })
+        .await;
+}
+
 pub async fn run_loop(
     mut ctx: LoopContext,
     mut messages: Vec<Value>,
@@ -2791,6 +2937,11 @@ pub async fn run_loop(
         compactions: 0,
     };
     let mut usage_turns: Vec<Option<LlmUsage>> = Vec::new();
+    // Last turn's provider-reported input tokens + the message
+    // estimate at that request: calibrates the next compaction
+    // trigger with ground truth (schemas + real tokenizer).
+    let mut last_input_tokens: Option<u64> = None;
+    let mut last_request_message_chars = 0usize;
     let mut total_tool_calls = 0usize;
     // Loop / no-progress detection: identical tool call + identical
     // result signatures, and consecutive all-error tool turns.
@@ -2808,45 +2959,47 @@ pub async fn run_loop(
                 ctx.deadline_label
             )));
         }
-        if let Some(info) = maybe_compact_structured(
-            &ctx.cfg,
-            &ctx.tools_cfg,
-            &mut messages,
-            ctx.deadline,
-            &ctx.cancel,
-        )
-        .await
-        {
-            outcome.compactions += 1;
-            if info.summarizer_usage.is_some() {
-                // Token accounting: summarizer request recorded
-                // with request_order 0 (compaction), distinct from
-                // model turns 1..=max_turns.
-                let _ = events
-                    .send(LoopEvent::TurnUsage {
-                        turn: 0,
-                        usage: info.summarizer_usage,
-                        model: None,
-                    })
-                    .await;
-            }
-            let _ = events
-                .send(LoopEvent::Compaction {
-                    detail: info.detail,
-                    summary: info.summary,
-                    method: info.method,
-                    before_chars: info.before_chars,
-                    after_chars: info.after_chars,
-                    messages_compacted: info.messages_compacted,
-                })
-                .await;
-        }
-        outcome.turns = turn;
         let tools = if tools_offered {
             Some(ctx.prepared.provider_tools())
         } else {
             None
         };
+        let overhead_chars = tools
+            .as_deref()
+            .map(estimate_tool_schema_chars)
+            .unwrap_or(0);
+        // Actual-usage trigger: the estimate can say "fits" while
+        // the provider's own count (schemas + real tokenizer, or
+        // a real window smaller than configured) says otherwise.
+        let usage_force = last_input_tokens.and_then(|last| {
+            let projected = projected_input_tokens(
+                last,
+                last_request_message_chars,
+                estimate_context_chars(&messages),
+            );
+            let trigger_tokens = (ctx.tools_cfg.compaction_trigger_chars() / 4) as u64;
+            (projected > trigger_tokens).then(|| {
+                format!(
+                    "last turn reported {last} input tokens, projected {projected} \
+                     exceeds the {trigger_tokens}-token compaction trigger"
+                )
+            })
+        });
+        if let Some(info) = maybe_compact_structured_with(
+            &ctx.cfg,
+            &ctx.tools_cfg,
+            &mut messages,
+            ctx.deadline,
+            &ctx.cancel,
+            overhead_chars,
+            usage_force.as_deref(),
+        )
+        .await
+        {
+            outcome.compactions += 1;
+            send_compaction_events(&events, &info).await;
+        }
+        outcome.turns = turn;
         // (usage, finish_reason, model, tool_calls) of this turn.
         type TurnDone = (
             Option<LlmUsage>,
@@ -2856,7 +3009,10 @@ pub async fn run_loop(
         );
         let mut turn_text = String::new();
         let mut attempt = 0usize;
+        let mut overflow_retried = false;
+        let mut request_message_chars: usize;
         let (usage, finish_reason, model, tool_calls): TurnDone = loop {
+            request_message_chars = estimate_context_chars(&messages);
             let (mut stream_rx, handle) =
                 crate::llm::stream_chat_with_tools(&ctx.cfg, messages.clone(), tools.clone())
                     .map_err(LoopError::Config)?;
@@ -2919,6 +3075,50 @@ pub async fn run_loop(
             if message == crate::llm::TOOL_CALLS_UNSUPPORTED {
                 return Err(LoopError::Unsupported(message));
             }
+            // Context overflow: the provider's real window is
+            // smaller than the configured one (or the estimate
+            // under-counted), so pre-turn compaction never fired.
+            // Force compaction to half size and retry this turn
+            // once — only when nothing was emitted (no duplicate
+            // visible text; tool calls are only executed from a
+            // Done turn, so none can duplicate either) and only
+            // when compaction actually shrank the context.
+            if turn_text.is_empty()
+                && !overflow_retried
+                && context_overflow_provider_error(&message)
+                && !ctx.cancel.load(Ordering::SeqCst)
+                && Instant::now() < ctx.deadline
+            {
+                overflow_retried = true;
+                if let Some(info) = maybe_compact_structured_with(
+                    &ctx.cfg,
+                    &ctx.tools_cfg,
+                    &mut messages,
+                    ctx.deadline,
+                    &ctx.cancel,
+                    overhead_chars,
+                    Some("provider reported context overflow"),
+                )
+                .await
+                {
+                    outcome.compactions += 1;
+                    let shrank = info.after_chars < info.before_chars;
+                    send_compaction_events(&events, &info).await;
+                    if shrank {
+                        let _ = events
+                            .send(LoopEvent::Retry {
+                                turn,
+                                attempt: 1,
+                                detail: format!(
+                                    "provider context overflow at turn {turn} ({message}); \
+                                     compacted and retrying the turn once"
+                                ),
+                            })
+                            .await;
+                        continue;
+                    }
+                }
+            }
             // Retry transient failures with exponential backoff +
             // jitter, only when nothing was emitted this turn (a
             // retry can never duplicate visible text or tool calls).
@@ -2945,6 +3145,8 @@ pub async fn run_loop(
             }
             return Err(LoopError::Provider(message));
         };
+        last_input_tokens = usage.and_then(|u| u.input_tokens);
+        last_request_message_chars = request_message_chars;
         usage_turns.push(usage);
         let _ = events
             .send(LoopEvent::TurnUsage {
@@ -3419,6 +3621,134 @@ mod tests {
         assert_eq!(cfg.compaction_trigger_chars(), 6_000);
         assert!(parse_tools_config(Some(&json!({"compaction_trigger_percent": 99}))).is_err());
         assert!(parse_tools_config(Some(&json!({"per_turn_timeout_secs": 0}))).is_err());
+    }
+
+    #[test]
+    fn context_overflow_detection_and_usage_projection() {
+        for msg in [
+            "LLM provider returned HTTP 400: request rejected [code=context_length_exceeded]",
+            "This model's maximum context length is 8192 tokens",
+            "prompt is too long: 9000 tokens > 8192",
+            "input too long for the context window",
+            "too many tokens in request",
+        ] {
+            assert!(context_overflow_provider_error(msg), "{msg}");
+        }
+        for msg in [
+            "LLM provider returned HTTP 401: invalid api key",
+            "rate limit exceeded, retry later",
+            "connection refused",
+            "tool returned an error about context",
+        ] {
+            assert!(!context_overflow_provider_error(msg), "{msg}");
+        }
+        // Projection: growth adds, compaction shrink subtracts.
+        assert_eq!(projected_input_tokens(1_000, 4_000, 8_000), 2_000);
+        assert_eq!(projected_input_tokens(1_000, 8_000, 4_000), 0);
+        assert_eq!(projected_input_tokens(1_000, 4_000, 4_000), 1_000);
+    }
+
+    #[test]
+    fn summarizer_transcript_cap_scales_with_window() {
+        let cap = |window: usize| {
+            parse_tools_config(Some(&json!({"context_window_tokens": window})))
+                .unwrap()
+                .summarizer_transcript_cap_chars()
+        };
+        assert_eq!(cap(4_000), 4_000); // floor
+        assert_eq!(cap(16_000), 23_808); // half the usable window, ~4 chars/token
+        assert_eq!(cap(64_000), 100_000); // historical ceiling preserved
+        assert_eq!(
+            LlmToolsConfig::default().summarizer_transcript_cap_chars(),
+            100_000
+        );
+        // Rendered transcript respects a small cap (label included).
+        let head: Vec<Value> = (0..20)
+            .map(|i| json!({"role": "user", "content": format!("m{i} {}", "x".repeat(2_000))}))
+            .collect();
+        let rendered = render_transcript(&head, 4_000);
+        assert!(rendered.len() <= 4_000, "{}", rendered.len());
+        assert!(rendered.contains("[transcript truncated for summarizer]"));
+    }
+
+    #[tokio::test]
+    async fn forced_compaction_below_trigger_and_tool_schema_overhead() {
+        let cfg = LlmConfig {
+            preset: None,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "m".into(),
+            api_key_secret_ref: None,
+            temperature: None,
+            max_tokens: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let history = |pairs: usize, chars: usize| {
+            let mut messages = vec![json!({"role": "system", "content": "sys"})];
+            for i in 0..pairs {
+                messages.push(json!({"role": "user",
+                    "content": format!("q{i} {}", "x".repeat(chars))}));
+                messages.push(json!({"role": "assistant",
+                    "content": format!("a{i} {}", "y".repeat(chars))}));
+            }
+            messages
+        };
+        // Forced (provider overflow) well below the default trigger:
+        // deadline already passed, so the deterministic fallback is
+        // used and no provider call is made.
+        let tools_cfg = LlmToolsConfig::default();
+        let mut messages = history(10, 2_000);
+        let before = estimate_context_chars(&messages);
+        assert!(before < tools_cfg.compaction_trigger_chars());
+        let info = maybe_compact_structured_with(
+            &cfg,
+            &tools_cfg,
+            &mut messages,
+            Instant::now(),
+            &cancel,
+            0,
+            Some("provider reported context overflow"),
+        )
+        .await
+        .expect("forced compaction fires below the trigger");
+        assert_eq!(info.method, "deterministic_fallback");
+        assert!(info.detail.contains("forced compaction"), "{}", info.detail);
+        assert!(
+            info.after_chars < before / 2 + 2_000,
+            "{} -> {}",
+            before,
+            info.after_chars
+        );
+        assert!(structured_summary_valid(&info.summary));
+        // Tool-schema overhead: messages alone fit the trigger,
+        // messages + schemas do not.
+        let tools_cfg = parse_tools_config(Some(&json!({
+            "context_window_tokens": 10000, "compaction_trigger_percent": 80,
+        })))
+        .unwrap();
+        assert_eq!(tools_cfg.compaction_trigger_chars(), 18_892);
+        let mut messages = history(4, 2_000); // ~16k chars of messages
+        let tools = vec![json!({"type": "function", "function": {
+            "name": "big", "description": "d".repeat(4_000),
+            "parameters": {"type": "object"}}})];
+        assert!(estimate_context_chars(&messages) <= 18_892);
+        assert!(estimate_request_chars(&messages, Some(&tools)) > 18_892);
+        assert!(
+            maybe_compact_structured(&cfg, &tools_cfg, &mut messages, Instant::now(), &cancel,)
+                .await
+                .is_none()
+        );
+        let info = maybe_compact_structured_with(
+            &cfg,
+            &tools_cfg,
+            &mut messages,
+            Instant::now(),
+            &cancel,
+            estimate_tool_schema_chars(&tools),
+            None,
+        )
+        .await
+        .expect("schema overhead pushes the estimate over the trigger");
+        assert!(info.after_chars < info.before_chars);
     }
 
     #[test]
