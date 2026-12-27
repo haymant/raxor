@@ -1,5 +1,9 @@
 export { RaxorChat, type RaxorChatProps, type RaxorDialogId } from "./RaxorChat.js";
-export { PopupDialog, resolveWindowControls, type DialogGeometry,
+export { PopupDialog, DockDivider, resolveWindowControls,
+  parseDockLayout, effectivePlacement, isDockingAvailable,
+  clampPanelSize, resizeSectionWeights, DEFAULT_DOCK_LAYOUT,
+  type DialogGeometry, type DialogPlacement, type DockLayout,
+  type DockSide,
   type WindowControlsStyle, type WindowControlsPreference } from "./dialogs.js";
 export { default } from "./RaxorChat.js";
 /** CopilotKit-style provider alias: RaxorChat is self-contained (it owns

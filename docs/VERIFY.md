@@ -34,6 +34,22 @@ blocks (Chat / Workflow / Agents / Ops / Library / View), hover for
 tooltips, horizontally scrollable when narrow; collapse it with the
 header toggle (persisted).
 
+**Dockable panels (wide mode, VM-green / awaiting L7):** at container
+width ≥1024px, each dialog title bar has a dock toggle (panel icon,
+left of minimise/close) opening **Popup / Dock left / Dock right /
+Dock bottom**. Docked dialogs become sections of that panel — left and
+right flank the readable-width chat column, bottom docks under it —
+so the side space is used instead of floating over it. Multiple
+dialogs in one panel stack as sections split by a draggable divider;
+the panel/chat boundary is also a draggable divider (arrow keys work
+when focused). Placement, panel sizes, section order and weights
+persist across reload (reopen the dialog to see it docked again).
+Below 1024px docked dialogs fall back to popups and dock options
+disable; widening restores the dock. Verify: dock Conversations +
+Workspace right, Agent left, Session activity bottom at ~1920px,
+drag both divider kinds, reload + reopen, shrink below 1024px, widen,
+then **Show as popup** to undock.
+
 Automated equivalent for everything below:
 
 ```bash

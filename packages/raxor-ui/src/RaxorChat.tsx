@@ -51,9 +51,12 @@ import {
   type WorkflowViewState,
 } from "./workflow.js";
 import {
-  PopupDialog, clampGeometry, dialogGeometryKey, loadDialogGeometry,
-  saveDialogGeometry,
-  type DialogBounds, type DialogGeometry, type RaxorDialogId,
+  DockDivider, PopupDialog, clampGeometry, clampPanelSize,
+  dialogGeometryKey, effectivePlacement, isDockingAvailable,
+  loadDialogGeometry, loadDockLayout, resizeSectionWeights,
+  saveDialogGeometry, saveDockLayout,
+  type DialogBounds, type DialogGeometry, type DialogPlacement,
+  type DockLayout, type DockSide, type RaxorDialogId,
   type WindowControlsPreference,
 } from "./dialogs.js";
 import { MarkdownCodeHighlighter } from "./highlight.js";
@@ -1663,6 +1666,43 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       return next;
     });
   }, []);
+  // Dockable panels (LI 2026-12-28): placement/sizes/order/weights
+  // persist; narrow containers fall back to popups (see dialogs.tsx).
+  const [dockLayout, setDockLayout] =
+    useState<DockLayout>(() => loadDockLayout());
+  const dockLayoutRef = useRef(dockLayout);
+  dockLayoutRef.current = dockLayout;
+  const updateDockLayout = useCallback(
+    (mutate: (layout: DockLayout) => DockLayout) => {
+      setDockLayout((prev) => {
+        const next = mutate(prev);
+        saveDockLayout(next);
+        return next;
+      });
+    }, []);
+  const changePlacement = useCallback(
+    (id: RaxorDialogId, placement: DialogPlacement) => {
+      updateDockLayout((prev) => {
+        const order: DockLayout["order"] = {};
+        for (const side of ["left", "right", "bottom"] as DockSide[]) {
+          order[side] = (prev.order[side] ?? []).filter((d) => d !== id);
+        }
+        if (placement !== "popup") {
+          order[placement] = [...(order[placement] ?? []), id];
+        }
+        return {
+          ...prev, order,
+          placements: { ...prev.placements, [id]: placement },
+        };
+      });
+      setOpenDialogs((open) => open.includes(id) ? open : [...open, id]);
+    }, [updateDockLayout]);
+  const dockPanelRefs =
+    useRef<Partial<Record<DockSide, HTMLElement | null>>>({});
+  const panelDragStart = useRef(0);
+  const sectionDragStart = useRef<{
+    weights: DockLayout["sectionWeights"]; panelPx: number;
+  }>({ weights: {}, panelPx: 0 });
   const focusDialog = useCallback((id: RaxorDialogId) => {
     setOpenDialogs((open) => open[open.length - 1] === id
       ? open : [...open.filter((d) => d !== id), id]);
@@ -2861,6 +2901,119 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     ) : notConnected,
   };
 
+
+  // Dock panels: wide containers dock, narrow fall back to popup.
+  const dockAvailable = isDockingAvailable(containerBounds);
+  const desiredPlacement = (id: RaxorDialogId): DialogPlacement =>
+    dockLayout.placements[id] ?? "popup";
+  const dockedIds = (side: DockSide): RaxorDialogId[] => {
+    if (!dockAvailable) return [];
+    const ordered = (dockLayout.order[side] ?? []).filter(
+      (id) => openDialogs.includes(id) && desiredPlacement(id) === side
+        && dialogDefs.some((d) => d.id === id));
+    const rest = openDialogs.filter((id) =>
+      desiredPlacement(id) === side && !ordered.includes(id)
+      && dialogDefs.some((d) => d.id === id));
+    return [...ordered, ...rest];
+  };
+  const popupIds = openDialogs.filter((id) =>
+    effectivePlacement(desiredPlacement(id), containerBounds) === "popup"
+    && dialogDefs.some((d) => d.id === id));
+  const renderDialog = (id: RaxorDialogId, i: number) => {
+    const def = dialogDefs.find((d) => d.id === id)!;
+    const desired = desiredPlacement(id);
+    return (
+      <PopupDialog key={id} id={id} title={def.title} icon={def.icon}
+        geometry={geometryFor(id)} bounds={containerBounds}
+        zIndex={60 + i}
+        onGeometry={setGeometry} onClose={closeDialog}
+        onFocus={focusDialog}
+        placement={effectivePlacement(desired, containerBounds)}
+        dockPlacement={desired}
+        dockAvailable={dockAvailable}
+        sectionWeight={dockLayout.sectionWeights[id] ?? 1}
+        onPlacementChange={changePlacement}
+        titleTooltip={id === "workflow" ? workflowMeta : undefined}
+        windowControls={windowControls}
+        titleBarControls={id === "workflow" && status === "connected"
+          ? <WorkflowTitleControls view={workflowView}
+              onChange={patchWorkflowView} prompts={workflowPrompts} />
+          : undefined}>
+        {dialogContent[id]}
+      </PopupDialog>
+    );
+  };
+  const panelDivider = (side: DockSide) => {
+    if (!dockedIds(side).length) return null;
+    const sign = side === "left" ? 1 : -1;
+    return (
+      <DockDivider
+        orientation={side === "bottom" ? "horizontal" : "vertical"}
+        label={`Resize ${side} dock panel`}
+        onResizeStart={() => {
+          panelDragStart.current =
+            dockLayoutRef.current.panelSizes[side];
+        }}
+        onResize={(delta) => {
+          const other = side === "bottom" ? 0
+            : dockedIds(side === "left" ? "right" : "left").length
+              ? dockLayoutRef.current.panelSizes[
+                  side === "left" ? "right" : "left"]
+              : 0;
+          const size = clampPanelSize(side,
+            panelDragStart.current + sign * delta,
+            boundsRef.current, other);
+          updateDockLayout((prev) => ({
+            ...prev,
+            panelSizes: { ...prev.panelSizes, [side]: size },
+          }));
+        }} />
+    );
+  };
+  const renderDockPanel = (side: DockSide) => {
+    const ids = dockedIds(side);
+    if (!ids.length) return null;
+    const size = clampPanelSize(side, dockLayout.panelSizes[side],
+      containerBounds,
+      side === "bottom" ? 0
+        : dockedIds(side === "left" ? "right" : "left").length
+          ? dockLayout.panelSizes[side === "left" ? "right" : "left"]
+          : 0);
+    return (
+      <aside className={`rx-dock-panel rx-dock-panel-${side}`}
+        data-slot={`dock-panel-${side}`}
+        aria-label={`${side} dock panel`}
+        ref={(el) => { dockPanelRefs.current[side] = el; }}
+        style={side === "bottom" ? { height: size } : { width: size }}>
+        {ids.flatMap((id, i) => [
+          ...(i > 0 ? [(
+            <DockDivider key={`divider-${id}`}
+              orientation={side === "bottom" ? "vertical" : "horizontal"}
+              label={`Resize ${dialogDefs.find((d) => d.id === ids[i - 1])?.title ?? ids[i - 1]} and ${dialogDefs.find((d) => d.id === id)?.title ?? id} sections`}
+              onResizeStart={() => {
+                const el = dockPanelRefs.current[side];
+                sectionDragStart.current = {
+                  weights: dockLayoutRef.current.sectionWeights,
+                  panelPx: el
+                    ? (side === "bottom" ? el.clientWidth : el.clientHeight)
+                    : 0,
+                };
+              }}
+              onResize={(delta) => {
+                const { weights, panelPx } = sectionDragStart.current;
+                const next = resizeSectionWeights(
+                  weights, ids, i - 1, delta, panelPx);
+                updateDockLayout((prev) => ({
+                  ...prev, sectionWeights: next,
+                }));
+              }} />
+          )] : []),
+          renderDialog(id, i),
+        ])}
+      </aside>
+    );
+  };
+
   return (
     <div ref={rootRef}
       className={`app rx-root${props.className ? ` ${props.className}` : ""}`} data-theme={theme}>
@@ -3066,24 +3219,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         })()}
       </header>
 
-      {openDialogs.map((id, i) => {
-        const def = dialogDefs.find((d) => d.id === id)!;
-        return (
-          <PopupDialog key={id} id={id} title={def.title} icon={def.icon}
-            geometry={geometryFor(id)} bounds={containerBounds}
-            zIndex={60 + i}
-            onGeometry={setGeometry} onClose={closeDialog}
-            onFocus={focusDialog}
-            titleTooltip={id === "workflow" ? workflowMeta : undefined}
-            windowControls={windowControls}
-            titleBarControls={id === "workflow" && status === "connected"
-              ? <WorkflowTitleControls view={workflowView}
-                  onChange={patchWorkflowView} prompts={workflowPrompts} />
-              : undefined}>
-            {dialogContent[id]}
-          </PopupDialog>
-        );
-      })}
+      {popupIds.map((id, i) => renderDialog(id, i))}
+      <div className="rx-workspace">
+        {renderDockPanel("left")}
+        {panelDivider("left")}
+        <div className="rx-workspace-main">
         <main className="centre">
           {agent ? (
             <Chat key={`${session}:${conversationId}:${historyNonce}`} agent={agent} ctx={{
@@ -3140,6 +3280,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             </div>
           )}
         </main>
+        {panelDivider("bottom")}
+        {renderDockPanel("bottom")}
+        </div>
+        {panelDivider("right")}
+        {renderDockPanel("right")}
+      </div>
     </div>
   );
 }

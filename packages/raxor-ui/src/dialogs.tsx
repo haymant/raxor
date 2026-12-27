@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Maximize2, Minimize2, Minus, Plus, X } from "lucide-react";
+import {
+  Check, Maximize2, Minimize2, Minus, PanelBottom, PanelLeft,
+  PanelRight, PictureInPicture2, Plus, X,
+} from "lucide-react";
 
 /** Popup card dialogs (LI 2026-12-24): no left sidebar — each former
  *  panel card is an independent draggable/resizable dialog invoked
@@ -27,6 +30,147 @@ export function saveDialogGeometry(all: Record<string, DialogGeometry>) {
 }
 
 export interface DialogBounds { w: number; h: number }
+
+/** Dockable panels (LI 2026-12-28): in desktop/wide mode the chat
+ *  column keeps its readable width and dialogs may dock into
+ *  left/right/bottom panels instead of floating over the unused
+ *  side space. Placement, panel sizes, section order and section
+ *  weights persist; narrow containers fall back to popups without
+ *  losing the remembered dock placement. */
+export type DockSide = "left" | "right" | "bottom";
+export type DialogPlacement = "popup" | DockSide;
+
+export interface DockLayout {
+  placements: Partial<Record<RaxorDialogId, DialogPlacement>>;
+  /** Panel thickness in px: width for left/right, height for bottom. */
+  panelSizes: Record<DockSide, number>;
+  /** Flex weights of docked sections within their panel. */
+  sectionWeights: Partial<Record<RaxorDialogId, number>>;
+  /** Section order per panel (ids not listed append in open order). */
+  order: Partial<Record<DockSide, RaxorDialogId[]>>;
+}
+
+export const DOCK_MIN_CONTAINER_WIDTH = 1024;
+export const DEFAULT_DOCK_LAYOUT: DockLayout = {
+  placements: {},
+  panelSizes: { left: 340, right: 380, bottom: 280 },
+  sectionWeights: {},
+  order: {},
+};
+
+const DOCK_LAYOUT_KEY = "raxor-dialog-dock-layout";
+const DOCK_SIDES: DockSide[] = ["left", "right", "bottom"];
+const isPlacement = (v: unknown): v is DialogPlacement =>
+  v === "popup" || v === "left" || v === "right" || v === "bottom";
+const positive = (v: unknown, fallback: number) =>
+  typeof v === "number" && Number.isFinite(v) && v > 0 ? v : fallback;
+
+/** Parse/sanitise a persisted dock layout; unknown ids/values are
+ *  dropped rather than breaking the shell. */
+export function parseDockLayout(raw: unknown): DockLayout {
+  const layout: DockLayout = {
+    placements: {},
+    panelSizes: { ...DEFAULT_DOCK_LAYOUT.panelSizes },
+    sectionWeights: {},
+    order: {},
+  };
+  if (!raw || typeof raw !== "object") return layout;
+  const src = raw as Record<string, any>;
+  if (src.placements && typeof src.placements === "object") {
+    for (const [id, placement] of Object.entries(src.placements)) {
+      if (isPlacement(placement)) {
+        layout.placements[id as RaxorDialogId] = placement;
+      }
+    }
+  }
+  if (src.panelSizes && typeof src.panelSizes === "object") {
+    for (const side of DOCK_SIDES) {
+      layout.panelSizes[side] = positive(
+        src.panelSizes[side], DEFAULT_DOCK_LAYOUT.panelSizes[side]);
+    }
+  }
+  if (src.sectionWeights && typeof src.sectionWeights === "object") {
+    for (const [id, weight] of Object.entries(src.sectionWeights)) {
+      layout.sectionWeights[id as RaxorDialogId] = positive(weight, 1);
+    }
+  }
+  if (src.order && typeof src.order === "object") {
+    for (const side of DOCK_SIDES) {
+      if (Array.isArray(src.order[side])) {
+        layout.order[side] = [...new Set(src.order[side]
+          .filter((id: unknown) => typeof id === "string"))] as
+          RaxorDialogId[];
+      }
+    }
+  }
+  return layout;
+}
+
+export function loadDockLayout(): DockLayout {
+  try {
+    const raw = localStorage.getItem(DOCK_LAYOUT_KEY);
+    return parseDockLayout(raw ? JSON.parse(raw) : null);
+  } catch { return parseDockLayout(null); }
+}
+
+export function saveDockLayout(layout: DockLayout) {
+  try { localStorage.setItem(DOCK_LAYOUT_KEY, JSON.stringify(layout)); }
+  catch { /* private mode */ }
+}
+
+/** Docking only pays off when the container is wide enough to keep
+ *  a readable chat column beside a panel; below that, docked
+ *  dialogs render as popups (placement is remembered). */
+export function isDockingAvailable(bounds?: DialogBounds): boolean {
+  return (bounds?.w ?? window.innerWidth) >= DOCK_MIN_CONTAINER_WIDTH;
+}
+
+export function effectivePlacement(
+  desired: DialogPlacement, bounds?: DialogBounds,
+): DialogPlacement {
+  return desired !== "popup" && !isDockingAvailable(bounds)
+    ? "popup" : desired;
+}
+
+/** Clamp a panel thickness so the chat column keeps a usable
+ *  minimum beside it (otherSide = opposite panel thickness, 0 if
+ *  absent) and the panel itself stays usable. */
+export function clampPanelSize(
+  side: DockSide, size: number, bounds?: DialogBounds, otherSide = 0,
+): number {
+  if (side === "bottom") {
+    const max = Math.max(180,
+      Math.min(600, (bounds?.h ?? window.innerHeight) * 0.6));
+    return Math.round(Math.max(160, Math.min(size, max)));
+  }
+  const width = bounds?.w ?? window.innerWidth;
+  const max = Math.max(260, Math.min(680, width - otherSide - 420));
+  return Math.round(Math.max(240, Math.min(size, max)));
+}
+
+/** Resize two adjacent docked sections: move `deltaPx` of panel
+ *  space from section index+1 to section index, keeping each at
+ *  least `minPx`. Weights are flex-grow values; returns a new
+ *  weights record for the two sections. */
+export function resizeSectionWeights(
+  weights: Partial<Record<RaxorDialogId, number>>,
+  ids: RaxorDialogId[], index: number, deltaPx: number,
+  panelPx: number, minPx = 120,
+): Partial<Record<RaxorDialogId, number>> {
+  const a = ids[index], b = ids[index + 1];
+  if (!a || !b || panelPx <= 0) return weights;
+  const totalWeight = ids.reduce((sum, id) => sum + positive(weights[id], 1), 0);
+  const pxPerWeight = panelPx / totalWeight;
+  const aPx = positive(weights[a], 1) * pxPerWeight;
+  const bPx = positive(weights[b], 1) * pxPerWeight;
+  const moved = Math.max(minPx - aPx, Math.min(deltaPx, bPx - minPx));
+  if (!moved) return weights;
+  return {
+    ...weights,
+    [a]: (aPx + moved) / pxPerWeight,
+    [b]: (bPx - moved) / pxPerWeight,
+  };
+}
 
 /** Popup window controls follow the host platform (LI 2026-12-25):
  *  macOS gets traffic lights on the left; everywhere else gets the
@@ -78,7 +222,9 @@ export function dialogGeometryKey(
 
 export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
   onClose, onFocus, titleBarControls, titleTooltip, bounds,
-  windowControls = "auto", children }: {
+  windowControls = "auto", placement = "popup", dockPlacement,
+  dockAvailable = true, sectionWeight = 1, onPlacementChange,
+  children }: {
   id: RaxorDialogId;
   title: string;
   icon?: React.ReactNode;
@@ -98,8 +244,21 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
   titleTooltip?: string;
   /** Window-control style; "auto" detects macOS vs standard. */
   windowControls?: WindowControlsPreference;
+  /** Effective placement: "popup" floats; a side renders as a
+   *  section of that dock panel (in-flow, flex-sized). */
+  placement?: DialogPlacement;
+  /** Remembered placement; differs from `placement` when a docked
+   *  dialog falls back to popup in a narrow container. */
+  dockPlacement?: DialogPlacement;
+  /** False in narrow containers: dock options disable, popup stays. */
+  dockAvailable?: boolean;
+  /** Flex weight of this section within its dock panel. */
+  sectionWeight?: number;
+  onPlacementChange?: (id: RaxorDialogId, p: DialogPlacement) => void;
   children: React.ReactNode;
 }) {
+  const docked = placement !== "popup";
+  const desired = dockPlacement ?? placement;
   const controlsStyle = resolveWindowControls(windowControls);
   const geoRef = useRef(geometry);
   geoRef.current = geometry;
@@ -117,9 +276,21 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
   // NOT auto-shrink: the user is navigating from the diagram and
   // may click several nodes; minimise/move is one click/drag.
   const [minimised, setMinimised] = useState(false);
+  const [dockMenuOpen, setDockMenuOpen] = useState(false);
+  const dockMenuRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!dockMenuOpen) return;
+    const onDown = (e: PointerEvent) => {
+      if (!dockMenuRef.current?.contains(e.target as Node)) {
+        setDockMenuOpen(false);
+      }
+    };
+    addEventListener("pointerdown", onDown);
+    return () => removeEventListener("pointerdown", onDown);
+  }, [dockMenuOpen]);
 
   const startDrag = useCallback((e: React.PointerEvent) => {
-    if (maximisedRef.current) return;
+    if (docked || maximisedRef.current) return;
     if ((e.target as HTMLElement)
       .closest("button, select, input, [data-no-drag]")) return;
     e.preventDefault();
@@ -139,10 +310,10 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
     };
     addEventListener("pointermove", move);
     addEventListener("pointerup", up);
-  }, [id, onFocus, onGeometry]);
+  }, [id, onFocus, onGeometry, docked]);
 
   const startResize = useCallback((e: React.PointerEvent) => {
-    if (maximisedRef.current) return;
+    if (docked || maximisedRef.current) return;
     e.preventDefault();
     e.stopPropagation();
     onFocus(id);
@@ -161,12 +332,13 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
     };
     addEventListener("pointermove", move);
     addEventListener("pointerup", up);
-  }, [id, onFocus, onGeometry]);
+  }, [id, onFocus, onGeometry, docked]);
 
   // Keep the dialog inside its container when it (or the window)
   // shrinks; geometry restore is bucketed per container size by
   // the host, this clamp is the safety net for in-between sizes.
   useEffect(() => {
+    if (docked) return;
     if (!maximisedRef.current && bounds) {
       const clamped = clampGeometry(geoRef.current, bounds);
       if (JSON.stringify(clamped) !== JSON.stringify(geoRef.current)) {
@@ -180,7 +352,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
     };
     addEventListener("resize", onResize);
     return () => removeEventListener("resize", onResize);
-  }, [id, onGeometry, bounds?.w, bounds?.h]);
+  }, [id, onGeometry, bounds?.w, bounds?.h, docked]);
 
   const toggleMaximised = useCallback(() => {
     onFocus(id);
@@ -236,21 +408,103 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
     <div className="rx-popup-window-controls" data-no-drag
       data-window-controls={controlsStyle}>
       {controlsStyle === "mac"
-        ? [closeBtn, minimiseBtn, maximiseBtn]
-        : [minimiseBtn, maximiseBtn, closeBtn]}
+        ? (docked ? [closeBtn, minimiseBtn]
+          : [closeBtn, minimiseBtn, maximiseBtn])
+        : (docked ? [minimiseBtn, closeBtn]
+          : [minimiseBtn, maximiseBtn, closeBtn])}
     </div>
   );
 
+  // Dock toggle (LI 2026-12-28): one icon button in the title bar
+  // opening a placement menu — popup, or dock left/right/bottom.
+  // Icon reflects the remembered placement; in a narrow container
+  // dock options disable (the dialog is already popup-fallback).
+  const placementIcon = (p: DialogPlacement) => p === "left"
+    ? <PanelLeft size={15} />
+    : p === "right" ? <PanelRight size={15} />
+    : p === "bottom" ? <PanelBottom size={15} />
+    : <PictureInPicture2 size={15} />;
+  const placementOptions: { value: DialogPlacement; label: string }[] = [
+    { value: "popup", label: `Show ${title} as popup` },
+    { value: "left", label: `Dock ${title} left` },
+    { value: "right", label: `Dock ${title} right` },
+    { value: "bottom", label: `Dock ${title} bottom` },
+  ];
+  const dockToggle = onPlacementChange ? (
+    <div className="rx-dock-toggle" data-no-drag ref={dockMenuRef}>
+      <button type="button"
+        className="rx-icon-btn rx-popup-control rx-dock-toggle-btn"
+        aria-label={`Change placement for ${title}`}
+        title={docked
+          ? `Docked ${placement} — change placement`
+          : desired !== "popup"
+            ? `Docked ${desired} (popup in narrow window) — change placement`
+            : "Dock to side panel"}
+        data-tooltip={docked ? `Docked ${placement}` : "Dock / popup"}
+        aria-haspopup="menu" aria-expanded={dockMenuOpen}
+        aria-pressed={desired !== "popup"}
+        onClick={() => { onFocus(id); setDockMenuOpen((o) => !o); }}>
+        {placementIcon(desired)}
+      </button>
+      {dockMenuOpen ? (
+        <div className="rx-dock-menu" role="menu"
+          aria-label={`Placement for ${title}`}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.stopPropagation();
+              setDockMenuOpen(false);
+            }
+          }}>
+          {placementOptions.map((option) => {
+            const disabled = option.value !== "popup" && !dockAvailable;
+            return (
+              <button key={option.value} type="button" role="menuitemradio"
+                className="rx-dock-menu-item"
+                aria-label={option.label}
+                aria-checked={desired === option.value}
+                disabled={disabled}
+                title={disabled
+                  ? "Docking needs a wider window" : option.label}
+                onClick={() => {
+                  setDockMenuOpen(false);
+                  onPlacementChange(id, option.value);
+                }}>
+                {placementIcon(option.value)}
+                <span>{option.value === "popup" ? "Popup"
+                  : `Dock ${option.value}`}</span>
+                {desired === option.value
+                  ? <Check size={13} aria-hidden /> : null}
+              </button>
+            );
+          })}
+          {!dockAvailable ? (
+            <p className="rx-dock-menu-note">
+              Docking needs a wider window; showing as popup.
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  ) : null;
+
   return (
     <section
-      className={`rx-popup-dialog${maximised ? " rx-popup-maximised" : ""}`}
+      className={`rx-popup-dialog${maximised && !docked
+        ? " rx-popup-maximised" : ""}${docked ? " rx-docked-section" : ""}${
+        dockMenuOpen ? " rx-dock-menu-open" : ""}`}
       role="dialog"
       aria-label={title}
       data-dialog={id}
-      data-maximised={maximised || undefined}
+      data-placement={placement}
+      data-dock-placement={desired}
+      data-maximised={maximised && !docked || undefined}
       data-minimised={minimised || undefined}
       data-window-controls={controlsStyle}
-      style={maximised && !minimised
+      style={docked
+        ? { position: "relative",
+            flex: minimised ? "0 0 auto" : `${sectionWeight} 1 0`,
+            minWidth: 0, minHeight: 0 }
+        : maximised && !minimised
         ? { position: bounds ? "absolute" : "fixed",
             left: 6, top: 42, right: 6, bottom: 6, zIndex }
         : {
@@ -263,12 +517,14 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
     >
       <div className="rx-popup-titlebar" onPointerDown={startDrag}
         onDoubleClick={(e) => {
-          if (!(e.target as HTMLElement)
+          if (!docked && !(e.target as HTMLElement)
             .closest("button, select, input, [data-no-drag]")) {
             toggleMaximised();
           }
         }}
-        title={maximised
+        title={docked
+          ? `Docked ${placement} panel`
+          : maximised
           ? "Double-click to restore"
           : "Drag to move · double-click to maximise"}>
         {controlsStyle === "mac" ? windowControlsEl : null}
@@ -282,16 +538,64 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
             {titleBarControls}
           </div>
         ) : null}
+        {dockToggle}
         {controlsStyle === "standard" ? windowControlsEl : null}
       </div>
       {minimised ? null : (
         <div className="rx-popup-body">{children}</div>
       )}
-      {maximised || minimised ? null : (
+      {docked || maximised || minimised ? null : (
         <div className="rx-popup-resize" role="separator"
           aria-label={`Resize ${title}`} title="Drag to resize"
           onPointerDown={startResize} />
       )}
     </section>
+  );
+}
+
+/** Resizable divider handle: between a dock panel and the chat
+ *  column, and between sections inside a panel. Pointer drag
+ *  reports total delta from drag start (parent snapshots its start
+ *  size/weights in onResizeStart); arrow keys resize by 16px. */
+export function DockDivider({ orientation, label, onResizeStart,
+  onResize }: {
+  /** "vertical" = a vertical strip dragged horizontally. */
+  orientation: "vertical" | "horizontal";
+  label: string;
+  onResizeStart: () => void;
+  onResize: (deltaPx: number) => void;
+}) {
+  const startRef = useRef<number | null>(null);
+  return (
+    <div className={`rx-dock-divider rx-dock-divider-${orientation}`}
+      role="separator" aria-label={label} title="Drag to resize"
+      aria-orientation={orientation} tabIndex={0}
+      data-slot="dock-divider"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+        startRef.current = orientation === "vertical"
+          ? e.clientX : e.clientY;
+        onResizeStart();
+      }}
+      onPointerMove={(e) => {
+        if (startRef.current == null) return;
+        const pos = orientation === "vertical" ? e.clientX : e.clientY;
+        onResize(pos - startRef.current);
+      }}
+      onPointerUp={() => { startRef.current = null; }}
+      onPointerCancel={() => { startRef.current = null; }}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 48 : 16;
+        const delta = orientation === "vertical"
+          ? (e.key === "ArrowRight" ? step
+            : e.key === "ArrowLeft" ? -step : 0)
+          : (e.key === "ArrowDown" ? step
+            : e.key === "ArrowUp" ? -step : 0);
+        if (!delta) return;
+        e.preventDefault();
+        onResizeStart();
+        onResize(delta);
+      }} />
   );
 }

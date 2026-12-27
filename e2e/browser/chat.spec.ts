@@ -1036,6 +1036,111 @@ test("shell: tiny header, popup dialogs drag/resize/persist, dblclick rename", a
   await expect(conv3).toBeVisible();
 });
 
+test("dock panels: dock left/right/bottom, section+panel dividers, persist, narrow popup fallback", async ({ page }) => {
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await login(page);
+  await page.getByPlaceholder(/Send a message/).fill("dock probe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Hello from fake ACP agent/).last())
+    .toBeVisible({ timeout: 15_000 });
+
+  const dock = async (title: string, side: string) => {
+    const dlg = await openDialog(page, title);
+    await dlg.getByRole("button",
+      { name: `Change placement for ${title}`, exact: true }).click();
+    await page.locator(
+      `button[aria-label="Dock ${title} ${side}"]`).click();
+    await expect(dlg).toHaveAttribute("data-placement", side);
+    return dlg;
+  };
+
+  // Two sections stacked right, one left, one bottom: the side
+  // space beside the readable-width chat column is used, chat
+  // stays centred between the panels.
+  const conv = await dock("Conversations", "right");
+  const workspace = await dock("Workspace", "right");
+  await dock("Agent", "left");
+  await dock("Session activity", "bottom");
+  const rightPanel = page.locator('[data-slot="dock-panel-right"]');
+  await expect(rightPanel.locator(".rx-popup-dialog")).toHaveCount(2);
+  await expect(page.locator('[data-slot="dock-panel-left"]'))
+    .toBeVisible();
+  await expect(page.locator('[data-slot="dock-panel-bottom"]'))
+    .toBeVisible();
+  const centre = (await page.locator(".centre").boundingBox())!;
+  const leftBox = (await page.locator(
+    '[data-slot="dock-panel-left"]').boundingBox())!;
+  const rightBox = (await rightPanel.boundingBox())!;
+  expect(centre.x).toBeGreaterThanOrEqual(leftBox.x + leftBox.width - 8);
+  expect(centre.x + centre.width)
+    .toBeLessThanOrEqual(rightBox.x + 8);
+  await page.screenshot(
+    { path: "../../your_files/raxor-dock-panels-2026-12-28.png" });
+
+  // Section divider: drag down, Conversations grows, Workspace shrinks.
+  const convBefore = (await conv.boundingBox())!;
+  const sectionDivider = rightPanel.locator('[data-slot="dock-divider"]');
+  await expect(sectionDivider).toHaveCount(1);
+  const sd = (await sectionDivider.boundingBox())!;
+  await page.mouse.move(sd.x + sd.width / 2, sd.y + sd.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(sd.x + sd.width / 2, sd.y + 140, { steps: 10 });
+  await page.mouse.up();
+  await expect.poll(async () => (await conv.boundingBox())!.height)
+    .toBeGreaterThan(convBefore.height + 80);
+  await expect.poll(async () => (await workspace.boundingBox())!.height)
+    .toBeLessThan(convBefore.height - 40);
+
+  // Panel divider: drag left, right panel widens.
+  const panelDivider = page.getByRole("separator",
+    { name: "Resize right dock panel" });
+  const pd = (await panelDivider.boundingBox())!;
+  await page.mouse.move(pd.x + pd.width / 2, pd.y + 200);
+  await page.mouse.down();
+  await page.mouse.move(pd.x - 110, pd.y + 200, { steps: 10 });
+  await page.mouse.up();
+  await expect.poll(async () => (await rightPanel.boundingBox())!.width)
+    .toBeGreaterThan(rightBox.width + 70);
+  const persistedWidth = (await rightPanel.boundingBox())!.width;
+
+  // Layout persists: reload, reopen, still docked at the same width.
+  await page.reload();
+  await expect(page.getByPlaceholder(/Send a message/))
+    .toBeVisible({ timeout: 15_000 });
+  const conv2 = await openDialog(page, "Conversations");
+  await expect(conv2).toHaveAttribute("data-placement", "right");
+  const restoredPanel = page.locator('[data-slot="dock-panel-right"]');
+  await expect(restoredPanel).toBeVisible();
+  expect(Math.abs((await restoredPanel.boundingBox())!.width
+    - persistedWidth)).toBeLessThan(8);
+
+  // Narrow: docked dialog falls back to popup, dock options
+  // disable, placement is remembered.
+  await page.setViewportSize({ width: 760, height: 900 });
+  await expect(conv2).toHaveAttribute("data-placement", "popup");
+  await expect(conv2).toHaveAttribute("data-dock-placement", "right");
+  await expect(page.locator('[data-slot="dock-panel-right"]'))
+    .toHaveCount(0);
+  await conv2.getByRole("button",
+    { name: "Change placement for Conversations", exact: true }).click();
+  await expect(page.locator(
+    'button[aria-label="Dock Conversations left"]')).toBeDisabled();
+  await conv2.getByRole("button",
+    { name: "Change placement for Conversations", exact: true }).click();
+
+  // Wide again: docks back; then undock to popup explicitly.
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await expect(conv2).toHaveAttribute("data-placement", "right");
+  await conv2.getByRole("button",
+    { name: "Change placement for Conversations", exact: true }).click();
+  await page.locator(
+    'button[aria-label="Show Conversations as popup"]').click();
+  await expect(conv2).toHaveAttribute("data-placement", "popup");
+  await expect(page.locator('[data-slot="dock-panel-right"]'))
+    .toHaveCount(0);
+  await closeDialog(page, "Conversations");
+});
+
 test("responsive header + ribbon: slim header, grouped ribbon, collapse persists", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto("/?theme=dark");
