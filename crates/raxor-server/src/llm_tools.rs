@@ -3066,6 +3066,78 @@ fn message_chars(message: &Value) -> usize {
     n
 }
 
+/// Synthetic user turn inserted when a provider-bound history has
+/// no usable user query. Some local chat templates (oMLX serving
+/// Qwen-style models) reject such requests outright with HTTP 400
+/// "Chat template rendering failed: No user query found in
+/// messages" — exactly what compaction produces when it summarizes
+/// the sole user turn into a system summary and retains only an
+/// assistant/tool tail, and what a tool-only resumed history looks
+/// like. Labelled synthetic so it is never mistaken for a real
+/// user instruction; the original request survives in the
+/// compaction summary / system context it points at.
+pub const SYNTHETIC_CONTINUE_USER_MESSAGE: &str = "[raxor] Continue the task from the \
+    context in this conversation (system instructions, compaction summary, and tool \
+    history). The original user request is recorded there; do not ask the user to \
+    repeat it. (Synthetic continue turn inserted by RAXOR because the retained \
+    history contained no user message.)";
+
+/// A user message a chat template can use as the query: non-empty
+/// text content, either a plain string or content parts carrying
+/// text. An empty/whitespace/null user message does not count —
+/// templates searching for the (last) user query find nothing.
+fn user_message_has_query(message: &Value) -> bool {
+    if message["role"] != "user" {
+        return false;
+    }
+    match &message["content"] {
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(parts) => parts.iter().any(|part| {
+            part.as_str().is_some_and(|t| !t.trim().is_empty())
+                || part["text"].as_str().is_some_and(|t| !t.trim().is_empty())
+        }),
+        _ => false,
+    }
+}
+
+/// Guarantee provider-bound `messages` contain a usable user
+/// query, inserting [`SYNTHETIC_CONTINUE_USER_MESSAGE`] when they
+/// do not. Returns true when it changed the history. Idempotent:
+/// a history that already carries a user query (the normal case,
+/// including a tool loop whose tail is assistant/tool only) is
+/// left untouched, so this is safe to call before every provider
+/// attempt — initial assembly, after compaction, and on every
+/// retry path that may have compacted the user turn away.
+///
+/// Placement: after the leading system prefix (which includes a
+/// compaction summary message) and before the retained
+/// assistant/tool tail, so the sequence stays in the canonical
+/// system -> user -> assistant/tool shape strict chat templates
+/// expect, and tool-call/tool-result pairing is never split. An
+/// existing but empty last user message is filled in place
+/// instead (templates that pick the last user query would
+/// otherwise still find an empty one).
+pub fn ensure_user_query(messages: &mut Vec<Value>) -> bool {
+    if let Some(last_user) = messages.iter().rposition(|m| m["role"] == "user") {
+        if user_message_has_query(&messages[last_user]) {
+            return false;
+        }
+        // Last user turn is empty: fill it rather than adding a
+        // second user message the template might not pick.
+        messages[last_user]["content"] = json!(SYNTHETIC_CONTINUE_USER_MESSAGE);
+        return true;
+    }
+    let insert_at = messages
+        .iter()
+        .take_while(|m| m["role"] == "system")
+        .count();
+    messages.insert(
+        insert_at,
+        json!({"role": "user", "content": SYNTHETIC_CONTINUE_USER_MESSAGE}),
+    );
+    true
+}
+
 /// Deterministic compaction (no LLM summary): when the estimated
 /// context exceeds `budget_chars`, older tool results are replaced
 /// by a labelled head excerpt, older prose is truncated with a
@@ -3073,6 +3145,9 @@ fn message_chars(message: &Value) -> usize {
 /// (assistant tool_calls + their tool results together, so pairing
 /// never breaks) are dropped behind one labelled summary message.
 /// System messages and the last 6 messages are never touched.
+/// Dropping can remove the sole user turn (retained tail is
+/// assistant/tool only), so a synthetic continue user turn is
+/// restored before returning — see [`ensure_user_query`].
 /// Returns a human-readable detail when compaction happened.
 pub fn compact_messages(messages: &mut Vec<Value>, budget_chars: usize) -> Option<String> {
     let total: usize = messages.iter().map(message_chars).sum();
@@ -3167,6 +3242,7 @@ pub fn compact_messages(messages: &mut Vec<Value>, budget_chars: usize) -> Optio
     if compacted_results == 0 && truncated == 0 && dropped == 0 {
         return None;
     }
+    ensure_user_query(messages);
     Some(format!(
         "context compacted to fit {budget_chars} chars: {compacted_results} tool \
          result(s) summarized, {truncated} message(s) truncated, {dropped} dropped"
@@ -3385,13 +3461,13 @@ fn render_transcript(head: &[Value], cap_chars: usize) -> String {
     out
 }
 
-async fn summarize_with_llm(
-    cfg: &LlmConfig,
-    tools_cfg: &LlmToolsConfig,
-    head: &[Value],
-    timeout: Duration,
-    cancel: &AtomicBool,
-) -> Result<(String, Option<LlmUsage>), String> {
+/// Provider messages for the summarizer call. The transcript —
+/// which may itself be tool-only, with no user turn — is embedded
+/// in an explicit user prompt, and [`ensure_user_query`] guards
+/// the result, so the summarizer request always carries a user
+/// query even when the history being summarized does not (oMLX
+/// chat templates reject user-less requests with HTTP 400).
+fn summarizer_messages(tools_cfg: &LlmToolsConfig, head: &[Value]) -> Vec<Value> {
     let prompt = format!(
         "Summarize the conversation transcript below for context compaction. \
          Use EXACTLY these headings, in this order, each on its own line: \
@@ -3403,10 +3479,22 @@ async fn summarize_with_llm(
          sections. Do not invent facts not in the transcript.\n\nTranscript:\n{}",
         render_transcript(head, tools_cfg.summarizer_transcript_cap_chars())
     );
-    let messages = vec![
+    let mut messages = vec![
         json!({"role": "system", "content": "You produce structured context-compaction summaries."}),
         json!({"role": "user", "content": prompt}),
     ];
+    ensure_user_query(&mut messages);
+    messages
+}
+
+async fn summarize_with_llm(
+    cfg: &LlmConfig,
+    tools_cfg: &LlmToolsConfig,
+    head: &[Value],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(String, Option<LlmUsage>), String> {
+    let messages = summarizer_messages(tools_cfg, head);
     let (mut rx, handle) = crate::llm::stream_chat(cfg, messages)?;
     let deadline = Instant::now() + timeout;
     let mut text = String::new();
@@ -3580,6 +3668,11 @@ pub async fn maybe_compact_structured_with(
         let mut detail = compact_messages(messages, budget)
             .unwrap_or_else(|| "context compacted (deterministic truncation)".into());
         detail.push_str(&forced_note);
+        // Truncation/dropping may have removed the sole user turn
+        // (or the history never had one): the compacted history
+        // handed back for the next provider request must still
+        // carry a user query.
+        ensure_user_query(messages);
         let enforced = enforce_context_budget(messages, budget);
         if enforced > 0 {
             detail.push_str(&format!(
@@ -3634,6 +3727,12 @@ pub async fn maybe_compact_structured_with(
     messages.truncate(system_prefix);
     messages.push(summary_message);
     messages.extend(tail);
+    // The head just summarized may have held the sole user turn
+    // (retained tail is assistant/tool only): without a synthetic
+    // continue turn the next provider request is user-less and
+    // oMLX chat templates reject it with HTTP 400. Inserted after
+    // the system prefix + summary, before the retained tail.
+    ensure_user_query(messages);
     // Still over (huge verbatim tail): deterministic truncation,
     // then hard budget enforcement so compaction does not re-fire
     // every turn.
@@ -4441,6 +4540,15 @@ pub async fn run_loop(
         let mut turn_prefill_secs: Option<f64> = None;
         let mut request_message_chars: usize;
         let (usage, finish_reason, model, mut tool_calls): TurnDone = loop {
+            // Every provider attempt — first turn, tool-loop turn,
+            // and each retry below (transient, stall/reduced-
+            // context, context-overflow), whose forced compaction
+            // may have summarized the sole user turn away — must
+            // carry a user query: oMLX chat templates 400 on a
+            // user-less history ("No user query found in
+            // messages"). Idempotent when a real user turn is
+            // already present, as in a normal tool loop.
+            ensure_user_query(&mut messages);
             request_message_chars = estimate_context_chars(&messages);
             let estimated_input_tokens = (request_message_chars + overhead_chars) / 4;
             let request_started = Instant::now();
@@ -5346,6 +5454,236 @@ mod tests {
         // Under budget: untouched.
         let mut small = vec![json!({"role": "user", "content": "hi"})];
         assert!(compact_messages(&mut small, 4000).is_none());
+    }
+
+    #[test]
+    fn ensure_user_query_inserts_continue_turn_when_no_user() {
+        let roles: for<'a> fn(&'a [Value]) -> Vec<&'a str> = |messages| {
+            messages
+                .iter()
+                .map(|m| m["role"].as_str().unwrap_or("?"))
+                .collect()
+        };
+        let tool_pair = |id: &str| {
+            vec![
+                json!({"role": "assistant", "content": null,
+                    "tool_calls": [{"id": id, "type": "function",
+                        "function": {"name": "read", "arguments": "{}"}}]}),
+                json!({"role": "tool", "tool_call_id": id,
+                    "name": "read", "content": "result"}),
+            ]
+        };
+
+        // Empty history and system-only history.
+        let mut messages: Vec<Value> = Vec::new();
+        assert!(ensure_user_query(&mut messages));
+        assert_eq!(roles(&messages), ["user"]);
+        assert_eq!(messages[0]["content"], SYNTHETIC_CONTINUE_USER_MESSAGE);
+        let mut messages = vec![json!({"role": "system", "content": "sys"})];
+        assert!(ensure_user_query(&mut messages));
+        assert_eq!(roles(&messages), ["system", "user"]);
+
+        // Post-compaction shape: system + summary system +
+        // assistant/tool tail, sole user turn summarized away.
+        // Synthetic turn lands after the system prefix, before
+        // the tail, pairing intact; a second call is a no-op.
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "system", "content": "[raxor compaction: summary]"}),
+        ];
+        messages.extend(tool_pair("c1"));
+        messages.extend(tool_pair("c2"));
+        assert!(ensure_user_query(&mut messages));
+        assert_eq!(
+            roles(&messages),
+            [
+                "system",
+                "system",
+                "user",
+                "assistant",
+                "tool",
+                "assistant",
+                "tool"
+            ]
+        );
+        assert_eq!(messages[2]["content"], SYNTHETIC_CONTINUE_USER_MESSAGE);
+        assert!(!ensure_user_query(&mut messages));
+        assert_eq!(messages.iter().filter(|m| m["role"] == "user").count(), 1);
+
+        // Tool-only history with no system prefix.
+        let mut messages = tool_pair("c1");
+        assert!(ensure_user_query(&mut messages));
+        assert_eq!(roles(&messages), ["user", "assistant", "tool"]);
+
+        // Normal tool loop: real user turn earlier, tail is
+        // assistant/tool only — untouched, no synthetic turn.
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "build it"}),
+        ];
+        messages.extend(tool_pair("c1"));
+        let before = messages.clone();
+        assert!(!ensure_user_query(&mut messages));
+        assert_eq!(messages, before);
+        // Content-parts user turn counts as a query too.
+        let mut messages = vec![json!({"role": "user", "content": [
+            {"type": "text", "text": "build it"}]})];
+        assert!(!ensure_user_query(&mut messages));
+
+        // Empty last user turn is filled in place (templates that
+        // pick the last user query would find nothing), whether
+        // or not an earlier valid user turn exists.
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "  "}),
+        ];
+        messages.extend(tool_pair("c1"));
+        assert!(ensure_user_query(&mut messages));
+        assert_eq!(roles(&messages), ["system", "user", "assistant", "tool"]);
+        assert_eq!(messages[1]["content"], SYNTHETIC_CONTINUE_USER_MESSAGE);
+        let mut messages = vec![
+            json!({"role": "user", "content": "build it"}),
+            json!({"role": "assistant", "content": "done"}),
+            json!({"role": "user", "content": null}),
+        ];
+        assert!(ensure_user_query(&mut messages));
+        assert_eq!(messages[0]["content"], "build it");
+        assert_eq!(messages[2]["content"], SYNTHETIC_CONTINUE_USER_MESSAGE);
+    }
+
+    #[test]
+    fn deterministic_compaction_dropping_sole_user_restores_user_query() {
+        // Sole user turn first, then a long assistant/tool tail:
+        // dropping oldest groups to fit the budget removes the
+        // user turn, and the compacted history must still carry
+        // a (synthetic) user query for the next provider request.
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "original objective"}),
+        ];
+        for i in 0..10 {
+            messages.push(json!({"role": "assistant", "content": null,
+                "tool_calls": [{"id": format!("c{i}"), "type": "function",
+                    "function": {"name": "read", "arguments": "{}"}}]}));
+            messages.push(json!({"role": "tool", "tool_call_id": format!("c{i}"),
+                "name": "read", "content": "x".repeat(2000)}));
+        }
+        let detail = compact_messages(&mut messages, 1500).expect("compaction happened");
+        assert!(detail.contains("dropped"), "{detail}");
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m["content"].as_str() == Some("original objective")),
+            "sole user turn was dropped: {messages:?}"
+        );
+        let users: Vec<&Value> = messages.iter().filter(|m| m["role"] == "user").collect();
+        assert_eq!(users.len(), 1, "{messages:?}");
+        assert_eq!(users[0]["content"], SYNTHETIC_CONTINUE_USER_MESSAGE);
+        // Synthetic turn sits after the system prefix (incl. the
+        // dropped-messages summary), before the retained tail.
+        let user_at = messages.iter().position(|m| m["role"] == "user").unwrap();
+        assert!(messages[..user_at].iter().all(|m| m["role"] == "system"));
+        assert_eq!(messages[user_at + 1]["role"], "assistant");
+    }
+
+    #[test]
+    fn summarizer_messages_always_carry_a_user_query() {
+        // Tool-only head being summarized: the summarizer request
+        // itself must still have a user turn, with the transcript
+        // embedded in it.
+        let head = vec![
+            json!({"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function", "function":
+                    {"name": "read", "arguments": "{\"path\":\"src/x.rs\"}"}}]}),
+            json!({"role": "tool", "name": "read", "content": "file body"}),
+        ];
+        let messages = summarizer_messages(&LlmToolsConfig::default(), &head);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "user");
+        let prompt = messages[1]["content"].as_str().unwrap();
+        assert!(
+            prompt.contains("Summarize the conversation transcript"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("file body"), "{prompt}");
+        assert!(user_message_has_query(&messages[1]));
+    }
+
+    #[tokio::test]
+    async fn structured_compaction_of_tool_only_tail_keeps_user_query() {
+        // Sole user turn + long tool tail, forced compaction
+        // (overflow-retry shape): the retained tail is
+        // assistant/tool only, so the compacted history handed
+        // to the retry must gain a synthetic continue user turn
+        // after the summary system message. Deadline already
+        // passed: deterministic fallback, no provider call.
+        let cfg = LlmConfig {
+            preset: None,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            model: "m".into(),
+            api_key_secret_ref: None,
+            temperature: None,
+            max_tokens: None,
+        };
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "original objective"}),
+        ];
+        for i in 0..10 {
+            messages.push(json!({"role": "assistant", "content": null,
+                "tool_calls": [{"id": format!("c{i}"), "type": "function",
+                    "function": {"name": "read", "arguments": "{}"}}]}));
+            messages.push(json!({"role": "tool", "tool_call_id": format!("c{i}"),
+                "name": "read", "content": "x".repeat(2000)}));
+        }
+        let info = maybe_compact_structured_with(
+            &cfg,
+            &LlmToolsConfig::default(),
+            &mut messages,
+            Instant::now(),
+            &cancel,
+            0,
+            Some("provider reported context overflow"),
+        )
+        .await
+        .expect("forced compaction fires");
+        assert_eq!(info.method, "deterministic_fallback");
+        assert!(
+            info.summary.contains("original objective"),
+            "{}",
+            info.summary
+        );
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap_or("?"))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                "system",
+                "system",
+                "user",
+                "assistant",
+                "tool",
+                "assistant",
+                "tool",
+                "assistant",
+                "tool"
+            ]
+        );
+        assert!(
+            messages[1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("[raxor compaction"),
+            "{}",
+            messages[1]
+        );
+        assert_eq!(messages[2]["content"], SYNTHETIC_CONTINUE_USER_MESSAGE);
+        // Idempotent for the retry attempt that follows.
+        assert!(!ensure_user_query(&mut messages));
     }
 
     #[test]

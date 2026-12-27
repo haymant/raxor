@@ -804,6 +804,97 @@ function QueueAwareComposerInput({ workflow = false, llm = false }: {
   );
 }
 
+/** B1 cancel-drains-queue: upstream assistant-ui deliberately
+ *  PAUSES the message queue on a user cancel instead of draining
+ *  it — react-ag-ui's onCancel calls queue.notifyCancelled()
+ *  before aborting, and @assistant-ui/core's queue then keeps the
+ *  pending items visible but undispatched on the cancelled run's
+ *  settle ("the next explicit send or run start re-arms
+ *  draining"). RAXOR's contract is the opposite: Stop ends the
+ *  current run and the next queued message sends, in order.
+ *  There is no public resume/drain API on the queue (move/edit/
+ *  remove/release do not clear the paused flag; only a fresh
+ *  enqueue — push — or a run-start busy edge does), so on the
+ *  running→idle edge with items still queued we re-arm with a
+ *  sacrificial empty enqueue and remove it on the next render
+ *  (composer queue state only refreshes through React, so a
+ *  synchronous id diff reads stale state and misses it — the
+ *  empty item then dispatches as a blank user bubble). Removal
+ *  lands a render after enqueue, long before the sacrificial
+ *  item could dispatch: it sits in the queue lane behind every
+ *  real item, and dispatch needs a further idle edge. The real
+ *  queued items
+ *  are never touched, so their attachments, metadata and order
+ *  survive exactly; dispatch itself still goes through the
+ *  queue's own busy gate, so a settle parked on an approval/
+ *  elicitation interrupt (queueBusy stays true, no idle edge)
+ *  still holds the queue until the gate is decided. Watching
+ *  the settle edge rather than the Stop button also covers
+ *  Escape-to-cancel in the composer, which calls the same
+ *  composer.cancel(). On a natural finish this is a no-op in
+ *  effect: the queue was never paused and its idle edge drains
+ *  the head as before. Must render inside
+ *  AssistantRuntimeProvider. */
+function QueueDrainOnSettle() {
+  const aui = useAui();
+  const settleKey = useAuiState((st: any) => {
+    const queue = st.composer?.queue ?? st.thread?.composer?.queue ?? [];
+    return `${st.thread?.isRunning ? "run" : "idle"}|${
+      queue.map((q: any) => q.id).join(",")}`;
+  });
+  const wasRunning = useRef(false);
+  // Queue ids present just before a sacrificial enqueue; the next
+  // render's queue diff against this set identifies the empty
+  // re-arm item to remove. Prompt must also be empty so a real
+  // message queued in the same render window is never removed.
+  const sacrificialBefore = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    const [state, idsRaw] = settleKey.split("|");
+    const running = state === "run";
+    const fell = wasRunning.current && !running;
+    wasRunning.current = running;
+    const queuedIds = idsRaw ? idsRaw.split(",") : [];
+    // A real queued item has a prompt or a non-empty part (an
+    // attachment-only send has file parts and no prompt); the
+    // sacrificial re-arm item has neither.
+    const isReal = (item: any) => !!item.prompt
+      || (item.parts ?? []).some((part: any) =>
+        part.type !== "text" || !!part.text);
+    if (sacrificialBefore.current) {
+      const before = sacrificialBefore.current;
+      try {
+        const queue = (aui as any).composer.getState().queue ?? [];
+        const extras = queue.filter((item: any) =>
+          !before.has(item.id) && !isReal(item));
+        for (const item of extras) {
+          (aui as any).composer.queueItem({ id: item.id }).remove();
+        }
+        if (extras.length > 0) sacrificialBefore.current = null;
+      } catch { sacrificialBefore.current = null; }
+    }
+    if (!fell || queuedIds.length === 0) return;
+    // The settle key can lag the queue adapter: on a natural
+    // settle the idle edge may already have dispatched the head
+    // before this effect sees idle+queued, and re-arming then
+    // would enqueue the sacrificial item into an empty, unpaused
+    // queue, dispatching it as a blank user message. Only re-arm
+    // when the composer's current queue still holds a real item.
+    try {
+      const queue = (aui as any).composer.getState().queue ?? [];
+      if (!queue.some(isReal)) return;
+    } catch { return; }
+    sacrificialBefore.current = new Set(queuedIds);
+    try {
+      (aui as any).thread.append({
+        role: "user",
+        content: [{ type: "text", text: "" }],
+        startRun: false,
+      });
+    } catch { sacrificialBefore.current = null; }
+  }, [settleKey, aui]);
+  return null;
+}
+
 function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const liveAcp = ctx.liveAcp;
   const { requestConfirm, confirmCard } = useFrontendToolConfirms();
@@ -1033,7 +1124,10 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
     // B1 queue-while-streaming: a message sent while a run is in
     // flight (or parked on an approval/elicitation interrupt) is
     // buffered by the runtime and auto-sent, in order, when the run
-    // settles; chips below render it with a cancel. Steer/inject is
+    // settles; chips below render it with a cancel. A user cancel
+    // (Stop/Escape) settles too and drains the queue the same way —
+    // upstream pauses it instead, so QueueDrainOnSettle re-arms it.
+    // Steer/inject is
     // NOT offered: ACP as negotiated here advertises no steer
     // capability (initialize agentCapabilities carries no steer flag
     // and there is no mid-prompt inject method), so faking one would
@@ -1214,6 +1308,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
       <RestContext.Provider value={(path, init) => agent.rest(path, init)}>
       <AcpSeedContext.Provider value={ctx.acpSeed}>
       <BranchHeadBridge agent={agent} conversationId={ctx.conversationId} />
+      <QueueDrainOnSettle />
       <AcpStateBridge onState={(next) => ctx.onLiveAcp(next)}
         onSessionInfo={ctx.onSessionInfo}
         composerRef={composerRef} />

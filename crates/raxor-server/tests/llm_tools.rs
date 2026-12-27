@@ -90,8 +90,35 @@ fn tool_results(body: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// oMLX chat-template rule (LI 2026-12-27): a request whose
+/// messages contain no usable user query is rejected with HTTP
+/// 400 "Chat template rendering failed: No user query found in
+/// messages". Compaction that summarizes the sole user turn into
+/// a system summary and retains an assistant/tool tail produces
+/// exactly that shape unless RAXOR inserts a synthetic continue
+/// user turn — so the fake provider enforces the rule on every
+/// request, summarizer calls included.
+fn body_has_user_query(body: &Value) -> bool {
+    body["messages"].as_array().is_some_and(|msgs| {
+        msgs.iter().any(|m| {
+            m["role"] == "user" && m["content"].as_str().is_some_and(|t| !t.trim().is_empty())
+        })
+    })
+}
+
 async fn fake_chat(State(shared): State<Shared>, Json(body): Json<Value>) -> Response {
     shared.lock().unwrap().chat_bodies.push(body.clone());
+    if !body_has_user_query(&body) {
+        return Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"error": {"message":
+                    "Chat template rendering failed: No user query found in messages"}})
+                .to_string(),
+            ))
+            .unwrap();
+    }
     let model = body["model"].as_str().unwrap_or("").to_string();
     let results = tool_results(&body);
     let turn = results.len() as u64;
@@ -445,6 +472,36 @@ async fn fake_chat(State(shared): State<Shared>, Json(body): Json<Value>) -> Res
                 )
             } else {
                 text_reply(&model, "summary compact done", 20, 6)
+            }
+        }
+        "nouser-model" => {
+            // Reads a big file until compaction summarizes the
+            // sole user turn away and retains an assistant/tool
+            // tail. That request only reaches here (past the
+            // oMLX no-user-query 400 guard above) if RAXOR
+            // inserted its synthetic continue user turn; finish
+            // as soon as it appears.
+            let is_summarizer = body["messages"]
+                .as_array()
+                .and_then(|m| m.first())
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|t| t.contains("structured context-compaction"));
+            if is_summarizer {
+                text_reply(&model, "Objective\n- read big file\nRequirements\n- repeatedly\nDecisions\n- (none)\nWork State\nCompleted\n- reads\nActive\n- summarizing\nBlocked\n- (none)\nNext Move\n1. finish\nRelevant Files\n- big.txt\nImportant Context\n- fake summary", 30, 40)
+            } else if body.to_string().contains("Synthetic continue turn") {
+                text_reply(&model, "nouser compact done", 20, 6)
+            } else {
+                // Vary limit so identical-call loop detection
+                // does not add a system nudge to the tail.
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_big",
+                        "read",
+                        json!({"path": "big.txt", "limit": 5000 - turn}),
+                    )],
+                    10 + turn,
+                )
             }
         }
         "overflow-model" | "overflow-always-model" => {
@@ -2074,6 +2131,12 @@ async fn context_overflow_compacts_and_retries_once() {
         let overflowed = bodies[3].to_string();
         let retry = bodies[5].to_string();
         assert!(retry.contains("[raxor compaction"), "{retry}");
+        // Forced compaction summarized the sole user turn away
+        // (assistant/tool tail retained): the retry must carry
+        // the synthetic continue user turn, not a user-less
+        // history oMLX would 400 on.
+        assert!(body_has_user_query(bodies[5]), "{retry}");
+        assert!(retry.contains("Synthetic continue turn"), "{retry}");
         assert!(
             retry.len() < overflowed.len(),
             "retry {} !< overflowed {}",
@@ -2112,6 +2175,84 @@ async fn context_overflow_compacts_and_retries_once() {
         .filter(|b| b["model"] == "overflow-always-model")
         .count();
     assert_eq!(bodies, 2, "one overflow + one bounded retry");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_to_tool_only_tail_inserts_synthetic_user_query() {
+    // oMLX 400 regression: repeated big reads compact the sole
+    // user turn into a system summary and retain only an
+    // assistant/tool tail. The fake provider rejects any
+    // user-less request (summarizer included) with the oMLX
+    // "No user query found in messages" error, so completing
+    // proves RAXOR inserted a synthetic continue user turn.
+    let (app, token, _state, dir) = setup().await;
+    let (base_url, shared) = spawn_fake_provider().await;
+    let (conv, ws) = workspace_conversation(&app, &token, &dir).await;
+    let big: String = (0..3000)
+        .map(|i| format!("line {i} padding padding\n"))
+        .collect();
+    std::fs::write(ws.join("big.txt"), &big).unwrap();
+    create_profile(
+        &app,
+        &token,
+        "nouser-llm",
+        &base_url,
+        "nouser-model",
+        json!({"llm_tools_json": {"context_budget_chars": 12000,
+                                  "tool_result_max_chars": 3000}}),
+    )
+    .await;
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-nouser",
+        "nouser-llm",
+        "nouser-original-objective: read big repeatedly",
+    )
+    .await;
+    assert!(raw.contains("nouser compact done"), "{raw}");
+    assert!(raw.contains("raxor.compaction"), "{raw}");
+    assert!(
+        !raw.contains("No user query found"),
+        "provider never saw a user-less request: {raw}"
+    );
+    let rec = shared.lock().unwrap();
+    let bodies: Vec<&Value> = rec
+        .chat_bodies
+        .iter()
+        .filter(|b| b["model"] == "nouser-model")
+        .collect();
+    assert!(
+        bodies.len() >= 4,
+        "tool turns + summarizer + retry: {bodies:?}"
+    );
+    for body in &bodies {
+        assert!(body_has_user_query(body), "user-less request: {body}");
+    }
+    // Final request: original user turn is gone (summarized),
+    // the labelled summary and synthetic continue turn carry it.
+    let last = bodies.last().unwrap();
+    let last_text = last.to_string();
+    assert!(last_text.contains("[raxor compaction"), "{last_text}");
+    assert!(last_text.contains("Synthetic continue turn"), "{last_text}");
+    assert!(
+        !last_text.contains("nouser-original-objective"),
+        "original user turn was compacted away: {last_text}"
+    );
+    let roles: Vec<&str> = last["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap_or("?"))
+        .collect();
+    let user_at = roles.iter().position(|r| *r == "user").unwrap();
+    assert!(
+        roles[..user_at].iter().all(|r| *r == "system"),
+        "synthetic user after system prefix: {roles:?}"
+    );
+    assert_eq!(roles[user_at + 1], "assistant", "{roles:?}");
+    assert_eq!(roles.last(), Some(&"tool"), "tool tail retained: {roles:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

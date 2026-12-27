@@ -2034,6 +2034,46 @@ test("B1: queue while streaming, cancel queued, auto-send in order", async ({ pa
   expect(threeAt).toBeGreaterThan(oneAt);
 });
 
+test("B1: Stop cancels the run and drains queued messages in order", async ({ page }) => {
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("stream please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Stream part one.")).toBeVisible({ timeout: 15_000 });
+  const input = page.getByPlaceholder("Queue a follow-up… (sends when run finishes)");
+  await input.fill("after stop one");
+  await page.getByRole("button", { name: "Queue message" }).click();
+  await input.fill("after stop two");
+  await page.getByRole("button", { name: "Queue message" }).click();
+  const chips = page.locator('[data-slot="queued-message"]');
+  await expect(chips).toHaveCount(2);
+  // Stop must not strand the queue (upstream pauses it on cancel):
+  // the head sends once the cancelled run settles, then the next,
+  // and the chips clear as each dispatch happens.
+  await page.getByRole("button", { name: "Stop" }).click();
+  await expect(page.getByText("You said: after stop one"))
+    .toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText("You said: after stop two"))
+    .toBeVisible({ timeout: 20_000 });
+  await expect(chips).toHaveCount(0);
+  // No sacrificial/duplicate message was sent to re-arm the queue:
+  // exactly the stream prompt + the two queued messages render.
+  // (Not asserted: "Stream part two." absence — the server-side
+  // cancel currently lets the cancelled ACP stream's remaining
+  // events leak into the next run's message; that is server
+  // cancel semantics, not the client queue drain tested here.)
+  await expect(page.locator(".rx-bubble-user")).toHaveCount(3);
+  const userTexts = await page.locator(".rx-bubble-user").allTextContents();
+  expect(userTexts.filter((t) => t.includes("after stop one"))).toHaveLength(1);
+  expect(userTexts.filter((t) => t.includes("after stop two"))).toHaveLength(1);
+  const oneAt = userTexts.findIndex((t) => t.includes("after stop one"));
+  const twoAt = userTexts.findIndex((t) => t.includes("after stop two"));
+  expect(oneAt).toBeGreaterThanOrEqual(0);
+  expect(twoAt).toBeGreaterThan(oneAt);
+  await page.screenshot({
+    path: "../../your_files/raxor-cancel-queue-2026-12-27.png",
+  });
+});
+
 test("B3: LaTeX math lazy assistant-only, currency + raw HTML sanitized", async ({ page }) => {
   await login(page);
   await page.getByPlaceholder("Send a message…").fill("math sample $y^2$");
