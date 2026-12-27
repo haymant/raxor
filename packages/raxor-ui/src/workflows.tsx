@@ -387,7 +387,7 @@ export function DryRunPanel({ dry }: { dry: any }) {
   return (
     <section aria-label="Dry run result" data-slot="workflow-dry-run-panel"
       style={{ display: "grid", gap: 6, fontSize: 13 }}>
-      <h4 style={{ margin: 0 }}>
+      <h4 className="rx-section-title">
         <FlaskConical size={13} /> Dry run (sandbox)
       </h4>
       <p className="hint" role="status" data-slot="workflow-dry-run-summary"
@@ -495,7 +495,7 @@ export function AutonomousPanel({ record }: { record: any }) {
     <section aria-label="Autonomous conversion evidence"
       data-slot="workflow-autonomous-panel"
       style={{ display: "grid", gap: 6, fontSize: 13 }}>
-      <h4 style={{ margin: 0 }}>
+      <h4 className="rx-section-title">
         <ShieldCheck size={13} /> Autonomous conversion evidence
       </h4>
       <p className="hint" role="status"
@@ -2295,7 +2295,7 @@ export function WorkflowTelemetryPanel({ rest, run, onChanged }: {
   return (
     <section aria-label="Workflow telemetry" data-slot="workflow-telemetry"
       style={{ display: "grid", gap: 6, fontSize: 13 }}>
-      <h4 style={{ margin: 0 }}>Usage · timing · resources · admission</h4>
+      <h4 className="rx-section-title">Usage · timing · resources · admission</h4>
       <p className="hint" data-slot="workflow-usage" style={{ margin: 0 }}>
         Usage: input {fmtUnknown(usage.input_tokens)} · output{" "}
         {fmtUnknown(usage.output_tokens)} · cached{" "}

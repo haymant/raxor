@@ -33,6 +33,7 @@ import {
   Server, Store, Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
+import { InfoTip, SectionTitle } from "./info.js";
 import {
   AcpSeedContext, AgentStatusPill, ApprovalNote, ArtifactsPanel, CommandPalette,
   ContextRing, DataPartView, DraftRestore, FeedbackDialogButton,
@@ -2538,8 +2539,10 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       disabled={status === "connected" || status === "connecting"}
       />
       </label>
-      <label className="field">
-      <span>API key</span>
+      <div className="field">
+      <span>API key <InfoTip label="bootstrap key">
+        Bootstrap key: <code>RAXOR_LAKE_DIR/bootstrap-api-key.txt</code> on
+        the server host.</InfoTip></span>
       <input
       type="password"
       value={token}
@@ -2548,11 +2551,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       aria-label="API key"
       disabled={status === "connected" || status === "connecting"}
       />
-      </label>
-      <p className="hint">
-      Bootstrap key: <code>RAXOR_LAKE_DIR/bootstrap-api-key.txt</code> on the
-      server host.
-      </p>
+      </div>
       {!props.apiKey ? (
       <>
       <label className="rx-check-field">
@@ -2567,17 +2566,17 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         }
       }} />
       <span>Remember connection on this device</span>
+      <InfoTip label="remembering sign-in">
+        {rememberConnection
+          ? "The API key is kept in this browser's local storage, so "
+            + "reload, a new tab and a browser restart reconnect "
+            + "automatically. Any script on this origin could read "
+            + "it — uncheck on a shared machine. Disconnect forgets it."
+          : "The API key is kept in this tab's session storage only: "
+            + "reload reconnects, a new tab or browser restart asks "
+            + "for the key again."}
+      </InfoTip>
       </label>
-      <p className="hint">
-      {rememberConnection
-        ? "The API key is kept in this browser's local storage, so "
-          + "reload, a new tab and a browser restart reconnect "
-          + "automatically. Any script on this origin could read "
-          + "it — uncheck on a shared machine. Disconnect forgets it."
-        : "The API key is kept in this tab's session storage only: "
-          + "reload reconnects, a new tab or browser restart asks "
-          + "for the key again."}
-      </p>
       </>
       ) : null}
       {status !== "connected"
@@ -2593,8 +2592,13 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       ) : null}
       {status === "connected" ? (
       <>
-      <label className="field">
-      <span>Profile / agent</span>
+      <div className="field">
+      <span>Profile / agent <InfoTip label="profiles">
+        Profiles are stored server-side in the <code>profiles</code>{" "}
+        table of the raxor-server database (SQLite under{" "}
+        <code>RAXOR_LAKE_DIR</code> by default; exact path in the
+        Agent dialog). Edit opens the profile editor; saving creates
+        a new revision.</InfoTip></span>
       <select
       value={profileId}
       onChange={(e) => void selectProfile(e.target.value)}
@@ -2604,19 +2608,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       <option key={o.value} value={o.value}>{o.label}</option>
       ))}
       </select>
-      </label>
+      </div>
       <div className="rx-profile-templates">
         <button className="btn btn-ghost"
           onClick={() => openDialog("agent")}>
           <PenLine size={14} aria-hidden /> Edit selected profile</button>
       </div>
-      <p className="hint">
-        Profiles are stored server-side in the <code>profiles</code>{" "}
-        table of the raxor-server database (SQLite under{" "}
-        <code>RAXOR_LAKE_DIR</code> by default; exact path in the
-        Agent dialog). Edit opens the profile editor; saving creates
-        a new revision.
-      </p>
       <div className="rx-profile-templates">
         <button className="btn btn-ghost"
           onClick={() => void selectProfile(
@@ -2655,7 +2652,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           </button>
         </div>
       ) : null}
-      <p className="hint">
+      <SectionTitle title="Agent prerequisites" info={<>
         OpenCode runs <code>opencode acp</code> (stdio) on the server
         host — prerequisite: OpenCode CLI on PATH there and
         <code> opencode auth login</code> done once in a terminal.
@@ -2668,7 +2665,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           agent: bind a workspace, select it, and send a prompt to
           get the latest file's first line.
         </> : null}
-      </p>
+      </>} />
       <button className="btn btn-ghost" onClick={disconnect}>Disconnect</button>
       </>
       ) : (

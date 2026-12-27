@@ -9,6 +9,7 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import { type RestFn } from "./elements.js";
+import { SectionTitle } from "./info.js";
 import {
   buildPetriExport, parsePetriExport, serializePetriExport,
   type PetriExport,
@@ -3639,10 +3640,9 @@ export function WorkflowPanel({ rest, conversationId, bare = false,
           e.target.value = "";
           if (file) void importFile(file);
         }} />
-      <p className="hint" data-slot="workflow-kind-projection">
-        Projection (observability) — Petri net inferred from conversation
-        history; executable workflow runs live in Run workflow… when enabled.
-      </p>
+      <SectionTitle title="Projection" info={<span data-slot="workflow-kind-projection">
+        Observability — Petri net inferred from conversation history;
+        executable workflow runs live in Run workflow… when enabled.</span>} />
       {imported ? (
         <div className="rx-wf-import-banner" role="status"
           data-slot="workflow-import-banner">

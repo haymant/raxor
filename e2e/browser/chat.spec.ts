@@ -2794,3 +2794,32 @@ test("workflow flag off: palette hides Run/Create workflow", async ({ page }) =>
   await expect(page.getByRole("button", { name: "Create workflow…", exact: true }))
     .toHaveCount(0);
 });
+
+// Info-icon convention + 149/150 dialog style (LI 2026-12-28):
+// explanations behind InfoTip popovers, section titles, form controls.
+test("info icons + dialog form style", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await login(page);
+  const dlg = await openDialog(page, "ACP service");
+  // Explanation not visible until info icon used.
+  await expect(page.getByText(/Bootstrap key/)).toHaveCount(0);
+  await dlg.getByRole("button", { name: "About bootstrap key" }).click();
+  const pop = page.locator('[data-slot="rx-info-popover"]');
+  await expect(pop).toBeVisible();
+  await expect(pop).toContainText("bootstrap-api-key.txt");
+  // 149 input style: 36px min-height, 8px radius.
+  const inputStyle = await dlg.getByLabel("Server URL").evaluate((el) => {
+    const s = getComputedStyle(el);
+    return { minHeight: s.minHeight, borderRadius: s.borderRadius };
+  });
+  expect(inputStyle.minHeight).toBe("36px");
+  expect(inputStyle.borderRadius).toBe("8px");
+  // 150 section title present (agent prerequisites).
+  await expect(dlg.locator(".rx-section-title").first()).toBeVisible();
+  await page.screenshot(
+    { path: "../../your_files/raxor-info-style-2026-12-28.png" });
+  // Escape closes popover; labels/status stay visible.
+  await page.keyboard.press("Escape");
+  await expect(pop).toHaveCount(0);
+  await expect(dlg.getByLabel("Server URL")).toBeVisible();
+});

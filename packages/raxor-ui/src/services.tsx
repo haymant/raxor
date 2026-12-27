@@ -162,7 +162,7 @@ export function ServicesPanel({ rest }: { rest: RestFn }) {
       {error ? <p className="hint" role="alert">{error}</p> : null}
       {notice ? <p className="hint" role="status">{notice}</p> : null}
 
-      <h3>Create service</h3>
+      <h3 className="rx-section-title">Create service</h3>
       <label className="field">
         <span>Service name</span>
         <input value={name} aria-label="Service name"
@@ -240,7 +240,7 @@ export function ServicesPanel({ rest }: { rest: RestFn }) {
         Create service
       </button>
 
-      <h3>Service instances</h3>
+      <h3 className="rx-section-title">Service instances</h3>
       {services.length === 0
         ? <p className="hint">No service instances.</p>
         : services.map((svc) => (
@@ -282,11 +282,11 @@ export function ServicesPanel({ rest }: { rest: RestFn }) {
 
       {selectedSvc ? (
         <div data-slot="service-detail">
-          <h3>{selectedSvc.name} logs (bounded)</h3>
+          <h3 className="rx-section-title">{selectedSvc.name} logs (bounded)</h3>
           <pre aria-label="Service logs">
             {logs.map((l) => `[${l.stream}] ${l.line}`).join("\n") || "(no logs yet)"}
           </pre>
-          <h3>Artifacts (local-only preview)</h3>
+          <h3 className="rx-section-title">Artifacts (local-only preview)</h3>
           {artifacts.length === 0
             ? <p className="hint">No artifacts yet.</p>
             : artifacts.map((a) => (

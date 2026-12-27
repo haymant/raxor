@@ -653,7 +653,7 @@ export function GrantsPanel({ rest, bare = false }: { rest: RestFn; bare?: boole
   };
   return (
     <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Capability grants"}>
-      {bare ? null : <h2>Capability grants</h2>}
+      {bare ? null : <h2 className="rx-section-title">Capability grants</h2>}
       {active.length ? active.map((g) => {
         const d = grantDisplay(g);
         return (
@@ -696,7 +696,7 @@ export function RunsPanel({ rest, conversationId, bare = false,
     ? <p className="hint">No runs yet for this conversation.</p> : null;
   return (
     <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Runs"}>
-      {bare ? null : <h2>Runs</h2>}
+      {bare ? null : <h2 className="rx-section-title">Runs</h2>}
       {runs.map((r) => (
         <div key={r.id}>
           <div className="rx-panel-row">
@@ -745,7 +745,7 @@ export function ArtifactsPanel({ rest, conversationId, bare = false }: { rest: R
   };
   return (
     <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Artifacts"}>
-      {bare ? null : <h2>Artifacts</h2>}
+      {bare ? null : <h2 className="rx-section-title">Artifacts</h2>}
       {artifacts.map((a) => (
         <div key={a.id} className="rx-panel-row">
           <span><Paperclip size={12} aria-hidden /> {a.name ?? a.id.slice(0, 8)}
@@ -969,7 +969,7 @@ export function UsageTotalsPanel({ rest, conversationId }: {
   return (
     <section className="rx-usage-totals" data-slot="usage-totals"
       aria-label="Usage totals">
-      <h3>Usage (as reported)</h3>
+      <h3 className="rx-section-title">Usage (as reported)</h3>
       {requestLines.length ? (
         <div data-slot="usage-request-deltas">
           <p className="rx-usage-line">

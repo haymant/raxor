@@ -1701,3 +1701,96 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-wf-node-highlighted { outline: 3px solid var(--rx-accent, #4f46e5);
   outline-offset: 2px; border-radius: 10px; }
 .rx-bg-process { display:flex; align-items:center; gap:8px; flex-wrap:wrap; padding:6px 8px; margin:4px 0; border:1px solid var(--rx-border, #ddd); border-radius:8px; font-size:12.5px; }
+
+/* ---- Info-icon convention + assistant-ui 149/150 dialog style
+   (LI 2026-12-28). 149 Create task: shadcn form controls —
+   h-9 inputs, rounded-md, subtle shadow, focus ring; primary
+   button foreground-filled, secondary outline/ghost. 150 Software
+   purchase: section titles small semibold muted, divider-separated
+   sections, fact rows. Explanation text moves behind InfoTip. ---- */
+.rx-section-title {
+  display: flex; align-items: center; gap: 6px;
+  margin: 14px 0 8px; font-size: 13px; font-weight: 600;
+  letter-spacing: .01em; color: var(--rx-text);
+}
+.rx-section-title:first-child { margin-top: 0; }
+.rx-info-tip { display: inline-flex; flex: none; }
+.rx-info-btn {
+  width: 20px; height: 20px; padding: 0; border: 0; border-radius: 999px;
+  background: transparent; color: var(--rx-muted); cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.rx-info-btn:hover, .rx-info-btn[aria-expanded="true"] {
+  color: var(--rx-text); background: var(--rx-surface);
+}
+.rx-info-btn:focus-visible { outline: 2px solid var(--rx-accent); outline-offset: 1px; }
+.rx-info-popover {
+  position: fixed; z-index: 10001; max-width: min(340px, calc(100vw - 16px));
+  background: var(--rx-bg); color: var(--rx-text);
+  border: 1px solid var(--rx-border); border-radius: 12px;
+  padding: 10px 12px; font-size: 12.5px; line-height: 1.5;
+  box-shadow: 0 12px 32px rgb(0 0 0 / .28);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+.rx-info-popover code { font-size: 11.5px; overflow-wrap: anywhere; }
+
+/* 149 form controls inside dialogs/docked panels */
+.rx-dialog-content .field, .rx-popup .field, .rx-dock-panel .field {
+  gap: 6px; font-size: 13px;
+}
+.rx-dialog-content .field > span, .rx-popup .field > span,
+.rx-dock-panel .field > span {
+  color: var(--rx-text); font-size: 13px; font-weight: 500;
+}
+.rx-dialog-content .field input, .rx-dialog-content .field select,
+.rx-dialog-content .field textarea,
+.rx-popup .field input, .rx-popup .field select, .rx-popup .field textarea,
+.rx-dock-panel .field input, .rx-dock-panel .field select,
+.rx-dock-panel .field textarea,
+.rx-dialog-input, .rx-palette-input, .rx-thread-search {
+  min-height: 36px; padding: 7px 12px; border-radius: 8px;
+  border: 1px solid var(--rx-border); background: var(--rx-bg);
+  color: var(--rx-text); font-size: 14px;
+  box-shadow: 0 1px 2px rgb(0 0 0 / .04);
+  transition: border-color .12s, box-shadow .12s;
+}
+.rx-dialog-content .field textarea, .rx-popup .field textarea,
+.rx-dock-panel .field textarea { min-height: 72px; line-height: 1.5; }
+.rx-dialog-content .field input:focus, .rx-dialog-content .field select:focus,
+.rx-dialog-content .field textarea:focus,
+.rx-popup .field input:focus, .rx-popup .field select:focus,
+.rx-popup .field textarea:focus,
+.rx-dock-panel .field input:focus, .rx-dock-panel .field select:focus,
+.rx-dock-panel .field textarea:focus,
+.rx-dialog-input:focus, .rx-palette-input:focus, .rx-thread-search:focus {
+  outline: none; border-color: var(--rx-muted);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--rx-accent) 22%, transparent);
+}
+.rx-dialog-content .btn, .rx-popup .btn, .rx-dock-panel .btn,
+.rx-dialog-actions .btn {
+  min-height: 36px; padding: 7px 16px; border-radius: 8px;
+  font-size: 13.5px; font-weight: 500;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  transition: background .12s, border-color .12s, opacity .12s;
+}
+.btn-primary { background: var(--rx-text); color: var(--rx-bg); border: 1px solid var(--rx-text); }
+.btn-primary:hover:not(:disabled) { opacity: .88; }
+.btn-ghost, .ghost-btn {
+  background: var(--rx-bg); color: var(--rx-text);
+  border: 1px solid var(--rx-border); border-radius: 8px;
+  min-height: 32px; padding: 5px 12px; font-size: 13px; font-weight: 500;
+}
+.btn-ghost:hover:not(:disabled), .ghost-btn:hover:not(:disabled) {
+  background: var(--rx-surface); border-color: var(--rx-muted);
+}
+.btn:focus-visible, .ghost-btn:focus-visible {
+  outline: 2px solid var(--rx-accent); outline-offset: 1px;
+}
+/* 150 section separation inside dialogs */
+.rx-dialog-content > .rx-section-title:not(:first-child),
+.rx-popup .rx-section-title:not(:first-child) {
+  border-top: 1px solid var(--rx-border); padding-top: 12px;
+}
+.rx-dialog-content .field > span, .rx-popup .field > span {
+  display: inline-flex; align-items: center; gap: 5px;
+}

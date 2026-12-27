@@ -196,7 +196,7 @@ export function PackagesPanel({ rest }: { rest: RestFn }) {
       {error ? <p className="hint" role="alert">{error}</p> : null}
       {notice ? <p className="hint" role="status">{notice}</p> : null}
 
-      <h3>Signing key</h3>
+      <h3 className="rx-section-title">Signing key</h3>
       <p className="hint" data-slot="package-signing-key">
         {key?.exists
           ? `ed25519 local key · fingerprint ${key.fingerprint} · ${key.source}`
@@ -215,7 +215,7 @@ export function PackagesPanel({ rest }: { rest: RestFn }) {
         </button>
       ) : null}
 
-      <h3>Export a package</h3>
+      <h3 className="rx-section-title">Export a package</h3>
       <label className="field">
         <span>Package name</span>
         <input value={expName} aria-label="Package name"
@@ -284,7 +284,7 @@ export function PackagesPanel({ rest }: { rest: RestFn }) {
         Export signed package
       </button>
 
-      <h3>Install / update (grant review)</h3>
+      <h3 className="rx-section-title">Install / update (grant review)</h3>
       <label className="field">
         <span>Package bundle JSON</span>
         <textarea value={bundleText} rows={8} aria-label="Package bundle JSON"
@@ -361,7 +361,7 @@ export function PackagesPanel({ rest }: { rest: RestFn }) {
         </div>
       ) : null}
 
-      <h3>Installed packages</h3>
+      <h3 className="rx-section-title">Installed packages</h3>
       {installs.length === 0
         ? <p className="hint">No packages installed.</p>
         : installs.map((install) => (

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { BookMarked, Pencil, Plus, Trash2 } from "lucide-react";
 import type { RestFn } from "./elements.js";
+import { SectionTitle } from "./info.js";
 
 /**
  * B7 prompt library: per-owner saved prompts (REST /saved-prompts,
@@ -80,10 +81,8 @@ export function SavedPromptsPanel({ rest, onInsert, onChanged }: {
 
   return (
     <div className="rx-dialog-content" aria-label="Prompt library">
-      <p className="hint">
-        <BookMarked size={13} aria-hidden /> Saved prompts are private to
-        your API key (no sharing). Insert from here or via ⌘K.
-      </p>
+      <SectionTitle title={<><BookMarked size={13} aria-hidden /> Saved prompts</>}
+        info="Private to your API key (no sharing). Insert from here or via ⌘K." />
       <label className="field">
         <span>Search prompts</span>
         <input value={query} onChange={(e) => setQuery(e.target.value)}

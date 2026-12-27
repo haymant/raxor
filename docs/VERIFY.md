@@ -1262,3 +1262,13 @@ LI steps owed (detail: `docs/NIP-HANDLERS.md`):
    `tier2_llm`; `publish=true` prepares a pack only when QA passes
    and never uploads. Real fetch/ASR/TTS/render evidence is yours
    on Mac; paste run id + stage outputs back.
+
+## Info icons + dialog form style (2026-12-28, L7)
+
+Explanation text lives behind a consistent Info icon right of the
+heading/label (hover/focus previews, click pins, Escape closes);
+labels/status/errors stay visible. Dialog inputs/buttons follow
+assistant-ui element 149 (Create task) form style, section titles
+element 150 (Software purchase). Verify: open ACP service, click
+the info icon beside API key — bootstrap-key explanation popover;
+inputs are 36px/8px-radius, primary button foreground-filled.

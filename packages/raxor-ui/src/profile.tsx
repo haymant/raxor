@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import type { RestFn } from "./elements.js";
+import { InfoTip, SectionTitle } from "./info.js";
 import {
   EMPTY_LLM_DRAFT, LlmFields, isLlmProfile, llmDraftError,
   llmDraftFromProfile, llmExecutorFields, llmPresetLabel,
@@ -286,16 +287,14 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
   if (!profile) return <p className="hint">Loading profile…</p>;
   return (
     <div aria-label="Agent details">
-      <h3 className="rx-editor-head">Profiles</h3>
-      <p className="hint" data-slot="profile-storage">
+      <SectionTitle title="Profiles" info={<span data-slot="profile-storage">
         Stored server-side: {serverInfo?.profile_storage
           ?? "profiles table in the raxor-server database"}
         {serverInfo?.database_path
           ? <> — <code>{serverInfo.database_path}</code></> : null}
         {serverInfo?.lake_dir
           ? <> (lake dir <code>{serverInfo.lake_dir}</code>)</> : null}.
-        Click Edit to load a profile into the editor below.
-      </p>
+        Click Edit to load a profile into the editor below.</span>} />
       <ul className="rx-profile-list" data-slot="profile-list">
         {(profiles?.length ? profiles : [profile]).map((p: any) => (
           <li key={p.id}>
@@ -308,7 +307,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
           </li>
         ))}
       </ul>
-      <h3 className="rx-editor-head">Edit profile</h3>
+      <SectionTitle title="Edit profile" info="Saving creates a new revision; old runs keep the revision they started with. ⌘K opens the command palette." />
       <dl className="rx-spec">
         <dt>Profile</dt><dd>{profile.id} · rev {profile.revision}</dd>
         <dt>Executor</dt>
@@ -320,10 +319,6 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
               + `${llm.model || "(no model)"}`
             : `ACP agent · ${agentId || "—"}`}</dd>
       </dl>
-      <p className="hint">
-        Saving creates a new revision; old runs keep the revision they
-        started with. ⌘K opens the command palette.
-      </p>
       <label className="field">
         <span>Profile name</span>
         <input value={name} onChange={(e) => setName(e.target.value)}
@@ -402,19 +397,15 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
               </select>
             </label>
           ) : null}
-          <p className="hint">
+          <SectionTitle title="Workflow profile" info={<>
             Sending a prompt with this profile launches the workflow
             (no ACP agent); the prompt fills a declared string
-            <code> prompt</code> parameter when the template has one.
-          </p>
+            <code> prompt</code> parameter when the template has one.</>} />
         </>
       ) : executorKind === "llm" ? (
         <>
           <LlmFields rest={rest} value={llm} onChange={setLlm} />
-          <p className="hint">
-            Sending a prompt with this profile calls the provider
-            directly from raxor-server (no ACP agent, no mode/effort).
-          </p>
+          <SectionTitle title="Direct LLM profile" info="Sending a prompt with this profile calls the provider directly from raxor-server (no ACP agent, no mode/effort)." />
         </>
       ) : (
         <label className="field">
@@ -467,7 +458,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
         Save profile (new revision)
       </button>
 
-      <h3 className="rx-editor-head">
+      <h3 className="rx-section-title">
         Approval policy rules{policy ? ` · rev ${policy.revision}` : ""}
       </h3>
       {POLICY_RULES.map(({ key, label }) => (
@@ -487,7 +478,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
         Save policy (new revision)
       </button>
 
-      <h3 className="rx-editor-head">API keys (read-only)</h3>
+      <h3 className="rx-section-title">API keys (read-only)</h3>
       {apiKeys ? (
         <ul className="rx-api-keys" data-slot="api-keys-readonly">
           {apiKeys.map((k) => (

@@ -114,7 +114,7 @@ export function R3Panel({ rest }: { rest: RestFn }) {
       {error ? <p className="hint" role="alert">{error}</p> : null}
       {notice ? <p className="hint" role="status">{notice}</p> : null}
 
-      <h3>Recurring patterns</h3>
+      <h3 className="rx-section-title">Recurring patterns</h3>
       <button type="button" disabled={busy !== ""}
         onClick={() => void act("mine", async () => {
           const mined = await post("/workflow-patterns/mine",
@@ -154,7 +154,7 @@ export function R3Panel({ rest }: { rest: RestFn }) {
           </div>
         ))}
 
-      <h3>Outcome feedback</h3>
+      <h3 className="rx-section-title">Outcome feedback</h3>
       <button type="button" disabled={busy !== ""}
         onClick={() => void act("collect", async () => {
           const collected = await post(
@@ -194,7 +194,7 @@ export function R3Panel({ rest }: { rest: RestFn }) {
           </div>
         ))}
 
-      <h3>Adapt a script to a handler</h3>
+      <h3 className="rx-section-title">Adapt a script to a handler</h3>
       <label className="field">
         <span>Heredoc / inline command</span>
         <textarea value={command} rows={5}

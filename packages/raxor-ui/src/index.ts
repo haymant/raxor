@@ -73,6 +73,7 @@ export {
   type AnalysisFinding, type AnalysisReport, type AnalysisSeverity,
 } from "./analysis.js";
 export { TooltipHost, computeTooltipPosition } from "./tooltip.js";
+export { InfoTip, SectionTitle } from "./info.js";
 export {
   R3Panel, patternSummary, signalSummary, enhancementDiffSummary,
   adaptationSummary,

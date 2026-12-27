@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useState } from "react";
+import { SectionTitle } from "./info.js";
 import { BrainCircuit, Check, X } from "lucide-react";
 import type { RestFn } from "./elements.js";
 
@@ -535,11 +536,11 @@ export function LlmFields({ rest, value, onChange }: {
         </select>
       </label>
       {preset?.notes || preset?.api_key_required ? (
-        <p className="hint">
+        <SectionTitle title="Preset" info={<>
           {preset.notes}
           {preset.api_key_required
             ? " An API-key secret reference is required." : ""}
-        </p>
+        </>} />
       ) : null}
       <label className="field">
         <span>Base URL</span>
@@ -565,11 +566,11 @@ export function LlmFields({ rest, value, onChange }: {
           placeholder="env:OPENAI_API_KEY"
           onChange={(e) => set({ apiKeySecretRef: e.target.value })} />
       </label>
-      <p className="hint">
+      <SectionTitle title="Secret reference" info={<>
         Secret reference only (e.g. <code>env:OPENAI_API_KEY</code>) —
         never paste a plaintext API key here; the server resolves the
         reference when calling the provider.
-      </p>
+      </>} />
       <label className="field">
         <span>Temperature (blank = provider default)</span>
         <input value={value.temperature} aria-label="LLM temperature"
@@ -591,7 +592,7 @@ export function LlmFields({ rest, value, onChange }: {
             onChange={(e) => set({ localMode: e.target.checked })} />
           <span>Local mode (slow-prefill robustness)</span>
         </label>
-        <p className="hint">
+        <SectionTitle title="Local mode" info={<>
           {isLocalLlmPreset(value.preset)
             ? "On by default for local presets (oMLX, MLX-LM, Ollama, "
               + "LM Studio); uncheck to opt out. "
@@ -613,7 +614,7 @@ export function LlmFields({ rest, value, onChange }: {
           the heartbeat instead of looking hung, and only the
           watchdog gives up. Explicit values below override the
           defaults.
-        </p>
+        </>} />
         <label className="field">
           <span>Prefill watchdog seconds (blank ={" "}
             {LOCAL_LLM_DEFAULTS.prefillWatchdogSecs} local)</span>
@@ -646,13 +647,13 @@ export function LlmFields({ rest, value, onChange }: {
             onChange={(e) => set({ toolsEnabled: e.target.checked })} />
           <span>Agent tools (workspace + MCP)</span>
         </label>
-        <p className="hint">
+        <SectionTitle title="Agent tools" info={<>
           Builtin tools run server-side in the bound workspace only;
           write/edit/bash and MCP tools ask for approval first.
           Without a bound workspace only MCP tools are offered.
           Bash is not an OS sandbox — an approved command runs with
           the server user's permissions.
-        </p>
+        </>} />
         {value.toolsEnabled ? (
           <>
             <div className="rx-llm-builtin" data-slot="llm-builtin-tools">
@@ -697,13 +698,13 @@ export function LlmFields({ rest, value, onChange }: {
                 type="number" min="0" max="5" step="1" placeholder="2"
                 onChange={(e) => set({ maxRetries: e.target.value })} />
             </label>
-            <p className="hint">
+            <SectionTitle title="Limits & compaction" info={<>
               Limits are per profile. Timeout/cap stops keep progress
               in the conversation — send “continue” to resume.
               Compaction summarizes older messages into the structured
               Objective/Requirements/Decisions/Work State format,
               keeping recent turns verbatim.
-            </p>
+            </>} />
             <label className="field">
               <span>MCP servers (JSON array, stdio)</span>
               <textarea value={value.mcpServersJson}
@@ -711,11 +712,11 @@ export function LlmFields({ rest, value, onChange }: {
                 placeholder={'[{"name":"fs","command":"mcp-server-fs","args":["."],"env":{"TOKEN":"env:MY_TOKEN"}}]'}
                 onChange={(e) => set({ mcpServersJson: e.target.value })} />
             </label>
-            <p className="hint">
+            <SectionTitle title="MCP servers" info={<>
               MCP env values are secret references only
               (<code>env:NAME</code>), resolved where raxor-server
               runs — never paste plaintext values.
-            </p>
+            </>} />
           </>
         ) : null}
       </div>

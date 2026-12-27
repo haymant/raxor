@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
+import { SectionTitle } from "./info.js";
 import {
   ApprovalNote, ReasoningText, ToolTimelineStep, formatElapsed,
   type RestFn,
@@ -402,7 +403,7 @@ export function EffectsLeasesPanel({ rest }: { rest: RestFn }) {
   };
   return (
     <div className="rx-dialog-content rx-ops-panel" aria-label="Effects and leases">
-      <p className="hint">
+      <SectionTitle title="Effects & leases" info={<>
         Every live workflow transition records an <strong>effect</strong>{" "}
         (intent before the handler runs, then succeeded / failed /
         unknown) and a <strong>lease</strong> (which worker owns the
@@ -411,7 +412,7 @@ export function EffectsLeasesPanel({ rest }: { rest: RestFn }) {
         <code>/r[Latest file · first row]</code> in chat — then reopen
         this panel. Dry runs record leases only; mocked steps are not
         real effects.
-      </p>
+      </>} />
       <div className="rx-inspector-head"><strong>Effects</strong>
         <span className="muted">{effects.length} recorded</span></div>
       <label className="field">

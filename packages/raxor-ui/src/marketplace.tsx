@@ -203,7 +203,7 @@ export function MarketplacePanel({ rest }: { rest: RestFn }) {
       {error ? <p className="hint" role="alert">{error}</p> : null}
       {notice ? <p className="hint" role="status">{notice}</p> : null}
 
-      <h3>Discovery sources</h3>
+      <h3 className="rx-section-title">Discovery sources</h3>
       {sources.length === 0
         ? <p className="hint">No sources yet — add one below.</p>
         : sources.map((source) => (
@@ -251,7 +251,7 @@ export function MarketplacePanel({ rest }: { rest: RestFn }) {
         Refresh all sources
       </button>
 
-      <h3>Add a source</h3>
+      <h3 className="rx-section-title">Add a source</h3>
       <label className="field">
         <span>Source name (optional)</span>
         <input value={srcName} aria-label="Source name"
@@ -302,7 +302,7 @@ export function MarketplacePanel({ rest }: { rest: RestFn }) {
         Add source and refresh
       </button>
 
-      <h3>Discover packages</h3>
+      <h3 className="rx-section-title">Discover packages</h3>
       <label className="field">
         <span>Search</span>
         <input value={search.q} aria-label="Search packages"
@@ -378,7 +378,7 @@ export function MarketplacePanel({ rest }: { rest: RestFn }) {
 
       {handoff ? (
         <div data-slot="marketplace-preview">
-          <h3>Install grant review (R5)</h3>
+          <h3 className="rx-section-title">Install grant review (R5)</h3>
           <p className="hint" role="status">{previewSummary(handoff.preview)}</p>
           <p className="hint">
             Declared capabilities:{" "}

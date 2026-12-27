@@ -55,7 +55,7 @@ export function SandboxPanel({ rest }: { rest: RestFn }) {
 
   return (
     <section aria-label="Sandbox executor (RSI R4)">
-      <h3>Sandbox executor</h3>
+      <h3 className="rx-section-title">Sandbox executor</h3>
       {error ? <p className="hint" role="alert">{error}</p> : null}
       <p className="hint" data-slot="sandbox-summary" role="status">
         {sandboxSummary(status)}

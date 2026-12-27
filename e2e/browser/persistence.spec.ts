@@ -157,10 +157,13 @@ test("reload: auto-connect, profile+workspace restored, ring 65,536, edit profil
     const agentDlg = page.getByRole("dialog",
       { name: "Agent", exact: true });
     await expect(agentDlg).toBeVisible();
-    await expect(agentDlg.locator('[data-slot="profile-storage"]'))
+    // Storage explanation lives behind the Profiles info icon.
+    await agentDlg.getByRole("button", { name: "About Profiles" }).click();
+    await expect(page.locator('[data-slot="profile-storage"]'))
       .toContainText("profiles table", { timeout: 15_000 });
-    await expect(agentDlg.locator('[data-slot="profile-storage"]'))
+    await expect(page.locator('[data-slot="profile-storage"]'))
       .toContainText(lake);
+    await agentDlg.getByRole("button", { name: "About Profiles" }).click();
     await expect(agentDlg.getByRole("button",
       { name: "Edit profile Fake LLM persist" })).toBeVisible();
     await expect(agentDlg.getByLabel("LLM context window tokens"))
