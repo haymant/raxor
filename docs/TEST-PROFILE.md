@@ -76,6 +76,8 @@ Status vocabulary: **green** (all required evidence present) ·
 | RSI R5 package/install | pass (format/signing/validation, export/preview/install/deny/update/remove, excess-grant + tamper rejection, subset-grant runtime denial, JS, Playwright packages-r5) | X6 signing-key custody confirmation (local-key default implemented), R4 L4 enforcement evidence | VM-green / awaiting R4 L4 + X6 |
 | RSI R6 service workflows | pass (state machine/health/port/preview unit, API service_r6 lifecycle+conflicts+bounded logs+reconcile, JS, Playwright services-r6) | L4 Mac port/process + sandbox-exec service evidence (VERIFY.md R6); quotas partial via R4 (rlimits sandboxed-only, wall/output not kill switches) | VM-green / awaiting L4 |
 | RSI R7 marketplace | pass (index/trust/filter units, bare-git+file+http acceptance, JS, Playwright marketplace-r7 discovery→preview→install) | L5 one real external package; X7 only if centralised (federated needs none) | VM-green / awaiting L5 |
+| RSI Wave 1 DSL core | pass (parser/compiler/decompiler round-trip, IR schema, Python SDK) | optional L7 syntax eyeball | VM-green / awaiting LI evidence |
+| RSI Wave 2 DSL editor | pass (server check/decompile API tests, JS completion/hover/diagnostic units, Playwright workflow-dsl prefill→diagnostic→fix→diagram+sync) | L7 Mac UX widths (split view, completion/hover feel) | VM-green / awaiting LI evidence |
 
 Nothing above is claimed green today except closed items. That is
 the point of this profile: VM-green is real progress, and it is

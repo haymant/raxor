@@ -7,6 +7,7 @@ pub mod config;
 pub mod dataparts;
 pub mod db;
 pub mod dry_run;
+pub mod dsl_api;
 pub mod frontend_mcp;
 pub mod handler_registry;
 pub mod llm;
@@ -296,6 +297,14 @@ pub fn router(state: AppState) -> Router {
         // RAXOR_WORKFLOWS=0). Registered before the generic
         // {entity} routes so static segments win.
         .route("/api/v1/workflow-handlers", get(workflows::list_handlers))
+        // RSI Wave 2 DSL editor: server-side lint/compile +
+        // decompile (docs/RSI-PLAN.md §4). Static segments, no
+        // conflict with /api/v1/workflows/{id} below.
+        .route("/api/v1/workflows/dsl/check", post(dsl_api::check_dsl))
+        .route(
+            "/api/v1/workflows/dsl/decompile",
+            post(dsl_api::decompile_dsl),
+        )
         // Git handler registry (docs/HANDLER-REGISTRY.md).
         .route(
             "/api/v1/handler-repos",

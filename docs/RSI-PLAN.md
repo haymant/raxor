@@ -1,6 +1,6 @@
 # RAXOR RSI plan — DSL, contracts, token lake, NIP handlers, demo
 
-Status: plan + Wave 0/1 implementation record, 2026-12-27. Baseline commit
+Status: plan + Wave 0/1/2 implementation record, 2026-12-27. Baseline commit
 `1a2dfe4`. This document is the comprehensive plan LI asked for; it does not
 by itself authorise waves beyond Wave 0+1, and it claims nothing green.
 Evidence vocabulary is `docs/TEST-PROFILE.md` throughout: **V** = VM-verifiable
@@ -177,7 +177,7 @@ clause      := "label" STRING
              | "retry" INT ("backoff" INT)?
              | "timeout" INT | "delay" INT
              | "on_error" IDENT
-             | "map" STRING "<-" (STRING | literal)
+             | "map" STRING "<-" (STRING | "literal" value)
              | "pin" pin_args
 args        := IDENT "=" value ("," IDENT "=" value)*
 value       := literal | "[" value,… "]" | "{" IDENT ":" value,… "}"
@@ -768,7 +768,7 @@ back per TEST-PROFILE format. Nothing below is claimed green by this plan.
 |---|---|---|---|---|---|
 | **0** | This plan (`docs/RSI-PLAN.md`) | LI direction (2026-12-27) | doc review vs actual types | LI reads/approves direction | **this wave** |
 | **1** | DSL v1 core: lexer/parser/compiler/decompiler, contracts sidecar, IR JSON schema, Python SDK stub (§2) | Wave 0 | `cargo test -p raxor-workflow` round-trip/error tests, clippy, Python unittest | L7 only if LI eyeballs syntax (optional) | **this wave** |
-| 2 | Editor: Lezer grammar, completion/hover/lint API, diagram sync, source spans (§4); TS builder stub | Wave 1 + LI syntax OK | JS unit + Playwright type→diagram→lint→save | **L7** Mac UX widths | not built |
+| 2 | Editor: highlighting, completion/hover/lint API, diagram sync, source spans (§4) | Wave 1 | JS unit + Playwright prefill→error→fix→diagram+sync; server API tests | **L7** Mac UX widths | VM-green / awaiting LI evidence (StreamLanguage, not Lezer; TS builder stub deferred) |
 | 3 | Contracts in publish path: effect cross-check vs registry, tier-guard lint, runtime monitoring (§3.2, §7), `$param` resolution, contracts-in-schema decision | Wave 1; server executor change review | executor/API tests, violation routing, dry-run contract gate | L3 real-model ensures; L4 sandbox-observed effects | not built |
 | 4 | Sub-workflow dispatch (`raxor.subworkflow` handler: pinned revision invocation or publish-time inlining — decide in ADR) | Wave 3 | nested run tests, bounds/depth, cancellation | L5 real nested demo workflow | not built |
 | 5 | NIP seed handlers local (§6.2) + fixtures + fake-handler demo workflow | Wave 1 (DSL demo skeleton); LI scope OK | handler fixture tests, demo workflow dry-run | **LI push approval**, then repo registration confirm; L3/L4/L5 real engines on Mac | not built |
@@ -871,3 +871,51 @@ Filled in by the implementing change; kept factual, counts exact.
   decompile as labelled comments; effects cross-check vs registry not yet
   wired (Wave 3); contracts are declarations + guard projection, runtime
   monitoring is Wave 3.
+
+### Wave 2 implementation record (2026-12-27, VM-green / awaiting LI evidence)
+
+- Server (`crates/raxor-server/src/dsl_api.rs`, OpenAPI documented):
+  `POST /api/v1/workflows/dsl/check` {source} → parse+compile+
+  validate (builtin + owner's current script handlers, unambiguous
+  auto-pin on a copy) + R2 analysis; diagnostics
+  `{line,col,severity,code,message,transitions?,places?,path?}`
+  mapped to transition source spans, validation/analysis duplicates
+  deduped; returns name/definition/contracts/source_spans/analysis.
+  `POST /api/v1/workflows/dsl/decompile` {name,definition,contracts?}
+  → canonical net-form source + `lossy[]` (resources,
+  resource_policy, non-identifier name). Owner-scoped,
+  workflow-flag gated, nothing saved; publish path unchanged.
+- UI (`packages/raxor-ui/src/workflowDsl.tsx` + workflow dialog
+  Diagram|Split|DSL toggle): prefill from decompiled draft,
+  **StreamLanguage highlighting (not a Lezer grammar — no Lezer
+  codegen/deps added; labelled in UI)**, completion (registry
+  handler keys, effect atoms, `params.`/`tokens.`, contract roots,
+  clause/structure keywords) via the languageData facet, hover
+  (handler spec/pin summary, keyword/contract docs, params),
+  inline lint (underline + gutter marker + clickable diagnostic
+  list) from the server check, editor↔diagram sync via source
+  spans (cursor step selects node; node click highlights/scrolls
+  step line), compiled definition previews on the diagram.
+  Lossy/stale sync labelled: diagram edits mark DSL stale (edits
+  checked, not applied; explicit Reload-normalises-to-net or
+  Apply-DSL), decompile lossy banner, contracts banner (publish
+  stores guard projection only until Wave 3). Opening the panel
+  does not dirty/rename the draft. Proposal mode closes DSL.
+- Grammar fix found by the Playwright prefill: literal string
+  mappings were ambiguous with from-pointers (`map "/kind" <-
+  "demo"` recompiled as an invalid pointer). Decompiler now emits
+  `map "/kind" <- literal "demo"`; parser accepts the `literal`
+  keyword and reads bare non-pointer strings as literals.
+- Evidence (V): server API tests
+  `crates/raxor-server/tests/workflow_dsl.rs`, DSL unit tests in
+  `dsl.rs`, UI unit tests `workflowDsl.test.ts`, Playwright
+  `e2e/browser/workflow-dsl.spec.ts` (prefill highlighted → unknown
+  handler diagnostic → fix → diagram updates → both sync
+  directions; screenshot artifact). L7 (LI Mac widths/UX) still
+  owed; nothing claimed green.
+- Deferred/gaps: Lezer grammar (StreamLanguage instead); TS
+  builder stub (§2.6) not built; DSL draft persistence/provenance
+  (§4.6) not built — publish still stores template revision only,
+  contracts not persisted (Wave 3); split view at narrow widths
+  squeezes the diagram (collapse inspector or use DSL/Diagram
+  view) — L7 to judge.

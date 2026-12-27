@@ -10,7 +10,7 @@ import { shell } from "@codemirror/legacy-modes/mode/shell";
 /** CodeMirror 6 editor themed from --rx-* variables, so it follows
  *  the global light/dark theme (LI 2026-12-26: code textareas were
  *  light in dark mode). Used for every code/JSON/script field. */
-const rxTheme = EditorView.theme({
+export const rxCodeTheme = EditorView.theme({
   "&": {
     backgroundColor: "var(--rx-bg)",
     color: "var(--rx-text)",
@@ -75,7 +75,7 @@ export function CodeEditor({ value, onChange, onBlur, language = "json",
         doc: value,
         extensions: [
           basicSetup,
-          rxTheme,
+          rxCodeTheme,
           langCompartment.current.of(languageExtension(language)),
           EditorView.lineWrapping,
           EditorView.contentAttributes.of({

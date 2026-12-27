@@ -7,6 +7,9 @@ import "@xyflow/react/dist/style.css";
 import { type RestFn } from "./elements.js";
 import { CodeEditor } from "./codeEditor.js";
 import {
+  DslEditor, type DslCheckResult, type DslDiagnostic, type DslSpan,
+} from "./workflowDsl.js";
+import {
   WorkflowAnalysisPanel, type AnalysisReport,
 } from "./analysis.js";
 import {
@@ -2689,6 +2692,31 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
   const [analysisBusy, setAnalysisBusy] = useState(false);
   const [highlighted, setHighlighted] = useState<ReadonlySet<string>>(
     new Set());
+  // RSI Wave 2 DSL editor: second view of the same draft IR.
+  // Server checks/compiles (POST /workflows/dsl/check); the client
+  // never validates DSL itself. Diagram edits after the DSL was
+  // loaded mark the text stale instead of silently overwriting
+  // either side (lossy sync is labelled, RSI-PLAN §4).
+  const [dslView, setDslView] =
+    useState<"diagram" | "split" | "dsl">("diagram");
+  const [dslSource, setDslSource] = useState<string | null>(null);
+  const [dslDiagnostics, setDslDiagnostics] =
+    useState<DslDiagnostic[]>([]);
+  const [dslSpans, setDslSpans] = useState<DslSpan[]>([]);
+  const [dslContracts, setDslContracts] = useState<any[]>([]);
+  const [dslLossy, setDslLossy] = useState<string[]>([]);
+  const [dslStale, setDslStale] = useState(false);
+  const [dslBusy, setDslBusy] = useState(false);
+  const [dslError, setDslError] = useState("");
+  const [dslChecked, setDslChecked] = useState<DslCheckResult | null>(null);
+  const dslAppliedDefRef = useRef<string | null>(null);
+  const dslStaleRef = useRef(false);
+  dslStaleRef.current = dslStale;
+  const dslCheckSeqRef = useRef(0);
+  // Only user-edited DSL applies to the diagram: merely opening
+  // the panel (decompile + check) must not dirty/rename the draft
+  // with compiler-normalised defaults.
+  const dslEditedRef = useRef(false);
   // Archived templates never appear in the dropdown/selection;
   // they are only listed in the archived overlay for unarchiving.
   const allTemplates = useMemo(() => {
@@ -2777,6 +2805,116 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
     }, 450);
     return () => { live = false; clearTimeout(timer); };
   }, [canvasDef, rest]);
+
+  // ---- DSL editor (Wave 2) ----
+  const reloadDslFromDiagram = useCallback(async () => {
+    setDslBusy(true);
+    setDslError("");
+    try {
+      const res = await rest("/workflows/dsl/decompile", {
+        method: "POST",
+        body: JSON.stringify({
+          name: draftName || draftOrigin?.name || "workflow",
+          definition: draft,
+        }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) {
+        setDslError(formatWorkflowError(body,
+          `DSL decompile failed (${res.status})`));
+        return;
+      }
+      dslAppliedDefRef.current = JSON.stringify(draft);
+      dslEditedRef.current = false;
+      setDslStale(false);
+      setDslLossy(body.lossy ?? []);
+      setDslSource(body.source ?? "");
+    } catch (e: any) {
+      setDslError(`DSL decompile failed: ${e?.message ?? e}`);
+    } finally {
+      setDslBusy(false);
+    }
+  }, [rest, draft, draftName, draftOrigin]);
+
+  const openDslView = useCallback((view: "diagram" | "split" | "dsl") => {
+    setDslView(view);
+    setOverlay(null);
+    if (view !== "diagram" && dslSource === null) {
+      void reloadDslFromDiagram();
+    }
+  }, [dslSource, reloadDslFromDiagram]);
+
+  // Proposal mode is a readonly review; DSL editing targets the
+  // template draft, so it closes there rather than mutating it
+  // underneath the proposal.
+  useEffect(() => {
+    if (proposalMode) setDslView("diagram");
+  }, [proposalMode]);
+
+  // Diagram-side edits make loaded DSL text stale (labelled, with
+  // explicit reload/apply — never silent lossy sync either way).
+  useEffect(() => {
+    if (dslSource === null || dslAppliedDefRef.current === null) return;
+    if (JSON.stringify(draft) !== dslAppliedDefRef.current) {
+      setDslStale(true);
+    }
+  }, [draft, dslSource]);
+
+  // Debounced server check: diagnostics + compiled IR. A compiled
+  // definition previews on the diagram immediately (even with
+  // validation errors, e.g. unknown handler); a parse error keeps
+  // the last diagram. While stale, checks still run but do not
+  // apply over diagram edits.
+  useEffect(() => {
+    if (dslSource === null || dslView === "diagram") return;
+    const seq = ++dslCheckSeqRef.current;
+    setDslBusy(true);
+    const timer = setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await rest("/workflows/dsl/check", {
+            method: "POST",
+            body: JSON.stringify({ source: dslSource }),
+          });
+          const body = await res.json().catch(() => null);
+          if (seq !== dslCheckSeqRef.current) return;
+          if (!res.ok) {
+            setDslError(formatWorkflowError(body,
+              `DSL check failed (${res.status})`));
+            return;
+          }
+          setDslError("");
+          const result = body as DslCheckResult;
+          setDslChecked(result);
+          setDslDiagnostics(result.diagnostics ?? []);
+          setDslSpans(result.source_spans ?? []);
+          setDslContracts(result.contracts ?? []);
+          if (result.definition && !dslStaleRef.current
+              && dslEditedRef.current) {
+            dslAppliedDefRef.current =
+              JSON.stringify(result.definition);
+            editDraft(result.definition);
+            if (result.name) setDraftName(result.name);
+          }
+        } catch (e: any) {
+          if (seq === dslCheckSeqRef.current) {
+            setDslError(`DSL check failed: ${e?.message ?? e}`);
+          }
+        } finally {
+          if (seq === dslCheckSeqRef.current) setDslBusy(false);
+        }
+      })();
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [dslSource, dslView, rest, editDraft]);
+
+  const applyDslToDiagram = useCallback(() => {
+    if (!dslChecked?.definition) return;
+    dslAppliedDefRef.current = JSON.stringify(dslChecked.definition);
+    setDslStale(false);
+    editDraft(dslChecked.definition);
+    if (dslChecked.name) setDraftName(dslChecked.name);
+  }, [dslChecked, editDraft]);
 
   const refreshTemplates = useCallback(async () => {
     try {
@@ -3587,6 +3725,24 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
           onClick={() => setInspectorOpen((open) => !open)}>
           {inspectorOpen ? <PanelRightClose size={15} />
             : <PanelRight size={15} />}</IconBtn>
+        <span className="rx-wf-toolbar-sep" aria-hidden />
+        <span className="rx-seg" role="group" aria-label="Workflow view">
+          {(["diagram", "split", "dsl"] as const).map((view) => (
+            <button key={view} type="button"
+              className={dslView === view ? "rx-seg-active" : undefined}
+              aria-pressed={dslView === view}
+              data-slot={`workflow-view-${view}`}
+              disabled={proposalMode && view !== "diagram"}
+              title={view === "diagram" ? "Diagram only"
+                : view === "split"
+                  ? "Diagram + DSL editor (synced)"
+                  : "DSL editor only"}
+              onClick={() => openDslView(view)}>
+              {view === "diagram" ? "Diagram"
+                : view === "split" ? "Split" : "DSL"}
+            </button>
+          ))}
+        </span>
         <span className="rx-wf-toolbar-spacer" />
         <IconBtn label="Create from conversation" pressed={proposalMode}
           onClick={() => (proposalMode
@@ -3601,15 +3757,24 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
       </div>
 
       <div className="rx-wf-editor-main">
+        {dslView !== "dsl" ? (
         <div className="rx-wf-canvas" aria-label="Executable workflow diagram"
           data-slot="workflow-editor-canvas">
           <ReactFlow
             key={proposalMode
               ? `proposal-${proposal?.id ?? "pending"}`
-              : `draft-${loadNonce}`}
+              // Remount (refit) on view toggle and on structural
+              // change (e.g. DSL compile preview adding a step),
+              // not on every edit.
+              : `draft-${loadNonce}-${dslView}-`
+                + `${(canvasDef.places ?? []).map((p: any) => p.key).join(",")}`
+                + `|${(canvasDef.transitions ?? [])
+                  .map((t: any) => t.key).join(",")}`}
             nodes={nodes}
             edges={edges}
             fitView
+            fitViewOptions={{ padding: 0.08 }}
+            minZoom={0.1}
             nodesDraggable={!proposalMode}
             nodesConnectable={!proposalMode}
             deleteKeyCode={null}
@@ -3892,6 +4057,123 @@ export function WorkflowLaunchPanel({ rest, conversationId, workspaceId,
           </>), true) : null}
 
         </div>
+        ) : null}
+
+        {dslView !== "diagram" ? (
+          <section
+            className={`rx-wf-dsl-panel${dslView === "dsl"
+              ? " rx-wf-dsl-panel-full" : ""}`}
+            aria-label="Workflow DSL editor"
+            data-slot="workflow-dsl-panel">
+            <div className="rx-wf-dsl-head">
+              <strong>DSL</strong>
+              <span className={`rx-wf-dsl-status${
+                dslDiagnostics.some((d) => d.severity === "error")
+                  ? " rx-wf-dsl-status-error" : ""}`}
+                role="status" data-slot="workflow-dsl-status">
+                {dslBusy ? "checking…"
+                  : dslChecked
+                    ? dslChecked.ok
+                      ? "compiles · publishable checks pass"
+                      : `${dslDiagnostics.filter(
+                          (d) => d.severity === "error").length} error(s)`
+                    : "not checked yet"}
+              </span>
+              <span className="rx-wf-toolbar-spacer" />
+              <button type="button" className="btn btn-ghost"
+                data-slot="workflow-dsl-reload"
+                title="Re-emit DSL from the diagram (canonical net form; structured sugar is normalised)"
+                disabled={dslBusy}
+                onClick={() => void reloadDslFromDiagram()}>
+                Reload from diagram
+              </button>
+            </div>
+            {dslError ? (
+              <p className="rx-error" role="alert">{dslError}</p>
+            ) : null}
+            {dslStale ? (
+              <div className="rx-wf-dsl-banner" role="note"
+                data-slot="workflow-dsl-stale">
+                <span>
+                  Diagram changed since this DSL was loaded — text is
+                  stale. Edits are checked but not applied, so
+                  neither side is silently overwritten.
+                </span>
+                <button type="button" className="btn btn-ghost"
+                  disabled={dslBusy}
+                  onClick={() => void reloadDslFromDiagram()}>
+                  Reload from diagram (normalises to net form)
+                </button>
+                {dslChecked?.definition ? (
+                  <button type="button" className="btn btn-ghost"
+                    data-slot="workflow-dsl-apply"
+                    onClick={applyDslToDiagram}>
+                    Apply DSL to diagram
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+            {dslLossy.length ? (
+              <div className="rx-wf-dsl-banner" role="note"
+                data-slot="workflow-dsl-lossy">
+                Lossy sync: {dslLossy.join("; ")}
+              </div>
+            ) : null}
+            {dslContracts.length ? (
+              <div className="rx-wf-dsl-banner" role="note"
+                data-slot="workflow-dsl-contracts-note">
+                {dslContracts.length} contract(s) checked here;
+                publish stores the guard projection only until
+                Wave 3 contract storage/monitoring.
+              </div>
+            ) : null}
+            <DslEditor
+              value={dslSource ?? ""}
+              onChange={(v) => {
+                dslEditedRef.current = true;
+                // Lossy banner describes the decompiled prefill;
+                // once the user edits, it no longer describes
+                // the text (reload re-derives it).
+                setDslLossy([]);
+                setDslSource(v);
+              }}
+              diagnostics={dslDiagnostics}
+              spans={dslSpans}
+              handlers={handlers}
+              params={[
+                ...((draft.params ?? []) as any[]).map((p: any) => ({
+                  name: p.name, type: p.type,
+                })),
+                ...[...(dslSource ?? "").matchAll(
+                  /^\s*param\s+([A-Za-z0-9_-]+)\s*:\s*([A-Za-z_]+)/gm)]
+                  .map((m) => ({ name: m[1], type: m[2] })),
+              ].filter((p, i, all) =>
+                all.findIndex((q) => q.name === p.name) === i)}
+              places={[
+                ...((draft.places ?? []) as any[])
+                  .map((p: any) => p.key as string),
+                ...[...(dslSource ?? "").matchAll(
+                  /^\s*place\s+([A-Za-z0-9_-]+)/gm)]
+                  .map((m) => m[1]),
+              ].filter((p, i, all) => all.indexOf(p) === i)}
+              selectedTransition={selection?.kind === "transition"
+                ? selection.key : null}
+              onCursorTransition={(key) => {
+                if (key && (canvasDef.transitions ?? [])
+                    .some((t: any) => t.key === key)) {
+                  setSelection({ kind: "transition", key });
+                }
+              }}
+            />
+            <p className="hint">
+              Highlighting: CodeMirror StreamLanguage (not a Lezer
+              grammar). Completion: registry handlers, params,
+              places, contract clauses. Lint/compile: server-side.
+              Cursor step highlights the diagram node; diagram
+              selection highlights the step line.
+            </p>
+          </section>
+        ) : null}
 
         {inspectorOpen ? (
           <aside className="rx-wf-inspector" aria-label="Workflow inspector"

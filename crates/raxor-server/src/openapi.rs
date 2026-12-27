@@ -43,6 +43,8 @@ pub fn document() -> Value {
         "/api/v1/workflows/{id}",
         "/api/v1/workflows/{id}/snapshot",
         "/api/v1/workflow-handlers",
+        "/api/v1/workflows/dsl/check",
+        "/api/v1/workflows/dsl/decompile",
         "/api/v1/handler-repos",
         "/api/v1/handler-repos/drafts",
         "/api/v1/handler-repos/{id}",
@@ -353,6 +355,56 @@ pub fn document() -> Value {
                 "200": {"description": "Entry, R5 preview, bundle, handoff instructions"},
                 "404": {"description": "No such entry"},
                 "409": {"description": "Bundle was not fetched at refresh"}
+            }
+        }));
+    }
+    // RSI Wave 2 DSL editor (docs/RSI-PLAN.md §4): the server is
+    // the single DSL validator; neither endpoint saves anything.
+    if let Some(entry) = map
+        .get_mut("/api/v1/workflows/dsl/check")
+        .and_then(|v| v.as_object_mut())
+    {
+        entry.remove("get");
+        entry.insert("post".into(), json!({
+            "summary": "Lint/compile workflow DSL source: parse + compile to template IR + contracts, validate against builtin + owner's current script handlers (auto-pinned copy, as publish), R2 static analysis. Diagnostics carry 1-based line/col (transition source span when known).",
+            "requestBody": {"required": true, "content": {
+                "application/json": {"schema": {
+                    "type": "object", "required": ["source"],
+                    "properties": {
+                        "source": {"type": "string", "maxLength": 262144,
+                            "description": "DSL v1 source (docs/RSI-PLAN.md §2)"}
+                    }}}}},
+            "responses": {
+                "200": {"description": "{ok, diagnostics[{line,col,severity,code,message,transitions?,places?,path?}], name, definition, contracts, source_spans[{transition,line,col}], analysis}; definition null on parse/compile error"},
+                "400": {"description": "Missing/oversized source"},
+                "401": {"description": "Authenticated identity required"},
+                "404": {"description": "Workflows disabled (RAXOR_WORKFLOWS=0)"}
+            }
+        }));
+    }
+    if let Some(entry) = map
+        .get_mut("/api/v1/workflows/dsl/decompile")
+        .and_then(|v| v.as_object_mut())
+    {
+        entry.remove("get");
+        entry.insert("post".into(), json!({
+            "summary": "Decompile a template definition (+ optional contracts sidecar) to canonical net-form DSL text for editor prefill; unrepresentable fields are named in lossy[], never silently dropped",
+            "requestBody": {"required": true, "content": {
+                "application/json": {"schema": {
+                    "type": "object", "required": ["definition"],
+                    "properties": {
+                        "name": {"type": "string",
+                            "description": "Template name; sanitised to a DSL identifier, change reported in lossy[]"},
+                        "definition": {"type": "object",
+                            "description": "raxor.workflow-template.v1 definition"},
+                        "contracts": {"type": "array", "items": {"type": "object"},
+                            "description": "TransitionContract sidecar (raxor.workflow-ir.v1)"}
+                    }}}}},
+            "responses": {
+                "200": {"description": "{source, name, lossy[]}"},
+                "400": {"description": "Missing/oversized/malformed definition or contracts"},
+                "401": {"description": "Authenticated identity required"},
+                "404": {"description": "Workflows disabled (RAXOR_WORKFLOWS=0)"}
             }
         }));
     }

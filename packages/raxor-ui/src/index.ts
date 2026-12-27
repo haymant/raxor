@@ -60,6 +60,11 @@ export {
 
 export { CodeEditor } from "./codeEditor.js";
 export {
+  DslEditor, dslCompletions, dslHoverText, diagnosticRange,
+  stepAtLine, spanForTransition, findStepLine,
+  type DslCheckResult, type DslDiagnostic, type DslSpan,
+} from "./workflowDsl.js";
+export {
   WorkflowAnalysisPanel, analysisSummaryText, findingNodes,
   type AnalysisFinding, type AnalysisReport, type AnalysisSeverity,
 } from "./analysis.js";

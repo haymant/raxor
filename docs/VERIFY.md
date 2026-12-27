@@ -1147,3 +1147,31 @@ LI Mac check (L3, paste back):
    the longest prefill you saw (status-line elapsed), estimated
    input tokens shown, whether the reply completed, and any
    timeout/watchdog message verbatim.
+
+## RSI Wave 2 — DSL editor (2026-12-27, L7)
+
+VM evidence: server API tests `workflow_dsl`, UI unit tests
+`workflowDsl.test.ts`, Playwright `workflow-dsl.spec.ts`.
+LI evidence owed (L7): at your normal Mac window width —
+
+1. ⌘K → Create workflow… → toolbar **Split**. Expected: DSL panel
+   beside the diagram, prefilled with the decompiled draft
+   (net form, highlighted), status "compiles · publishable checks
+   pass", diagram not squeezed to uselessness (collapse the
+   inspector if needed — say if the default split is too busy).
+2. Edit a handler key to `ai.raxor.nip.nope`. Expected: red
+   underline + gutter marker + diagnostic list entry
+   `unknown_handler` at the step line within ~1s; diagram preview
+   retained. Fix it back: diagnostic clears, diagram updates.
+3. Click a transition node: its step line highlights/scrolls in
+   the DSL. Click a step line: the node selects in the diagram.
+4. Type `handler ` after `step x = ` and pause / Ctrl-Space:
+   completion offers registry handler keys; hover a handler key
+   for its spec/pin summary; `effects [` offers effect atoms.
+5. Add a transition on the diagram while Split is open.
+   Expected: "Diagram changed… text is stale" banner; DSL edits
+   check but do not apply until Reload/Apply. Reload normalises
+   to net form and says so.
+6. Paste back: screenshot(s) at your width + anything
+   busy/clipped/dead verbatim. Highlighting is StreamLanguage,
+   not Lezer (labelled in the panel) — say if that matters.

@@ -1421,6 +1421,8 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-wf-canvas { position: relative; flex: 1; min-width: 0; min-height: 0;
   border: 1px solid var(--rx-border); border-radius: 12px;
   overflow: hidden; background: var(--rx-surface); }
+.rx-wf-editor-main:has(.rx-wf-dsl-panel) .rx-wf-canvas {
+  min-width: 240px; }
 .rx-wf-canvas-hint { position: absolute; left: 10px; bottom: 8px;
   z-index: 5; pointer-events: none; }
 .rx-wf-place-label { display: inline-flex; align-items: center; gap: 6px;
@@ -1529,6 +1531,54 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-wf-archived-list li > span { overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
 .rx-wf-status { flex: none; }
+/* DSL editor (RSI Wave 2): panel beside/below the diagram, never a
+   third busy pane by default — Diagram | Split | DSL view toggle. */
+.rx-wf-dsl-panel { flex: 1 1 42%; min-width: 260px; min-height: 0;
+  display: flex; flex-direction: column; gap: 6px;
+  border: 1px solid var(--rx-border); border-radius: 12px;
+  padding: 8px 10px; background: var(--rx-bg); }
+.rx-wf-dsl-panel-full { flex: 1 1 auto; }
+.rx-wf-dsl-head { display: flex; align-items: center; gap: 8px;
+  font-size: 12px; flex-wrap: wrap; }
+.rx-wf-dsl-head strong { font-size: 12.5px; }
+.rx-wf-dsl-status { color: var(--rx-muted); }
+.rx-wf-dsl-status-error { color: #c0392b; font-weight: 600; }
+.rx-wf-dsl-banner { font-size: 11.5px; line-height: 1.4;
+  border: 1px solid var(--rx-border); border-radius: 9px;
+  padding: 6px 9px; background: var(--rx-surface);
+  color: var(--rx-text); display: flex; gap: 8px;
+  align-items: center; flex-wrap: wrap; }
+.rx-dsl-editor-wrap { flex: 1; min-height: 0; display: flex;
+  flex-direction: column; gap: 6px; }
+.rx-dsl-editor { flex: 1; min-height: 180px; }
+.rx-dsl-editor .cm-editor { height: 100%; }
+.cm-line.rx-dsl-selected-line { background:
+  color-mix(in srgb, var(--rx-accent, #4f46e5) 22%, transparent); }
+.rx-dsl-diag { text-decoration: underline wavy; text-underline-offset: 3px; }
+.rx-dsl-diag-error { text-decoration-color: #c0392b; }
+.rx-dsl-diag-warning { text-decoration-color: #b8860b; }
+.rx-dsl-diag-info { text-decoration-color: var(--rx-muted); }
+.rx-dsl-diag-gutter { width: 14px; }
+.rx-dsl-diag-marker { display: inline-flex; align-items: center;
+  justify-content: center; width: 11px; height: 11px;
+  border-radius: 999px; font-size: 8.5px; font-weight: 700;
+  color: #fff; background: var(--rx-muted); margin-top: 3px; }
+.rx-dsl-diag-marker-error { background: #c0392b; }
+.rx-dsl-diag-marker-warning { background: #b8860b; }
+.rx-dsl-diagnostics { margin: 0; padding: 0; list-style: none;
+  display: grid; gap: 3px; max-height: 132px; overflow-y: auto; }
+.rx-dsl-diagnostic { width: 100%; text-align: left; font: inherit;
+  font-size: 11.5px; line-height: 1.35; padding: 4px 8px;
+  border: 1px solid var(--rx-border); border-radius: 8px;
+  background: var(--rx-surface); color: var(--rx-text);
+  cursor: pointer; overflow-wrap: anywhere; }
+.rx-dsl-diagnostic-error { border-color: #c0392b; }
+.rx-dsl-diagnostic-warning { border-color: #b8860b; }
+.rx-dsl-hover { max-width: 360px; padding: 7px 10px; font-size: 12px;
+  line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere;
+  background: var(--rx-bg); color: var(--rx-text);
+  border: 1px solid var(--rx-border); border-radius: 9px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / .25); }
 
 /* Excel-like ribbon: slim header (toggle + New + session + title),
    grouped action blocks below, horizontal overflow. */

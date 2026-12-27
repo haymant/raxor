@@ -1088,17 +1088,39 @@ impl Parser {
             } else if self.eat_kw("map") {
                 let to = self.string()?;
                 self.expect_sym("<-")?;
-                let mapping = match self.peek().tok.clone() {
-                    Tok::Str(_) => Mapping {
-                        to,
-                        from: Some(self.string()?),
-                        literal: None,
-                    },
-                    _ => Mapping {
+                // `map "/to" <- "/from/pointer"` copies a field;
+                // `map "/to" <- literal <value>` sets a literal.
+                // The `literal` keyword (emitted by the decompiler,
+                // Wave 2) disambiguates string literals from
+                // pointers; a bare string that cannot be an RFC
+                // 6901 pointer (not "" and not starting with "/")
+                // is also read as a literal, so pre-Wave-2
+                // decompiled text like `map "/kind" <- "demo"`
+                // round-trips instead of failing validation.
+                let mapping = if self.eat_kw("literal") {
+                    Mapping {
                         to,
                         from: None,
                         literal: Some(self.parse_value()?),
-                    },
+                    }
+                } else {
+                    match self.peek().tok.clone() {
+                        Tok::Str(s) if s.is_empty() || s.starts_with('/') => Mapping {
+                            to,
+                            from: Some(self.string()?),
+                            literal: None,
+                        },
+                        Tok::Str(_) => Mapping {
+                            to,
+                            from: None,
+                            literal: Some(Value::String(self.string()?)),
+                        },
+                        _ => Mapping {
+                            to,
+                            from: None,
+                            literal: Some(self.parse_value()?),
+                        },
+                    }
                 };
                 step.mappings.push(mapping);
             } else if self.eat_kw("pin") {
@@ -2022,13 +2044,14 @@ pub fn decompile(name: &str, def: &TemplateDefinition, contracts: &[TransitionCo
                     Value::String(from.clone())
                 )),
                 (None, Some(lit)) => out.push_str(&format!(
-                    " map {} <- {}",
+                    " map {} <- literal {}",
                     Value::String(m.to.clone()),
                     value_dsl(lit)
                 )),
-                (None, None) => {
-                    out.push_str(&format!(" map {} <- null", Value::String(m.to.clone())))
-                }
+                (None, None) => out.push_str(&format!(
+                    " map {} <- literal null",
+                    Value::String(m.to.clone())
+                )),
             }
         }
         if let Some(pin) = &t.handler_pin {
@@ -2231,6 +2254,34 @@ workflow commentary_episode {
         let cw2 = compile(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
         assert_eq!(cw.definition, cw2.definition);
         assert_eq!(cw.contracts, cw2.contracts);
+    }
+
+    #[test]
+    fn literal_string_mappings_round_trip() {
+        // Wave 2 editor prefill exposed this: the seeded sample
+        // template maps literal "demo", which decompiled to
+        // `map "/kind" <- "demo"` and recompiled as an invalid
+        // from-pointer. Literal mappings now carry the `literal`
+        // keyword; bare non-pointer strings also read as literals.
+        let src = r#"workflow w {
+          seq {
+            step a = handler builtin.map()
+              map "/kind" <- literal "demo"
+              map "/ptr" <- literal "/looks/like/pointer"
+              map "/legacy" <- "bare"
+              map "/copied" <- "/params/name";
+          }
+        }"#;
+        let cw = compile(src).unwrap();
+        let mappings = &cw.definition.transition("a").unwrap().output_mappings;
+        assert_eq!(mappings[0].literal, Some(json!("demo")));
+        assert_eq!(mappings[1].literal, Some(json!("/looks/like/pointer")));
+        assert_eq!(mappings[2].literal, Some(json!("bare")));
+        assert_eq!(mappings[3].from.as_deref(), Some("/params/name"));
+        let text = decompile(&cw.name, &cw.definition, &cw.contracts);
+        assert!(text.contains("map \"/kind\" <- literal \"demo\""), "{text}");
+        let cw2 = compile(&text).unwrap();
+        assert_eq!(cw.definition, cw2.definition);
     }
 
     #[test]
