@@ -1,0 +1,216 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raxor.ai/schemas/raxor-workflow-ir.v1.schema.json",
+  "title": "RAXOR workflow IR v1 (compiled workflow envelope)",
+  "description": "Language-agnostic contract between workflow producers (DSL compiler crates/raxor-workflow/src/dsl.rs, SDK builders sdk/, diagram editor, conversion compiler) and consumers (server publish path, static analysis, editor lint). The embedded definition is the existing raxor.workflow-template.v1 Petri template; contracts are a sidecar until a deliberate template schema revision (docs/RSI-PLAN.md §1, §2.5).",
+  "type": "object",
+  "required": ["schema_version", "name", "definition"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": "raxor.workflow-ir.v1" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "definition": { "$ref": "#/$defs/templateDefinition" },
+    "contracts": {
+      "type": "array",
+      "maxItems": 128,
+      "items": { "$ref": "#/$defs/transitionContract" }
+    }
+  },
+  "$defs": {
+    "paramType": {
+      "enum": ["string", "number", "integer", "boolean", "object", "array", "secret_ref"]
+    },
+    "paramSpec": {
+      "type": "object",
+      "required": ["name", "type"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "type": { "$ref": "#/$defs/paramType" },
+        "required": { "type": "boolean", "default": false },
+        "default": true,
+        "description": { "type": "string" }
+      }
+    },
+    "place": {
+      "type": "object",
+      "required": ["key"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "label": { "type": "string" },
+        "is_start": { "type": "boolean", "default": false },
+        "is_end": { "type": "boolean", "default": false },
+        "color_set": { "type": "string", "description": "Typed-token color (docs/RSI-PLAN.md §5.2), e.g. Source, Claim, Entity, FeatureRow." }
+      }
+    },
+    "guard": {
+      "description": "Typed guard AST (never a source string). Paths are JSON Pointers rooted at /params/ or /tokens/<input-place-key>/. Depth <= 16, nodes <= 128, enforced by template validation.",
+      "oneOf": [
+        { "type": "object", "required": ["op"], "additionalProperties": false,
+          "properties": { "op": { "const": "always" } } },
+        { "type": "object", "required": ["op", "path"], "additionalProperties": false,
+          "properties": { "op": { "const": "exists" }, "path": { "$ref": "#/$defs/guardPath" } } },
+        { "type": "object", "required": ["op", "path", "value"], "additionalProperties": false,
+          "properties": { "op": { "enum": ["eq", "neq"] }, "path": { "$ref": "#/$defs/guardPath" },
+                          "value": { "$ref": "#/$defs/scalar" } } },
+        { "type": "object", "required": ["op", "path", "values"], "additionalProperties": false,
+          "properties": { "op": { "const": "in" }, "path": { "$ref": "#/$defs/guardPath" },
+                          "values": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/scalar" } } } },
+        { "type": "object", "required": ["op", "path", "value"], "additionalProperties": false,
+          "properties": { "op": { "enum": ["gt", "lt"] }, "path": { "$ref": "#/$defs/guardPath" },
+                          "value": { "type": "number" } } },
+        { "type": "object", "required": ["op", "args"], "additionalProperties": false,
+          "properties": { "op": { "enum": ["all_of", "any_of"] },
+                          "args": { "type": "array", "items": { "$ref": "#/$defs/guard" } } } },
+        { "type": "object", "required": ["op", "arg"], "additionalProperties": false,
+          "properties": { "op": { "const": "not" }, "arg": { "$ref": "#/$defs/guard" } } }
+      ]
+    },
+    "guardPath": { "type": "string", "pattern": "^/(params|tokens)(/.*)?$" },
+    "scalar": { "type": ["null", "boolean", "number", "string"] },
+    "contractExpr": {
+      "description": "Same AST shape as guard; requires paths root at /params or /tokens/<place>, ensures paths at /output or /params. Root discipline is checked by producers/validators, not this schema alone.",
+      "oneOf": [
+        { "type": "object", "required": ["op"], "additionalProperties": false,
+          "properties": { "op": { "const": "always" } } },
+        { "type": "object", "required": ["op", "path"], "additionalProperties": false,
+          "properties": { "op": { "const": "exists" }, "path": { "$ref": "#/$defs/contractPath" } } },
+        { "type": "object", "required": ["op", "path", "value"], "additionalProperties": false,
+          "properties": { "op": { "enum": ["eq", "neq"] }, "path": { "$ref": "#/$defs/contractPath" },
+                          "value": { "$ref": "#/$defs/scalar" } } },
+        { "type": "object", "required": ["op", "path", "values"], "additionalProperties": false,
+          "properties": { "op": { "const": "in" }, "path": { "$ref": "#/$defs/contractPath" },
+                          "values": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/scalar" } } } },
+        { "type": "object", "required": ["op", "path", "value"], "additionalProperties": false,
+          "properties": { "op": { "enum": ["gt", "lt"] }, "path": { "$ref": "#/$defs/contractPath" },
+                          "value": { "type": "number" } } },
+        { "type": "object", "required": ["op", "args"], "additionalProperties": false,
+          "properties": { "op": { "enum": ["all_of", "any_of"] },
+                          "args": { "type": "array", "items": { "$ref": "#/$defs/contractExpr" } } } },
+        { "type": "object", "required": ["op", "arg"], "additionalProperties": false,
+          "properties": { "op": { "const": "not" }, "arg": { "$ref": "#/$defs/contractExpr" } } }
+      ]
+    },
+    "contractPath": { "type": "string", "pattern": "^/(params|tokens|output)(/.*)?$" },
+    "effectAtom": {
+      "enum": ["pure", "local_idempotent", "external_non_idempotent",
+               "fs.read", "fs.write", "network", "gpu", "approval"]
+    },
+    "transitionContract": {
+      "type": "object",
+      "required": ["transition"],
+      "additionalProperties": false,
+      "properties": {
+        "transition": { "type": "string", "minLength": 1 },
+        "requires": { "$ref": "#/$defs/contractExpr" },
+        "ensures": { "$ref": "#/$defs/contractExpr" },
+        "effects": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/effectAtom" } }
+      }
+    },
+    "joinPolicy": {
+      "oneOf": [
+        { "type": "object", "required": ["kind"], "additionalProperties": false,
+          "properties": { "kind": { "const": "all" },
+                          "on_failure": { "enum": ["fail", "emit_partial"], "default": "fail" } } },
+        { "type": "object", "required": ["kind"], "additionalProperties": false,
+          "properties": { "kind": { "const": "any" },
+                          "cancel_remaining": { "type": "boolean", "default": false },
+                          "on_all_failed": { "enum": ["fail", "emit_empty"], "default": "fail" } } },
+        { "type": "object", "required": ["kind", "min_count"], "additionalProperties": false,
+          "properties": { "kind": { "const": "quorum" },
+                          "min_count": { "type": "integer", "minimum": 1 },
+                          "cancel_remaining": { "type": "boolean", "default": false },
+                          "on_quorum_unreachable": { "enum": ["fail", "emit_partial"], "default": "fail" } } },
+        { "type": "object", "required": ["kind"], "additionalProperties": false,
+          "properties": { "kind": { "const": "best_effort" },
+                          "deadline_ms": { "type": "integer", "minimum": 0 },
+                          "cancel_remaining": { "type": "boolean", "default": false },
+                          "on_all_failed": { "enum": ["fail", "emit_empty"], "default": "fail" },
+                          "on_deadline_no_success": { "enum": ["fail", "emit_empty"], "default": "fail" } } }
+      ]
+    },
+    "mapping": {
+      "type": "object",
+      "required": ["to"],
+      "additionalProperties": false,
+      "description": "Exactly one of from/literal (enforced by template validation).",
+      "properties": {
+        "to": { "type": "string", "description": "Output JSON Pointer; empty string replaces whole output." },
+        "from": { "type": "string" },
+        "literal": true
+      }
+    },
+    "handlerPin": {
+      "type": "object",
+      "required": ["registry_id", "version", "commit_sha", "source_hash"],
+      "additionalProperties": false,
+      "properties": {
+        "registry_id": { "type": "string" },
+        "version": { "type": "string" },
+        "commit_sha": { "type": "string" },
+        "source_hash": { "type": "string" }
+      }
+    },
+    "transition": {
+      "type": "object",
+      "required": ["key", "handler_key"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "label": { "type": "string" },
+        "handler_key": { "type": "string", "minLength": 1,
+          "description": "Registered handler key, e.g. builtin.map, raxor.agent_task, ai.raxor.nip.extract_claims. raxor.subworkflow is reserved (Wave 4, not yet executable)." },
+        "handler_schema_version": { "type": "integer", "minimum": 1, "default": 1 },
+        "args": { "description": "Handler args object. {\"$param\": \"name\"} is a DSL placeholder for a param reference (executor resolution: Wave 3)." },
+        "guard": { "$ref": "#/$defs/guard" },
+        "join": { "$ref": "#/$defs/joinPolicy" },
+        "retry": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "max_attempts": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1 },
+            "backoff_ms": { "type": "integer", "minimum": 0, "maximum": 60000, "default": 0 }
+          }
+        },
+        "output_mappings": { "type": "array", "items": { "$ref": "#/$defs/mapping" } },
+        "error_place": { "type": "string" },
+        "delay_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
+        "timeout_ms": { "type": "integer", "minimum": 0 },
+        "resources": { "type": "object", "description": "ResourceSpec (template.rs); not representable in DSL v1." },
+        "handler_pin": { "$ref": "#/$defs/handlerPin" }
+      }
+    },
+    "arc": {
+      "type": "object",
+      "required": ["from", "to"],
+      "additionalProperties": false,
+      "description": "Bipartite: place->transition (consume, or read when read=true) or transition->place (produce).",
+      "properties": {
+        "from": { "type": "string" },
+        "to": { "type": "string" },
+        "read": { "type": "boolean", "default": false }
+      }
+    },
+    "templateDefinition": {
+      "type": "object",
+      "required": ["schema_version", "places", "transitions", "arcs"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": "raxor.workflow-template.v1" },
+        "params": { "type": "array", "maxItems": 64, "items": { "$ref": "#/$defs/paramSpec" } },
+        "places": { "type": "array", "minItems": 1, "maxItems": 128, "items": { "$ref": "#/$defs/place" } },
+        "transitions": { "type": "array", "minItems": 1, "maxItems": 128, "items": { "$ref": "#/$defs/transition" } },
+        "arcs": { "type": "array", "maxItems": 512, "items": { "$ref": "#/$defs/arc" } },
+        "bounds": {
+          "type": "object", "additionalProperties": false,
+          "properties": {
+            "max_tokens": { "type": "integer", "minimum": 0, "default": 1024 },
+            "max_dynamic_nodes": { "type": "integer", "minimum": 0, "default": 0 },
+            "max_depth": { "type": "integer", "minimum": 0, "default": 0 }
+          }
+        },
+        "resource_policy": { "type": "object", "description": "ResourcePolicy (template.rs); not representable in DSL v1." }
+      }
+    }
+  }
+}

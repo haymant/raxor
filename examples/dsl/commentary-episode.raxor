@@ -1,0 +1,38 @@
+// Demo skeleton (docs/RSI-DEMO-COMMENTARY.md, docs/RSI-PLAN.md §2.2).
+// Handlers ai.raxor.nip.* are the planned seed family (RSI-PLAN §6);
+// this example compiles to IR today, execution awaits the seed registry.
+workflow commentary_episode {
+  param topic: string required "episode topic / source hint";
+  param style: string = "plain";
+  param tone: string = "measured";
+  param publish: boolean = false;
+
+  seq {
+    step preflight = handler ai.raxor.nip.preflight()
+      effects [local_idempotent];
+    step select = agent_task(profile_id = "default",
+        instruction = "Select one fresh episode; consult used-episodes ledger")
+      ensures exists(output.source_id)
+      effects [external_non_idempotent];
+    step extract = handler ai.raxor.nip.extract_claims(min_tier = "tier1_onnx")
+      ensures exists(output.claims)
+      effects [pure];
+    step review = agent_task(profile_id = "default",
+        instruction = "Verify claims against transcript spans; set tier")
+      requires exists(tokens.after_extract.claims)
+      ensures output.tier == "tier2_llm"
+      effects [external_non_idempotent];
+    parallel {
+      step beats = handler ai.raxor.nip.make_beats() effects [pure];
+      step cover = handler ai.raxor.nip.make_cover() effects [local_idempotent];
+    };
+    choice {
+      when params.publish == true =>
+        step publish_pack = handler ai.raxor.nip.publish_pack()
+          effects [external_non_idempotent, network];
+      else =>
+        step draft_pack = handler builtin.map(set = {draft: true})
+          effects [pure];
+    };
+  }
+}
