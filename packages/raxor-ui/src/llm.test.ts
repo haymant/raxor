@@ -4,7 +4,7 @@ import {
   isLlmProfile, llmDraftError, llmDraftFromProfile,
   llmExecutorFields, llmHealthPayload, llmPresetLabel,
   llmProfileCreatePayload, llmProfileId, normalizeLlmHealth,
-  normalizeLlmPresets,
+  normalizeLlmPresets, resolveContextWindow,
 } from "./llm";
 
 describe("LLM presets", () => {
@@ -71,13 +71,29 @@ describe("LLM health", () => {
   it("normalizes ok/models (strings or {id}) and errors", () => {
     expect(normalizeLlmHealth({
       ok: true, status: 200, models: ["a", { id: "b" }, "a", {}],
-    })).toEqual({ ok: true, status: 200, models: ["a", "b"], error: "" });
+      model_details: [{ id: "a", context_window_tokens: 65536 }, { id: "b" }],
+    })).toEqual({ ok: true, status: 200, models: ["a", "b"],
+      modelContextTokens: { a: 65536 }, error: "" });
     expect(normalizeLlmHealth({
       ok: false, status: 401, models: [], error: "unauthorized",
     })).toEqual({ ok: false, status: 401, models: [],
-      error: "unauthorized" });
+      modelContextTokens: {}, error: "unauthorized" });
     expect(normalizeLlmHealth(null))
-      .toEqual({ ok: false, status: null, models: [], error: "" });
+      .toEqual({ ok: false, status: null, models: [],
+        modelContextTokens: {}, error: "" });
+  });
+  it("context window: profile > provider metadata > 64k default", () => {
+    // LI 2026-12-27: oMLX Qwen context 65536 shown as 128k.
+    expect(resolveContextWindow(
+      { llm_tools_json: { context_window_tokens: 65536 } }, 131072,
+    )).toEqual({ tokens: 65536, source: "profile" });
+    expect(resolveContextWindow(
+      { llm_tools_json: {} }, 65536,
+    )).toEqual({ tokens: 65536, source: "provider" });
+    expect(resolveContextWindow({ llm_tools_json: "{}" }, null))
+      .toEqual({ tokens: 64000, source: "default" });
+    expect(resolveContextWindow(null, null))
+      .toEqual({ tokens: 64000, source: "default" });
   });
 });
 

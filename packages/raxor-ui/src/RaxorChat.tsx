@@ -69,7 +69,8 @@ import {
 } from "./profile.js";
 import {
   EMPTY_LLM_DRAFT, LlmFields, llmDraftError, llmPresetLabel,
-  llmProfileCreatePayload, llmProfileId, type LlmDraft,
+  llmProfileCreatePayload, llmProfileId, normalizeLlmHealth,
+  profileContextWindowTokens, resolveContextWindow, type LlmDraft,
 } from "./llm.js";
 import {
   WorkflowLaunchPanel, coerceParams, paramDefaultValues,
@@ -144,6 +145,7 @@ interface Profile {
   llm_preset?: string | null; llm_base_url?: string | null;
   llm_model?: string | null; llm_api_key_secret_ref?: string | null;
   llm_temperature?: number | null; llm_max_tokens?: number | null;
+  llm_tools_json?: any;
 }
 interface AgentInfo { id: string; name?: string; transport?: string }
 interface ThreadInfo { id: string; title?: string; title_source?: string | null; archived_at?: string | null; created_at?: string; updated_at?: string; primary_workspace_id?: string | null }
@@ -780,6 +782,48 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const acp = mergeAcpState(ctx.acpSeed?.acp ?? ctx.acpSeed ?? {}, liveAcp ?? {});
   const selectedProfile = ctx.profiles.find((p) => p.id === ctx.profileId);
   const selectedIsLlm = isLlmProfile(selectedProfile);
+  // Context-ring limit for direct-LLM profiles: explicit profile
+  // context_window_tokens wins; otherwise provider model metadata
+  // (oMLX /models "context": 65536) via the health endpoint;
+  // otherwise the server default. Never hardcoded 128k
+  // (LI 2026-12-27: Qwen 65536 shown as 128k).
+  const [providerContextTokens, setProviderContextTokens] =
+    useState<number | null>(null);
+  const explicitContext = selectedIsLlm
+    ? profileContextWindowTokens(selectedProfile) : null;
+  useEffect(() => {
+    setProviderContextTokens(null);
+    if (!selectedIsLlm || explicitContext || !selectedProfile?.llm_base_url)
+      return;
+    let live = true;
+    void (async () => {
+      try {
+        const res = await agent.rest("/llm-providers/health", {
+          method: "POST",
+          body: JSON.stringify({
+            base_url: selectedProfile.llm_base_url,
+            ...(selectedProfile.llm_api_key_secret_ref
+              ? { api_key_secret_ref: selectedProfile.llm_api_key_secret_ref }
+              : {}),
+          }),
+        });
+        if (!live || !res.ok) return;
+        const health = normalizeLlmHealth(await res.json());
+        const model = selectedProfile.llm_model ?? "";
+        // oMLX ids use "--" where profile model may use "/".
+        const tokens = health.modelContextTokens[model]
+          ?? health.modelContextTokens[model.replaceAll("/", "--")]
+          ?? health.modelContextTokens[model.replaceAll("--", "/")]
+          ?? null;
+        if (live && tokens) setProviderContextTokens(tokens);
+      } catch { /* ring falls back to server default, labelled */ }
+    })();
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agent, ctx.profileId, selectedIsLlm, explicitContext]);
+  const contextWindow = selectedIsLlm
+    ? resolveContextWindow(selectedProfile, providerContextTokens)
+    : null;
   // A7: approvals from a known subagent render in its task card only.
   const knownSubagents = new Set<string>([
     ...Object.keys((acp as any)?.subagents ?? {}),
@@ -1344,7 +1388,14 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                 onSetConfig={(id, v) => void setConfig(id, v)} />
             )}
             <span className="rx-composer-spacer" />
-            <ContextRing />
+            <ContextRing limit={contextWindow?.tokens}
+              limitSource={contextWindow
+                ? contextWindow.source === "profile"
+                  ? "profile context_window_tokens"
+                  : contextWindow.source === "provider"
+                    ? "provider model metadata"
+                    : "server default (set context_window_tokens on the profile)"
+                : undefined} />
             <ComposerPrimitive.Dictate
               className="rx-icon-btn" aria-label="Dictate" title="Dictate (browser speech recognition)">
               <Mic size={16} />

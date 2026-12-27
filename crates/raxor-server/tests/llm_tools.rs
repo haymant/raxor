@@ -362,6 +362,51 @@ async fn fake_chat(State(shared): State<Shared>, Json(body): Json<Value>) -> Res
                 overflow()
             }
         }
+        // LI 2026-12-27 oMLX shape: tool call as text, orphan
+        // parameter tags + command JSON, finish_reason=stop.
+        "malformed-model" => {
+            if results.is_empty() {
+                text_reply(
+                    &model,
+                    "Let me write all of these files now. \
+                    </parameter> <parameter=timeout> 100000 </parameter> \
+                    </function> </tool_call>\n{\"command\": \"mkdir -p \
+                    made-by-recovery && echo recovered > \
+                    made-by-recovery/ok.txt\"}",
+                    10,
+                    5,
+                )
+            } else {
+                text_reply(&model, "recovery done", 20, 6)
+            }
+        }
+        "malformed-nudge-model" => {
+            if !results.is_empty() {
+                text_reply(&model, "nudge recovery done", 20, 6)
+            } else if body.to_string().contains("Your last reply contained") {
+                tool_reply(
+                    &model,
+                    &[("call_read", "read", json!({"path": "notes.txt"}))],
+                    10,
+                )
+            } else {
+                text_reply(
+                    &model,
+                    "<function=unknown_tool>\
+                    <parameter=path>notes.txt</parameter></function>\
+                    </tool_call>",
+                    10,
+                    5,
+                )
+            }
+        }
+        "malformed-always-model" => text_reply(
+            &model,
+            "<function=unknown_tool><parameter=path>notes.txt\
+             </parameter></function></tool_call>",
+            10,
+            5,
+        ),
         _ => text_reply(&model, "plain reply", 10, 5),
     }
 }
@@ -1434,4 +1479,87 @@ async fn context_overflow_compacts_and_retries_once() {
         .filter(|b| b["model"] == "overflow-always-model")
         .count();
     assert_eq!(bodies, 2, "one overflow + one bounded retry");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn malformed_text_tool_call_recovered_nudged_or_stopped_visibly() {
+    let (app, token, state, dir) = setup().await;
+    let (base_url, _shared) = spawn_fake_provider().await;
+    let (conv, ws) = workspace_conversation(&app, &token, &dir).await;
+
+    // Recoverable (LI's oMLX shape): command JSON + orphan
+    // parameter tags -> structured bash, still approval-gated,
+    // visible recovery note, file actually created.
+    create_profile(
+        &app,
+        &token,
+        "malformed-llm",
+        &base_url,
+        "malformed-model",
+        json!({}),
+    )
+    .await;
+    let handle = chat_spawn(
+        app.clone(),
+        token.clone(),
+        conv.clone(),
+        "run-malformed".into(),
+        "malformed-llm".into(),
+        "write files".into(),
+    );
+    let approval = wait_pending_approval(&state, &conv).await;
+    assert_eq!(approval["capability"], json!("shell.exec"));
+    decide(&app, &token, approval["id"].as_str().unwrap(), "allow_once").await;
+    let raw = handle.await.unwrap();
+    assert!(raw.contains("recovered 1 structured call"), "{raw}");
+    assert!(raw.contains("recovery done"), "{raw}");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("made-by-recovery/ok.txt")).unwrap(),
+        "recovered\n"
+    );
+
+    // Unrepairable once: nudge, model re-emits structured, runs.
+    create_profile(
+        &app,
+        &token,
+        "malformed-nudge-llm",
+        &base_url,
+        "malformed-nudge-model",
+        json!({}),
+    )
+    .await;
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-malformed-nudge",
+        "malformed-nudge-llm",
+        "read notes",
+    )
+    .await;
+    assert!(raw.contains("could not be repaired; asking it"), "{raw}");
+    assert!(raw.contains("nudge recovery done"), "{raw}");
+
+    // Unrepairable repeatedly: bounded nudges, visible resumable
+    // stop — never a quiet exit with nothing executed.
+    create_profile(
+        &app,
+        &token,
+        "malformed-always-llm",
+        &base_url,
+        "malformed-always-model",
+        json!({}),
+    )
+    .await;
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-malformed-always",
+        "malformed-always-llm",
+        "read notes",
+    )
+    .await;
+    assert!(raw.contains("repeatedly emitted"), "{raw}");
+    assert!(raw.contains("raxor.resume"), "{raw}");
 }

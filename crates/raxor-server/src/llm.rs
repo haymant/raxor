@@ -316,6 +316,33 @@ pub async fn health(
     Ok(Json(check_health(&raw_base, secret_ref.as_deref()).await).into_response())
 }
 
+/// Context-window tokens from a provider `/models` entry, across
+/// the field names local servers use (oMLX: `context`, vLLM:
+/// `max_model_len`, llama.cpp: `n_ctx`, others: `context_length`
+/// / `context_window` / `max_context_length`), including nested
+/// `metadata`/`details` objects. None when unreported — never
+/// invent a window.
+pub fn model_context_tokens(model: &Value) -> Option<u64> {
+    const FIELDS: [&str; 8] = [
+        "context_window_tokens",
+        "context_length",
+        "context_window",
+        "max_context_length",
+        "max_model_len",
+        "max_seq_len",
+        "n_ctx",
+        "context",
+    ];
+    for scope in [model, &model["metadata"], &model["details"]] {
+        for field in FIELDS {
+            if let Some(n) = scope[field].as_u64().filter(|n| *n >= 1024) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 pub async fn check_health(raw_base: &str, secret_ref: Option<&str>) -> Value {
     let fail = |status: Option<u16>, base_url: &str, error: String| {
         json!({"ok": false, "status": status, "models": [],
@@ -349,19 +376,33 @@ pub async fn check_health(raw_base: &str, secret_ref: Option<&str>) -> Value {
                     provider_error(status, &text),
                 );
             }
-            let models: Vec<String> = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| {
-                    v["data"].as_array().map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|m| m["id"].as_str().map(str::to_string))
-                            .collect()
-                    })
-                })
+            let parsed = serde_json::from_str::<Value>(&text).ok();
+            let items: Vec<Value> = parsed
+                .as_ref()
+                .and_then(|v| v["data"].as_array().cloned())
                 .unwrap_or_default();
+            let models: Vec<String> = items
+                .iter()
+                .filter_map(|m| m["id"].as_str().map(str::to_string))
+                .collect();
+            // Provider model metadata (oMLX reports e.g.
+            // "context": 65536 per model): surface the context
+            // window so the UI ring/compaction can use the real
+            // value instead of a hardcoded estimate.
+            let model_details: Vec<Value> = items
+                .iter()
+                .filter_map(|m| {
+                    let id = m["id"].as_str()?;
+                    let mut detail = json!({"id": id});
+                    if let Some(ctx) = model_context_tokens(m) {
+                        detail["context_window_tokens"] = json!(ctx);
+                    }
+                    Some(detail)
+                })
+                .collect();
             json!({"ok": true, "status": status.as_u16(),
-                   "models": models, "error": null, "base_url": base_url})
+                   "models": models, "model_details": model_details,
+                   "error": null, "base_url": base_url})
         }
     }
 }
@@ -777,6 +818,29 @@ pub async fn record_llm_usage_ordered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_context_tokens_across_provider_field_names() {
+        // oMLX shape (LI 2026-12-27).
+        assert_eq!(
+            model_context_tokens(&json!({"id": "m", "context": 65536})),
+            Some(65536)
+        );
+        assert_eq!(
+            model_context_tokens(&json!({"id": "m", "max_model_len": 32768})),
+            Some(32768)
+        );
+        assert_eq!(
+            model_context_tokens(&json!({"id": "m", "metadata": {"context_length": 8192}})),
+            Some(8192)
+        );
+        assert_eq!(model_context_tokens(&json!({"id": "m"})), None);
+        assert_eq!(
+            model_context_tokens(&json!({"id": "m", "context": 12})),
+            None,
+            "implausibly small values are not a window"
+        );
+    }
 
     #[test]
     fn base_url_normalization() {

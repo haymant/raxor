@@ -283,8 +283,12 @@ const fmtTokens = (n: number) =>
   n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
 /** Pure ContextDisplay element (ring + label + breakdown), shared by
  *  the composer (live usage) and Petri context-token detail. */
-export function ContextDisplayView({ tokens, limit, real, cost }: {
+export function ContextDisplayView({ tokens, limit, real, cost, limitSource }: {
   tokens: number; limit: number; real?: boolean; cost?: string;
+  /** Where the limit came from when not agent-reported:
+   *  profile context_window_tokens / provider model metadata /
+   *  server default. Shown so a wrong-looking limit is traceable. */
+  limitSource?: string;
 }) {
   const [open, setOpen] = useState(false);
   const frac = Math.min(1, limit > 0 ? tokens / limit : 0);
@@ -317,14 +321,18 @@ export function ContextDisplayView({ tokens, limit, real, cost }: {
           <span>{tokens.toLocaleString()} / {limit.toLocaleString()} tokens ({pct}%)</span>
           <span className="muted">{real
             ? "Agent-reported via usage_update."
-            : "Estimate from thread text; the agent owns the real window."}</span>
+            : `Estimate from thread text; limit from ${limitSource ?? "the agent's real window"}.`}</span>
           {cost ? <span>Session cost: {cost}</span> : null}
         </span>
       ) : null}
     </span>
   );
 }
-export function ContextRing() {
+export function ContextRing({ limit, limitSource }: {
+  /** Resolved context-window limit for direct-LLM profiles
+   *  (profile/provider/default); ACP usage_update still wins. */
+  limit?: number; limitSource?: string;
+} = {}) {
   const acp = useAcpState();
   const usage = acp?.usage;
   const chars = useAuiState((s: any) => {
@@ -339,8 +347,9 @@ export function ContextRing() {
   const cost = usage?.cost
     ? `${usage.cost.currency ?? ""} ${Number(usage.cost.amount ?? 0).toFixed(4)}` : "";
   return <ContextDisplayView real={!!real} cost={cost}
+    limitSource={limitSource}
     tokens={real ? usage.used : Math.round(chars / 4)}
-    limit={real ? usage.size : 128_000} />;
+    limit={real ? usage.size : (limit && limit > 0 ? limit : 64_000)} />;
 }
 
 // ---------- composer: draft restore (per conversation) ----------

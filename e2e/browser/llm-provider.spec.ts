@@ -39,7 +39,9 @@ test.beforeAll(async () => {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({
         object: "list",
-        data: [{ id: MODEL, object: "model", owned_by: "fake" }],
+        // oMLX-style context metadata (LI 2026-12-27: 65536).
+        data: [{ id: MODEL, object: "model", owned_by: "fake",
+          context: 65536 }],
       }));
       return;
     }
@@ -92,6 +94,34 @@ test.beforeAll(async () => {
           } else {
             res.write(frame({ role: "assistant",
               content: "Compaction e2e done" }));
+            res.write(frame({}, "stop"));
+          }
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+        if (String(lastUser).includes("malformedtest")) {
+          // Tool call as text, finish_reason=stop (oMLX Qwen shape).
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache", connection: "keep-alive",
+          });
+          const frame = (delta: any, finish: string | null = null) =>
+            `data: ${JSON.stringify({
+              id: "chatcmpl-fake-malformed", object: "chat.completion.chunk",
+              created: 0, model: MODEL,
+              choices: [{ index: 0, delta, finish_reason: finish }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            })}\n\n`;
+          if (!toolResult) {
+            res.write(frame({ role: "assistant", content:
+              "Let me read it. <function=read>"
+              + "<parameter=path>note.txt</parameter></function>"
+              + "</tool_call>" }));
+            res.write(frame({}, "stop"));
+          } else {
+            res.write(frame({ role: "assistant",
+              content: `Recovered tool result: ${String(toolResult.content).slice(0, 80)}` }));
             res.write(frame({}, "stop"));
           }
           res.write("data: [DONE]\n\n");
@@ -453,6 +483,66 @@ test("structured compaction note + profile limit fields + screenshot",
     await expect(note).toContainText("Next Move");
     await page.screenshot({
       path: join(root, "../your_files/raxor-compaction-2026-12-27.png"),
+      fullPage: true,
+    });
+  });
+
+test("context ring uses provider metadata; malformed tool call recovered",
+  async ({ page }) => {
+    const wsRoot = mkdtempSync(join(tmpdir(), "raxor-pw-malformed-ws-"));
+    writeFileSync(join(wsRoot, "note.txt"), "malformed recovery works\n");
+    // No context_window_tokens on the profile: ring must resolve
+    // 65536 from provider /models metadata, not hardcoded 128k.
+    const created = await fetch(BASE + "/api/v1/profiles", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`,
+        "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "llm-malformed-e2e", name: "Fake LLM malformed",
+        executor_kind: "llm", agent_id: "", llm_preset: "generic",
+        llm_base_url: providerBaseUrl, llm_model: MODEL,
+        approval_policy_id: "default",
+        llm_tools_json: { enabled: true, builtin: ["read"],
+          mcp_servers: [] },
+      }),
+    });
+    expect(created.ok).toBeTruthy();
+
+    await page.goto("/");
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toBeVisible();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+    const dlg = await openDialog(page, "ACP service");
+    await dlg.getByLabel("Profile", { exact: true })
+      .selectOption("llm-malformed-e2e");
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+
+    const ring = page.locator('[data-slot="context-display"] button');
+    await ring.click();
+    const breakdown = page.locator(".rx-context-breakdown");
+    await expect(breakdown).toContainText("65,536", { timeout: 15_000 });
+    await expect(breakdown).toContainText("provider model metadata");
+    await expect(breakdown).not.toContainText("128,000");
+    await ring.click();
+
+    await openDialog(page, "Workspace");
+    await page.getByLabel("Workspace root path").fill(wsRoot);
+    await page.getByRole("button", { name: "Register workspace" }).click();
+    await page.getByRole("button", { name: "Close Workspace", exact: true })
+      .click().catch(() => undefined);
+
+    await page.getByPlaceholder(/Send a message/)
+      .fill("malformedtest read note.txt");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByText(/Recovered tool result:.*malformed recovery/))
+      .toBeVisible({ timeout: 20_000 });
+    await expect(page.getByText(/recovered 1 structured call/))
+      .toBeVisible();
+    await page.screenshot({
+      path: join(root, "../your_files/raxor-context-malformed-2026-12-27.png"),
       fullPage: true,
     });
   });

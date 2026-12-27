@@ -162,6 +162,35 @@ export function isLlmProfile(profile: any): boolean {
   return profile?.executor_kind === "llm";
 }
 
+/** Server default when neither profile nor provider reports a
+ *  window (llm_tools.rs ToolsConfig::default). */
+export const DEFAULT_CONTEXT_WINDOW_TOKENS = 64_000;
+
+/** Explicit profile context_window_tokens, or null when unset. */
+export function profileContextWindowTokens(profile: any): number | null {
+  let tools: any = profile?.llm_tools_json;
+  if (typeof tools === "string") {
+    try { tools = JSON.parse(tools); } catch { tools = null; }
+  }
+  const n = Number(tools?.context_window_tokens);
+  return Number.isFinite(n) && n >= 1024 ? Math.floor(n) : null;
+}
+
+export type ContextWindowSource = "profile" | "provider" | "default";
+
+/** Context-ring limit resolution: explicit profile value wins,
+ *  then provider model metadata (e.g. oMLX "context": 65536),
+ *  then the server default. Never a hardcoded 128k. */
+export function resolveContextWindow(
+  profile: any, providerTokens?: number | null,
+): { tokens: number; source: ContextWindowSource } {
+  const fromProfile = profileContextWindowTokens(profile);
+  if (fromProfile) return { tokens: fromProfile, source: "profile" };
+  if (providerTokens && providerTokens >= 1024)
+    return { tokens: Math.floor(providerTokens), source: "provider" };
+  return { tokens: DEFAULT_CONTEXT_WINDOW_TOKENS, source: "default" };
+}
+
 /** Selecting a preset fills base_url (and the default model when the
  *  model is blank or still the previous preset's default). */
 export function applyLlmPreset(
@@ -193,6 +222,9 @@ export interface LlmHealth {
   ok: boolean;
   status: number | null;
   models: string[];
+  /** Provider-reported context window per model id, when the
+   *  server's /models metadata carries one (oMLX "context"). */
+  modelContextTokens: Record<string, number>;
   error: string;
 }
 
@@ -203,10 +235,17 @@ export function normalizeLlmHealth(data: any): LlmHealth {
     .map((m: any) => typeof m === "string" ? m
       : typeof m?.id === "string" ? m.id : "")
     .filter(Boolean);
+  const modelContextTokens: Record<string, number> = {};
+  for (const d of Array.isArray(data?.model_details) ? data.model_details : []) {
+    const n = Number(d?.context_window_tokens);
+    if (typeof d?.id === "string" && Number.isFinite(n) && n >= 1024)
+      modelContextTokens[d.id] = Math.floor(n);
+  }
   return {
     ok: data?.ok === true,
     status: typeof data?.status === "number" ? data.status : null,
     models: [...new Set<string>(models)],
+    modelContextTokens,
     error: typeof data?.error === "string" ? data.error : "",
   };
 }
@@ -383,12 +422,23 @@ export function LlmFields({ rest, value, onChange }: {
         result.error = `health check failed (${r.status})`;
       if (!r.ok) result.ok = false;
       setHealth(result);
-      // First reported model fills a blank model field.
+      // First reported model fills a blank model field; provider-
+      // reported context window fills a blank profile field (oMLX
+      // "context": 65536), so ring + compaction use the real
+      // window without hand-copying it. One patch: set() merges
+      // over the stale draft closure.
+      const model = value.model.trim() || result.models[0] || "";
+      const ctx = result.modelContextTokens[model]
+        ?? result.modelContextTokens[model.replaceAll("/", "--")];
+      const patch: Partial<LlmDraft> = {};
       if (result.ok && result.models.length && !value.model.trim())
-        set({ model: result.models[0] });
+        patch.model = result.models[0];
+      if (result.ok && ctx && !value.contextWindowTokens.trim())
+        patch.contextWindowTokens = String(ctx);
+      if (Object.keys(patch).length) set(patch);
     } catch (e: any) {
       setHealth({ ok: false, status: null, models: [],
-        error: e?.message ?? String(e) });
+        modelContextTokens: {}, error: e?.message ?? String(e) });
     } finally {
       setTesting(false);
     }

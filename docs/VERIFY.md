@@ -1023,3 +1023,15 @@ a usable structured summary, and Continue resumes after a limit
 stop. Paste back: profile limits used, turns reached, compaction
 detail line, and whether the summary preserved objective/files/
 next move.
+
+Context ring + malformed tool calls (2026-12-27): with an oMLX
+profile whose model reports `"context": 65536` and no explicit
+profile `context_window_tokens`, the composer ring breakdown must
+show 65,536 / "provider model metadata" (not 128,000); setting the
+profile field overrides it ("profile context_window_tokens").
+If the model emits a tool call as text (`<function=…>
+<parameter=…>` / command JSON, finish_reason=stop), expect a
+visible "recovered … structured call(s)" note and the tool
+actually running (approval gate still applies), or a bounded
+nudge / resumable stop — never a quiet exit. Paste back: ring
+breakdown line + any recovery note.

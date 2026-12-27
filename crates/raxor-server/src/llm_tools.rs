@@ -2635,6 +2635,247 @@ pub async fn maybe_compact_structured_with(
     })
 }
 
+// ---------- malformed tool-call recovery ----------
+// Some local models (oMLX/MLX-LM served Qwen etc.) emit the tool
+// call as plain text with finish_reason=stop instead of structured
+// tool_calls: `<function=bash><parameter=command>…</parameter>
+// </function></tool_call>`, orphan `</parameter>` tags plus a
+// `{"command": …}` JSON blob, `<invoke name=…>`, or a JSON
+// {"name":…,"arguments":{…}}. Unrecovered, the turn exits quietly
+// and nothing runs (LI 2026-12-27). Detect, repair what is
+// unambiguous, otherwise nudge the model to re-emit structured —
+// bounded, always with a visible note, never a silent exit.
+
+/// Tool-call-like markup in assistant text (not a structured call).
+pub fn looks_like_malformed_tool_call(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    [
+        "<tool_call",
+        "</tool_call>",
+        "<function=",
+        "<function ",
+        "</function>",
+        "<parameter=",
+        "<parameter ",
+        "</parameter>",
+        "<invoke ",
+        "</invoke>",
+        "[tool_call]",
+        "<|tool_call|>",
+    ]
+    .iter()
+    .any(|marker| t.contains(marker))
+        || (t.contains("\"command\"") && t.contains('{') && t.contains('}'))
+}
+
+/// Extract `<parameter=key>value</parameter>` and
+/// `<parameter name="key">value</parameter>` pairs.
+fn extract_parameters(text: &str) -> Vec<(String, String)> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<parameter") {
+        let start = pos + rel;
+        let Some(gt_rel) = text[start..].find('>') else {
+            break;
+        };
+        let tag = &text[start..start + gt_rel];
+        let key = tag
+            .split_once('=')
+            .map(|(_, rest)| {
+                rest.trim()
+                    .trim_matches(['"', '\''])
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(['"', '\''])
+                    .to_string()
+            })
+            .unwrap_or_default();
+        let value_start = start + gt_rel + 1;
+        let value_end = lower[value_start..]
+            .find("</parameter>")
+            .map(|i| value_start + i)
+            .unwrap_or(text.len());
+        if !key.is_empty() {
+            out.push((key, text[value_start..value_end].trim().to_string()));
+        }
+        pos = value_end;
+    }
+    out
+}
+
+fn coerce_param_value(raw: &str) -> Value {
+    let trimmed = raw.trim();
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return json!(n);
+    }
+    if let Ok(n) = trimmed.parse::<f64>() {
+        if trimmed.chars().any(|c| c.is_ascii_digit()) {
+            return json!(n);
+        }
+    }
+    match trimmed {
+        "true" => json!(true),
+        "false" => json!(false),
+        _ => serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .filter(|v| v.is_object() || v.is_array())
+            .unwrap_or_else(|| json!(trimmed)),
+    }
+}
+
+/// First balanced `{…}` JSON object in `text` that parses.
+fn first_json_object(text: &str) -> Option<Value> {
+    let bytes = text.as_bytes();
+    for start in 0..bytes.len() {
+        if bytes[start] != b'{' {
+            continue;
+        }
+        let (mut depth, mut in_str, mut esc) = (0i32, false, false);
+        for end in start..bytes.len() {
+            let b = bytes[end];
+            if esc {
+                esc = false;
+                continue;
+            }
+            match b {
+                b'\\' if in_str => esc = true,
+                b'"' => in_str = !in_str,
+                b'{' if !in_str => depth += 1,
+                b'}' if !in_str => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if let Ok(v) = serde_json::from_str::<Value>(&text[start..=end]) {
+                            if v.is_object() {
+                                return Some(v);
+                            }
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+/// Repair malformed tool-call text into structured calls. Only
+/// unambiguous shapes whose tool name is actually available;
+/// anything else returns None and the caller nudges the model.
+pub fn recover_malformed_tool_calls(text: &str, available: &[String]) -> Option<Vec<LlmToolCall>> {
+    let has = |name: &str| available.iter().any(|a| a == name);
+    let params = extract_parameters(text);
+    let lower = text.to_ascii_lowercase();
+
+    // <function=name>…</function> / <function name="name"> /
+    // <invoke name="name">…</invoke>
+    for marker in ["<function=", "<function ", "<invoke "] {
+        if let Some(rel) = lower.find(marker) {
+            let rest = &text[rel + marker.len()..];
+            let name: String = rest
+                .trim_start()
+                .trim_start_matches("name=")
+                .trim_start_matches(['"', '\''])
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if has(&name) && !params.is_empty() {
+                let mut args = serde_json::Map::new();
+                for (k, v) in &params {
+                    // bash timeout parameter is milliseconds in the
+                    // wild (LI's model: <parameter=timeout>100000).
+                    let key = if name == "bash" && k == "timeout" {
+                        "timeout_ms"
+                    } else {
+                        k.as_str()
+                    };
+                    args.insert(key.to_string(), coerce_param_value(v));
+                }
+                return Some(vec![LlmToolCall {
+                    id: "recovered-1".into(),
+                    name,
+                    arguments: Value::Object(args).to_string(),
+                }]);
+            }
+        }
+    }
+
+    // JSON shapes: {"name"|"tool": …, "arguments"|"parameters": {…}}
+    // or a bare {"command": …} (bash), possibly beside orphan
+    // parameter tags carrying e.g. timeout.
+    if let Some(obj) = first_json_object(text) {
+        let name = obj["name"]
+            .as_str()
+            .or_else(|| obj["tool"].as_str())
+            .map(str::to_string);
+        if let Some(name) = name {
+            if has(&name) {
+                let args = obj
+                    .get("arguments")
+                    .or_else(|| obj.get("parameters"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let args = if let Some(s) = args.as_str() {
+                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                } else {
+                    args
+                };
+                if args.is_object() {
+                    return Some(vec![LlmToolCall {
+                        id: "recovered-1".into(),
+                        name,
+                        arguments: args.to_string(),
+                    }]);
+                }
+            }
+            return None;
+        }
+        if let Some(command) = obj["command"].as_str() {
+            if has("bash") && !command.trim().is_empty() {
+                let mut args = serde_json::Map::new();
+                args.insert("command".into(), json!(command));
+                if let Some(t) = obj.get("timeout_ms").or_else(|| obj.get("timeout")) {
+                    args.insert("timeout_ms".into(), t.clone());
+                } else if let Some((_, v)) = params
+                    .iter()
+                    .find(|(k, _)| k == "timeout" || k == "timeout_ms")
+                {
+                    args.insert("timeout_ms".into(), coerce_param_value(v));
+                }
+                return Some(vec![LlmToolCall {
+                    id: "recovered-1".into(),
+                    name: "bash".into(),
+                    arguments: Value::Object(args).to_string(),
+                }]);
+            }
+        }
+    }
+
+    // Orphan parameters only, with a command parameter -> bash.
+    if has("bash") {
+        if let Some((_, command)) = params.iter().find(|(k, _)| k == "command") {
+            if !command.trim().is_empty() {
+                let mut args = serde_json::Map::new();
+                args.insert("command".into(), json!(command));
+                if let Some((_, v)) = params
+                    .iter()
+                    .find(|(k, _)| k == "timeout" || k == "timeout_ms")
+                {
+                    args.insert("timeout_ms".into(), coerce_param_value(v));
+                }
+                return Some(vec![LlmToolCall {
+                    id: "recovered-1".into(),
+                    name: "bash".into(),
+                    arguments: Value::Object(args).to_string(),
+                }]);
+            }
+        }
+    }
+    None
+}
+
 // ---------- the loop ----------
 
 #[derive(Debug, Clone)]
@@ -2911,7 +3152,9 @@ pub async fn run_loop(
             "[raxor tools] You can call tools: {}. {root_note} Read-only tools run \
              immediately; mutating, shell, and MCP tools may require user approval — \
              a denied call returns an error result, adapt instead of retrying it \
-             unchanged.",
+             unchanged. Always emit tool calls through the structured tool-calling \
+             interface — never as text, XML tags (<function>/<parameter>), or JSON \
+             in your reply; text tool calls do not execute.",
             ctx.prepared.tool_names().join(", ")
         );
         let insert_at = if messages
@@ -2947,6 +3190,8 @@ pub async fn run_loop(
     // result signatures, and consecutive all-error tool turns.
     let mut call_signatures: HashMap<String, usize> = HashMap::new();
     let mut error_turn_streak = 0usize;
+    // Malformed (text) tool-call recovery nudges, bounded.
+    let mut malformed_nudges = 0usize;
     let max_turns = ctx.tools_cfg.max_turns;
     for turn in 1..=max_turns {
         if ctx.cancel.load(Ordering::SeqCst) {
@@ -3011,7 +3256,7 @@ pub async fn run_loop(
         let mut attempt = 0usize;
         let mut overflow_retried = false;
         let mut request_message_chars: usize;
-        let (usage, finish_reason, model, tool_calls): TurnDone = loop {
+        let (usage, finish_reason, model, mut tool_calls): TurnDone = loop {
             request_message_chars = estimate_context_chars(&messages);
             let (mut stream_rx, handle) =
                 crate::llm::stream_chat_with_tools(&ctx.cfg, messages.clone(), tools.clone())
@@ -3160,6 +3405,71 @@ pub async fn run_loop(
         }
         outcome.finish_reason = finish_reason;
         outcome.text.push_str(&turn_text);
+        // Malformed tool call as text (finish_reason=stop, no
+        // structured calls): repair unambiguous shapes and run
+        // them; otherwise nudge the model to re-emit structured,
+        // bounded. Never exit quietly with nothing executed.
+        if tool_calls.is_empty() && tools_offered && looks_like_malformed_tool_call(&turn_text) {
+            match recover_malformed_tool_calls(&turn_text, &ctx.prepared.tool_names()) {
+                Some(recovered) => {
+                    let _ = events
+                        .send(LoopEvent::Retry {
+                            turn,
+                            attempt: malformed_nudges + 1,
+                            detail: format!(
+                                "model emitted a malformed tool call as text at turn \
+                                 {turn}; recovered {} structured call(s) ({}) and \
+                                 executing them",
+                                recovered.len(),
+                                recovered
+                                    .iter()
+                                    .map(|c| c.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        })
+                        .await;
+                    tool_calls = recovered;
+                }
+                None if malformed_nudges < 2 && turn < max_turns => {
+                    malformed_nudges += 1;
+                    let _ = events
+                        .send(LoopEvent::Retry {
+                            turn,
+                            attempt: malformed_nudges,
+                            detail: format!(
+                                "model emitted a malformed tool call as text at turn \
+                                 {turn} that could not be repaired; asking it to \
+                                 re-emit a structured tool call (nudge \
+                                 {malformed_nudges}/2)"
+                            ),
+                        })
+                        .await;
+                    messages.push(json!({
+                        "role": "assistant", "content": turn_text,
+                    }));
+                    messages.push(json!({
+                        "role": "user",
+                        "content": "[raxor] Your last reply contained a tool call \
+                            written as text/XML/JSON, which does not execute. \
+                            Re-emit it now using the structured tool-calling \
+                            interface only (available tools: ".to_string()
+                            + &ctx.prepared.tool_names().join(", ")
+                            + "). Do not repeat the text form.",
+                    }));
+                    continue;
+                }
+                None => {
+                    return Err(LoopError::IterationCap(format!(
+                        "Stopped at turn {turn}: the model repeatedly emitted \
+                         tool calls as text that could not be repaired, so \
+                         nothing was executed. Send \"continue\" to resume, or \
+                         try a model/profile with reliable structured tool \
+                         calling."
+                    )));
+                }
+            }
+        }
         if tool_calls.is_empty() {
             outcome.usage = aggregate_usage(&usage_turns);
             return Ok(outcome);
@@ -3507,6 +3817,61 @@ async fn execute_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_tool_call_shapes_recovered_or_rejected() {
+        let avail: Vec<String> = ["read", "write", "bash"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // <function=name> with parameters; bash timeout -> timeout_ms.
+        let calls = recover_malformed_tool_calls(
+            "<function=bash><parameter=command>mkdir -p x</parameter>\
+             <parameter=timeout>100000</parameter></function></tool_call>",
+            &avail,
+        )
+        .unwrap();
+        assert_eq!(calls[0].name, "bash");
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["command"], json!("mkdir -p x"));
+        assert_eq!(args["timeout_ms"], json!(100000));
+        // LI's orphan-tag + command-JSON shape.
+        let calls = recover_malformed_tool_calls(
+            "Let me write files. </parameter> <parameter=timeout> 100000 \
+             </parameter> </function> </tool_call>\n{\"command\": \"cd x && \
+             mkdir -p src\"}",
+            &avail,
+        )
+        .unwrap();
+        assert_eq!(calls[0].name, "bash");
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["timeout_ms"], json!(100000));
+        // <invoke> + JSON name/arguments shapes.
+        let calls = recover_malformed_tool_calls(
+            "<invoke name=\"read\"><parameter name=\"path\">a.txt</parameter></invoke>",
+            &avail,
+        )
+        .unwrap();
+        assert_eq!(calls[0].name, "read");
+        let calls = recover_malformed_tool_calls(
+            "<tool_call>{\"name\": \"write\", \"arguments\": \
+             {\"path\": \"a.txt\", \"content\": \"hi\"}}</tool_call>",
+            &avail,
+        )
+        .unwrap();
+        assert_eq!(calls[0].name, "write");
+        // Unknown tool / plain prose: not recovered (caller nudges
+        // only when markup is present; prose never triggers).
+        assert!(recover_malformed_tool_calls(
+            "<function=fly><parameter=x>1</parameter></function>",
+            &avail,
+        )
+        .is_none());
+        assert!(!looks_like_malformed_tool_call(
+            "I will write the files in batches now."
+        ));
+        assert!(looks_like_malformed_tool_call("done </parameter>"));
+    }
 
     #[test]
     fn tools_config_defaults_and_validation() {
