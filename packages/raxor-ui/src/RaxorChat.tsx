@@ -26,8 +26,8 @@ import {
 import { useAui, useAuiState } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
-  Activity, Archive, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
-  ChevronRight, Copy, Download, Ellipsis, FolderGit2, History, ListPlus,
+  Activity, Archive, Ban, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
+  ChevronRight, Compass, Copy, Download, Ellipsis, FolderGit2, History, ListPlus,
   BookMarked, BrainCircuit, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Package, Paperclip, PlugZap, Plus, RefreshCw,
   PanelTopClose, PanelTopOpen, PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
   Server, Store, Workflow as WorkflowIcon, Wrench, X,
@@ -258,11 +258,29 @@ function MessageView() {
   // Finish clears it (not running); it is never persisted.
   // Rendered once below the parts (data parts carry no index to
   // dedupe by), so identical heartbeats can never stack.
+  // Cancelled/incomplete turn: animated dots must stop and show a
+  // static cancelled icon instead (LI 2026-12-28 screenshot: the
+  // three-dot indicator + prefill row kept moving after cancel).
+  const messageStatus = useAuiState((st: any) => {
+    const msgs = st.thread?.messages ?? [];
+    const mine = msgs.find((m: any) => m.id === st.message?.id)
+      ?? st.message;
+    const status = mine?.status ?? st.message?.status ?? {};
+    return `${status.type ?? ""}|${status.reason ?? ""}`;
+  });
+  const [statusType, statusReason] = messageStatus.split("|");
+  const turnCancelled = statusType === "incomplete"
+    && (statusReason === "cancelled" || statusReason === "canceled");
+  const turnIncomplete = statusType === "incomplete";
   const visiblePrefillKey = useAuiState((st: any) => {
     const msgs = st.thread?.messages ?? [];
     const mine = msgs.find((m: any) => m.id === st.message?.id)
       ?? st.message;
-    const idx = visiblePrefillIndex(mine?.content, !!st.thread?.isRunning);
+    const status = mine?.status ?? {};
+    const cancelled = status.type === "incomplete"
+      && (status.reason === "cancelled" || status.reason === "canceled");
+    const idx = visiblePrefillIndex(mine?.content,
+      !!st.thread?.isRunning || cancelled);
     return idx >= 0 ? JSON.stringify(mine.content[idx]?.data ?? {}) : "";
   });
   const saveEdit = () => {
@@ -491,6 +509,16 @@ function MessageView() {
                   // inline (they would stack); the latest one is
                   // shown once below the parts while streaming.
                   if (part.name === "raxor.prefill") return null;
+                  if (part.name === "raxor.steer")
+                    return <div className="rx-approval-note rx-steer-applied"
+                      role="note" data-slot="steer-note">
+                      {part.data?.applied === false
+                        ? (part.data?.detail
+                          ?? "Steering message was not applied")
+                        : <>Steered{part.data?.turn
+                            ? ` at turn ${part.data.turn}` : ""}:{" "}
+                            <span dir="auto">{part.data?.text ?? ""}</span></>}
+                    </div>;
                   if (part.name === "raxor.retry")
                     return <div className="rx-approval-note" role="note"
                       data-slot="retry-note">
@@ -528,6 +556,15 @@ function MessageView() {
                   if (String(part.name ?? "").startsWith("raxor.")) return null;
                   return <DataPartView name={part.name} data={part.data} />;
                 case "indicator":
+                  if (statusType === "complete") return null;
+                  if (turnCancelled || turnIncomplete || !isRunning)
+                    return <div className="rx-typing rx-cancelled-status"
+                      role="status" data-slot="cancelled-indicator"
+                      aria-label={turnCancelled
+                        ? "Turn cancelled" : "Turn ended"}>
+                      <Ban size={14} aria-hidden />
+                      <span>{turnCancelled ? "Cancelled" : "Ended"}</span>
+                    </div>;
                   return <div className="rx-typing" aria-label="Agent is working">
                     <span className="rx-typing-dots" aria-hidden><i /><i /><i /></span>
                   </div>;
@@ -537,7 +574,8 @@ function MessageView() {
             }}
           </MessagePrimitive.GroupedParts>
           {visiblePrefillKey ? (
-            <PrefillStatusView data={JSON.parse(visiblePrefillKey)} />
+            <PrefillStatusView data={JSON.parse(visiblePrefillKey)}
+              cancelled={turnCancelled} />
           ) : null}
           <MessagePrimitive.Error>
             <ErrorPrimitive.Root className="rx-error">
@@ -796,7 +834,9 @@ function QueueAwareComposerInput({ workflow = false, llm = false }: {
       className="rx-composer-input"
       dir="auto"
       placeholder={isRunning
-        ? "Queue a follow-up… (sends when run finishes)"
+        ? llm
+          ? "Queue or Steer a follow-up… (Steer injects at next turn boundary)"
+          : "Queue a follow-up… (sends when run finishes)"
         : workflow
           ? "Send a prompt to run the workflow…"
           : llm
@@ -899,6 +939,80 @@ function QueueDrainOnSettle() {
   return null;
 }
 
+export interface SteerChip {
+  id: string;
+  text: string;
+  status: "pending" | "error";
+  detail?: string;
+}
+
+/** Steer v1 (direct LLM only): inject the composer text into the
+ *  running loop at its next turn boundary instead of queueing it
+ *  as the next prompt. Never aborts a running tool/provider call.
+ *  ACP/workflow profiles get no steer button (queue + note). */
+function SteerButton({ agent, conversationId, onChip, onClear }: {
+  agent: RaxorHttpAgent;
+  conversationId: string;
+  onChip: (chip: SteerChip) => void;
+  onClear: () => void;
+}) {
+  const aui = useAui();
+  const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
+  const composerText = useAuiState((st: any) =>
+    String(st.composer?.text ?? st.thread?.composer?.text ?? ""));
+  const wasRunning = useRef(false);
+  useEffect(() => {
+    if (wasRunning.current && !isRunning) onClear();
+    wasRunning.current = isRunning;
+  }, [isRunning, onClear]);
+  if (!isRunning) return null;
+  const text = composerText.trim();
+  return (
+    <button type="button" className="rx-send rx-send-queue rx-send-steer"
+      data-slot="steer-button"
+      aria-label="Steer message"
+      title="Steer (injects at the next turn boundary; running tool is not aborted)"
+      disabled={!text}
+      onClick={() => {
+        if (!text) return;
+        try { (aui as any).thread.composer().setText(""); } catch { /* noop */ }
+        const chipId = `steer-${Date.now()}`;
+        onChip({ id: chipId, text, status: "pending" });
+        void (async () => {
+          try {
+            const res = await agent.rest(
+              `/conversations/${encodeURIComponent(conversationId)}/steer`,
+              { method: "POST", body: JSON.stringify({ text }) });
+            if (!res.ok) {
+              const body = await res.json().catch(() => ({}));
+              onChip({ id: chipId, text, status: "error",
+                detail: body?.error?.message ?? body?.message
+                  ?? `steer refused (${res.status}) — queue it instead` });
+            }
+          } catch {
+            onChip({ id: chipId, text, status: "error",
+              detail: "steer request failed — queue it instead" });
+          }
+        })();
+      }}>
+      <Compass size={15} /><span>Steer</span>
+    </button>
+  );
+}
+
+/** ACP/workflow while running: no steer channel, queue only. */
+function SteerUnavailableNote() {
+  const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
+  if (!isRunning) return null;
+  return (
+    <div className="rx-steer-note" data-slot="steer-unavailable-note"
+      role="note">
+      Steer is direct-LLM only — ACP/workflow messages queue and
+      send when the run finishes.
+    </div>
+  );
+}
+
 function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const liveAcp = ctx.liveAcp;
   const { requestConfirm, confirmCard } = useFrontendToolConfirms();
@@ -908,6 +1022,17 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
     useState<boolean | null>(null);
   useEffect(() => { setWorkflowParamsOpen(null); }, [ctx.profileId]);
   const composerRef = useRef<((text: string) => void) | null>(null);
+  const [steerChips, setSteerChips] = useState<SteerChip[]>([]);
+  const upsertSteerChip = useCallback((chip: SteerChip) => {
+    setSteerChips((prev) => {
+      const i = prev.findIndex((c) => c.id === chip.id);
+      if (i < 0) return [...prev, chip];
+      const next = [...prev];
+      next[i] = chip;
+      return next;
+    });
+  }, []);
+  const clearSteerChips = useCallback(() => setSteerChips([]), []);
   const registerComposer = ctx.onRegisterComposer;
   useEffect(() => {
     registerComposer((text) => composerRef.current?.(text));
@@ -1131,13 +1256,10 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
     // settles; chips below render it with a cancel. A user cancel
     // (Stop/Escape) settles too and drains the queue the same way —
     // upstream pauses it instead, so QueueDrainOnSettle re-arms it.
-    // Steer/inject is
-    // NOT offered: ACP as negotiated here advertises no steer
-    // capability (initialize agentCapabilities carries no steer flag
-    // and there is no mid-prompt inject method), so faking one would
-    // silently interrupt the agent. If an agent ever advertises a
-    // steer channel, gate a steer control on that advertisement —
-    // see docs/WAVES.md B1 / DECISIONS.md.
+    // Steer v1 (2026-12-28): direct-LLM profiles additionally
+    // offer Steer (inject at next turn boundary, SteerButton).
+    // ACP as negotiated here advertises no steer capability, so
+    // ACP/workflow keep queue only, with a visible note.
     unstable_enableMessageQueue: true,
     adapters: {
       attachments: new ArtifactAttachmentAdapter(agent, ctx.conversationId) as any,
@@ -1390,6 +1512,25 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             </ComposerPrimitive.TriggerPopover>
           {/* B1: queued-while-streaming chips, oldest first; each
               cancellable until the runtime auto-sends it. */}
+          {steerChips.length ? (
+            <div className="rx-queued" aria-label="Steering messages">
+              {steerChips.map((chip) => (
+                <span key={chip.id} className="rx-queued-chip rx-steer-chip"
+                  data-slot="steer-chip" data-status={chip.status}>
+                  <span className="rx-queued-label">
+                    {chip.status === "error" ? "Steer failed" : "Steering"}
+                  </span>
+                  <span className="rx-queued-text" dir="auto">{chip.text}</span>
+                  <span className="muted">
+                    {chip.status === "error"
+                      ? chip.detail
+                      : "applies at next turn boundary"}
+                  </span>
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {!selectedIsLlm ? <SteerUnavailableNote /> : null}
           <div className="rx-queued" aria-label="Queued messages">
             <ComposerPrimitive.Queue>
               {({ queueItem }: any) => (
@@ -1553,6 +1694,11 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                 Stop stays available beside it. Visible "Queue" label
                 (icon+text pill), not tooltip-only — LI 2026-12-25. */}
             <ThreadPrimitive.If running>
+              {selectedIsLlm ? (
+                <SteerButton agent={agent}
+                  conversationId={ctx.conversationId}
+                  onChip={upsertSteerChip} onClear={clearSteerChips} />
+              ) : null}
               <ComposerPrimitive.Send className="rx-send rx-send-queue" aria-label="Queue message"
                 title="Queue (sends when the current run finishes)">
                 <ListPlus size={15} /><span>Queue</span>

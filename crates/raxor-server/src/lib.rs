@@ -135,6 +135,12 @@ pub struct AppState {
     /// lifecycle state is in service_instances; this only holds
     /// the stop handle for children of this process.
     pub services: services::ServiceRegistry,
+    /// Steer v1: live direct-LLM runs by conversation id ->
+    /// (run_id, inbox). Only the LLM chat leg registers; ACP /
+    /// workflow conversations have no entry and steer is refused
+    /// with a queue note.
+    pub llm_steer:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, (String, llm_tools::SteerInbox)>>>,
 }
 
 pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
@@ -153,6 +159,7 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         acp_executor: acp_executor::AcpTaskExecutor::new(),
         resource_monitor: std::sync::Arc::new(telemetry::OsResourceMonitor::new()),
         services: services::new_registry(),
+        llm_steer: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
     // RSI R6: children are not adopted across server restarts.
     services::reconcile_on_startup(&state).await;
@@ -558,6 +565,10 @@ pub fn router(state: AppState) -> Router {
             get(routes::profile_revisions),
         )
         .route("/api/v1/runs/{id}/cancel", post(bridge::cancel_run))
+        .route(
+            "/api/v1/conversations/{id}/steer",
+            post(bridge::steer_conversation),
+        )
         .route(
             "/api/v1/conversations/{id}/acp-session",
             post(bridge::acp_session_state),

@@ -195,6 +195,51 @@ test.beforeAll(async () => {
           }
           return;
         }
+        if (JSON.stringify(messages).includes("steertest")
+            || JSON.stringify(messages).includes("steering message")) {
+          // Steer v1: turn1 tool_call, turn2 slow final (steer
+          // lands during it), turn3 sees the steering user turn.
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache", connection: "keep-alive",
+          });
+          const frame = (delta: any, finish: string | null = null) =>
+            `data: ${JSON.stringify({
+              id: "chatcmpl-fake-steer", object: "chat.completion.chunk",
+              created: 0, model: MODEL,
+              choices: [{ index: 0, delta, finish_reason: finish }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            })}\n\n`;
+          const steerMsg = messages.find((m: any) =>
+            String(m.content ?? "").includes("steering message"));
+          if (steerMsg) {
+            res.write(frame({ role: "assistant", content:
+              `Steer applied, final answer incorporates: ${
+                String(steerMsg.content).split("\n").pop()}` }));
+            res.write(frame({}, "stop"));
+            res.write("data: [DONE]\n\n");
+            res.end();
+          } else if (!toolResult) {
+            res.write(frame({ role: "assistant", tool_calls: [{
+              index: 0, id: "call_steer", type: "function",
+              function: { name: "read",
+                arguments: JSON.stringify({ path: "note.txt" }) },
+            }] }));
+            res.write(frame({}, "tool_calls"));
+            res.write("data: [DONE]\n\n");
+            res.end();
+          } else {
+            // Slow would-be-final turn: steer arrives during it.
+            setTimeout(() => {
+              res.write(frame({ role: "assistant",
+                content: "Initial answer before steering." }));
+              res.write(frame({}, "stop"));
+              res.write("data: [DONE]\n\n");
+              res.end();
+            }, 6000);
+          }
+          return;
+        }
         if (String(lastUser).includes("tooltest")) {
           res.writeHead(200, {
             "content-type": "text/event-stream",
@@ -960,4 +1005,120 @@ test("context ring live during run: provider count, not thread estimate",
       "Provider-reported input_tokens from the last completed "
       + "provider request (persisted");
     await expect(breakdown).not.toContainText("Estimate from thread text");
+  });
+
+test("steer v1: inject at turn boundary, queue still offered",
+  async ({ page }) => {
+    const wsRoot = mkdtempSync(join(tmpdir(), "raxor-pw-steer-ws-"));
+    writeFileSync(join(wsRoot, "note.txt"), "steer note\n");
+    const created = await fetch(BASE + "/api/v1/profiles", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`,
+        "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "llm-steer-e2e", name: "Fake LLM steer",
+        executor_kind: "llm", agent_id: "", llm_preset: "generic",
+        llm_base_url: providerBaseUrl, llm_model: MODEL,
+        approval_policy_id: "default",
+        llm_tools_json: { enabled: true, builtin: ["read"],
+          mcp_servers: [], heartbeat_secs: 1 },
+      }),
+    });
+    expect(created.ok, await created.clone().text()).toBeTruthy();
+    await page.goto("/");
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toBeVisible();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+    const dlg = await openDialog(page, "ACP service");
+    await dlg.getByLabel("Profile", { exact: true })
+      .selectOption("llm-steer-e2e");
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+    await openDialog(page, "Workspace");
+    await page.getByLabel("Workspace root path").fill(wsRoot);
+    await page.getByRole("button", { name: "Register workspace" }).click();
+    await page.getByRole("button", { name: "Close Workspace", exact: true })
+      .click().catch(() => undefined);
+
+    await page.getByPlaceholder(/Send a message/)
+      .fill("steertest read note.txt then answer");
+    await page.getByRole("button", { name: "Send" }).click();
+
+    // While running: both Queue and Steer offered (direct LLM).
+    await expect(page.getByRole("button", { name: "Queue message" }))
+      .toBeVisible({ timeout: 15_000 });
+    const steerBtn = page.getByRole("button", { name: "Steer message" });
+    await expect(steerBtn).toBeVisible();
+    await page.getByPlaceholder(/Queue or Steer/)
+      .fill("also mention beta in the final answer");
+    await expect(steerBtn).toBeEnabled();
+    await steerBtn.click();
+    await expect(page.locator('[data-slot="steer-chip"]'))
+      .toContainText("also mention beta");
+    await expect(page.locator('[data-slot="steer-chip"]'))
+      .toContainText("applies at next turn boundary");
+    await page.screenshot({
+      path: join(root, "../your_files/raxor-steer-2026-12-28.png"),
+    });
+
+    // Applied at the boundary after the slow final turn; the
+    // loop continues instead of finishing, final reflects steer.
+    await expect(page.locator('[data-slot="steer-note"]'))
+      .toContainText(/Steered at turn \d+: also mention beta/,
+        { timeout: 25_000 });
+    await expect(page.getByText(
+      /Steer applied, final answer incorporates: also mention beta/))
+      .toBeVisible({ timeout: 25_000 });
+
+    // Reload: steer note + final persist (labelled user message).
+    await page.reload();
+    await expect(page.locator('[data-slot="steer-note"]'))
+      .toContainText(/also mention beta/, { timeout: 15_000 });
+    await expect(page.getByText(/Steer applied, final answer/))
+      .toBeVisible({ timeout: 15_000 });
+  });
+
+test("cancelled turn: static cancelled icon, no animated dots",
+  async ({ page }) => {
+    const created = await fetch(BASE + "/api/v1/profiles", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`,
+        "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "llm-cancel-e2e", name: "Fake LLM cancel",
+        executor_kind: "llm", agent_id: "", llm_preset: "omlx",
+        llm_base_url: providerBaseUrl, llm_model: MODEL,
+        approval_policy_id: "default",
+        llm_tools_json: { enabled: true, builtin: [], mcp_servers: [],
+          local_mode: true, prefill_watchdog_secs: 30,
+          heartbeat_secs: 1, adaptive_context: true },
+      }),
+    });
+    expect(created.ok, await created.clone().text()).toBeTruthy();
+    await page.goto("/");
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toBeVisible();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+    const dlg = await openDialog(page, "ACP service");
+    await dlg.getByLabel("Profile", { exact: true })
+      .selectOption("llm-cancel-e2e");
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+    await page.getByPlaceholder(/Send a message/)
+      .fill("slowprefilltest cancel me");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.locator('[data-slot="prefill-status"]'))
+      .toBeVisible({ timeout: 10_000 });
+    await page.getByRole("button", { name: "Stop" }).click();
+    // Static cancelled icon (indicator and/or prefill row), and
+    // no animated typing dots remain anywhere in the turn.
+    await expect(page.locator(
+      '[data-slot="cancelled-indicator"], '
+      + '[data-slot="prefill-status"][data-cancelled="true"]')
+      .first()).toBeVisible({ timeout: 15_000 });
+    await expect(page.locator(".rx-typing-dots")).toHaveCount(0);
   });

@@ -1246,7 +1246,7 @@ fn read_text_capped(path: &Path, cap: u64) -> Result<(String, bool), ToolOutcome
     Ok((String::from_utf8_lossy(slice).to_string(), truncated))
 }
 
-fn tool_read(root: &Path, args: &Value) -> ToolOutcome {
+fn tool_read(root: &Path, args: &Value, local_mode: bool) -> ToolOutcome {
     let path_arg = match arg_str(args, "path") {
         Ok(p) => p,
         Err(e) => return e,
@@ -1286,7 +1286,10 @@ fn tool_read(root: &Path, args: &Value) -> ToolOutcome {
     };
     let lines: Vec<&str> = text.lines().collect();
     let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
-    let limit = (args["limit"].as_u64().unwrap_or(2000) as usize).clamp(1, 5000);
+    // Local mode outline-first: default read is capped smaller;
+    // explicit limit still honoured up to the hard cap.
+    let default_limit = if local_mode { 400 } else { 2000 };
+    let limit = (args["limit"].as_u64().unwrap_or(default_limit) as usize).clamp(1, 5000);
     let start = offset - 1;
     if start >= lines.len() && !lines.is_empty() {
         return ToolOutcome::err(format!(
@@ -1305,6 +1308,17 @@ fn tool_read(root: &Path, args: &Value) -> ToolOutcome {
             lines.len() - (start + limit),
             start + limit + 1
         ));
+        if local_mode {
+            let outline = outline_lines(&lines, 40);
+            if !outline.is_empty() {
+                out.push_str(
+                    "[outline of whole file — read the \
+                               section you need by offset]\n",
+                );
+                out.push_str(&outline.join("\n"));
+                out.push('\n');
+            }
+        }
     }
     if truncated {
         out.push_str(&format!(
@@ -2051,7 +2065,7 @@ fn tool_glob(root: &Path, args: &Value, cancel: &AtomicBool) -> ToolOutcome {
     ToolOutcome::ok(out)
 }
 
-fn tool_grep(root: &Path, args: &Value, cancel: &AtomicBool) -> ToolOutcome {
+fn tool_grep(root: &Path, args: &Value, cancel: &AtomicBool, local_mode: bool) -> ToolOutcome {
     let pattern = match arg_str(args, "pattern") {
         Ok(p) if !p.is_empty() => p,
         _ => return ToolOutcome::err("pattern must be a non-empty string".into()),
@@ -2062,7 +2076,11 @@ fn tool_grep(root: &Path, args: &Value, cancel: &AtomicBool) -> ToolOutcome {
     } else {
         pattern.to_string()
     };
-    let max_results = (args["max_results"].as_u64().unwrap_or(100) as usize).clamp(1, 500);
+    // Local mode: grep floods are prefill poison — smaller
+    // default and hard cap; narrow pattern/path/glob instead.
+    let (default_max, hard_max) = if local_mode { (30, 100) } else { (100, 500) };
+    let max_results =
+        (args["max_results"].as_u64().unwrap_or(default_max) as usize).clamp(1, hard_max);
     let glob = args["glob"].as_str().filter(|s| !s.is_empty());
     let start = match args["path"].as_str().filter(|s| !s.is_empty()) {
         Some(p) => match resolve(root, p) {
@@ -4151,6 +4169,58 @@ pub fn recover_malformed_tool_calls(text: &str, available: &[String]) -> Option<
 
 // ---------- the loop ----------
 
+/// Steer v1 (LI 2026-12-28): a user message sent while a
+/// direct-LLM run is working, injected at the next turn
+/// boundary (between tool iterations / before the next provider
+/// request). Never aborts a running tool or provider request.
+/// ACP/workflow profiles have no steer channel and keep queue.
+#[derive(Debug, Clone)]
+pub struct SteerMessage {
+    pub id: String,
+    pub text: String,
+}
+
+/// Shared inbox: REST pushes, the loop drains at boundaries.
+pub type SteerInbox = Arc<std::sync::Mutex<Vec<SteerMessage>>>;
+
+pub fn new_steer_inbox() -> SteerInbox {
+    Arc::new(std::sync::Mutex::new(Vec::new()))
+}
+
+pub fn steer_push(inbox: &SteerInbox, msg: SteerMessage) -> usize {
+    let mut guard = inbox.lock().unwrap_or_else(|e| e.into_inner());
+    guard.push(msg);
+    guard.len()
+}
+
+pub fn steer_drain(inbox: &SteerInbox) -> Vec<SteerMessage> {
+    let mut guard = inbox.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
+}
+
+pub fn steer_pending(inbox: &SteerInbox) -> usize {
+    inbox.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// Append drained steer messages as labelled user turns.
+/// Returns how many were applied.
+pub fn apply_steer_messages(messages: &mut Vec<Value>, drained: &[SteerMessage]) -> usize {
+    for msg in drained {
+        messages.push(json!({
+            "role": "user",
+            "content": format!(
+                "[steering message from the user, sent while you \
+                 were working — incorporate it now. Do not restart \
+                 completed work unless it explicitly says so; if it \
+                 contradicts the original request, the steering \
+                 message wins.]\n{}",
+                msg.text
+            ),
+        }));
+    }
+    drained.len()
+}
+
 #[derive(Debug, Clone)]
 pub enum LoopEvent {
     Delta(String),
@@ -4225,6 +4295,14 @@ pub enum LoopEvent {
         limit_tokens: usize,
         trigger_tokens: usize,
     },
+    /// Steer applied at a turn boundary: bridge persists it as a
+    /// labelled user message + data part (chat/Petri/context
+    /// version bump — user input is state-changing).
+    SteerApplied {
+        id: String,
+        text: String,
+        turn: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -4295,6 +4373,9 @@ pub struct LoopContext {
     /// execution deadline vs workflow transition timeout).
     pub deadline_label: String,
     pub cancel: Arc<AtomicBool>,
+    /// Steer v1 inbox; `Some` only for direct-LLM chat runs.
+    /// Workflow/autonomous loops pass `None` (queue semantics).
+    pub steer: Option<SteerInbox>,
 }
 
 /// Head+tail truncation: beginnings carry structure, endings
@@ -4446,6 +4527,157 @@ pub fn adaptive_trigger_percent(
     }
 }
 
+// ---------- local-model harness help v1 (2026-12-28) ----------
+// Small local models studying a library burn context re-reading
+// the same files, grep floods, and slow KV prefill. Scoped v1,
+// local_mode gated where result semantics change.
+
+/// FNV-1a 64-bit content hash (digest cache key material; not
+/// cryptographic, only change detection within one run).
+pub fn content_hash(text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// One cached readonly tool result for the digest cache.
+#[derive(Debug, Clone)]
+pub struct DigestEntry {
+    pub hash: String,
+    pub turn: usize,
+    pub chars: usize,
+    pub lines: usize,
+    pub summary: String,
+}
+
+pub fn digest_summary(content: &str) -> String {
+    let mut lines = content.lines().filter(|l| !l.trim().is_empty());
+    let head: Vec<String> = lines
+        .by_ref()
+        .take(3)
+        .map(|l| l.trim().chars().take(160).collect())
+        .collect();
+    head.join(" | ")
+}
+
+/// Digest decision for a repeated readonly call: unchanged ->
+/// stub (summary only), changed -> full text with a changed
+/// prefix, first sight -> full text. Returns (content, entry).
+pub fn digest_apply(
+    previous: Option<&DigestEntry>,
+    content: String,
+    turn: usize,
+) -> (String, DigestEntry) {
+    let entry = DigestEntry {
+        hash: content_hash(&content),
+        turn,
+        chars: content.chars().count(),
+        lines: content.lines().count(),
+        summary: digest_summary(&content),
+    };
+    match previous {
+        Some(prev) if prev.hash == entry.hash => (
+            format!(
+                "[raxor digest] unchanged since turn {} (hash {}, \
+                 {} chars, {} lines) — not re-sent to save context. \
+                 Summary: {}. Use offset/limit or different \
+                 arguments if you need the full text again.",
+                prev.turn, entry.hash, entry.chars, entry.lines, entry.summary
+            ),
+            entry,
+        ),
+        Some(prev) => (
+            format!(
+                "[raxor digest] changed since turn {} (hash {} -> {}).\n{}",
+                prev.turn, prev.hash, entry.hash, content
+            ),
+            entry,
+        ),
+        None => (content, entry),
+    }
+}
+
+/// Outline-first read help: symbol/heading lines with numbers,
+/// capped, so a capped read still maps the whole file.
+pub fn outline_lines(lines: &[&str], cap: usize) -> Vec<String> {
+    const MARKERS: &[&str] = &[
+        "fn ",
+        "pub fn",
+        "async fn",
+        "struct ",
+        "enum ",
+        "trait ",
+        "impl ",
+        "class ",
+        "def ",
+        "function ",
+        "interface ",
+        "export ",
+        "# ",
+        "## ",
+    ];
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if MARKERS.iter().any(|m| trimmed.starts_with(m)) {
+            out.push(format!(
+                "{}: {}",
+                i + 1,
+                trimmed.chars().take(120).collect::<String>()
+            ));
+            if out.len() >= cap {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Repeated-read streak nudge: many readonly calls without a
+/// write means studying without producing. Only when write
+/// tools are offered (readonly tasks are legitimate).
+pub fn read_streak_nudge(streak: usize, has_write_tools: bool) -> Option<String> {
+    if has_write_tools && streak > 0 && streak.is_multiple_of(12) {
+        Some(format!(
+            "[raxor harness] {streak} read-only tool calls since the \
+             last write. You likely have enough context: start \
+             writing code (edit/patch/write) or give the answer \
+             instead of reading more files. Re-reads of unchanged \
+             files return a digest stub in local mode."
+        ))
+    } else {
+        None
+    }
+}
+
+/// Prefill-cost-aware tool-result cap: slow observed prefill
+/// shrinks what each tool result may add to the next request.
+pub fn prefill_aware_result_cap(
+    configured: usize,
+    local_mode: bool,
+    last_prefill_secs: Option<f64>,
+) -> usize {
+    if !local_mode {
+        return configured;
+    }
+    match last_prefill_secs {
+        Some(secs) if secs >= 30.0 => configured.min(4_000),
+        Some(secs) if secs >= 15.0 => configured.min(8_000),
+        _ => configured,
+    }
+}
+
+/// Adaptive trigger lowering budget: floor 40% (in
+/// adaptive_trigger_percent) and at most 2 lowerings per run,
+/// so a slow local model does not ratchet 80->70->60->50->40
+/// with a notice every turn.
+pub fn adaptive_lowering_allowed(lowerings_so_far: usize) -> bool {
+    lowerings_so_far < 2
+}
+
 pub async fn run_loop(
     mut ctx: LoopContext,
     mut messages: Vec<Value>,
@@ -4473,8 +4705,18 @@ pub async fn run_loop(
              returns pid, log path and URL immediately. Check logs with tail, stop \
              with kill -- -<pid>. For existing files prefer edit (exact replace) or \
              patch (unified diff, multi-file/multi-hunk, context verified) over \
-             write; reserve write for new files and full rewrites.",
-            ctx.prepared.tool_names().join(", ")
+             write; reserve write for new files and full rewrites.{}",
+            ctx.prepared.tool_names().join(", "),
+            if ctx.tools_cfg.local_mode {
+                " Local mode: reads default to 400 lines plus a \
+                 whole-file outline — read only the section you need \
+                 by offset; grep defaults to 30 matches; re-reading \
+                 an unchanged file returns a digest stub instead of \
+                 full text. After ~12 read-only calls without a \
+                 write you will be nudged to start writing."
+            } else {
+                ""
+            }
         );
         let insert_at = if messages
             .first()
@@ -4511,10 +4753,41 @@ pub async fn run_loop(
     let mut error_turn_streak = 0usize;
     // Malformed (text) tool-call recovery nudges, bounded.
     let mut malformed_nudges = 0usize;
+    // Local-model harness help v1 state.
+    let mut digest_cache: HashMap<String, DigestEntry> = HashMap::new();
+    let mut read_streak = 0usize;
+    let has_write_tools = ctx
+        .prepared
+        .tool_names()
+        .iter()
+        .any(|n| matches!(n.as_str(), "write" | "edit" | "patch"));
+    let mut adaptive_lowerings = 0usize;
+    let mut last_prefill_secs: Option<f64> = None;
     // Empty/truncated final turns (no text, no tool calls, or
     // finish_reason=length): bounded continue nudges.
     let mut empty_nudges = 0usize;
     let max_turns = ctx.tools_cfg.max_turns;
+    // Steer drain at a turn boundary: append labelled user turns
+    // and notify the bridge (persist + chat/Petri label).
+    macro_rules! drain_steer {
+        ($turn:expr) => {{
+            let mut applied = 0usize;
+            if let Some(inbox) = &ctx.steer {
+                let drained = steer_drain(inbox);
+                applied = apply_steer_messages(&mut messages, &drained);
+                for msg in drained {
+                    let _ = events
+                        .send(LoopEvent::SteerApplied {
+                            id: msg.id,
+                            text: msg.text,
+                            turn: $turn,
+                        })
+                        .await;
+                }
+            }
+            applied
+        }};
+    }
     for turn in 1..=max_turns {
         if ctx.cancel.load(Ordering::SeqCst) {
             return Err(LoopError::Cancelled);
@@ -4526,6 +4799,10 @@ pub async fn run_loop(
                 ctx.deadline_label
             )));
         }
+        // Turn boundary (previous tool results are already in
+        // `messages`): inject any steering messages before the
+        // next provider request. A running tool is never aborted.
+        drain_steer!(turn);
         let tools = if tools_offered {
             Some(ctx.prepared.provider_tools())
         } else {
@@ -4902,7 +5179,10 @@ pub async fn run_loop(
             }
             return Err(LoopError::Provider(message));
         };
-        if ctx.tools_cfg.adaptive_context {
+        if turn_prefill_secs.is_some() {
+            last_prefill_secs = turn_prefill_secs;
+        }
+        if ctx.tools_cfg.adaptive_context && adaptive_lowering_allowed(adaptive_lowerings) {
             if let Some(prefill) = turn_prefill_secs {
                 let est = live_context_tokens(
                     last_input_tokens,
@@ -4921,12 +5201,15 @@ pub async fn run_loop(
                             detail: format!(
                                 "prefill took {prefill:.1}s for ~{est} tokens; \
                                  adaptive context budget lowers the compaction \
-                                 trigger {}% -> {next}% for later turns",
-                                ctx.tools_cfg.compaction_trigger_percent
+                                 trigger {}% -> {next}% for later turns \
+                                 (lowering {}/2, floor 40%)",
+                                ctx.tools_cfg.compaction_trigger_percent,
+                                adaptive_lowerings + 1
                             ),
                         })
                         .await;
                     ctx.tools_cfg.compaction_trigger_percent = next;
+                    adaptive_lowerings += 1;
                 }
             }
         }
@@ -5022,6 +5305,18 @@ pub async fn run_loop(
             }
         }
         if tool_calls.is_empty() {
+            // Steer that arrived during this (would-be final)
+            // turn: the user is redirecting, so do not finish —
+            // keep the partial answer, inject, and continue.
+            if turn < max_turns && ctx.steer.as_ref().map(steer_pending).unwrap_or(0) > 0 {
+                if !turn_text.trim().is_empty() {
+                    messages.push(json!({
+                        "role": "assistant", "content": turn_text,
+                    }));
+                }
+                drain_steer!(turn + 1);
+                continue;
+            }
             // LI 2026-12-28: turn ended after slow prefill with the
             // adaptive-trigger notice as the last visible line and
             // the chat idle — the provider turn had finished with
@@ -5244,10 +5539,28 @@ pub async fn run_loop(
                                     .await;
                                     return Err(LoopError::Cancelled);
                                 }
-                                let content = truncate_result(
-                                    result.content,
+                                let cap = prefill_aware_result_cap(
                                     ctx.tools_cfg.tool_result_max_chars,
+                                    ctx.tools_cfg.local_mode,
+                                    last_prefill_secs,
                                 );
+                                let truncated = truncate_result(result.content, cap);
+                                // Digest cache (local mode, readonly
+                                // success): identical re-read returns
+                                // summary stub, changed returns full
+                                // with changed prefix.
+                                let content = if ctx.tools_cfg.local_mode
+                                    && !result.is_error
+                                    && def.effect == EffectClass::ReadOnly
+                                {
+                                    let key = format!("{}|{}", call.name, args_value);
+                                    let (content, entry) =
+                                        digest_apply(digest_cache.get(&key), truncated, turn);
+                                    digest_cache.insert(key, entry);
+                                    content
+                                } else {
+                                    truncated
+                                };
                                 finish_tool_row(
                                     &ctx.st,
                                     &row_id,
@@ -5310,6 +5623,16 @@ pub async fn run_loop(
                      approach, use different arguments, or answer with what you have.",
                     call.name
                 ));
+            }
+            // Repeated-read streak: nudge to write/answer.
+            match def.as_ref().map(|d| d.effect) {
+                Some(EffectClass::ReadOnly) => {
+                    read_streak += 1;
+                    if loop_nudge.is_none() {
+                        loop_nudge = read_streak_nudge(read_streak, has_write_tools);
+                    }
+                }
+                _ => read_streak = 0,
             }
             if count >= 5 {
                 loop_stop = Some(format!(
@@ -5379,11 +5702,11 @@ async fn execute_tool(
                 return ToolOutcome::err("builtin tools require a bound workspace/worktree".into());
             };
             match name.as_str() {
-                "read" => tool_read(root, args),
+                "read" => tool_read(root, args, cfg.local_mode),
                 "write" => tool_write(root, args),
                 "edit" => tool_edit(root, args),
                 "patch" => tool_patch(root, args),
-                "grep" => tool_grep(root, args, cancel),
+                "grep" => tool_grep(root, args, cancel, cfg.local_mode),
                 "glob" => tool_glob(root, args, cancel),
                 "bash" => tool_bash(root, args, cfg, cancel, &prepared.sandbox).await,
                 other => ToolOutcome::err(format!("unknown builtin tool {other:?}")),
@@ -6036,13 +6359,13 @@ mod tests {
         std::fs::write(dir.join("src/a.txt"), "hello\nworld\n").unwrap();
         let root = std::fs::canonicalize(&dir).unwrap();
         let cancel = AtomicBool::new(false);
-        assert!(!tool_read(&root, &json!({"path": "src/a.txt"})).is_error);
-        assert!(tool_read(&root, &json!({"path": "../escape"})).is_error);
-        assert!(tool_read(&root, &json!({"path": "/etc/passwd"})).is_error);
+        assert!(!tool_read(&root, &json!({"path": "src/a.txt"}), false).is_error);
+        assert!(tool_read(&root, &json!({"path": "../escape"}), false).is_error);
+        assert!(tool_read(&root, &json!({"path": "/etc/passwd"}), false).is_error);
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
-            assert!(tool_read(&root, &json!({"path": "link/passwd"})).is_error);
+            assert!(tool_read(&root, &json!({"path": "link/passwd"}), false).is_error);
             assert!(tool_write(&root, &json!({"path": "link/evil", "content": "x"})).is_error);
         }
         assert!(!tool_write(&root, &json!({"path": "src/b.txt", "content": "new"})).is_error);
@@ -6057,7 +6380,7 @@ mod tests {
             std::fs::read_to_string(root.join("src/a.txt")).unwrap(),
             "hello\nraxor\n"
         );
-        let grep = tool_grep(&root, &json!({"pattern": "raxor"}), &cancel);
+        let grep = tool_grep(&root, &json!({"pattern": "raxor"}), &cancel, false);
         assert!(grep.content.contains("src/a.txt:2"), "{}", grep.content);
         let glob = tool_glob(&root, &json!({"pattern": "**/*.txt"}), &cancel);
         assert!(glob.content.contains("src/a.txt"), "{}", glob.content);
@@ -6275,5 +6598,143 @@ diff --git a/src/a.txt b/src/a.txt
         );
         let _ = out;
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn steer_inbox_drains_at_boundary_as_labelled_user_turns() {
+        let inbox = new_steer_inbox();
+        assert_eq!(steer_pending(&inbox), 0);
+        steer_push(
+            &inbox,
+            SteerMessage {
+                id: "s1".into(),
+                text: "also check beta".into(),
+            },
+        );
+        steer_push(
+            &inbox,
+            SteerMessage {
+                id: "s2".into(),
+                text: "skip gamma".into(),
+            },
+        );
+        assert_eq!(steer_pending(&inbox), 2);
+        let mut messages = vec![
+            json!({"role": "user", "content": "check alpha"}),
+            json!({"role": "tool", "content": "alpha ok"}),
+        ];
+        let drained = steer_drain(&inbox);
+        assert_eq!(apply_steer_messages(&mut messages, &drained), 2);
+        assert_eq!(steer_pending(&inbox), 0);
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2]["role"], "user");
+        let content = messages[2]["content"].as_str().unwrap();
+        assert!(content.contains("steering message"), "{content}");
+        assert!(content.ends_with("also check beta"), "{content}");
+        assert!(messages[3]["content"]
+            .as_str()
+            .unwrap()
+            .ends_with("skip gamma"));
+        // Second drain is empty: applied once, never replayed.
+        assert!(steer_drain(&inbox).is_empty());
+    }
+
+    #[test]
+    fn harness_digest_cache_stub_changed_and_first() {
+        let body = "line one\nline two\n".repeat(200);
+        let (first, entry) = digest_apply(None, body.clone(), 1);
+        assert_eq!(first, body);
+        let (stub, entry2) = digest_apply(Some(&entry), body.clone(), 4);
+        assert!(
+            stub.contains("[raxor digest] unchanged since turn 1"),
+            "{stub}"
+        );
+        assert!(stub.contains("line one"), "{stub}");
+        assert!(stub.len() < body.len() / 4, "stub must save context");
+        let changed_body = format!("{body}new line\n");
+        let (changed, _) = digest_apply(Some(&entry2), changed_body.clone(), 5);
+        assert!(changed.contains("changed since turn 4"), "{changed}");
+        assert!(changed.ends_with(&changed_body));
+        assert_ne!(content_hash("a"), content_hash("b"));
+    }
+
+    #[test]
+    fn harness_outline_caps_streak_prefill_adaptive() {
+        let lines: Vec<&str> = vec![
+            "use std::fmt;",
+            "pub fn alpha() {}",
+            "let x = 1;",
+            "struct Beta;",
+            "# Heading",
+            "def gamma():",
+        ];
+        let outline = outline_lines(&lines, 40);
+        assert_eq!(outline.len(), 4);
+        assert!(outline[0].starts_with("2: pub fn alpha"));
+        assert!(read_streak_nudge(11, true).is_none());
+        assert!(read_streak_nudge(12, true)
+            .unwrap()
+            .contains("writing code"));
+        assert!(read_streak_nudge(12, false).is_none());
+        assert_eq!(prefill_aware_result_cap(12_000, true, Some(31.0)), 4_000);
+        assert_eq!(prefill_aware_result_cap(12_000, true, Some(16.0)), 8_000);
+        assert_eq!(prefill_aware_result_cap(12_000, true, Some(2.0)), 12_000);
+        assert_eq!(prefill_aware_result_cap(12_000, false, Some(31.0)), 12_000);
+        assert!(adaptive_lowering_allowed(0));
+        assert!(adaptive_lowering_allowed(1));
+        assert!(!adaptive_lowering_allowed(2));
+        // Floor still 40 even when budget remains.
+        assert_eq!(adaptive_trigger_percent(45, 60.0, 40_000), Some(40));
+        assert_eq!(adaptive_trigger_percent(40, 60.0, 40_000), None);
+    }
+
+    #[test]
+    fn harness_local_read_outline_and_grep_cap() {
+        let dir = std::env::temp_dir().join(format!("raxor-harness-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut body = String::new();
+        for i in 0..600 {
+            if i == 500 {
+                body.push_str("pub fn deep_symbol() {}\n");
+            } else {
+                body.push_str(&format!("filler {i} needle\n"));
+            }
+        }
+        std::fs::write(dir.join("big.rs"), &body).unwrap();
+        let local = tool_read(&dir, &json!({"path": "big.rs"}), true);
+        assert!(!local.is_error, "{}", local.content);
+        assert!(
+            local.content.contains("more lines"),
+            "{}",
+            &local.content[..400]
+        );
+        assert!(
+            local.content.contains("[outline of whole file"),
+            "outline missing"
+        );
+        assert!(local.content.contains("501: pub fn deep_symbol"));
+        assert!(
+            !local.content.contains("filler 599 needle\n["),
+            "local default cap must not return whole file"
+        );
+        let cancel = AtomicBool::new(false);
+        let grep = tool_grep(&dir, &json!({"pattern": "needle"}), &cancel, true);
+        assert!(
+            grep.content.contains("[truncated at 30 matches]"),
+            "{}",
+            grep.content
+        );
+        let grep_cloud = tool_grep(
+            &dir,
+            &json!({"pattern": "needle", "max_results": 500}),
+            &cancel,
+            false,
+        );
+        assert!(
+            grep_cloud.content.contains("[truncated at 500 matches]")
+                || grep_cloud.content.lines().count() > 100
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

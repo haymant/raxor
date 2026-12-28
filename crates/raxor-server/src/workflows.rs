@@ -6225,6 +6225,7 @@ async fn execute_llm_agent_task(
         deadline: Instant::now() + Duration::from_millis(timeout_ms),
         deadline_label: format!("workflow transition timeout ({timeout_ms}ms)"),
         cancel: cancel.clone(),
+        steer: None,
     };
     let mut loop_handle = tokio::spawn(crate::llm_tools::run_loop(loop_ctx, messages, event_tx));
     let mut text = String::new();

@@ -1,4 +1,5 @@
 import React from "react";
+import { Ban } from "lucide-react";
 
 /**
  * Typed data parts (WAVES B8 citations / C3 generative UI).
@@ -313,9 +314,24 @@ export function visiblePrefillIndex(
 }
 
 /** Transient prefill heartbeat line (data-slot="prefill-status"). */
-export function PrefillStatusView({ data }: { data: any }) {
+export function PrefillStatusView({ data, cancelled = false }: {
+  data: any;
+  /** Cancelled turn: static cancelled icon, no animated dots
+   *  (LI 2026-12-28 glitch: dots kept moving after cancel). */
+  cancelled?: boolean;
+}) {
   const status = parsePrefillStatus(data);
   if (!status) return null;
+  if (cancelled) {
+    return (
+      <div className="rx-prefill-status rx-cancelled-status" role="status"
+        data-slot="prefill-status" data-phase={status.phase}
+        data-cancelled="true">
+        <Ban size={14} aria-hidden />
+        <span>Cancelled · {prefillStatusLabel(status)}</span>
+      </div>
+    );
+  }
   return (
     <div className="rx-prefill-status" role="status" aria-live="polite"
       data-slot="prefill-status" data-phase={status.phase}>

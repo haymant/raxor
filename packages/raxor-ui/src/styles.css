@@ -2060,3 +2060,11 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   outline: 2px solid var(--rx-accent); outline-offset: 1px;
 }
 .rx-root button:disabled { cursor: default; }
+
+/* Steer v1: direct-LLM inject-at-turn-boundary. */
+.rx-send-steer { background: var(--rx-accent); color: var(--rx-bg); }
+.rx-steer-chip { border-style: solid; }
+.rx-steer-note { font-size: var(--rx-text-xs); color: var(--rx-muted); padding: 2px 4px; }
+.rx-steer-applied { border-left: 3px solid var(--rx-accent); padding-left: 8px; }
+.rx-cancelled-status { display: inline-flex; align-items: center; gap: 6px; color: var(--rx-muted); }
+.rx-cancelled-status svg { flex: none; }

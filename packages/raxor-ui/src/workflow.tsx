@@ -772,7 +772,7 @@ const approvalTarget = (a: any): string => {
  *  tool-call parts in stream order (data parts ride with tools).
  *  The last non-empty text segment is the final response. */
 export interface HistorySegment {
-  kind: "reasoning" | "text" | "tool" | "compaction";
+  kind: "reasoning" | "text" | "tool" | "compaction" | "steer";
   part: any; final?: boolean;
 }
 export function historySegments(parts: any[]): HistorySegment[] {
@@ -787,6 +787,9 @@ export function historySegments(parts: any[]): HistorySegment[] {
       segs.push({ kind: "tool", part });
     } else if (part?.type === "data" && part.name === "raxor.compaction") {
       segs.push({ kind: "compaction", part });
+    } else if (part?.type === "data" && part.name === "raxor.steer"
+        && part.data?.applied !== false) {
+      segs.push({ kind: "steer", part });
     }
   }
   for (let i = segs.length - 1; i >= 0; i--) {
@@ -1116,6 +1119,47 @@ export function buildToolNet(parts: any[], approvals: any[],
             bound: [["plans", String(
               segments[j].part.args?.title ?? "tool call")]] } });
       }
+      return;
+    }
+    if (seg.kind === "steer") {
+      // Steer = mid-run user input: state-changing, so it bumps
+      // the context version (unlike readonly provenance appends).
+      const steerText = String(part.data?.text ?? "");
+      version += 1;
+      provenance.push(`steer v${version}: ${steerText.slice(0, 80)}`);
+      accFor("user").targets.push(`steer: ${steerText.slice(0, 40)}`);
+      const tid = `steer${i}`;
+      const next = `ctx-steer${i}`;
+      const anchors = [`message:${part.__messageId ?? ""}`];
+      places.push({ id: next, name: `context v${version}`,
+        color_set: "context",
+        detail: { anchors, count: 1, versions: version,
+          provenance: [...provenance] } });
+      transitions.push({
+        id: tid,
+        name: `Steer: ${steerText}`.slice(0, 48),
+        class: "semantic", action: "steer", seq: i + 2,
+        inputs: [cur, "source:user"], outputs: [next],
+        assignee: "human",
+        description: `steering message injected at turn boundary`
+          + `${part.data?.turn ? ` (turn ${part.data.turn})` : ""}`
+          + ` · context v${version - 1} -> v${version}`
+          + ` · ${steerText.slice(0, 160)}`,
+        detail: { anchors, count: 1 },
+      });
+      arcs.push({ from: cur, to: tid,
+        label: `steer · v${version - 1} -> v${version}`,
+        arc_kind: "human",
+        detail: { anchors,
+          bound: [["context", `v${version - 1} -> v${version}`],
+            ["steer", steerText.slice(0, 80)]] } });
+      arcs.push({ from: "source:user", to: tid, label: "steering intent",
+        arc_kind: "human", detail: { anchors } });
+      arcs.push({ from: tid, to: next,
+        label: `OUT context v${version}`, arc_kind: "produce",
+        detail: { anchors } });
+      causalArc(tid, anchors);
+      cur = next;
       return;
     }
     if (seg.kind === "compaction") {

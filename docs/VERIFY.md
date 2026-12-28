@@ -1321,3 +1321,37 @@ up to 2 visible continue nudges, then a resumable stop naming
 L3 Mac check: rerun the long Inkling task; after any adaptive
 notice the run must either continue (tool/text/nudge line) or
 stop with the named reason + Continue — never idle silently.
+
+## Steer v1 (direct LLM) + cancelled-turn icon — 2026-12-28
+
+- While a direct-LLM run streams, composer offers **Queue**
+  (next prompt after finish) and **Steer** (inject at next turn
+  boundary between tool iterations; running tool/provider call
+  is never aborted). Steer chip shows "applies at next turn
+  boundary"; applied steer renders `Steered at turn N: …` in
+  chat, persists as a labelled user message, and maps in Petri
+  as a human steer transition bumping context version.
+  A steer arriving after the last boundary is reported
+  not-applied, never silently dropped.
+- ACP/workflow profiles: no Steer button; note says steer is
+  direct-LLM only and messages queue. Server
+  `POST /api/v1/conversations/{id}/steer` returns 409 there.
+- Cancelled turn: three-dot indicator and prefill heartbeat row
+  switch to a static cancelled (Ban) icon + "Cancelled" label;
+  no animated dots remain.
+- L3/L7 (LI Mac): long oMLX task, Steer mid-run with an add-on
+  and with a redirect; confirm next turn incorporates it without
+  restarting completed work. Stop mid-prefill: static icon.
+
+## Local-model harness help v1 — 2026-12-28
+
+Local mode only where semantics change: identical readonly
+re-read returns `[raxor digest] unchanged since turn N` summary
+stub (changed file returns full text with changed prefix);
+read defaults 400 lines + whole-file outline, grep defaults
+30/max 100; 12 read-only calls without a write nudges to write
+code/answer (only when write tools offered); adaptive trigger
+floor 40% and at most 2 lowerings per run; slow prefill
+(>=15s/>=30s) shrinks tool-result cap to 8k/4k chars.
+L3: oMLX library-study task — confirm digest stubs, outline,
+nudge, and no repeated adaptive notices.

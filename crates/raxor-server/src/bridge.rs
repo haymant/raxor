@@ -4755,6 +4755,17 @@ async fn run_llm_profile_ag_ui(
             .await;
         let rules = crate::llm_tools::load_approval_rules(&st, &profile).await;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Steer v1: register this conversation's inbox so
+        // POST /conversations/{id}/steer can inject at the next
+        // turn boundary. Removed when the run settles.
+        let steer_inbox = crate::llm_tools::new_steer_inbox();
+        st.llm_steer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                conversation_id.clone(),
+                (run_id.clone(), steer_inbox.clone()),
+            );
         let (event_tx, mut event_rx) = mpsc::channel::<crate::llm_tools::LoopEvent>(256);
         let loop_ctx = crate::llm_tools::LoopContext {
             st: st.clone(),
@@ -4776,6 +4787,7 @@ async fn run_llm_profile_ag_ui(
                 tools_cfg.execution_deadline_secs
             ),
             cancel: cancel.clone(),
+            steer: Some(steer_inbox.clone()),
         };
         let mut loop_handle =
             tokio::spawn(crate::llm_tools::run_loop(loop_ctx, messages, event_tx));
@@ -4897,6 +4909,37 @@ async fn run_llm_profile_ag_ui(
                                 "conversationId":conversation_id});
                             emitter.emit(state_delta("/context", value)).await;
                         }
+                        Some(crate::llm_tools::LoopEvent::SteerApplied {
+                            id, text: steer_text, turn,
+                        }) => {
+                            // Persist as a labelled user message
+                            // (history + Petri prompt unit) and a
+                            // data part in the assistant stream at
+                            // the exact boundary position (chat
+                            // label + Petri steer transition,
+                            // context version bump).
+                            let note = json!({"id": id,
+                                "text": steer_text, "turn": turn,
+                                "applied": true});
+                            let _ = execute(&st.pool,
+                                "INSERT INTO messages (id,conversation_id,run_id,role,content_json,parts_json,sequence,parent_message_id,branch_id,created_at) \
+                                 VALUES (?,?,?,'user',?,?,(SELECT COALESCE(MAX(sequence),0)+1 FROM messages WHERE conversation_id=?),?,'main',?) \
+                                 ON CONFLICT(id) DO NOTHING",
+                                &[json!(id), json!(conversation_id),
+                                  json!(run_id),
+                                  json!(json!({"text": steer_text}).to_string()),
+                                  json!(json!([
+                                      {"type":"data","name":"raxor.steer",
+                                       "data":note},
+                                      {"type":"text","text":steer_text},
+                                  ]).to_string()),
+                                  json!(conversation_id),
+                                  json!(user_msg_id),
+                                  json!(now_rfc3339())]).await;
+                            upd_state.push_data_part("raxor.steer", note.clone());
+                            emitter.emit(json!({"type":"CUSTOM",
+                                "name":"raxor.steer","value":note})).await;
+                        }
                         Some(crate::llm_tools::LoopEvent::TurnUsage { turn, usage, model }) => {
                             crate::llm::record_llm_usage_ordered(
                                 &st.pool,
@@ -4941,6 +4984,34 @@ async fn run_llm_profile_ag_ui(
                 }
             }
         };
+        // Steer cleanup: unregister, and never silently drop a
+        // steer that arrived after the last turn boundary.
+        {
+            let mut registry = st.llm_steer.lock().unwrap_or_else(|e| e.into_inner());
+            if registry
+                .get(&conversation_id)
+                .map(|(rid, _)| rid == &run_id)
+                .unwrap_or(false)
+            {
+                registry.remove(&conversation_id);
+            }
+        }
+        let unapplied = crate::llm_tools::steer_drain(&steer_inbox);
+        if !unapplied.is_empty() {
+            let note = json!({
+                "applied": false,
+                "text": unapplied.iter().map(|m| m.text.clone())
+                    .collect::<Vec<_>>().join("\n"),
+                "detail": "Steering message arrived after the run's \
+                           last turn boundary and was not applied — \
+                           send it as a new message or queue it.",
+            });
+            upd_state.push_data_part("raxor.steer", note.clone());
+            emitter
+                .emit(json!({"type":"CUSTOM",
+                "name":"raxor.steer","value":note}))
+                .await;
+        }
         match outcome {
             Ok(_done) => {
                 finish_llm_run(
@@ -6176,6 +6247,53 @@ async fn backfill_tool_results(
             .await;
         }
     }
+}
+
+/// Steer v1: POST /api/v1/conversations/{id}/steer {text}.
+/// Direct-LLM runs only: the message is injected at the next
+/// turn boundary (never aborts a running tool/provider call).
+/// ACP/workflow conversations have no registered inbox and get
+/// a 409 with the queue note — no fake steer.
+pub async fn steer_conversation(
+    State(st): State<AppState>,
+    Path(conversation_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let text = body["text"].as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return Err(bad("steer text is required"));
+    }
+    let entry = st
+        .llm_steer
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&conversation_id)
+        .cloned();
+    let Some((run_id, inbox)) = entry else {
+        return Err(err(
+            StatusCode::CONFLICT,
+            "no direct-LLM run is active for this conversation; \
+             steering is only available for direct LLM profiles — \
+             queue the message instead (ACP/workflow runs queue)",
+        ));
+    };
+    let id = new_id();
+    let pending = crate::llm_tools::steer_push(
+        &inbox,
+        crate::llm_tools::SteerMessage {
+            id: id.clone(),
+            text,
+        },
+    );
+    Ok(Json(json!({
+        "accepted": true,
+        "id": id,
+        "run_id": run_id,
+        "pending": pending,
+        "applies": "next turn boundary (running tool/provider \
+                    call is not aborted)",
+    }))
+    .into_response())
 }
 
 pub async fn cancel_run(State(st): State<AppState>, Path(run_id): Path<String>) -> ApiResult {
