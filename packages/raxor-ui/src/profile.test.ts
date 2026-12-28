@@ -45,10 +45,12 @@ describe("workflow profile executor fields", () => {
       llm: { preset: "generic", baseUrl: "", model: "",
         apiKeySecretRef: "", temperature: "", maxTokens: "",
         toolsEnabled: true,
-        builtinTools: ["read", "write", "edit", "grep", "glob", "bash"],
+        builtinTools: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate"],
         mcpServersJson: "", maxTurns: "",
         executionDeadlineSecs: "", perTurnTimeoutSecs: "",
-        contextWindowTokens: "", compactionTriggerPercent: "",
+        contextWindowTokens: "", effectiveContextWindowTokens: "",
+        localMemoryBudgetGb: "", kvKbPerToken: "",
+        compactionTriggerPercent: "",
         compactionEnabled: true, maxRetries: "",
         localMode: null, prefillWatchdogSecs: "", heartbeatSecs: "",
         adaptiveContext: null },
@@ -78,7 +80,7 @@ describe("workflow profile executor fields", () => {
       llm_api_key_secret_ref: null, llm_temperature: null,
       llm_max_tokens: null,
       llm_tools_json: { enabled: true,
-        builtin: ["read", "write", "edit", "grep", "glob", "bash"],
+        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate"],
         mcp_servers: [] },
     });
     expect(executorSaveFields({
@@ -99,7 +101,7 @@ describe("workflow profile executor fields", () => {
       llm_api_key_secret_ref: null, llm_temperature: null,
       llm_max_tokens: null,
       llm_tools_json: { enabled: true,
-        builtin: ["read", "write", "edit", "grep", "glob", "bash"],
+        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate"],
         mcp_servers: [] },
     });
   });
@@ -132,7 +134,7 @@ describe("workflow profile executor fields", () => {
       llm_model: "llama3.1", llm_api_key_secret_ref: null,
       llm_temperature: 0.2, llm_max_tokens: 512,
       llm_tools_json: { enabled: true,
-        builtin: ["read", "write", "edit", "grep", "glob", "bash"],
+        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate"],
         mcp_servers: [] },
     });
   });

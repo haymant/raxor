@@ -321,3 +321,13 @@ describe("grants dialog scope/pattern/expiry", () => {
       expiryLabel: "expired 2026-01-01" });
   });
 });
+
+describe("effective window ring", () => {
+  it("server effective limit wins over advertised 1M", () => {
+    expect(resolveContextRing({
+      limit: 1_000_000, estimatedTokens: 53000,
+      live: { tokens: 53000, limitTokens: 65536, triggerTokens: 31744,
+        source: "provider_reported", turn: 9 },
+    })).toMatchObject({ tokens: 53000, limit: 65536, trigger: 31744 });
+  });
+});

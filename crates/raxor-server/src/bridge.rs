@@ -4781,6 +4781,7 @@ async fn run_llm_profile_ag_ui(
             tools_cfg: tools_cfg.clone(),
             prepared,
             gate: crate::llm_tools::GateContext {
+                owner_id: owner_id.clone(),
                 conversation_id: conversation_id.clone(),
                 run_id: run_id.clone(),
                 workspace_id: workspace_id.clone(),

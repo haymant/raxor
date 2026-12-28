@@ -459,9 +459,12 @@ export function resolveContextRing(input: {
        sourceLabel?: string; trigger?: number } {
   const live = input.live;
   if (live && typeof live.tokens === "number" && live.tokens >= 0) {
-    const limit = (input.limit && input.limit > 0)
-      ? input.limit
-      : (live.limitTokens && live.limitTokens > 0 ? live.limitTokens : 64_000);
+    // Server live limit is the memory-aware effective window;
+    // it wins over the configured/advertised profile window
+    // (53k/1M must not read as 5% while prefill throttles).
+    const limit = (live.limitTokens && live.limitTokens > 0)
+      ? live.limitTokens
+      : (input.limit && input.limit > 0 ? input.limit : 64_000);
     return {
       tokens: Math.round(live.tokens), limit,
       real: live.source === "provider_reported"

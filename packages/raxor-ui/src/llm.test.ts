@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   EMPTY_LLM_DRAFT, FALLBACK_LLM_PRESETS, LOCAL_LLM_DEFAULTS,
   applyLlmPreset, effectiveAdaptiveContext, effectiveLocalMode,
+  effectiveWindowWarning,
   isLlmProfile, isLocalLlmPreset, llmDraftError, llmDraftFromProfile,
   llmExecutorFields, llmHealthPayload, llmPresetLabel,
   llmProfileCreatePayload, llmProfileId, normalizeLlmHealth,
@@ -124,7 +125,7 @@ describe("LLM profile payloads", () => {
       llm_api_key_secret_ref: null, llm_temperature: null,
       llm_max_tokens: null,
       llm_tools_json: { enabled: true,
-        builtin: ["read", "write", "edit", "grep", "glob", "bash"],
+        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate"],
         mcp_servers: [] },
     });
   });
@@ -149,10 +150,13 @@ describe("LLM profile payloads", () => {
       preset: "ollama", baseUrl: "http://127.0.0.1:11434/v1",
       model: "llama3.1", apiKeySecretRef: "", temperature: "0",
       maxTokens: "", toolsEnabled: true,
-      builtinTools: ["read", "write", "edit", "grep", "glob", "bash"],
+      builtinTools: ["read", "write", "edit", "patch", "grep", "glob",
+        "bash", "recall", "delegate"],
       mcpServersJson: "", maxTurns: "",
       executionDeadlineSecs: "", perTurnTimeoutSecs: "",
-      contextWindowTokens: "", compactionTriggerPercent: "",
+      contextWindowTokens: "", effectiveContextWindowTokens: "",
+      localMemoryBudgetGb: "", kvKbPerToken: "",
+      compactionTriggerPercent: "",
       compactionEnabled: true, maxRetries: "",
       localMode: null, prefillWatchdogSecs: "", heartbeatSecs: "",
       adaptiveContext: null,
@@ -232,12 +236,12 @@ describe("LLM local mode (oMLX memory-guard robustness)", () => {
     expect(effectiveLocalMode({ ...base, preset: "generic" })).toBe(false);
     expect(effectiveAdaptiveContext({ ...base, preset: "omlx" })).toBe(true);
     expect(LOCAL_LLM_DEFAULTS).toEqual({
-      compactionTriggerPercent: 60, toolResultMaxChars: 12000,
+      compactionTriggerPercent: 50, toolResultMaxChars: 12000,
       outputReserveTokens: 2048, maxTokens: 4096,
       prefillWatchdogSecs: 240, heartbeatSecs: 10, adaptiveContext: true,
     });
     // Untouched oMLX draft: no local keys saved, so the server
-    // preset defaults (60% / 12000 / 2048 / 4096 / 240s / 10s /
+    // preset defaults (50% / 12000 / 2048 / 4096 / 240s / 10s /
     // adaptive) apply instead of a frozen copy.
     const tools = llmExecutorFields({ ...base, preset: "omlx" })
       .llm_tools_json as Record<string, unknown>;
@@ -283,5 +287,30 @@ describe("LLM local mode (oMLX memory-guard robustness)", () => {
       .toContain("Heartbeat interval");
     expect(llmDraftError({ ...base, heartbeatSecs: "301" }))
       .toContain("Heartbeat interval");
+  });
+});
+
+describe("memory-aware effective window", () => {
+  const base = { ...EMPTY_LLM_DRAFT, preset: "omlx",
+    baseUrl: "http://127.0.0.1:8080/v1", model: "inkling",
+    contextWindowTokens: "1000000" };
+  it("warns advertised 1M vs effective 64k local default", () => {
+    expect(effectiveWindowWarning(base)).toContain("65,536");
+    expect(effectiveWindowWarning({ ...base,
+      effectiveContextWindowTokens: "131072" })).toContain("131,072");
+    expect(effectiveWindowWarning({ ...base,
+      localMemoryBudgetGb: "8", kvKbPerToken: "128" }))
+      .toContain("65,536");
+    expect(effectiveWindowWarning({ ...base, preset: "generic" }))
+      .toBeNull();
+    const tools = llmExecutorFields({ ...base,
+      effectiveContextWindowTokens: "131072",
+      localMemoryBudgetGb: "16", kvKbPerToken: "128" })
+      .llm_tools_json as Record<string, unknown>;
+    expect(tools.effective_context_window_tokens).toBe(131072);
+    expect(tools.local_memory_budget_gb).toBe(16);
+    expect(tools.kv_kb_per_token).toBe(128);
+    expect(tools.builtin).toContain("recall");
+    expect(tools.builtin).toContain("delegate");
   });
 });

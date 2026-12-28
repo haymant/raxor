@@ -355,6 +355,7 @@ async fn reviser_text(
         tools_cfg,
         prepared,
         gate: crate::llm_tools::GateContext {
+            owner_id: Some(owner_id.to_string()),
             conversation_id: conversation_id.to_string(),
             run_id: autonomous_id.to_string(),
             workspace_id: None,

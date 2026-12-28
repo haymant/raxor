@@ -74,7 +74,7 @@ export function isLocalLlmPreset(presetId?: string | null): boolean {
  *  tool results/output harder, heartbeat while waiting for the
  *  first token, and only give up after the prefill watchdog. */
 export const LOCAL_LLM_DEFAULTS = {
-  compactionTriggerPercent: 60,
+  compactionTriggerPercent: 50,
   toolResultMaxChars: 12_000,
   outputReserveTokens: 2048,
   maxTokens: 4096,
@@ -109,8 +109,45 @@ export function normalizeLlmPresets(data: any): LlmPreset[] {
 /** Builtin workspace tools the direct LLM executor can call
  *  (server-side, bound workspace only; mutating/shell gated). */
 export const BUILTIN_LLM_TOOLS = [
-  "read", "write", "edit", "grep", "glob", "bash",
+  "read", "write", "edit", "patch", "grep", "glob", "bash",
+  "recall", "delegate",
 ] as const;
+
+/** Default memory-aware effective window in local mode (server
+ *  LOCAL_EFFECTIVE_WINDOW_TOKENS): advertised windows (1M) are
+ *  not a KV working budget under a memory guard. Default, not a
+ *  hard cap — explicit effective window / KV budget raises it. */
+export const LOCAL_EFFECTIVE_WINDOW_TOKENS = 65_536;
+
+/** Mirror of the server effective-window resolution, for the
+ *  profile-editor warning. Returns null when no warning. */
+export function effectiveWindowWarning(draft: {
+  preset: string; localMode: boolean | null;
+  contextWindowTokens: string;
+  effectiveContextWindowTokens: string;
+  localMemoryBudgetGb: string; kvKbPerToken: string;
+}): string | null {
+  const configured = Number(draft.contextWindowTokens) || 64_000;
+  const explicit = Number(draft.effectiveContextWindowTokens);
+  const budgetGb = Number(draft.localMemoryBudgetGb);
+  const kvKb = Number(draft.kvKbPerToken);
+  const derived = budgetGb > 0 && kvKb > 0
+    ? Math.floor((budgetGb * 1024 * 1024) / kvKb) : null;
+  const candidate = explicit > 0 ? explicit : derived
+    ?? (effectiveLocalMode(draft) ? LOCAL_EFFECTIVE_WINDOW_TOKENS : null);
+  if (!candidate) return null;
+  const effective = Math.max(Math.min(candidate, configured),
+    Math.min(4_000, configured));
+  if (effective * 10 >= configured * 9) return null;
+  return `Memory-aware effective window is ${effective.toLocaleString()} `
+    + `tokens, not the configured/advertised `
+    + `${configured.toLocaleString()} — compaction (local default `
+    + `${LOCAL_LLM_DEFAULTS.compactionTriggerPercent}% of effective) `
+    + `and the context ring use the effective window. Coding `
+    + `continues via working-set digests, externalized results `
+    + `(recall), and delegate offload. Raise the effective window `
+    + `or KV budget if your machine holds more.`;
+}
 
 export interface LlmDraft {
   preset: string;
@@ -131,6 +168,9 @@ export interface LlmDraft {
   executionDeadlineSecs: string;
   perTurnTimeoutSecs: string;
   contextWindowTokens: string;
+  effectiveContextWindowTokens: string;
+  localMemoryBudgetGb: string;
+  kvKbPerToken: string;
   compactionTriggerPercent: string;
   compactionEnabled: boolean;
   maxRetries: string;
@@ -151,7 +191,9 @@ export const EMPTY_LLM_DRAFT: LlmDraft = {
   toolsEnabled: true, builtinTools: [...BUILTIN_LLM_TOOLS],
   mcpServersJson: "", maxTurns: "",
   executionDeadlineSecs: "", perTurnTimeoutSecs: "",
-  contextWindowTokens: "", compactionTriggerPercent: "",
+  contextWindowTokens: "", effectiveContextWindowTokens: "",
+  localMemoryBudgetGb: "", kvKbPerToken: "",
+  compactionTriggerPercent: "",
   compactionEnabled: true, maxRetries: "",
   localMode: null, prefillWatchdogSecs: "", heartbeatSecs: "",
   adaptiveContext: null,
@@ -204,6 +246,13 @@ export function llmDraftFromProfile(profile: any): LlmDraft {
       ? "" : String(tools.per_turn_timeout_secs),
     contextWindowTokens: tools?.context_window_tokens == null
       ? "" : String(tools.context_window_tokens),
+    effectiveContextWindowTokens:
+      tools?.effective_context_window_tokens == null
+        ? "" : String(tools.effective_context_window_tokens),
+    localMemoryBudgetGb: tools?.local_memory_budget_gb == null
+      ? "" : String(tools.local_memory_budget_gb),
+    kvKbPerToken: tools?.kv_kb_per_token == null
+      ? "" : String(tools.kv_kb_per_token),
     compactionTriggerPercent: tools?.compaction_trigger_percent == null
       ? "" : String(tools.compaction_trigger_percent),
     compactionEnabled: tools?.compaction_enabled !== false,
@@ -344,6 +393,10 @@ export function llmDraftError(draft: LlmDraft): string {
     [draft.executionDeadlineSecs, "Execution deadline (seconds)", 5, 86400],
     [draft.perTurnTimeoutSecs, "Per-turn timeout (seconds)", 1, 86400],
     [draft.contextWindowTokens, "Context window (tokens)", 4000, 2000000],
+    [draft.effectiveContextWindowTokens,
+      "Effective context window (tokens)", 4000, 2000000],
+    [draft.localMemoryBudgetGb, "KV memory budget (GiB)", 1, 1024],
+    [draft.kvKbPerToken, "KV KiB per token", 1, 65536],
     [draft.compactionTriggerPercent, "Compaction trigger (%)", 50, 95],
     [draft.maxRetries, "Max provider retries", 0, 5],
     [draft.prefillWatchdogSecs, "Prefill watchdog (seconds)", 5, 3600],
@@ -403,6 +456,13 @@ export function llmExecutorFields(
         ? { per_turn_timeout_secs: Number(draft.perTurnTimeoutSecs) } : {}),
       ...(draft.contextWindowTokens?.trim()
         ? { context_window_tokens: Number(draft.contextWindowTokens) } : {}),
+      ...(draft.effectiveContextWindowTokens?.trim()
+        ? { effective_context_window_tokens:
+            Number(draft.effectiveContextWindowTokens) } : {}),
+      ...(draft.localMemoryBudgetGb?.trim()
+        ? { local_memory_budget_gb: Number(draft.localMemoryBudgetGb) } : {}),
+      ...(draft.kvKbPerToken?.trim()
+        ? { kv_kb_per_token: Number(draft.kvKbPerToken) } : {}),
       ...(draft.compactionTriggerPercent?.trim()
         ? { compaction_trigger_percent: Number(draft.compactionTriggerPercent) } : {}),
       ...(draft.compactionEnabled === false
@@ -728,7 +788,39 @@ export function LlmFields({ rest, value, onChange }: {
               onChange={(e) => set({ contextWindowTokens: e.target.value })} />
           </label>
           <label className="field">
-            <span>Compaction trigger % of window (blank ={" "}
+            <span>Effective window tokens (blank ={" "}
+              {effectiveLocalMode(value)
+                ? `${LOCAL_EFFECTIVE_WINDOW_TOKENS} local memory-aware`
+                : "configured window"})</span>
+            <input value={value.effectiveContextWindowTokens}
+              aria-label="LLM effective context window tokens"
+              type="number" min="4000" max="2000000" step="1"
+              placeholder={String(LOCAL_EFFECTIVE_WINDOW_TOKENS)}
+              onChange={(e) => set({
+                effectiveContextWindowTokens: e.target.value })} />
+          </label>
+          <label className="field">
+            <span>KV memory budget GiB (optional, with KiB/token)</span>
+            <input value={value.localMemoryBudgetGb}
+              aria-label="LLM KV memory budget GiB"
+              type="number" min="1" max="1024" step="1" placeholder="8"
+              onChange={(e) => set({ localMemoryBudgetGb: e.target.value })} />
+          </label>
+          <label className="field">
+            <span>KV KiB per token (optional, model-measured)</span>
+            <input value={value.kvKbPerToken}
+              aria-label="LLM KV KiB per token"
+              type="number" min="1" max="65536" step="1" placeholder="128"
+              onChange={(e) => set({ kvKbPerToken: e.target.value })} />
+          </label>
+          {effectiveWindowWarning(value) ? (
+            <p className="hint" role="status"
+              data-slot="llm-effective-window-warning">
+              {effectiveWindowWarning(value)}
+            </p>
+          ) : null}
+          <label className="field">
+            <span>Compaction trigger % of effective window (blank ={" "}
               {effectiveLocalMode(value)
                 ? LOCAL_LLM_DEFAULTS.compactionTriggerPercent : 80})</span>
             <input value={value.compactionTriggerPercent}

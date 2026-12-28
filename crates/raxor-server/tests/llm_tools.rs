@@ -497,7 +497,9 @@ async fn fake_chat(State(shared): State<Shared>, Json(body): Json<Value>) -> Res
                 .is_some_and(|t| t.contains("structured context-compaction"));
             if is_summarizer {
                 text_reply(&model, "Objective\n- read big file\nRequirements\n- repeatedly\nDecisions\n- (none)\nWork State\nCompleted\n- reads\nActive\n- summarizing\nBlocked\n- (none)\nNext Move\n1. finish\nRelevant Files\n- big.txt\nImportant Context\n- fake summary", 30, 40)
-            } else if body.to_string().contains("Synthetic continue turn") {
+            } else if body.to_string().contains("Synthetic continue turn")
+                || body.to_string().contains("[raxor compaction")
+            {
                 text_reply(&model, "nouser compact done", 20, 6)
             } else {
                 // Vary limit so identical-call loop detection
@@ -616,6 +618,50 @@ async fn fake_chat(State(shared): State<Shared>, Json(body): Json<Value>) -> Res
             }
         }
         "empty-always-model" => finish_reply(&model, "", "length"),
+        // Memory-limit coding: read big (externalized) -> recall
+        // -> delegate study (fresh context) -> final.
+        "memory-model" => {
+            let is_delegate = body.to_string().contains("delegate subagent");
+            if is_delegate {
+                if results.is_empty() {
+                    tool_reply(
+                        &model,
+                        &[("call_dread", "read", json!({"path": "notes.txt"}))],
+                        10,
+                    )
+                } else {
+                    text_reply(&model, "delegate summary: notes studied", 20, 6)
+                }
+            } else if results.is_empty() {
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_big",
+                        "read",
+                        json!({"path": "big.txt", "limit": 5000}),
+                    )],
+                    10,
+                )
+            } else if results.len() == 1 {
+                tool_reply(
+                    &model,
+                    &[("call_recall", "recall", json!({"query": "needle-deep"}))],
+                    10,
+                )
+            } else if results.len() == 2 {
+                tool_reply(
+                    &model,
+                    &[(
+                        "call_delegate",
+                        "delegate",
+                        json!({"task": "study notes.txt and summarize"}),
+                    )],
+                    10,
+                )
+            } else {
+                text_reply(&model, "memory coding done", 20, 6)
+            }
+        }
         _ => text_reply(&model, "plain reply", 10, 5),
     }
 }
@@ -896,7 +942,7 @@ async fn read_tool_loop_streams_persists_and_records_usage_per_turn() {
         "hello needle",
         "read done",
         "RUN_FINISHED",
-        "\"offered\":[\"bash\",\"edit\",\"glob\",\"grep\",\"patch\",\"read\",\"write\"]",
+        "\"offered\":[\"bash\",\"delegate\",\"edit\",\"glob\",\"grep\",\"patch\",\"read\",\"recall\",\"write\"]",
     ] {
         assert!(raw.contains(needle), "missing {needle} in {raw}");
     }
@@ -905,7 +951,7 @@ async fn read_tool_loop_streams_persists_and_records_usage_per_turn() {
         let rec = shared.lock().unwrap();
         assert_eq!(rec.chat_bodies.len(), 2);
         let tools = rec.chat_bodies[0]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 9);
         assert_eq!(rec.chat_bodies[0]["tool_choice"], json!("auto"));
         let msgs = rec.chat_bodies[1]["messages"].as_array().unwrap();
         let tool_msg = msgs.iter().find(|m| m["role"] == "tool").unwrap();
@@ -2256,15 +2302,16 @@ async fn compaction_to_tool_only_tail_inserts_synthetic_user_query() {
     for body in &bodies {
         assert!(body_has_user_query(body), "user-less request: {body}");
     }
-    // Final request: original user turn is gone (summarized),
-    // the labelled summary and synthetic continue turn carry it.
+    // Final request: first user objective preserved verbatim
+    // after the system prefix (stable prefix + code state), then
+    // the labelled compaction summary — no synthetic continue
+    // turn needed because a real user query survives.
     let last = bodies.last().unwrap();
     let last_text = last.to_string();
     assert!(last_text.contains("[raxor compaction"), "{last_text}");
-    assert!(last_text.contains("Synthetic continue turn"), "{last_text}");
     assert!(
-        !last_text.contains("nouser-original-objective"),
-        "original user turn was compacted away: {last_text}"
+        last_text.contains("nouser-original-objective"),
+        "first user objective preserved: {last_text}"
     );
     let roles: Vec<&str> = last["messages"]
         .as_array()
@@ -2277,7 +2324,7 @@ async fn compaction_to_tool_only_tail_inserts_synthetic_user_query() {
         roles[..user_at].iter().all(|r| *r == "system"),
         "synthetic user after system prefix: {roles:?}"
     );
-    assert_eq!(roles[user_at + 1], "assistant", "{roles:?}");
+    assert_eq!(roles[user_at + 1], "system", "summary after objective: {roles:?}");
     assert_eq!(roles.last(), Some(&"tool"), "tool tail retained: {roles:?}");
 }
 
@@ -2469,4 +2516,68 @@ async fn empty_or_truncated_final_turn_continues_or_stops_visibly() {
     assert!(raw.contains("repeatedly ended"), "{raw}");
     assert!(raw.contains("finish_reason=length"), "{raw}");
     assert!(raw.contains("raxor.resume"), "{raw}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_memory_coding_externalize_recall_delegate() {
+    let (app, token, state, dir) = setup().await;
+    let (base_url, shared) = spawn_fake_provider().await;
+    create_profile(
+        &app,
+        &token,
+        "memory-llm",
+        &base_url,
+        "memory-model",
+        json!({"llm_preset": "omlx", "llm_tools_json": {
+            "local_mode": true,
+            "context_window_tokens": 1000000,
+            "tool_result_max_chars": 2000,
+        }}),
+    )
+    .await;
+    let (conv, ws) = workspace_conversation(&app, &token, &dir).await;
+    let mut big = String::new();
+    for i in 0..400 {
+        big.push_str(&format!("filler line {i} with some text\n"));
+    }
+    big.push_str("needle-deep line\n");
+    std::fs::write(ws.join("big.txt"), &big).unwrap();
+
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-memory-1",
+        "memory-llm",
+        "study big file within memory limit",
+    )
+    .await;
+    assert!(raw.contains("memory coding done"), "{raw}");
+    assert!(raw.contains("effective context window is 65536"), "{raw}");
+    let bodies = shared.lock().unwrap().chat_bodies.clone();
+    let joined = bodies
+        .iter()
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("[raxor externalized]"), "externalize stub");
+    assert!(joined.contains("needle-deep"), "recall excerpt");
+    assert!(joined.contains("[raxor working set"), "working set delta");
+    assert!(
+        joined.contains("delegate summary: notes studied"),
+        "delegate"
+    );
+    // Externalized full result is a lake Artifact token.
+    let rows = raxor_server::db::fetch_all(
+        &state.pool,
+        "SELECT * FROM lake_tokens WHERE color = 'Artifact'",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0]["payload_json"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("needle-deep"));
 }

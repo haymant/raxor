@@ -1396,3 +1396,15 @@ update.
   chat — latest 30 first, responsive composer, scroll up loads
   older; open a bash step/reasoning to see detail mount; steer
   during a running direct-LLM task and after Continue.
+
+## oMLX memory-limit coding (2026-12-28, L3)
+
+1. Profile with advertised 1M window on oMLX: run starts with the
+   memory-aware effective-window warning (65,536 default); ring
+   shows effective limit, compaction trigger ~50% of effective.
+2. Long coding task: working-set deltas appear; large bash/read
+   results externalize with a recall ref; `recall` by ref/query
+   returns excerpts; delegate study returns summary only.
+3. Stall/overflow: retry only after >=25% shrink, else resumable
+   stop naming the materially-smaller rule. Paste oMLX prefix-cache
+   reuse lines to check stable-prefix improvement.

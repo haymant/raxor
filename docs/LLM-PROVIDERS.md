@@ -337,7 +337,7 @@ profile value always wins; `local_mode: false` opts out entirely):
 
 | Knob | Local default | Normal default |
 | --- | --- | --- |
-| `compaction_trigger_percent` | 60 | 80 |
+| `compaction_trigger_percent` | 50 | 80 |
 | `tool_result_max_chars` | 12000 | 30000 |
 | `output_reserve_tokens` | 2048 | 4096 |
 | `llm_max_tokens` (when unset) | 4096 | omitted |
@@ -364,7 +364,7 @@ What that buys, per turn, while waiting for the first token:
   contexts under a tight memory guard; lower it if you would
   rather fail fast. It does not replace `per_turn_timeout_secs`,
   which still bounds the whole provider response.
-- **Less to prefill.** Compacting at 60% instead of 80%, capping
+- **Less to prefill.** Compacting at 50% of the effective window instead of 80%, capping
   tool results at 12000 chars, reserving only 2048 output tokens,
   and defaulting `max_tokens` to 4096 all keep the prompt (and
   therefore the KV cache the guard must hold) smaller.
@@ -452,3 +452,50 @@ builtin tools (read/grep/glob, MCP dropped) when tools are
 enabled and a workspace is bound. ACP profiles cannot judge or
 revise in the loop. Judge/reviser usage is recorded in the usage
 ledger like any other direct-LLM request.
+
+### Coding within a local memory limit (2026-12-28)
+
+LI's oMLX logs: advertised 1M window, 53k used, prefill already
+throttled at a 28GB ceiling (model 16.88GB, predicted +8GB);
+prefix cache reused only 2,048/15,743 tokens (diverging at
+2,738); aborted requests re-prefilled ~13k tokens near from
+scratch. A hard 32k cap is too small for coding, so instead:
+
+- **Memory-aware effective window** (not the advertised one):
+  `effective_context_window_tokens` wins; else
+  `local_memory_budget_gb` / `kv_kb_per_token` derives it
+  (e.g. 8 GiB / 128 KiB = 65,536); else local mode defaults to
+  65,536. Compaction trigger (local default **50%**) and the
+  context ring use the effective window, with a visible warning
+  when it is materially below the configured window. Raise the
+  effective window/budget if the machine holds more — no hard cap.
+- **Stable-prefix discipline**: system messages first (deduped),
+  tool schemas sorted by name with canonical JSON key order,
+  volatile steer/nudge/working-set content appended at the tail
+  only — so oMLX prefix/KV cache can actually reuse the prefix.
+- **Abort-retry only materially smaller**: stall/overflow retry
+  happens only when compaction shrinks the request >=25%;
+  otherwise a resumable stop explains why. Local transient
+  retries are skipped for large requests (same-size re-prefill).
+- **Working set**: files read/edited are tracked as
+  outline+digest+hash (modified flagged); delta snapshots are
+  appended at the tail. Re-read a section on demand instead of
+  holding file bodies in KV.
+- **Tool-result externalization**: large local results are stored
+  as Artifact tokens in the token lake; context keeps an excerpt
+  + `recall` reference (`recall {ref}` / `recall {query}`).
+  Exports redact text fields by default (best-effort).
+- **Delegate offload**: `delegate {task, max_turns}` runs a
+  bounded fresh-context subagent (same tools minus delegate,
+  approvals still gated) and returns only its summary — library
+  study/search/verification stays out of the parent context.
+  Workflow `agent_task` transitions remain the durable offload.
+- **Compaction preserves code state**: first user objective
+  verbatim (capped), modified files, test/build commands, and
+  externalized refs survive in the structured summary.
+
+Honest limits: KV KiB/token is model/quantization-specific and
+user-measured (no universal value); delegate nested approvals are
+conversation approvals without workflow gate events (v1);
+externalization needs a resolvable owner or it truncates labelled.
+VM/fake-provider verified only — L3 Mac evidence owed.

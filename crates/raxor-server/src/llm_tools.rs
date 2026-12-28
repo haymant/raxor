@@ -57,7 +57,18 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-pub const BUILTIN_TOOLS: [&str; 7] = ["read", "write", "edit", "patch", "grep", "glob", "bash"];
+pub const BUILTIN_TOOLS: [&str; 9] = [
+    "read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate",
+];
+/// Default memory-aware effective window for local mode when the
+/// profile gives no explicit effective window / memory budget.
+/// The model's advertised window (e.g. 1M) is not a working
+/// budget under a memory guard: KV for tens of thousands of
+/// tokens already throttles oMLX prefill (LI 2026-12-28 logs:
+/// 53k/1M shown, prefill throttled at a 28GB ceiling). 64k is a
+/// default, not a hard cap — raise it per profile with
+/// `effective_context_window_tokens` or a memory budget.
+pub const LOCAL_EFFECTIVE_WINDOW_TOKENS: usize = 65_536;
 
 const MAX_READ_BYTES: u64 = 1024 * 1024;
 const MAX_WRITE_BYTES: usize = 1024 * 1024;
@@ -117,6 +128,17 @@ pub struct LlmToolsConfig {
     /// otherwise the window/trigger pair below governs.
     pub context_budget_explicit: bool,
     pub context_window_tokens: usize,
+    /// Explicit memory-aware effective window (tokens). The
+    /// compaction trigger / context ring use the effective
+    /// window, never an advertised 1M the KV cache cannot hold.
+    pub effective_context_window_tokens: Option<usize>,
+    /// KV memory budget in GiB available for context (headroom
+    /// above model weights under the memory guard). With
+    /// `kv_kb_per_token` it derives the effective window.
+    pub local_memory_budget_gb: Option<usize>,
+    /// Approximate KV cache cost per token in KiB for this
+    /// model/quantization (user-measured; no universal value).
+    pub kv_kb_per_token: Option<usize>,
     pub compaction_trigger_percent: usize,
     pub compaction_enabled: bool,
     /// Transient provider-error retries per turn (backoff).
@@ -158,6 +180,9 @@ impl Default for LlmToolsConfig {
             context_budget_chars: 200_000,
             context_budget_explicit: false,
             context_window_tokens: 64_000,
+            effective_context_window_tokens: None,
+            local_memory_budget_gb: None,
+            kv_kb_per_token: None,
             compaction_trigger_percent: 80,
             compaction_enabled: true,
             max_retries: 2,
@@ -180,8 +205,54 @@ impl LlmToolsConfig {
     /// Input tokens usable after reserving output space (floored
     /// so a reserve larger than a small local window still leaves
     /// a workable budget instead of zero).
+    /// Memory-aware effective window: explicit effective window
+    /// wins; else a KV memory budget (budget GiB / KiB-per-token)
+    /// derives it; else local mode defaults to
+    /// [`LOCAL_EFFECTIVE_WINDOW_TOKENS`]. Always clamped to the
+    /// configured/advertised window and floored at 4k so a bad
+    /// budget cannot make the loop unusable. Hosted mode with no
+    /// explicit values keeps the configured window unchanged.
+    pub fn effective_window_tokens(&self) -> usize {
+        let derived = match (self.local_memory_budget_gb, self.kv_kb_per_token) {
+            (Some(gb), Some(kb)) if gb > 0 && kb > 0 => Some(gb.saturating_mul(1024 * 1024) / kb),
+            _ => None,
+        };
+        let candidate = self
+            .effective_context_window_tokens
+            .or(derived)
+            .or_else(|| self.local_mode.then_some(LOCAL_EFFECTIVE_WINDOW_TOKENS));
+        match candidate {
+            Some(effective) => effective
+                .min(self.context_window_tokens)
+                .max(4_000.min(self.context_window_tokens)),
+            None => self.context_window_tokens,
+        }
+    }
+
+    /// Human-readable warning when the effective (memory-aware)
+    /// window is materially below the configured/advertised one,
+    /// so a 53k/1M ring never again hides that prefill is already
+    /// memory-throttled. `None` when they agree (within 10%).
+    pub fn effective_window_warning(&self) -> Option<String> {
+        let effective = self.effective_window_tokens();
+        if effective.saturating_mul(10) >= self.context_window_tokens.saturating_mul(9) {
+            return None;
+        }
+        let source = if self.effective_context_window_tokens.is_some() {
+            "profile effective_context_window_tokens"
+        } else if self.local_memory_budget_gb.is_some() && self.kv_kb_per_token.is_some() {
+            "KV memory budget (local_memory_budget_gb / kv_kb_per_token)"
+        } else {
+            "local-mode default (raise effective_context_window_tokens              or set a KV memory budget if your machine holds more)"
+        };
+        Some(format!(
+            "memory-aware effective context window is {effective} tokens,              not the configured/advertised {} tokens ({source});              compaction and the context ring use the effective window.              Coding continues via working-set digests, externalized              tool results (recall), and delegate/workflow offload              instead of holding everything in KV cache.",
+            self.context_window_tokens
+        ))
+    }
+
     pub fn usable_input_tokens(&self) -> usize {
-        self.context_window_tokens
+        self.effective_window_tokens()
             .saturating_sub(self.output_reserve_tokens)
             .max(1_000)
     }
@@ -275,6 +346,9 @@ pub fn parse_tools_config(raw: Option<&Value>) -> Result<LlmToolsConfig, String>
                 | "per_turn_timeout_secs"
                 | "context_budget_chars"
                 | "context_window_tokens"
+                | "effective_context_window_tokens"
+                | "local_memory_budget_gb"
+                | "kv_kb_per_token"
                 | "compaction_trigger_percent"
                 | "compaction_enabled"
                 | "max_retries"
@@ -437,6 +511,23 @@ pub fn parse_tools_config(raw: Option<&Value>) -> Result<LlmToolsConfig, String>
         cfg.context_window_tokens,
         4_000..=2_000_000,
     )?;
+    for (key, slot, range) in [
+        (
+            "effective_context_window_tokens",
+            &mut cfg.effective_context_window_tokens,
+            4_000..=2_000_000usize,
+        ),
+        (
+            "local_memory_budget_gb",
+            &mut cfg.local_memory_budget_gb,
+            1..=1024usize,
+        ),
+        ("kv_kb_per_token", &mut cfg.kv_kb_per_token, 1..=65_536usize),
+    ] {
+        if obj.get(key).is_some_and(|v| !v.is_null()) {
+            *slot = Some(bounded_usize(obj, key, 0, range)?);
+        }
+    }
     cfg.compaction_trigger_percent = bounded_usize(
         obj,
         "compaction_trigger_percent",
@@ -521,7 +612,7 @@ pub fn tools_config_from_profile(profile: &Value) -> Result<LlmToolsConfig, Stri
     if cfg.local_mode || crate::llm::is_local_preset(profile["llm_preset"].as_str()) {
         cfg.local_mode = true;
         if absent("compaction_trigger_percent") {
-            cfg.compaction_trigger_percent = 60;
+            cfg.compaction_trigger_percent = 50;
         }
         if absent("tool_result_max_chars") {
             cfg.tool_result_max_chars = 12_000;
@@ -673,6 +764,28 @@ fn builtin_def(name: &str) -> ToolDef {
             }, "required": ["pattern"]}),
             EffectClass::ReadOnly,
             "fs.read",
+        ),
+        "recall" => (
+            "Retrieve externalized tool-result / working-set content by lake              reference (ref from a [raxor externalized] stub) or search it by              query. Large results are stored in the token lake instead of              held in context; recall returns only the excerpt you ask for              (offset/limit lines), so coding does not need a huge KV cache.",
+            json!({"type": "object", "properties": {
+                "ref": {"type": "string", "description": "Lake reference id from an externalized stub"},
+                "query": {"type": "string", "description": "Literal text to search externalized results for"},
+                "offset": {"type": "integer", "description": "First line to return (1-based, default 1)"},
+                "limit": {"type": "integer", "description": "Max lines to return (default 200, max 1000)"},
+            }}),
+            EffectClass::ReadOnly,
+            "fs.read",
+        ),
+        "delegate" => (
+            "Offload a bounded sub-task to a fresh-context subagent (same              profile/tools, no delegate recursion) and get back only its              summary. Use for library study, search, or verification that              would flood this context; the subagent's tool results stay in              its own working set. Mutating/shell calls inside still pass              the approval gate.",
+            json!({"type": "object", "properties": {
+                "task": {"type": "string", "description": "Self-contained sub-task with all needed context and the exact summary to return"},
+                "max_turns": {"type": "integer", "description": "Subagent turn cap (default 12, max 25)"},
+            }, "required": ["task"]}),
+            // Orchestration only: effects happen via gated
+            // sub-tools, so no double approval for delegating.
+            EffectClass::ReadOnly,
+            "agent.delegate",
         ),
         _ => (
             "Run a shell command with `sh -c` in the bound workspace root, through the \
@@ -948,12 +1061,35 @@ impl PreparedTools {
         self.defs.is_empty()
     }
     pub fn provider_tools(&self) -> Vec<Value> {
-        // Sorted by name: stable tool-definition prefix across
-        // turns/runs (prompt-cache friendly), independent of
-        // config/MCP discovery order.
+        // Sorted by name + canonical JSON key order at every
+        // depth: byte-stable tool-definition prefix across
+        // turns/runs (oMLX prefix/KV cache friendly), independent
+        // of config/MCP discovery order or MCP schema key order.
+        // LI 2026-12-28 oMLX logs: prefix cache reused only
+        // 2,048/15,743 tokens, diverging at token 2,738 — early
+        // prefix churn destroys reuse.
         let mut defs: Vec<&ToolDef> = self.defs.iter().collect();
         defs.sort_by(|a, b| a.name.cmp(&b.name));
-        defs.iter().map(|d| d.provider_json()).collect()
+        defs.iter()
+            .map(|d| canonical_json_value(&d.provider_json()))
+            .collect()
+    }
+
+    /// Fresh-context delegate toolset: same defs/root/sandbox/MCP
+    /// clients, minus `delegate` itself (no recursion).
+    pub fn clone_for_delegate(&self) -> PreparedTools {
+        PreparedTools {
+            defs: self
+                .defs
+                .iter()
+                .filter(|d| d.name != "delegate")
+                .cloned()
+                .collect(),
+            root: self.root.clone(),
+            sandbox: self.sandbox.clone(),
+            notes: self.notes.clone(),
+            mcp_clients: self.mcp_clients.clone(),
+        }
     }
     pub fn tool_names(&self) -> Vec<String> {
         // Sorted: the system note listing tools is part of the
@@ -1006,9 +1142,32 @@ pub async fn prepare_tools(
                 prepared.defs.push(builtin_def(name));
             }
         } else {
+            // recall/delegate need no workspace root (lake /
+            // fresh-context subagent); file/shell builtins do.
+            for name in cfg
+                .builtin
+                .iter()
+                .filter(|n| matches!(n.as_str(), "recall" | "delegate"))
+            {
+                prepared.defs.push(builtin_def(name));
+            }
             prepared
                 .notes
                 .push("builtin workspace tools not offered: no workspace/worktree bound".into());
+        }
+    }
+    // Local mode: externalized-result stubs reference `recall`,
+    // and coding within a memory limit needs `delegate` offload,
+    // even when an older saved profile lists only the original
+    // builtins. Auto-added and labelled, never silent.
+    if cfg.local_mode {
+        for name in ["recall", "delegate"] {
+            if prepared.def(name).is_none() {
+                prepared.defs.push(builtin_def(name));
+                prepared.notes.push(format!(
+                    "{name} tool auto-added in local mode (memory-limit coding support)"
+                ));
+            }
         }
     }
     let cwd = root.clone().unwrap_or_else(std::env::temp_dir);
@@ -2637,6 +2796,9 @@ pub(crate) struct WorkflowGate {
 }
 
 pub struct GateContext {
+    /// Owner for token-lake externalization/recall; `None`
+    /// resolves from the conversation row when needed.
+    pub owner_id: Option<String>,
     pub conversation_id: String,
     /// Chat run id, or provider run id for workflow tasks.
     pub run_id: String,
@@ -3406,6 +3568,12 @@ pub fn deterministic_structured_summary(head: &[Value]) -> String {
     let mut completed: Vec<String> = Vec::new();
     let mut blocked: Vec<String> = Vec::new();
     let mut files: Vec<String> = Vec::new();
+    // Code state preserved across compaction: modified files,
+    // test/build commands, externalized-result refs. Without
+    // this a compacted coding run re-studies the same library.
+    let mut modified_files: Vec<String> = Vec::new();
+    let mut test_commands: Vec<String> = Vec::new();
+    let mut external_refs: Vec<String> = Vec::new();
     for m in head {
         if let Some(calls) = m["tool_calls"].as_array() {
             for call in calls {
@@ -3418,6 +3586,40 @@ pub fn deterministic_structured_summary(head: &[Value]) -> String {
                             if !files.iter().any(|f| f == p) {
                                 files.push(p.to_string());
                             }
+                            if matches!(name, "write" | "edit" | "patch")
+                                && !modified_files.iter().any(|f| f == p)
+                            {
+                                modified_files.push(p.to_string());
+                            }
+                        }
+                    }
+                    if name == "patch" {
+                        for path in patch_target_paths(&v) {
+                            if !modified_files.iter().any(|f| f == &path) {
+                                modified_files.push(path);
+                            }
+                        }
+                    }
+                    if name == "bash" {
+                        if let Some(command) = v["command"].as_str() {
+                            let lower = command.to_lowercase();
+                            if [
+                                "cargo test",
+                                "cargo build",
+                                "cargo clippy",
+                                "npm test",
+                                "pnpm test",
+                                "vitest",
+                                "playwright",
+                                "pytest",
+                                "go test",
+                                "make test",
+                            ]
+                            .iter()
+                            .any(|needle| lower.contains(needle))
+                            {
+                                test_commands.push(excerpt(command, 160));
+                            }
                         }
                     }
                 }
@@ -3425,6 +3627,19 @@ pub fn deterministic_structured_summary(head: &[Value]) -> String {
         }
         if m["role"] == "tool" {
             if let Some(content) = m["content"].as_str() {
+                if content.contains("[raxor externalized]") {
+                    let tokens: Vec<&str> = content.split_whitespace().collect();
+                    for pair in tokens.windows(2) {
+                        if pair[0] == "ref" {
+                            let reference = pair[1]
+                                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                                .to_string();
+                            if reference.len() >= 8 && !external_refs.contains(&reference) {
+                                external_refs.push(reference);
+                            }
+                        }
+                    }
+                }
                 let lower = content.to_lowercase();
                 if lower.contains("error")
                     || lower.contains("denied")
@@ -3463,13 +3678,28 @@ pub fn deterministic_structured_summary(head: &[Value]) -> String {
         "Objective\n- {}\nRequirements\n{}\nDecisions\n- (none recorded deterministically)\n\
          Work State\nCompleted\n{}\nActive\n- {}\nBlocked\n{}\n\
          Next Move\n1. Continue the task from the retained recent messages; re-read files with tools when exact contents matter.\n\
-         Relevant Files\n{}\nImportant Context\n- Deterministic compaction fallback: {} older message(s) summarized mechanically (no LLM summary); exact tool outputs were not retained.",
+         Relevant Files\n{}\nImportant Context\n- Code state: modified files: {}; test/build commands run: {}; externalized result refs (recall by ref): {}.\n- Deterministic compaction fallback: {} older message(s) summarized mechanically (no LLM summary); exact tool outputs were not retained.",
         users.first().cloned().unwrap_or_else(|| "(not recorded)".into()),
         bullet(&users, "(none recorded)"),
         bullet(&completed, "(no tool calls recorded)"),
         last_assistant.unwrap_or_else(|| "(in progress)".into()),
         bullet(&blocked, "(none)"),
         bullet(&files, "(none recorded)"),
+        if modified_files.is_empty() {
+            "(none)".into()
+        } else {
+            modified_files.join(", ")
+        },
+        if test_commands.is_empty() {
+            "(none)".into()
+        } else {
+            test_commands.join("; ")
+        },
+        if external_refs.is_empty() {
+            "(none)".into()
+        } else {
+            external_refs.join(", ")
+        },
         head.len(),
     )
 }
@@ -3520,7 +3750,10 @@ fn summarizer_messages(tools_cfg: &LlmToolsConfig, head: &[Value]) -> Vec<Value>
          Active / Blocked / Next Move / Relevant Files / Important Context. \
          Completed/Active/Blocked are subsections under Work State. \
          Preserve concrete facts: file paths, commands, decisions, errors, \
-         exact identifiers, and what remains to do. Use '- (none)' for empty \
+         exact identifiers, and what remains to do. Preserve code state \
+         explicitly: modified files, test/build commands and outcomes, \
+         externalized result refs (recall), and working-set outlines. \
+         Use '- (none)' for empty \
          sections. Do not invent facts not in the transcript.\n\nTranscript:\n{}",
         render_transcript(head, tools_cfg.summarizer_transcript_cap_chars())
     );
@@ -3769,7 +4002,19 @@ pub async fn maybe_compact_structured_with(
         "content": format!("{header}\n{summary}"),
     });
     let tail: Vec<Value> = messages[tail_start..].to_vec();
+    // Preserve the first user objective verbatim (capped) right
+    // after the system prefix, before the summary: stable prefix
+    // for provider cache reuse, and the coding goal/code state
+    // anchor survives compaction exactly instead of paraphrased.
+    let first_user = head
+        .iter()
+        .find(|m| m["role"] == "user" && user_message_has_query(m))
+        .and_then(|m| m["content"].as_str())
+        .map(|text| json!({"role": "user", "content": truncate_result(text.to_string(), 4_000)}));
     messages.truncate(system_prefix);
+    if let Some(first_user) = first_user {
+        messages.push(first_user);
+    }
     messages.push(summary_message);
     messages.extend(tail);
     // The head just summarized may have held the sole user turn
@@ -4708,6 +4953,467 @@ pub fn adaptive_lowering_allowed(lowerings_so_far: usize) -> bool {
     lowerings_so_far < 2
 }
 
+// ---------- oMLX memory-limit coding support (2026-12-28) ----------
+// LI's oMLX logs: advertised 1M window, 53k used, prefill already
+// throttled at a 28GB ceiling; prefix cache reused 2,048/15,743
+// tokens (diverging at 2,738); aborted requests re-prefilled
+// ~13k tokens near from scratch. Coding within that limit needs
+// the harness to hold less in KV: stable prefix (cache reuse),
+// materially-smaller retries only, working-set digests instead
+// of full files, large results externalized to the token lake
+// with recall references, and delegate/workflow offload.
+
+/// Canonical JSON: object keys sorted at every depth, so equal
+/// tool schemas serialize byte-identically (prefix-cache reuse)
+/// regardless of MCP discovery / schema key order.
+pub fn canonical_json_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut out = serde_json::Map::new();
+            for key in keys {
+                out.insert(key.clone(), canonical_json_value(&map[key]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical_json_value).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Stable-prefix discipline for initial message assembly: all
+/// system messages first (original relative order), exact
+/// duplicate system messages dropped, everything else in
+/// original order. Volatile content (steer, nudges, working-set
+/// deltas) is appended at the tail by the loop and never moved
+/// into the prefix, so the provider prefix cache can reuse
+/// system + tools + early history across turns. Returns how
+/// many messages were moved/dropped.
+pub fn canonicalize_stable_prefix(messages: &mut Vec<Value>) -> usize {
+    let mut systems: Vec<Value> = Vec::new();
+    let mut rest: Vec<Value> = Vec::new();
+    let mut changed = 0usize;
+    for (index, message) in messages.drain(..).enumerate() {
+        if message["role"] == "system" {
+            if systems.iter().any(|m| m == &message) {
+                changed += 1;
+                continue;
+            }
+            if index != systems.len() {
+                changed += 1;
+            }
+            systems.push(message);
+        } else {
+            rest.push(message);
+        }
+    }
+    systems.extend(rest);
+    *messages = systems;
+    changed
+}
+
+/// A retry after stall/overflow is only worth its re-prefill
+/// when compaction made the request materially smaller (at
+/// least 25% fewer chars). Same-size retries under a memory
+/// guard just re-throttle (oMLX abort/re-prefill loop in LI's
+/// logs); those stop resumably instead.
+pub fn materially_smaller(before_chars: usize, after_chars: usize) -> bool {
+    before_chars > 0 && after_chars.saturating_mul(4) <= before_chars.saturating_mul(3)
+}
+
+/// One file in the coding working set: outline + digest only,
+/// never full content. The model re-reads a section on demand.
+#[derive(Debug, Clone)]
+pub struct WorkingFile {
+    pub hash: String,
+    pub outline: Vec<String>,
+    pub summary: String,
+    pub last_turn: usize,
+    pub modified: bool,
+}
+
+/// Coding working set tracked by the harness across a run:
+/// files read/edited (outline+digest), externalized-result
+/// references. Delta snapshots are appended at the tail (stable
+/// prefix untouched) so the model knows what it already studied
+/// without holding file bodies in KV cache.
+#[derive(Debug, Default)]
+pub struct WorkingSet {
+    pub files: std::collections::BTreeMap<String, WorkingFile>,
+    pub external_refs: Vec<String>,
+    dirty_files: std::collections::BTreeSet<String>,
+    dirty_refs: Vec<String>,
+    pub version: usize,
+}
+
+impl WorkingSet {
+    pub fn observe_file(&mut self, path: &str, content: &str, turn: usize, modified: bool) {
+        let lines: Vec<&str> = content.lines().collect();
+        let entry = WorkingFile {
+            hash: content_hash(content),
+            outline: outline_lines(&lines, 12),
+            summary: digest_summary(content),
+            last_turn: turn,
+            modified,
+        };
+        let changed = self
+            .files
+            .get(path)
+            .is_none_or(|old| old.hash != entry.hash || old.modified != modified);
+        self.files.insert(path.to_string(), entry);
+        if changed {
+            self.dirty_files.insert(path.to_string());
+        }
+    }
+
+    pub fn observe_ref(&mut self, reference: &str) {
+        if !self.external_refs.iter().any(|r| r == reference) {
+            self.external_refs.push(reference.to_string());
+            self.dirty_refs.push(reference.to_string());
+        }
+    }
+
+    /// Delta snapshot since the last injection, capped. `None`
+    /// when nothing changed (no token spend on repeats).
+    pub fn delta_snapshot(&mut self, cap_chars: usize) -> Option<String> {
+        if self.dirty_files.is_empty() && self.dirty_refs.is_empty() {
+            return None;
+        }
+        self.version += 1;
+        let mut out = format!(
+            "[raxor working set v{}] Files studied/changed (outline+digest \
+             only; re-read a section with read offset/limit when exact \
+             code matters, recall externalized results by ref):",
+            self.version
+        );
+        for path in std::mem::take(&mut self.dirty_files) {
+            if let Some(file) = self.files.get(&path) {
+                out.push_str(&format!(
+                    "\n- {path} (turn {}, hash {}, {}{}) {}",
+                    file.last_turn,
+                    file.hash,
+                    if file.modified { "modified, " } else { "" },
+                    if file.outline.is_empty() {
+                        String::new()
+                    } else {
+                        format!("outline: {}", file.outline.join("; "))
+                    },
+                    file.summary,
+                ));
+            }
+        }
+        for reference in std::mem::take(&mut self.dirty_refs) {
+            out.push_str(&format!("\n- externalized result ref: {reference}"));
+        }
+        if out.chars().count() > cap_chars {
+            out = truncate_result(out, cap_chars);
+        }
+        Some(out)
+    }
+}
+
+/// Stub left in context when a large tool result is externalized
+/// to the token lake: head/tail excerpt + recall reference.
+pub fn externalized_stub(
+    reference: &str,
+    tool_name: &str,
+    content: &str,
+    excerpt_cap: usize,
+) -> String {
+    format!(
+        "[raxor externalized] {tool_name} result ({} chars, hash {}) stored \
+         in the token lake as ref {reference} instead of held in context. \
+         Retrieve excerpts with recall {{\"ref\":\"{reference}\",\"offset\":1,\
+         \"limit\":200}} or search with recall {{\"query\":\"…\"}}.\n{}",
+        content.chars().count(),
+        content_hash(content),
+        truncate_result(content.to_string(), excerpt_cap),
+    )
+}
+
+/// Excerpt of externalized content: query-centred when a query
+/// matches, else offset/limit lines. Pure for tests.
+pub fn recall_excerpt(content: &str, query: Option<&str>, offset: usize, limit: usize) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    let limit = limit.clamp(1, 1000);
+    if let Some(query) = query.filter(|q| !q.is_empty()) {
+        let needle = query.to_lowercase();
+        let hits: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.to_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect();
+        if hits.is_empty() {
+            return format!("[raxor recall] no line matches {query:?}");
+        }
+        let mut out = format!(
+            "[raxor recall] {} matching line(s) for {query:?}:\n",
+            hits.len()
+        );
+        for index in hits.iter().take(limit) {
+            let start = index.saturating_sub(2);
+            let end = (index + 3).min(lines.len());
+            for (i, line) in lines[start..end].iter().enumerate() {
+                out.push_str(&format!("{}: {line}\n", start + i + 1));
+            }
+            out.push_str("…\n");
+            if out.len() > 12_000 {
+                out.push_str("[recall excerpt capped; narrow the query]\n");
+                break;
+            }
+        }
+        return out;
+    }
+    let start = offset.saturating_sub(1).min(lines.len());
+    let end = (start + limit).min(lines.len());
+    let mut out = format!(
+        "[raxor recall] lines {}-{} of {}:\n",
+        start + 1,
+        end,
+        lines.len()
+    );
+    for (i, line) in lines[start..end].iter().enumerate() {
+        out.push_str(&format!("{}: {line}\n", start + i + 1));
+    }
+    out
+}
+
+/// Resolve the lake owner: explicit gate owner, else the
+/// conversation row (workflow/autonomous legs).
+async fn lake_owner(st: &AppState, gate: &GateContext) -> Option<String> {
+    if let Some(owner) = gate.owner_id.as_ref().filter(|o| !o.is_empty()) {
+        return Some(owner.clone());
+    }
+    let row = fetch_one(
+        &st.pool,
+        "SELECT created_by_key_id, owner_id FROM conversations WHERE id = ?",
+        &[json!(gate.conversation_id)],
+    )
+    .await
+    .ok()
+    .flatten()?;
+    row["owner_id"]
+        .as_str()
+        .or_else(|| row["created_by_key_id"].as_str())
+        .filter(|o| !o.is_empty())
+        .map(str::to_string)
+}
+
+/// Externalize a large tool result to the token lake as an
+/// Artifact token (full text in payload; exports redact text
+/// fields by default). Returns the lake token id as the recall
+/// reference, or `None` when no owner / the put fails — the
+/// caller then truncates and labels it, never inventing a ref.
+async fn externalize_tool_result(
+    st: &AppState,
+    gate: &GateContext,
+    tool_name: &str,
+    content: &str,
+) -> Option<String> {
+    let owner = lake_owner(st, gate).await?;
+    let reference = new_id();
+    let view = crate::token_lake::put_token(
+        st,
+        &owner,
+        crate::token_lake::PutRequest {
+            color: "Artifact".into(),
+            payload: json!({
+                "artifact_id": reference,
+                "kind": "other",
+                "hash": content_hash(content),
+                "path_ref": format!("lake://tool-result/{reference}"),
+                "producer": "llm_tool_loop",
+                "known_at": now_rfc3339(),
+                "text": content,
+                "tool": tool_name,
+                "conversation_id": gate.conversation_id,
+                "run_id": gate.run_id,
+                "chars": content.chars().count(),
+            }),
+            known_at: None,
+            producer: raxor_workflow::token_lake::Producer {
+                kind: "api".into(),
+                transition: Some("llm_tool_loop.externalize".into()),
+                run_id: Some(gate.run_id.clone()),
+                tier_raise_by: None,
+            },
+            links: Vec::new(),
+            supersedes: None,
+        },
+    )
+    .await
+    .ok()?;
+    view["id"].as_str().map(str::to_string)
+}
+
+/// `recall` tool execution: by lake ref, or literal search over
+/// this owner's externalized tool results (newest first).
+async fn tool_recall(st: &AppState, gate: &GateContext, args: &Value) -> ToolOutcome {
+    let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
+    let limit = args["limit"].as_u64().unwrap_or(200).clamp(1, 1000) as usize;
+    let query = args["query"].as_str().filter(|q| !q.trim().is_empty());
+    let Some(owner) = lake_owner(st, gate).await else {
+        return ToolOutcome::err(
+            "recall unavailable: no owner resolved for this conversation".into(),
+        );
+    };
+    if let Some(reference) = args["ref"].as_str().filter(|r| !r.trim().is_empty()) {
+        let row = fetch_one(
+            &st.pool,
+            "SELECT * FROM lake_tokens WHERE id = ? AND owner_id = ? AND color = 'Artifact'",
+            &[json!(reference), json!(owner)],
+        )
+        .await
+        .ok()
+        .flatten();
+        let Some(row) = row else {
+            return ToolOutcome::err(format!(
+                "recall: no externalized result with ref {reference} for this owner"
+            ));
+        };
+        let payload = &row["payload_json"];
+        let text = payload["text"].as_str().unwrap_or("");
+        return ToolOutcome::ok(format!(
+            "[raxor recall ref {reference} tool={} chars={}]\n{}",
+            payload["tool"].as_str().unwrap_or("tool"),
+            payload["chars"].as_u64().unwrap_or(0),
+            recall_excerpt(text, query, offset, limit),
+        ));
+    }
+    let Some(query) = query else {
+        return ToolOutcome::err("recall needs a ref or a query".into());
+    };
+    let rows = crate::db::fetch_all(
+        &st.pool,
+        "SELECT * FROM lake_tokens WHERE owner_id = ? AND color = 'Artifact' \
+         ORDER BY created_at DESC LIMIT 200",
+        &[json!(owner)],
+    )
+    .await
+    .unwrap_or_default();
+    let needle = query.to_lowercase();
+    let mut out = String::new();
+    let mut matched = 0usize;
+    for row in &rows {
+        let payload = &row["payload_json"];
+        let Some(text) = payload["text"].as_str() else {
+            continue;
+        };
+        if !text.to_lowercase().contains(&needle) {
+            continue;
+        }
+        matched += 1;
+        out.push_str(&format!(
+            "[raxor recall ref {} tool={}]\n{}\n",
+            row["id"].as_str().unwrap_or("?"),
+            payload["tool"].as_str().unwrap_or("tool"),
+            recall_excerpt(text, Some(query), offset, limit.min(50)),
+        ));
+        if matched >= 5 || out.len() > 12_000 {
+            break;
+        }
+    }
+    if matched == 0 {
+        ToolOutcome::ok(format!(
+            "[raxor recall] no externalized result matches {query:?} \
+             (searched {} recent Artifact tokens)",
+            rows.len()
+        ))
+    } else {
+        ToolOutcome::ok(out)
+    }
+}
+
+/// Delegate offload: bounded fresh-context sub-loop (same
+/// profile/tools minus delegate recursion), summary-only return
+/// so library study/search/verification does not flood the
+/// parent KV cache. Sub-tool approvals still pass the durable
+/// gate (conversation approvals; workflow gate events are not
+/// emitted for nested calls in v1). Parent deadline/cancel bound
+/// the sub-loop; its working set/external refs stay nested,
+/// externalized results remain recallable by ref from the lake.
+#[allow(clippy::too_many_arguments)]
+async fn run_delegate(
+    st: &AppState,
+    cfg: &LlmConfig,
+    tools_cfg: &LlmToolsConfig,
+    prepared: &PreparedTools,
+    gate: &GateContext,
+    deadline: Instant,
+    cancel: &Arc<AtomicBool>,
+    delegate_index: usize,
+    args: &Value,
+) -> ToolOutcome {
+    let Some(task) = args["task"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    else {
+        return ToolOutcome::err("delegate requires a non-empty task".into());
+    };
+    let max_turns = args["max_turns"].as_u64().unwrap_or(12).clamp(1, 25) as usize;
+    let mut sub_cfg = tools_cfg.clone();
+    sub_cfg.max_turns = max_turns;
+    let sub_deadline = deadline.min(Instant::now() + Duration::from_secs(900));
+    let (event_tx, mut event_rx) = mpsc::channel::<LoopEvent>(256);
+    // Drain nested events (approvals are durable rows + cards;
+    // nested text/tool spam must not enter the parent chat).
+    let drain = tokio::spawn(async move {
+        let mut notes = 0usize;
+        while event_rx.recv().await.is_some() {
+            notes += 1;
+        }
+        notes
+    });
+    let sub_ctx = LoopContext {
+        st: st.clone(),
+        cfg: cfg.clone(),
+        tools_cfg: sub_cfg,
+        prepared: prepared.clone_for_delegate(),
+        gate: GateContext {
+            owner_id: gate.owner_id.clone(),
+            conversation_id: gate.conversation_id.clone(),
+            run_id: format!("{}-delegate-{}", gate.run_id, delegate_index),
+            workspace_id: gate.workspace_id.clone(),
+            worktree_id: gate.worktree_id.clone(),
+            rules: gate.rules.clone(),
+            workflow: None,
+        },
+        deadline: sub_deadline,
+        deadline_label: "delegate subagent deadline (900s cap)".into(),
+        cancel: cancel.clone(),
+        steer: None,
+    };
+    let messages = vec![
+        json!({"role": "system", "content":
+            "You are a bounded RAXOR delegate subagent with a fresh context. \
+             Complete only the delegated task, prefer outline/digest/recall \
+             over full-file reads, and return a compact summary with \
+             concrete file paths, findings, changes made, and test results. \
+             Do not ask the user questions."}),
+        json!({"role": "user", "content": task}),
+    ];
+    let result = Box::pin(run_loop(sub_ctx, messages, event_tx)).await;
+    let _ = drain.await;
+    match result {
+        Ok(outcome) => ToolOutcome::ok(format!(
+            "[raxor delegate summary: {} turn(s), {} tool call(s), \
+             {} compaction(s)]\n{}",
+            outcome.turns,
+            outcome.tool_call_row_ids.len(),
+            outcome.compactions,
+            truncate_result(outcome.text, 8_000),
+        )),
+        Err(error) => ToolOutcome::err(format!(
+            "[raxor delegate stopped: {}] {}",
+            error.error_class(),
+            error.message()
+        )),
+    }
+}
+
 pub async fn run_loop(
     mut ctx: LoopContext,
     mut messages: Vec<Value>,
@@ -4738,12 +5444,18 @@ pub async fn run_loop(
              write; reserve write for new files and full rewrites.{}",
             ctx.prepared.tool_names().join(", "),
             if ctx.tools_cfg.local_mode {
-                " Local mode: reads default to 400 lines plus a \
-                 whole-file outline — read only the section you need \
-                 by offset; grep defaults to 30 matches; re-reading \
-                 an unchanged file returns a digest stub instead of \
-                 full text. After ~12 read-only calls without a \
-                 write you will be nudged to start writing."
+                " Local mode (memory-limit coding): reads default to \
+                 400 lines plus a whole-file outline — read only the \
+                 section you need by offset; grep defaults to 30 \
+                 matches; re-reading an unchanged file returns a \
+                 digest stub; large tool results are externalized to \
+                 the token lake (recall by ref/query instead of \
+                 re-running); a working-set delta (file outlines/\
+                 digests) is appended as you study/change files. \
+                 Offload library study/search/verification to \
+                 delegate (fresh context, summary only) instead of \
+                 flooding this context. After ~12 read-only calls \
+                 without a write you will be nudged to start writing."
             } else {
                 ""
             }
@@ -4758,6 +5470,22 @@ pub async fn run_loop(
             0
         };
         messages.insert(insert_at, json!({"role": "system", "content": note}));
+    }
+    // Stable-prefix discipline: system messages first, exact
+    // duplicates dropped, volatile content stays at the tail.
+    canonicalize_stable_prefix(&mut messages);
+    // Memory-aware effective-window warning (53k/1M must not
+    // look like 5% used while prefill is memory-throttled).
+    if let Some(warning) = ctx.tools_cfg.effective_window_warning() {
+        let _ = events
+            .send(LoopEvent::Status {
+                turn: 0,
+                phase: "connecting",
+                detail: warning,
+                elapsed_secs: 0,
+                estimated_input_tokens: 0,
+            })
+            .await;
     }
     let mut outcome = LoopOutcome {
         text: String::new(),
@@ -4793,6 +5521,9 @@ pub async fn run_loop(
         .any(|n| matches!(n.as_str(), "write" | "edit" | "patch"));
     let mut adaptive_lowerings = 0usize;
     let mut last_prefill_secs: Option<f64> = None;
+    // Coding working set (outline+digest, external refs).
+    let mut working_set = WorkingSet::default();
+    let mut delegate_count = 0usize;
     // Empty/truncated final turns (no text, no tool calls, or
     // finish_reason=length): bounded continue nudges.
     let mut empty_nudges = 0usize;
@@ -4833,6 +5564,13 @@ pub async fn run_loop(
         // `messages`): inject any steering messages before the
         // next provider request. A running tool is never aborted.
         drain_steer!(turn);
+        // Working-set delta at the tail (never the prefix):
+        // what was studied/changed, outline+digest only.
+        if ctx.tools_cfg.local_mode {
+            if let Some(snapshot) = working_set.delta_snapshot(2_500) {
+                messages.push(json!({"role": "user", "content": snapshot}));
+            }
+        }
         let tools = if tools_offered {
             Some(ctx.prepared.provider_tools())
         } else {
@@ -4913,7 +5651,7 @@ pub async fn run_loop(
                     turn,
                     tokens: live_tokens,
                     source: live_source,
-                    limit_tokens: ctx.tools_cfg.context_window_tokens,
+                    limit_tokens: ctx.tools_cfg.effective_window_tokens(),
                     trigger_tokens: ctx.tools_cfg.compaction_trigger_chars() / 4,
                 })
                 .await;
@@ -5089,7 +5827,7 @@ pub async fn run_loop(
                     .await
                     {
                         outcome.compactions += 1;
-                        let shrank = info.after_chars < info.before_chars;
+                        let shrank = materially_smaller(info.before_chars, info.after_chars);
                         send_compaction_events(&events, &info).await;
                         if shrank {
                             let _ = events
@@ -5127,9 +5865,13 @@ pub async fn run_loop(
                     )
                 };
                 return Err(LoopError::Timeout(format!(
-                    "Stopped at turn {turn}: the model at {} {waited}. Progress \
-                     so far is kept — send \"continue\" to resume, lower the \
-                     compaction trigger / context window on the profile, or \
+                    "Stopped at turn {turn}: the model at {} {waited}. \
+                     Not retrying at ~the same size: a same-size re-prefill \
+                     under a memory guard just re-throttles (retry only \
+                     happens when compaction makes the request materially \
+                     smaller, >=25%). Progress so far is kept — send \
+                     \"continue\" to resume with a smaller working set, \
+                     lower the effective window / compaction trigger, or \
                      raise per_turn_timeout_secs / prefill_watchdog_secs.",
                     ctx.cfg.base_url
                 )));
@@ -5166,7 +5908,7 @@ pub async fn run_loop(
                 .await
                 {
                     outcome.compactions += 1;
-                    let shrank = info.after_chars < info.before_chars;
+                    let shrank = materially_smaller(info.before_chars, info.after_chars);
                     send_compaction_events(&events, &info).await;
                     if shrank {
                         let _ = events
@@ -5183,12 +5925,30 @@ pub async fn run_loop(
                     }
                 }
             }
+            if overflow_retried && context_overflow_provider_error(&message) {
+                // Compaction did not make it materially smaller:
+                // same-size retry would overflow/re-prefill again.
+                return Err(LoopError::IterationCap(format!(
+                    "Stopped at turn {turn}: provider context overflow \
+                     ({message}) and compaction could not make the \
+                     request materially smaller (>=25%), so it was not \
+                     retried at ~the same size. Progress so far is \
+                     kept — send \"continue\" to resume, or lower the \
+                     effective window / compaction trigger on the profile."
+                )));
+            }
             // Retry transient failures with exponential backoff +
             // jitter, only when nothing was emitted this turn (a
             // retry can never duplicate visible text or tool calls).
             if turn_text.is_empty()
                 && attempt < ctx.tools_cfg.max_retries
                 && retryable_provider_error(&message)
+                // Local mode: a timeout/connection retry at the
+                // same large size re-prefills under the memory
+                // guard; only small requests retry transiently.
+                && !(ctx.tools_cfg.local_mode
+                    && estimated_input_tokens
+                        > ctx.tools_cfg.compaction_trigger_chars() / 4)
                 && Instant::now() < ctx.deadline
             {
                 attempt += 1;
@@ -5251,7 +6011,7 @@ pub async fn run_loop(
                     turn,
                     tokens: reported,
                     source: "provider_reported",
-                    limit_tokens: ctx.tools_cfg.context_window_tokens,
+                    limit_tokens: ctx.tools_cfg.effective_window_tokens(),
                     trigger_tokens: ctx.tools_cfg.compaction_trigger_chars() / 4,
                 })
                 .await;
@@ -5550,14 +6310,32 @@ pub async fn run_loop(
                                             .into(),
                                     ));
                                 }
-                                let result = execute_tool(
-                                    &ctx.prepared,
-                                    def,
-                                    &args_value,
-                                    &ctx.tools_cfg,
-                                    &ctx.cancel,
-                                )
-                                .await;
+                                let result = if def.name == "recall" {
+                                    tool_recall(&ctx.st, &ctx.gate, &args_value).await
+                                } else if def.name == "delegate" {
+                                    delegate_count += 1;
+                                    run_delegate(
+                                        &ctx.st,
+                                        &ctx.cfg,
+                                        &ctx.tools_cfg,
+                                        &ctx.prepared,
+                                        &ctx.gate,
+                                        ctx.deadline,
+                                        &ctx.cancel,
+                                        delegate_count,
+                                        &args_value,
+                                    )
+                                    .await
+                                } else {
+                                    execute_tool(
+                                        &ctx.prepared,
+                                        def,
+                                        &args_value,
+                                        &ctx.tools_cfg,
+                                        &ctx.cancel,
+                                    )
+                                    .await
+                                };
                                 if ctx.cancel.load(Ordering::SeqCst) {
                                     finish_tool_row(
                                         &ctx.st,
@@ -5574,22 +6352,111 @@ pub async fn run_loop(
                                     ctx.tools_cfg.local_mode,
                                     last_prefill_secs,
                                 );
-                                let truncated = truncate_result(result.content, cap);
+                                // Working-set observe (local coding):
+                                // outline+digest per file, modified
+                                // flag for writes. Content is the
+                                // tool result (read) or the written
+                                // text (write/edit args).
+                                if ctx.tools_cfg.local_mode && !result.is_error {
+                                    match def.name.as_str() {
+                                        "read" => {
+                                            if let Some(path) = args_value["path"].as_str() {
+                                                working_set.observe_file(
+                                                    path,
+                                                    &result.content,
+                                                    turn,
+                                                    false,
+                                                );
+                                            }
+                                        }
+                                        "write" => {
+                                            if let (Some(path), Some(body)) = (
+                                                args_value["path"].as_str(),
+                                                args_value["content"].as_str(),
+                                            ) {
+                                                working_set.observe_file(path, body, turn, true);
+                                            }
+                                        }
+                                        "edit" => {
+                                            if let Some(path) = args_value["path"].as_str() {
+                                                working_set.observe_file(
+                                                    path,
+                                                    &result.content,
+                                                    turn,
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                        "patch" => {
+                                            for path in patch_target_paths(&args_value) {
+                                                working_set.observe_file(
+                                                    &path,
+                                                    &result.content,
+                                                    turn,
+                                                    true,
+                                                );
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
                                 // Digest cache (local mode, readonly
-                                // success): identical re-read returns
-                                // summary stub, changed returns full
-                                // with changed prefix.
-                                let content = if ctx.tools_cfg.local_mode
+                                // success, recall excluded): identical
+                                // re-read returns summary stub.
+                                let digest_content = if ctx.tools_cfg.local_mode
                                     && !result.is_error
                                     && def.effect == EffectClass::ReadOnly
+                                    && def.name != "recall"
                                 {
                                     let key = format!("{}|{}", call.name, args_value);
-                                    let (content, entry) =
-                                        digest_apply(digest_cache.get(&key), truncated, turn);
+                                    let (content, entry) = digest_apply(
+                                        digest_cache.get(&key),
+                                        result.content.clone(),
+                                        turn,
+                                    );
+                                    let stub = content.starts_with("[raxor digest] unchanged")
+                                        || (content.starts_with("[raxor digest] changed")
+                                            && content.chars().count() <= cap);
                                     digest_cache.insert(key, entry);
-                                    content
+                                    stub.then_some(content)
                                 } else {
-                                    truncated
+                                    None
+                                };
+                                let content = if let Some(stub) = digest_content {
+                                    stub
+                                } else if ctx.tools_cfg.local_mode
+                                    && !result.is_error
+                                    && def.name != "recall"
+                                    && result.content.chars().count() > cap
+                                {
+                                    // Externalize large results to
+                                    // the token lake; context keeps
+                                    // excerpt + recall ref only.
+                                    match externalize_tool_result(
+                                        &ctx.st,
+                                        &ctx.gate,
+                                        &def.name,
+                                        &result.content,
+                                    )
+                                    .await
+                                    {
+                                        Some(reference) => {
+                                            working_set.observe_ref(&reference);
+                                            externalized_stub(
+                                                &reference,
+                                                &def.name,
+                                                &result.content,
+                                                cap / 2,
+                                            )
+                                        }
+                                        None => format!(
+                                            "[raxor externalize failed: no lake \
+                                             owner/put failed; truncated only]\n{}",
+                                            truncate_result(result.content.clone(), cap)
+                                        ),
+                                    }
+                                } else {
+                                    truncate_result(result.content.clone(), cap)
                                 };
                                 finish_tool_row(
                                     &ctx.st,
@@ -5728,6 +6595,13 @@ async fn execute_tool(
 ) -> ToolOutcome {
     match &def.kind {
         ToolKind::Builtin(name) => {
+            // recall/delegate are executed by the loop itself
+            // (lake / sub-loop); reaching here is a wiring error.
+            if matches!(name.as_str(), "recall" | "delegate") {
+                return ToolOutcome::err(format!(
+                    "{name} is executed by the tool loop, not execute_tool"
+                ));
+            }
             let Some(root) = &prepared.root else {
                 return ToolOutcome::err("builtin tools require a bound workspace/worktree".into());
             };
@@ -5862,7 +6736,7 @@ mod tests {
     fn tools_config_defaults_and_validation() {
         let cfg = parse_tools_config(None).unwrap();
         assert!(cfg.enabled);
-        assert_eq!(cfg.builtin.len(), 7);
+        assert_eq!(cfg.builtin.len(), 9);
         assert_eq!(cfg.max_turns, 60);
         assert_eq!(cfg.execution_deadline_secs, 1800);
         assert_eq!(cfg.per_turn_timeout_secs, 600);
@@ -6142,12 +7016,16 @@ mod tests {
             .iter()
             .map(|m| m["role"].as_str().unwrap_or("?"))
             .collect();
+        // First user objective preserved verbatim after the
+        // system prefix, then the compaction summary system
+        // message, then the retained tail — no synthetic
+        // continue turn needed (real user query present).
         assert_eq!(
             roles,
             [
                 "system",
-                "system",
                 "user",
+                "system",
                 "assistant",
                 "tool",
                 "assistant",
@@ -6156,15 +7034,15 @@ mod tests {
                 "tool"
             ]
         );
+        assert_eq!(messages[1]["content"], "original objective");
         assert!(
-            messages[1]["content"]
+            messages[2]["content"]
                 .as_str()
                 .unwrap()
                 .contains("[raxor compaction"),
             "{}",
-            messages[1]
+            messages[2]
         );
-        assert_eq!(messages[2]["content"], SYNTHETIC_CONTINUE_USER_MESSAGE);
         // Idempotent for the retry attempt that follows.
         assert!(!ensure_user_query(&mut messages));
     }
@@ -6249,7 +7127,7 @@ mod tests {
         }))
         .unwrap();
         assert!(cfg.local_mode);
-        assert_eq!(cfg.compaction_trigger_percent, 60);
+        assert_eq!(cfg.compaction_trigger_percent, 50);
         assert_eq!(cfg.tool_result_max_chars, 12_000);
         assert_eq!(cfg.output_reserve_tokens, 2_048);
         assert_eq!(cfg.prefill_watchdog_secs, 240);
@@ -6766,5 +7644,121 @@ diff --git a/src/a.txt b/src/a.txt
                 || grep_cloud.content.lines().count() > 100
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_window_memory_aware_not_advertised() {
+        // Advertised 1M local: effective defaults 64k, warning,
+        // trigger ~50% of effective (not 500k, not hard 32k cap).
+        let cfg = tools_config_from_profile(&json!({
+            "llm_preset": "omlx",
+            "llm_tools_json": {"context_window_tokens": 1_000_000}
+        }))
+        .unwrap();
+        assert_eq!(cfg.effective_window_tokens(), 65_536);
+        assert!(cfg.effective_window_warning().unwrap().contains("65536"));
+        assert_eq!(cfg.compaction_trigger_percent, 50);
+        assert!(cfg.compaction_trigger_chars() / 4 < 33_000);
+        // Explicit effective window raises it (no hard cap).
+        let cfg = tools_config_from_profile(&json!({
+            "llm_preset": "omlx",
+            "llm_tools_json": {"context_window_tokens": 1_000_000,
+                               "effective_context_window_tokens": 131_072}
+        }))
+        .unwrap();
+        assert_eq!(cfg.effective_window_tokens(), 131_072);
+        // KV memory budget derives it: 8 GiB / 128 KiB = 65536.
+        let cfg = tools_config_from_profile(&json!({
+            "llm_preset": "omlx",
+            "llm_tools_json": {"context_window_tokens": 1_000_000,
+                               "local_memory_budget_gb": 8,
+                               "kv_kb_per_token": 128}
+        }))
+        .unwrap();
+        assert_eq!(cfg.effective_window_tokens(), 65_536);
+        assert!(cfg
+            .effective_window_warning()
+            .unwrap()
+            .contains("KV memory budget"));
+        // Hosted unchanged, no warning.
+        let cfg = tools_config_from_profile(&json!({
+            "llm_preset": "generic",
+            "llm_tools_json": {"context_window_tokens": 200_000}
+        }))
+        .unwrap();
+        assert_eq!(cfg.effective_window_tokens(), 200_000);
+        assert!(cfg.effective_window_warning().is_none());
+        // Unknown keys still rejected.
+        assert!(parse_tools_config(Some(&json!({"effective_window": 1}))).is_err());
+    }
+
+    #[test]
+    fn stable_prefix_canonical_and_materially_smaller() {
+        let mut messages = vec![
+            json!({"role": "user", "content": "goal"}),
+            json!({"role": "system", "content": "tools"}),
+            json!({"role": "system", "content": "instructions"}),
+            json!({"role": "system", "content": "tools"}),
+            json!({"role": "assistant", "content": "hi"}),
+        ];
+        canonicalize_stable_prefix(&mut messages);
+        let roles: Vec<&str> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["system", "system", "user", "assistant"]);
+        // Canonical tool-schema JSON: key order normalized.
+        let a = canonical_json_value(&json!({"b": 1, "a": {"d": 2, "c": 3}}));
+        assert_eq!(a.to_string(), "{\"a\":{\"c\":3,\"d\":2},\"b\":1}");
+        assert!(materially_smaller(100_000, 75_000));
+        assert!(!materially_smaller(100_000, 75_001));
+        assert!(!materially_smaller(100_000, 99_000));
+        assert!(!materially_smaller(0, 0));
+    }
+
+    #[test]
+    fn working_set_delta_externalize_recall() {
+        let mut ws = WorkingSet::default();
+        ws.observe_file(
+            "src/main.rs",
+            "pub fn main() {}\nfn helper() {}\n",
+            1,
+            false,
+        );
+        ws.observe_ref("abc12345-ref");
+        let snap = ws.delta_snapshot(2_500).unwrap();
+        assert!(snap.contains("src/main.rs"), "{snap}");
+        assert!(snap.contains("pub fn main"), "{snap}");
+        assert!(snap.contains("abc12345-ref"), "{snap}");
+        // No change -> no snapshot (no token spend).
+        assert!(ws.delta_snapshot(2_500).is_none());
+        ws.observe_file("src/main.rs", "pub fn main() { changed(); }\n", 2, true);
+        let snap = ws.delta_snapshot(2_500).unwrap();
+        assert!(snap.contains("modified"), "{snap}");
+        let stub = externalized_stub("ref-12345678", "bash", &"x".repeat(5_000), 500);
+        assert!(stub.contains("[raxor externalized]"), "{stub}");
+        assert!(stub.contains("recall"), "{stub}");
+        assert!(stub.len() < 1_500);
+        let excerpt = recall_excerpt("a\nneedle here\nb\nc", Some("needle"), 1, 10);
+        assert!(excerpt.contains("2: needle here"), "{excerpt}");
+        let excerpt = recall_excerpt("a\nb\nc\nd", None, 2, 2);
+        assert!(excerpt.contains("lines 2-3 of 4"), "{excerpt}");
+    }
+
+    #[test]
+    fn deterministic_summary_preserves_code_state() {
+        let head = vec![
+            json!({"role": "user", "content": "build dashboard"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "edit", "arguments": "{\"path\":\"src/app.tsx\"}"}},
+                {"function": {"name": "bash", "arguments": "{\"command\":\"cargo test -p x\"}"}},
+            ]}),
+            json!({"role": "tool", "name": "bash", "content":
+                "[raxor externalized] bash result stored as ref abcdef12-3456 instead"}),
+        ];
+        let summary = deterministic_structured_summary(&head);
+        assert!(summary.contains("modified files: src/app.tsx"), "{summary}");
+        assert!(summary.contains("cargo test -p x"), "{summary}");
+        assert!(summary.contains("abcdef12-3456"), "{summary}");
     }
 }

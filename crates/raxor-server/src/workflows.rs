@@ -6225,6 +6225,7 @@ async fn execute_llm_agent_task(
         tools_cfg: tools_cfg.clone(),
         prepared,
         gate: crate::llm_tools::GateContext {
+            owner_id: None,
             conversation_id: conversation_id.clone(),
             run_id: provider_run_id.clone(),
             workspace_id: workspace_id.clone(),
