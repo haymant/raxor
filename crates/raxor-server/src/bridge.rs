@@ -2662,6 +2662,61 @@ pub fn fold_session_update(state: &mut Value, upd: &Value) {
     }
 }
 
+/// Reattach snapshot/coalescing (LI 2026-12-28): replaying every
+/// persisted delta from seq:0 re-renders the whole run on the main
+/// thread after reload (UI stuck even though latest history page
+/// paints immediately). Coalesce one replay batch into a snapshot:
+/// adjacent text/reasoning/tool-arg deltas for the same id merge,
+/// superseded STATE_DELTA (same path) and transient CUSTOM
+/// heartbeats (same name) keep only the latest. Order and lifecycle
+/// events are preserved; live tail batches coalesce the same way.
+pub fn coalesce_replay(events: Vec<(i64, String, Value)>) -> Vec<(i64, String, Value)> {
+    let mut out: Vec<(i64, String, Value)> = Vec::new();
+    for (seq, kind, payload) in events {
+        let ty = payload["type"].as_str().unwrap_or("").to_string();
+        if matches!(
+            ty.as_str(),
+            "TEXT_MESSAGE_CONTENT" | "REASONING_MESSAGE_CONTENT" | "TOOL_CALL_ARGS"
+        ) {
+            let id_key = if ty == "TOOL_CALL_ARGS" {
+                "toolCallId"
+            } else {
+                "messageId"
+            };
+            if let Some(last) = out.last_mut() {
+                if last.2["type"] == ty && last.2[id_key] == payload[id_key] {
+                    if let (Some(a), Some(b)) = (
+                        last.2["delta"].as_str().map(str::to_string),
+                        payload["delta"].as_str(),
+                    ) {
+                        last.2["delta"] = json!(format!("{a}{b}"));
+                        last.0 = seq;
+                        continue;
+                    }
+                }
+            }
+        }
+        if ty == "STATE_DELTA" {
+            if let Some(path) = payload["delta"][0]["path"].as_str().map(str::to_string) {
+                out.retain(|(_, _, v)| {
+                    !(v["type"] == "STATE_DELTA" && v["delta"][0]["path"].as_str() == Some(&path))
+                });
+            }
+        }
+        if ty == "CUSTOM" {
+            if let Some(name) = payload["name"].as_str().map(str::to_string) {
+                if name.starts_with("raxor.") {
+                    out.retain(|(_, _, v)| {
+                        !(v["type"] == "CUSTOM" && v["name"].as_str() == Some(&name))
+                    });
+                }
+            }
+        }
+        out.push((seq, kind, payload));
+    }
+    out
+}
+
 fn state_delta(path: &str, value: Value) -> Value {
     json!({"type":"STATE_DELTA","delta":[{"op":"add","path":path,"value":value}]})
 }
@@ -5222,15 +5277,26 @@ pub async fn ag_ui(
                     .await
                     .unwrap_or_default();
                     let had_rows = !rows.is_empty();
-                    for row in rows {
-                        let seq = row["sequence"].as_i64().unwrap_or(0);
-                        last = seq;
+                    let batch: Vec<(i64, String, Value)> = rows
+                        .iter()
+                        .map(|row| {
+                            (
+                                row["sequence"].as_i64().unwrap_or(0),
+                                row["kind"].as_str().unwrap_or("CUSTOM").to_string(),
+                                row["payload_json"].clone(),
+                            )
+                        })
+                        .collect();
+                    if let Some((seq, _, _)) = batch.last() {
+                        last = *seq;
+                    }
+                    for (seq, kind, payload) in coalesce_replay(batch) {
                         if tx
                             .send(
                                 Event::default()
                                     .id(make_cursor(seq))
-                                    .event(row["kind"].as_str().unwrap_or("CUSTOM"))
-                                    .data(row["payload_json"].to_string()),
+                                    .event(kind)
+                                    .data(payload.to_string()),
                             )
                             .await
                             .is_err()
@@ -6595,6 +6661,56 @@ pub async fn acp_set_config(
 
 #[cfg(test)]
 mod tests {
+    use super::coalesce_replay;
+    use serde_json::json;
+
+    #[test]
+    fn coalesce_replay_merges_deltas_and_superseded_state() {
+        let ev = vec![
+            (
+                1,
+                "TEXT_MESSAGE_CONTENT".into(),
+                json!({"type":"TEXT_MESSAGE_CONTENT","messageId":"m","delta":"he"}),
+            ),
+            (
+                2,
+                "TEXT_MESSAGE_CONTENT".into(),
+                json!({"type":"TEXT_MESSAGE_CONTENT","messageId":"m","delta":"llo"}),
+            ),
+            (
+                3,
+                "STATE_DELTA".into(),
+                json!({"type":"STATE_DELTA","delta":[{"op":"add","path":"/context","value":1}]}),
+            ),
+            (
+                4,
+                "CUSTOM".into(),
+                json!({"type":"CUSTOM","name":"raxor.prefill","value":1}),
+            ),
+            (
+                5,
+                "STATE_DELTA".into(),
+                json!({"type":"STATE_DELTA","delta":[{"op":"add","path":"/context","value":2}]}),
+            ),
+            (
+                6,
+                "CUSTOM".into(),
+                json!({"type":"CUSTOM","name":"raxor.prefill","value":2}),
+            ),
+            (
+                7,
+                "RUN_FINISHED".into(),
+                json!({"type":"RUN_FINISHED","threadId":"t","runId":"r"}),
+            ),
+        ];
+        let out = coalesce_replay(ev);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].2["delta"], "hello");
+        assert_eq!(out[0].0, 2);
+        assert_eq!(out[1].2["delta"][0]["value"], 2);
+        assert_eq!(out[3].2["type"], "RUN_FINISHED");
+    }
+
     #[test]
     fn seed_setup_state_shape_variants() {
         // Bare modes array + configOptions map (agent variants).

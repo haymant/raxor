@@ -1408,3 +1408,9 @@ update.
 3. Stall/overflow: retry only after >=25% shrink, else resumable
    stop naming the materially-smaller rule. Paste oMLX prefix-cache
    reuse lines to check stable-prefix improvement.
+
+## Reattach coalescing + readonly-bash harness (2026-12-28)
+
+- Reload mid-run: server coalesces replay batch (merged text/reasoning/tool-arg deltas, latest state/heartbeat only) — latest history paints, UI should not stuck re-rendering every delta.
+- Local model studying via bash cat/grep: readonly bash now counts toward read-streak nudge and digest cache (approval effect unchanged). L3: rerun dashboard prompt; expect nudge at 12 readonly calls and digest stubs on identical re-reads.
+- Assessment from chat.log/omlx.log: prefix cache reuse now high (e.g. 22528/24809), decode ~27-30 tok/s; remaining cost is model behavior (36 read steps, no writes, max_tokens=16384) and prompt growth to ~37k with throttle predicted >10GB. Not good enough yet: write-checkpoint enforcement and smaller compaction summaries are next candidates.

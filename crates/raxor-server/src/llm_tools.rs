@@ -4914,6 +4914,101 @@ pub fn outline_lines(lines: &[&str], cap: usize) -> Vec<String> {
 /// Repeated-read streak nudge: many readonly calls without a
 /// write means studying without producing. Only when write
 /// tools are offered (readonly tasks are legitimate).
+///
+/// Readonly bash classification (LI 2026-12-28 chat.log): the model
+/// studied via `bash cat/grep/sed` for 36 steps, bypassing read/grep
+/// digest cache, caps and the read-streak nudge because bash effect
+/// is Shell. A command whose every segment is a known readonly
+/// inspection command (no redirection, substitution, or chaining
+/// into writers) counts as readonly for digest/streak purposes.
+/// Approval/effect classification is unchanged (still Shell).
+pub fn bash_is_readonly(command: &str) -> bool {
+    if command.contains(['>', '<', '`']) || command.contains("$(") {
+        return false;
+    }
+    const READONLY: &[&str] = &[
+        "cat",
+        "ls",
+        "grep",
+        "rg",
+        "sed",
+        "head",
+        "tail",
+        "find",
+        "echo",
+        "which",
+        "pwd",
+        "wc",
+        "file",
+        "stat",
+        "diff",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "awk",
+        "jq",
+        "tree",
+        "du",
+        "df",
+        "env",
+        "printenv",
+        "date",
+        "uname",
+        "basename",
+        "dirname",
+        "realpath",
+        "readlink",
+        "md5sum",
+        "sha256sum",
+        "shasum",
+    ];
+    let mut any = false;
+    for segment in command
+        .split([';', '|'])
+        .flat_map(|s| s.split("&&"))
+        .flat_map(|s| s.split("||"))
+    {
+        let seg = segment.trim().trim_start_matches("2>/dev/null").trim();
+        if seg.is_empty() {
+            continue;
+        }
+        // strip leading env assignments / timeout wrapper
+        let mut words = seg.split_whitespace().peekable();
+        while matches!(words.peek(), Some(w) if w.contains('=') && !w.starts_with('-')) {
+            words.next();
+        }
+        let Some(first) = words.next() else { continue };
+        let base = first.rsplit('/').next().unwrap_or(first);
+        let ok = if READONLY.contains(&base) {
+            // sed -i / awk writing / find -exec|-delete mutate
+            !seg.contains(" -i")
+                && !seg.contains("-exec")
+                && !seg.contains("-delete")
+                && !seg.contains("system(")
+        } else if base == "npm" || base == "pnpm" || base == "yarn" {
+            matches!(
+                words.next(),
+                Some("view" | "ping" | "ls" | "list" | "outdated" | "--version" | "-v")
+            )
+        } else if base == "git" {
+            matches!(
+                words.next(),
+                Some("status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files")
+            )
+        } else if base == "node" || base == "python3" || base == "python" {
+            matches!(words.next(), Some("--version" | "-v" | "-V"))
+        } else {
+            false
+        };
+        if !ok {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 pub fn read_streak_nudge(streak: usize, has_write_tools: bool) -> Option<String> {
     if has_write_tools && streak > 0 && streak.is_multiple_of(12) {
         Some(format!(
@@ -6403,9 +6498,14 @@ pub async fn run_loop(
                                 // Digest cache (local mode, readonly
                                 // success, recall excluded): identical
                                 // re-read returns summary stub.
+                                let readonly_call = def.effect == EffectClass::ReadOnly
+                                    || (def.name == "bash"
+                                        && args_value["command"]
+                                            .as_str()
+                                            .is_some_and(bash_is_readonly));
                                 let digest_content = if ctx.tools_cfg.local_mode
                                     && !result.is_error
-                                    && def.effect == EffectClass::ReadOnly
+                                    && readonly_call
                                     && def.name != "recall"
                                 {
                                     let key = format!("{}|{}", call.name, args_value);
@@ -6522,7 +6622,14 @@ pub async fn run_loop(
                 ));
             }
             // Repeated-read streak: nudge to write/answer.
-            match def.as_ref().map(|d| d.effect) {
+            let streak_readonly =
+                matches!(def.as_ref().map(|d| d.effect), Some(EffectClass::ReadOnly))
+                    || (call.name == "bash"
+                        && serde_json::from_str::<Value>(&call.arguments)
+                            .ok()
+                            .and_then(|a| a["command"].as_str().map(str::to_string))
+                            .is_some_and(|c| bash_is_readonly(&c)));
+            match streak_readonly.then_some(EffectClass::ReadOnly) {
                 Some(EffectClass::ReadOnly) => {
                     read_streak += 1;
                     if loop_nudge.is_none() {
@@ -7545,6 +7652,20 @@ diff --git a/src/a.txt b/src/a.txt
             .ends_with("skip gamma"));
         // Second drain is empty: applied once, never replayed.
         assert!(steer_drain(&inbox).is_empty());
+    }
+
+    #[test]
+    fn bash_readonly_classification() {
+        assert!(bash_is_readonly(
+            "cat src/main.tsx; echo ---; grep -n export node_modules/x/dist/react.d.ts | head -60"
+        ));
+        assert!(bash_is_readonly("ls -la && find src -type f | sort"));
+        assert!(bash_is_readonly("npm view react version; git status"));
+        assert!(!bash_is_readonly("cat a > b"));
+        assert!(!bash_is_readonly("sed -i s/a/b/ f"));
+        assert!(!bash_is_readonly("node -e \"require('fs')\""));
+        assert!(!bash_is_readonly("npm install"));
+        assert!(!bash_is_readonly("find . -delete"));
     }
 
     #[test]
