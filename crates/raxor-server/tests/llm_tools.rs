@@ -78,6 +78,15 @@ fn tool_reply(model: &str, calls: &[(&str, &str, Value)], prompt: u64) -> Respon
     sse(frames)
 }
 
+fn finish_reply(model: &str, text: &str, reason: &str) -> Response {
+    sse(format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"model": model, "choices": [{"delta": {"content": text}}]}),
+        json!({"model": model, "choices": [{"delta": {}, "finish_reason": reason}]}),
+        usage_chunk(model, 6780, 5),
+    ))
+}
+
 fn tool_results(body: &Value) -> Vec<String> {
     body["messages"]
         .as_array()
@@ -590,6 +599,23 @@ async fn fake_chat(State(shared): State<Shared>, Json(body): Json<Value>) -> Res
             10,
             5,
         ),
+        // LI 2026-12-28: slow prefill, adaptive notice, then idle —
+        // provider turn ended empty/truncated with no tool call.
+        "empty-then-text-model" => {
+            if body.to_string().contains("produced no") {
+                text_reply(&model, "continued after empty turn", 20, 6)
+            } else {
+                finish_reply(&model, "", "stop")
+            }
+        }
+        "length-then-text-model" => {
+            if body.to_string().contains("produced no") {
+                text_reply(&model, " and the rest", 20, 6)
+            } else {
+                finish_reply(&model, "partial answer", "length")
+            }
+        }
+        "empty-always-model" => finish_reply(&model, "", "length"),
         _ => text_reply(&model, "plain reply", 10, 5),
     }
 }
@@ -2388,4 +2414,59 @@ async fn local_prefill_heartbeat_watchdog_and_reduced_context_retry() {
     assert!(raw.contains("stall recovered"), "{raw}");
     assert!(raw.contains("raxor.prefill"), "{raw}");
     assert!(raw.contains("reduced context"), "{raw}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_or_truncated_final_turn_continues_or_stops_visibly() {
+    let (app, token, _state, dir) = setup().await;
+    let (base_url, _shared) = spawn_fake_provider().await;
+    let (conv, _ws) = workspace_conversation(&app, &token, &dir).await;
+    for (profile, model, prompt, expect) in [
+        (
+            "empty-llm",
+            "empty-then-text-model",
+            "do it",
+            "continued after empty turn",
+        ),
+        (
+            "length-llm",
+            "length-then-text-model",
+            "do it",
+            "and the rest",
+        ),
+    ] {
+        create_profile(&app, &token, profile, &base_url, model, json!({})).await;
+        let raw = chat(
+            &app,
+            &token,
+            &conv,
+            &format!("run-{profile}"),
+            profile,
+            prompt,
+        )
+        .await;
+        assert!(raw.contains("instead of stopping silently"), "{raw}");
+        assert!(raw.contains(expect), "{raw}");
+    }
+    create_profile(
+        &app,
+        &token,
+        "empty-always-llm",
+        &base_url,
+        "empty-always-model",
+        json!({}),
+    )
+    .await;
+    let raw = chat(
+        &app,
+        &token,
+        &conv,
+        "run-empty-always",
+        "empty-always-llm",
+        "do it",
+    )
+    .await;
+    assert!(raw.contains("repeatedly ended"), "{raw}");
+    assert!(raw.contains("finish_reason=length"), "{raw}");
+    assert!(raw.contains("raxor.resume"), "{raw}");
 }

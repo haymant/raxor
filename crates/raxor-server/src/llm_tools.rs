@@ -4511,6 +4511,9 @@ pub async fn run_loop(
     let mut error_turn_streak = 0usize;
     // Malformed (text) tool-call recovery nudges, bounded.
     let mut malformed_nudges = 0usize;
+    // Empty/truncated final turns (no text, no tool calls, or
+    // finish_reason=length): bounded continue nudges.
+    let mut empty_nudges = 0usize;
     let max_turns = ctx.tools_cfg.max_turns;
     for turn in 1..=max_turns {
         if ctx.cancel.load(Ordering::SeqCst) {
@@ -5019,6 +5022,60 @@ pub async fn run_loop(
             }
         }
         if tool_calls.is_empty() {
+            // LI 2026-12-28: turn ended after slow prefill with the
+            // adaptive-trigger notice as the last visible line and
+            // the chat idle — the provider turn had finished with
+            // no visible text and no tool calls (reasoning-only /
+            // output budget consumed, finish_reason stop|length),
+            // and that was returned as success: a silent stop.
+            // An empty or truncated final turn is never a completed
+            // answer: nudge the model to continue (bounded), else
+            // stop resumably with the reason named.
+            let truncated = matches!(
+                outcome.finish_reason.as_deref(),
+                Some("length" | "max_tokens" | "content_filter")
+            );
+            if turn_text.trim().is_empty() || truncated {
+                let reason = outcome
+                    .finish_reason
+                    .clone()
+                    .unwrap_or_else(|| "none reported".into());
+                if empty_nudges < 2 && turn < max_turns && Instant::now() < ctx.deadline {
+                    empty_nudges += 1;
+                    let _ = events
+                        .send(LoopEvent::Retry {
+                            turn,
+                            attempt: empty_nudges,
+                            detail: format!(
+                                "model ended turn {turn} with {} and no tool                                  call (finish_reason={reason}); asking it to                                  continue instead of stopping silently                                  (nudge {empty_nudges}/2)",
+                                if turn_text.trim().is_empty() {
+                                    "no visible text"
+                                } else {
+                                    "truncated text"
+                                }
+                            ),
+                        })
+                        .await;
+                    if !turn_text.trim().is_empty() {
+                        messages.push(json!({
+                            "role": "assistant", "content": turn_text,
+                        }));
+                    }
+                    messages.push(json!({
+                        "role": "user",
+                        "content": "[raxor] Your last turn produced no                             visible answer and no tool call, so the task                             is not finished. Continue now: either emit                             the next structured tool call or write the                             final answer. Do not repeat work already done.",
+                    }));
+                    continue;
+                }
+                return Err(LoopError::IterationCap(format!(
+                    "Stopped at turn {turn}: the model repeatedly ended                      its turn with {} and no tool call                      (finish_reason={reason}), so the task did not                      finish. Progress so far is kept — send                      \"continue\" to resume, or raise max_tokens /                      lower reasoning effort on the profile.",
+                    if turn_text.trim().is_empty() {
+                        "no visible text"
+                    } else {
+                        "truncated text"
+                    }
+                )));
+            }
             outcome.usage = aggregate_usage(&usage_turns);
             return Ok(outcome);
         }

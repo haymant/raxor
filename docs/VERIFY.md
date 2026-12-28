@@ -1305,3 +1305,19 @@ pill (full/12px) + circular send + ribbon labels (12px).
 Playwright `style alignment` spec asserts those computed
 radius/font/height values; screenshot
 `e2e/test-results/style-alignment.png`.
+
+## Empty/truncated final turn never silent (2026-12-28)
+
+LI screenshot: adaptive-trigger notice ("prefill took 123.3s…")
+was the last line and chat went idle. Mechanism: that notice is
+emitted after the provider turn ends; the turn had finished with
+no visible text and no tool call (reasoning-only / output budget
+consumed) and was returned as success. Fix: empty or
+`finish_reason=length|max_tokens|content_filter` final turns get
+up to 2 visible continue nudges, then a resumable stop naming
+`finish_reason`. VM evidence: `llm_tools` test
+`empty_or_truncated_final_turn_continues_or_stops_visibly`
+(empty→answer, length→continuation, empty-always→resumable stop).
+L3 Mac check: rerun the long Inkling task; after any adaptive
+notice the run must either continue (tool/text/nudge line) or
+stop with the named reason + Continue — never idle silently.
