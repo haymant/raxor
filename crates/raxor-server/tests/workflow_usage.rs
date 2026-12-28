@@ -181,6 +181,17 @@ async fn usage_records_idempotent_reconcile_and_snapshot_not_summed() {
     // No usage yet: unknown, not zero.
     assert_eq!(done["usage"]["stats"]["input_tokens"], Value::Null);
     assert_eq!(done["usage"]["stats"]["completeness"], json!("unknown"));
+    // No provider count yet: last_context is null, not zero.
+    let (s, conv_usage) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/conversations/{conv}/usage"),
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{conv_usage}");
+    assert_eq!(conv_usage["last_context"], Value::Null);
 
     let delta = json!({
         "usage_id": "req-1", "task_id": task_id, "run_id": "provider-run-1",
@@ -324,6 +335,18 @@ async fn usage_records_idempotent_reconcile_and_snapshot_not_summed() {
     assert_eq!(
         conv_usage["request_usage"]["stats"]["input_tokens"],
         json!(200)
+    );
+    // last_context (composer ring after reload): the latest
+    // provider-reported delta row (req-1, 120 tokens). The later
+    // estimated row (req-2) and the ACP snapshots must not be
+    // relabelled as the provider count.
+    assert_eq!(
+        conv_usage["last_context"],
+        json!({
+            "tokens": 120, "source": "provider_reported",
+            "model": "model-a", "timestamp_ms": 1000,
+            "request_order": 1,
+        })
     );
 
     // Unknown workflow run dimension is rejected, not stored.

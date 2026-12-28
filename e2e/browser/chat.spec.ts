@@ -2747,7 +2747,7 @@ test("real-agent shapes: mermaid + GFM/inline tables render, effort fallback pil
   // Narrow composer: pills stay on one line (N/A, no wrap).
   await page.setViewportSize({ width: 420, height: 800 });
   await page.waitForTimeout(300);
-  const pillTops = await page.locator(".rx-select-wrap").evaluateAll(
+  const pillTops = await page.locator(".rx-select-wrap:visible").evaluateAll(
     (els) => els.map((el) => Math.round(el.getBoundingClientRect().top)));
   expect(Math.max(...pillTops) - Math.min(...pillTops)).toBeLessThan(4);
   await page.screenshot({
@@ -2807,13 +2807,13 @@ test("info icons + dialog form style", async ({ page }) => {
   const pop = page.locator('[data-slot="rx-info-popover"]');
   await expect(pop).toBeVisible();
   await expect(pop).toContainText("bootstrap-api-key.txt");
-  // 149 input style: 36px min-height, 8px radius.
+  // 149 input style, chat-aligned: 36px min-height, radius >=12px.
   const inputStyle = await dlg.getByLabel("Server URL").evaluate((el) => {
     const s = getComputedStyle(el);
     return { minHeight: s.minHeight, borderRadius: s.borderRadius };
   });
   expect(inputStyle.minHeight).toBe("36px");
-  expect(inputStyle.borderRadius).toBe("8px");
+  expect(parseFloat(inputStyle.borderRadius)).toBeGreaterThanOrEqual(12);
   // 150 section title present (agent prerequisites).
   await expect(dlg.locator(".rx-section-title").first()).toBeVisible();
   await page.screenshot(
@@ -2824,63 +2824,58 @@ test("info icons + dialog form style", async ({ page }) => {
   await expect(dlg.getByLabel("Server URL")).toBeVisible();
 });
 
-test("style alignment: one token system chat+dialog", async ({ page }) => {
+test("style alignment: dialog aligns to assistant-ui chat", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 1000 });
   await login(page);
   const styleOf = (loc: ReturnType<typeof page.locator>) =>
     loc.first().evaluate((el) => {
       const s = getComputedStyle(el);
-      return { h: el.getBoundingClientRect().height, r: s.borderRadius,
+      const b = el.getBoundingClientRect();
+      return { w: b.width, h: b.height, r: s.borderRadius,
         fs: s.fontSize, fw: s.fontWeight, ff: s.fontFamily,
         bg: s.backgroundColor };
     });
-  // Suggestion = secondary button, same 8px radius (LI 2026-12-28:
-  // rounded-full suggestions vs rounded-md dialog buttons differed
-  // too much; one button radius everywhere).
+  // Chat is canonical (LI correction 2026-12-28): suggestion
+  // pills rounded-full at 13px/500 — NOT flattened to dialog 8px.
   const sugg = await styleOf(page.locator(".rx-suggestion"));
-  expect(sugg.r).toBe("8px");
-  // One button font: assistant-ui text-sm/font-medium 14px/500.
-  expect(sugg.fs).toBe("14px");
+  expect(sugg.r).toBe("999px");
+  expect(sugg.fs).toBe("13px");
   expect(sugg.fw).toBe("500");
   expect(sugg.h).toBeGreaterThanOrEqual(32);
-  // Composer control = sm variant, same 8px radius.
-  const pill = await styleOf(page.locator(".rx-select-wrap"));
-  expect(pill.r).toBe("8px");
-  expect(pill.fs).toBe("14px");
-  expect(pill.fw).toBe("500");
+  // Composer pill/select: rounded-full, smaller 12-13px font.
+  const pill = await styleOf(page.locator(".rx-select-wrap:visible"));
+  expect(pill.r).toBe("999px");
+  expect(["12px", "13px"]).toContain(pill.fs);
   expect(pill.ff).toBe(sugg.ff);
   expect(pill.h).toBe(28);
-  const dlg = await openDialog(page, "ACP service");
-  // Dialog secondary button: same font/weight, radius-md, lg height.
-  const btn = await styleOf(dlg.locator(".btn-ghost"));
-  expect(btn.r).toBe("8px");
-  expect(btn.fs).toBe(sugg.fs);
-  expect(btn.fw).toBe(sugg.fw);
-  expect(btn.h).toBeGreaterThanOrEqual(36);
-  // Input shares radius-md with the button beside it.
-  const input = await styleOf(dlg.getByLabel("Server URL"));
-  expect(input.r).toBe(btn.r);
-  expect(input.h).toBeGreaterThanOrEqual(36);
-  // Every visible button on screen (ribbon, header, suggestions,
-  // composer attach/send/more, dialog controls/buttons, info)
-  // computes to the one 8px radius + one font (family/14px/500).
-  const btnStyles = await page.locator("button:visible").evaluateAll(
-    (els) => els.map((el) => {
-      const st = getComputedStyle(el);
-      return [st.borderRadius, st.fontFamily, st.fontSize,
-        st.fontWeight].join("|");
-    }));
-  expect(btnStyles.length).toBeGreaterThan(10);
-  expect([...new Set(btnStyles)]).toEqual(
-    [`8px|${sugg.ff}|14px|500`]);
-  // Primary inner labels match too: ribbon label, composer
-  // select label (was 11px/600) — same font, uppercase kept.
-  for (const sel of [".rx-ribbon-btn-label", ".rx-select-label"]) {
-    const lab = await styleOf(page.locator(sel));
-    expect(lab.fs, sel).toBe("14px");
-    expect(lab.fw, sel).toBe("500");
-    expect(lab.ff, sel).toBe(sugg.ff);
+  // Send + composer icon buttons: circular (w = h, full radius).
+  for (const name of ["Send", "Attach file"]) {
+    const btn = await styleOf(
+      page.getByRole("button", { name, exact: true }));
+    expect(Math.abs(btn.w - btn.h), name).toBeLessThan(2);
+    expect(btn.r, name).toBe("999px");
   }
+  const dlg = await openDialog(page, "ACP service");
+  // Dialog button aligns TO chat: pill/full radius (>=12px),
+  // smaller 13px/500 font, lg height.
+  const btn = await styleOf(dlg.locator(".btn-ghost"));
+  expect(parseFloat(btn.r)).toBeGreaterThanOrEqual(12);
+  expect(btn.fs).toBe("13px");
+  expect(btn.fw).toBe("500");
+  expect(btn.h).toBeGreaterThanOrEqual(36);
+  // Dialog input: radius >=12px, lg height.
+  const input = await styleOf(dlg.getByLabel("Server URL"));
+  expect(parseFloat(input.r)).toBeGreaterThanOrEqual(12);
+  expect(input.h).toBeGreaterThanOrEqual(36);
+  // Ribbon/header keep the compact exception: 12px, radius >=8px.
+  const ribbon = await styleOf(page.locator(".rx-ribbon-btn"));
+  expect(parseFloat(ribbon.r)).toBeGreaterThanOrEqual(8);
+  expect(ribbon.fs).toBe("12px");
+  const ribbonLabel = await styleOf(page.locator(".rx-ribbon-btn-label"));
+  expect(ribbonLabel.fs).toBe("12px");
+  const headerBtn = await styleOf(page.locator(".rx-header-btn"));
+  expect(parseFloat(headerBtn.r)).toBeGreaterThanOrEqual(8);
+  expect(headerBtn.fs).toBe("12px");
   await page.screenshot(
-    { path: "../../your_files/raxor-radius-2026-12-28.png" });
+    { path: "../../your_files/raxor-chat-style-revert-2026-12-28.png" });
 });

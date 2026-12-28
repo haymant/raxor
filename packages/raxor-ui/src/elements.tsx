@@ -407,6 +407,17 @@ export interface LiveContext {
   tokens: number; limitTokens?: number; triggerTokens?: number;
   source?: string; turn?: number; conversationId?: string;
 }
+/** Persisted last provider count (`last_context` on
+ *  GET /conversations/{id}/usage, from the latest provider-reported
+ *  usage_records row). The live /context state above is transient
+ *  AG-UI state, so after reload / conversation switch this is the
+ *  only provider-known count; without it the ring fell back to a
+ *  thread-text estimate far below the real prefill
+ *  (LI 2026-12-28: 4,643/32,000 shown vs 13,311 prefilled). */
+export interface PersistedContext {
+  tokens: number; source?: string; model?: string | null;
+  timestamp_ms?: number; request_order?: number;
+}
 export const LIVE_CONTEXT_SOURCE_LABEL: Record<string, string> = {
   provider_reported: "Provider-reported input_tokens (last turn).",
   provider_projected:
@@ -417,8 +428,14 @@ export const LIVE_CONTEXT_SOURCE_LABEL: Record<string, string> = {
 export function resolveContextRing(input: {
   limit?: number; usage?: any; estimatedTokens: number;
   /** Live server context state (/context): wins over every
-   *  client-side estimate during and after a direct-LLM run. */
+   *  client-side estimate during and after a direct-LLM run,
+   *  and over the persisted count below. */
   live?: LiveContext | null;
+  /** Persisted last provider count: the live fallback after
+   *  reload, so the ring is never a thread estimate when a
+   *  provider count is known. Only provider_reported counts
+   *  qualify — anything else is not relabelled as real. */
+  persisted?: PersistedContext | null;
 }): { tokens: number; limit: number; real: boolean;
        sourceLabel?: string; trigger?: number } {
   const live = input.live;
@@ -436,25 +453,85 @@ export function resolveContextRing(input: {
       ...(live.triggerTokens ? { trigger: live.triggerTokens } : {}),
     };
   }
+  const persisted = input.persisted;
+  const persistedKnown = !!persisted
+    && typeof persisted.tokens === "number" && persisted.tokens >= 0
+    && persisted.source === "provider_reported";
+  const usage = input.usage;
+  const acpKnown = !!usage && typeof usage.used === "number"
+    && usage.size > 0;
+  // With an explicit direct-LLM limit, ACP usage may be stale
+  // state from an earlier agent (see above), so the persisted
+  // provider count wins there. Without a limit the ACP
+  // usage_update is the live agent's own count and stays ahead
+  // of a persisted direct-LLM count from an earlier profile.
+  if (persistedKnown && ((input.limit && input.limit > 0) || !acpKnown)) {
+    return {
+      tokens: Math.round(persisted.tokens),
+      limit: (input.limit && input.limit > 0) ? input.limit : 64_000,
+      real: true,
+      sourceLabel: "Provider-reported input_tokens from the last "
+        + "completed provider request (persisted; the live count "
+        + "takes over during a run)."
+        + (persisted.model ? ` Model: ${persisted.model}.` : ""),
+    };
+  }
   if (input.limit && input.limit > 0) {
     return { tokens: input.estimatedTokens, limit: input.limit, real: false };
   }
-  const usage = input.usage;
-  if (usage && typeof usage.used === "number" && usage.size > 0) {
+  if (acpKnown) {
     return { tokens: usage.used, limit: usage.size, real: true };
   }
   return { tokens: input.estimatedTokens, limit: 64_000, real: false };
 }
 
-export function ContextRing({ limit, limitSource, conversationId }: {
+export function ContextRing({ limit, limitSource, conversationId,
+  persisted: persistedProp }: {
   /** Resolved context-window limit for direct-LLM profiles
    *  (profile/provider/default); wins over stale ACP usage. */
   limit?: number; limitSource?: string;
   /** Live /context state from another conversation is ignored. */
   conversationId?: string;
+  /** Persisted last provider count, when the host already has
+   *  it. Undefined (the normal case) fetches `last_context` from
+   *  GET /conversations/{id}/usage via RestContext on mount and
+   *  on conversation change; explicit null disables the fetch. */
+  persisted?: PersistedContext | null;
 } = {}) {
   const acp = useAcpState();
   const usage = acp?.usage;
+  const rest = React.useContext(RestContext);
+  // RestContext value is a fresh closure per host render, so it
+  // must not be an effect dependency (that would refetch on every
+  // render); read the latest through a ref instead.
+  const restRef = useRef(rest);
+  restRef.current = rest;
+  const [fetched, setFetched] = useState<{
+    conversationId: string; value: PersistedContext | null;
+  } | null>(null);
+  const fetchPersisted = persistedProp === undefined;
+  useEffect(() => {
+    if (!fetchPersisted || !conversationId) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const r = await restRef.current?.(
+          `/conversations/${encodeURIComponent(conversationId)}/usage`);
+        const data = r?.ok ? await r.json() : null;
+        if (!cancelled) setFetched({
+          conversationId, value: data?.last_context ?? null });
+      } catch {
+        if (!cancelled) setFetched({ conversationId, value: null });
+      }
+    };
+    void load();
+    return () => { cancelled = true; };
+  }, [fetchPersisted, conversationId]);
+  // A fetched count belongs to its conversation only: never show
+  // the previous conversation's count while the next one loads.
+  const persisted = persistedProp !== undefined ? persistedProp
+    : fetched && fetched.conversationId === conversationId
+      ? fetched.value : null;
   // Live server context state, updated before every provider
   // attempt and on every provider usage report — the ring moves
   // during the run instead of showing a stale thread estimate.
@@ -482,8 +559,11 @@ export function ContextRing({ limit, limitSource, conversationId }: {
   });
   const ring = resolveContextRing({
     limit, usage, estimatedTokens: Math.round(chars / 4), live,
+    persisted,
   });
-  const cost = ring.real && !live && usage?.cost
+  // Session cost only when ACP usage actually drove the ring
+  // (live/persisted counts carry a sourceLabel; ACP does not).
+  const cost = ring.real && !ring.sourceLabel && usage?.cost
     ? `${usage.cost.currency ?? ""} ${Number(usage.cost.amount ?? 0).toFixed(4)}` : "";
   return <ContextDisplayView real={ring.real} cost={cost}
     limitSource={limitSource} sourceLabel={ring.sourceLabel}

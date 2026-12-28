@@ -27,6 +27,38 @@ describe("context ring limit resolution", () => {
       live: { tokens: 7000, source: "estimate_incl_schemas" },
     }).real).toBe(false);
   });
+  it("persisted provider count survives reload, live wins over it", () => {
+    // LI 2026-12-28 screenshot: ring 4,643/32,000 thread estimate
+    // while 13,311 prefilled. After reload there is no live
+    // /context state, so last_context must drive the ring.
+    const persisted = { tokens: 13311, source: "provider_reported",
+      model: "fake-llm-1", timestamp_ms: 1000, request_order: 3 };
+    expect(resolveContextRing({
+      limit: 32000, estimatedTokens: 4643, persisted,
+    })).toEqual({ tokens: 13311, limit: 32000, real: true,
+      sourceLabel: "Provider-reported input_tokens from the last "
+        + "completed provider request (persisted; the live count "
+        + "takes over during a run). Model: fake-llm-1." });
+    // Live state during the next run wins over the persisted count.
+    expect(resolveContextRing({
+      limit: 32000, estimatedTokens: 4643, persisted,
+      live: { tokens: 14000, limitTokens: 32000,
+        source: "provider_projected", turn: 4 },
+    }).tokens).toBe(14000);
+    // A non-provider-reported persisted value is never relabelled.
+    expect(resolveContextRing({
+      limit: 32000, estimatedTokens: 4643,
+      persisted: { tokens: 13311, source: "estimated" },
+    })).toEqual({ tokens: 4643, limit: 32000, real: false });
+    // Without an explicit limit, live ACP usage stays ahead of a
+    // persisted direct-LLM count; with no ACP usage it is used.
+    expect(resolveContextRing({
+      estimatedTokens: 10, persisted,
+      usage: { used: 900, size: 128000 },
+    })).toEqual({ tokens: 900, limit: 128000, real: true });
+    expect(resolveContextRing({ estimatedTokens: 10, persisted }))
+      .toMatchObject({ tokens: 13311, limit: 64000, real: true });
+  });
   it("ACP usage drives the ring without an explicit limit", () => {
     expect(resolveContextRing({
       estimatedTokens: 10, usage: { used: 900, size: 128000 },

@@ -943,4 +943,21 @@ test("context ring live during run: provider count, not thread estimate",
     await expect(breakdown).toContainText("9,800 / 32,000 tokens");
     await expect(breakdown)
       .toContainText("Provider-reported input_tokens (last turn).");
+    await ring.click();
+
+    // Reload: live /context state is gone, so the ring must be
+    // restored from the persisted last provider count
+    // (last_context on GET /conversations/{id}/usage) — never
+    // back to a thread-text estimate (LI 2026-12-28: 4,643/32,000
+    // shown while 13,311 prefilled).
+    await page.reload();
+    await expect(page.getByText("Context ring reply done"))
+      .toBeVisible({ timeout: 15_000 });
+    await expect(ring).toContainText(/9\.8k\/32k/, { timeout: 15_000 });
+    await ring.click();
+    await expect(breakdown).toContainText("9,800 / 32,000 tokens");
+    await expect(breakdown).toContainText(
+      "Provider-reported input_tokens from the last completed "
+      + "provider request (persisted");
+    await expect(breakdown).not.toContainText("Estimate from thread text");
   });

@@ -1281,28 +1281,27 @@ labels/status/errors stay visible. Dialog inputs/buttons follow
 assistant-ui element 149 (Create task) form style, section titles
 element 150 (Software purchase). Verify: open ACP service, click
 the info icon beside API key — bootstrap-key explanation popover;
-inputs are 36px/8px-radius, primary button foreground-filled.
+inputs are 36px with >=12px radius, primary button is a
+foreground-filled pill (chat-aligned, see Style alignment).
 
-## Style alignment: one token system (2026-12-28, L7)
+## Style alignment: dialog aligns to chat (2026-12-28, L7)
 
-All common elements (buttons chat+dialog, inputs/selects, pills,
-cards, toggles, badges, menus/popovers) share one design-token set
-in `packages/raxor-ui/src/styles.css` (mirrored in
-`packages/raxor-react/src/styles.css`), assistant-ui/elements
-(shadcn) conventions: radius sm/md/lg/xl/2xl/full, dense text
-caption/xs/sm/base, control heights 28/32/36, shadow xs/md/lg,
-one focus ring. ONE button radius + font (LI 2026-12-28): every button —
-suggestions, composer attach/dictate/send/stop, dialog/dock,
-ribbon, header, icon, info, menu items, segmented — is
-rounded-md 8px (`--rx-radius-button`) in system sans 14px/500
-(assistant-ui text-sm/font-medium; `--rx-button-font-*`, enforced
-by the final rule in styles.css, primary inner labels included:
-ribbon label, composer select label/value). Rounded-full only on
-badges/non-button chips and semantic dots; caption/xs only for
-non-button meta. Dialog buttons/inputs share radius-md at lg
-height. Verify: welcome suggestions vs ACP-service dialog
-buttons + Server URL input + composer MODE control + send +
-ribbon labels — all 8px, 14px/500. Playwright `style alignment`
-spec asserts computed radius/font/height and that every visible
-button computes to 8px + one font; screenshot
-`raxor-radius-2026-12-28.png`.
+Direction (LI correction 2026-12-28): popup/dialog aligns **to**
+assistant-ui chat style, not the reverse — chat is not flattened
+to dialog radii/fonts. One token set in
+`packages/raxor-ui/src/styles.css` (mirrored in
+`packages/raxor-react/src/styles.css`): chat suggestion pills
+rounded-full 13px/500; composer pills/select/context/queue
+rounded-full 12–13px; send/stop and icon buttons circular
+(w = h, full radius); composer/bubble large radii. Dialog/
+popup/dock buttons take the same pill/full shape (radius
+>=12px) at the smaller 13px/500 button font; dialog inputs
+radius-lg 12px at lg height. Ribbon/header keep the compact
+exception: 12px font, radius >=8px. There is no enforced
+one-radius/one-font all-button rule. Verify: welcome
+suggestions (full/13px) vs ACP-service dialog buttons
+(pill/13px) + Server URL input (>=12px radius) + composer MODE
+pill (full/12px) + circular send + ribbon labels (12px).
+Playwright `style alignment` spec asserts those computed
+radius/font/height values; screenshot
+`e2e/test-results/style-alignment.png`.

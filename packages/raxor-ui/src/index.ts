@@ -24,7 +24,8 @@ export {
 export {
   AgentStatusPill, ArtifactsPanel, CommandPalette, ContextDisplayView,
   grantDisplay, type GrantDisplay,
-  ContextRing, DataPartView, FeedbackDialogButton, GrantsPanel, ModeConfigSelects,
+  ContextRing, type LiveContext, type PersistedContext,
+  DataPartView, FeedbackDialogButton, GrantsPanel, ModeConfigSelects,
   NoticeToasts, PlanList, PlanListView, ReasoningText, RunsPanel,
   SessionActivity, SessionStatusStrip, SubagentList, SubagentListView,
   ToolTimelineStep,

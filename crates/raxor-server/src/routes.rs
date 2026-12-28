@@ -2323,6 +2323,36 @@ pub async fn conversation_usage(
         .map(crate::telemetry::row_to_usage_record)
         .collect();
     totals["request_usage"] = crate::telemetry::usage_summary_json(&records);
+    // Last provider-reported context occupancy, for the composer
+    // ring after reload / conversation switch: the live AG-UI
+    // /context state is transient (never persisted), so without
+    // this the ring fell back to a thread-text estimate far below
+    // the real prefill (LI 2026-12-28: 4,643/32,000 shown vs
+    // 13,311 prefilled). Records are ordered by
+    // (timestamp_ms, request_order, id), so the latest matching
+    // row is the last one. Only provider-reported delta rows with
+    // input_tokens qualify — an estimated/tokenizer row must never
+    // be relabelled provider_reported, and ACP snapshot rows carry
+    // context_used_tokens, not input_tokens. Null (not zero) when
+    // no provider count is known yet.
+    totals["last_context"] = records
+        .iter()
+        .rev()
+        .find(|r| {
+            r.input_tokens.is_some()
+                && r.accounting_source == raxor_execution::AccountingSource::ProviderReported
+                && r.semantics == raxor_execution::UsageSemantics::Delta
+        })
+        .map(|r| {
+            json!({
+                "tokens": r.input_tokens,
+                "source": "provider_reported",
+                "model": r.model,
+                "timestamp_ms": r.timestamp_ms,
+                "request_order": r.request_order,
+            })
+        })
+        .unwrap_or(Value::Null);
     Ok(Json(totals).into_response())
 }
 
