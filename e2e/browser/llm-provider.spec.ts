@@ -1080,6 +1080,71 @@ test("steer v1: inject at turn boundary, queue still offered",
       .toBeVisible({ timeout: 15_000 });
   });
 
+test("steer fallback: 409/no channel auto-queues, labelled not failed",
+  async ({ page }) => {
+    const wsRoot = mkdtempSync(join(tmpdir(), "raxor-pw-steerfb-ws-"));
+    writeFileSync(join(wsRoot, "note.txt"), "steer note\n");
+    const created = await fetch(BASE + "/api/v1/profiles", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`,
+        "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "llm-steer-fallback-e2e", name: "Fake LLM steer fallback",
+        executor_kind: "llm", agent_id: "", llm_preset: "generic",
+        llm_base_url: providerBaseUrl, llm_model: MODEL,
+        approval_policy_id: "default",
+        llm_tools_json: { enabled: true, builtin: ["read"],
+          mcp_servers: [], heartbeat_secs: 1 },
+      }),
+    });
+    expect(created.ok, await created.clone().text()).toBeTruthy();
+    // Old server / run without inbox: steer answers 409.
+    await page.route("**/conversations/*/steer", (route) =>
+      route.fulfill({
+        status: 409, contentType: "application/json",
+        body: JSON.stringify({ error:
+          "no direct-LLM run is active for this conversation" }),
+      }));
+    await page.goto("/");
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toBeVisible();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+    const dlg = await openDialog(page, "ACP service");
+    await dlg.getByLabel("Profile", { exact: true })
+      .selectOption("llm-steer-fallback-e2e");
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+    await openDialog(page, "Workspace");
+    await page.getByLabel("Workspace root path").fill(wsRoot);
+    await page.getByRole("button", { name: "Register workspace" }).click();
+    await page.getByRole("button", { name: "Close Workspace", exact: true })
+      .click().catch(() => undefined);
+
+    await page.getByPlaceholder(/Send a message/)
+      .fill("steertest read note.txt then answer");
+    await page.getByRole("button", { name: "Send" }).click();
+    const steerBtn = page.getByRole("button", { name: "Steer message" });
+    await expect(steerBtn).toBeVisible({ timeout: 15_000 });
+    await page.getByPlaceholder(/Queue or Steer/)
+      .fill("fallback queued follow-up");
+    await steerBtn.click();
+    // Labelled queued chip, not STEER FAILED.
+    const chip = page.locator('[data-slot="steer-chip"]');
+    await expect(chip).toHaveAttribute("data-status", "queued",
+      { timeout: 15_000 });
+    await expect(chip).toContainText("Queued");
+    await expect(chip).toContainText("steer unavailable");
+    await expect(page.getByText("Steer failed")).toHaveCount(0);
+    // The queued prompt dispatches when the run settles.
+    await expect(page.getByText("Initial answer before steering.")
+      .first()).toBeVisible({ timeout: 25_000 });
+    await expect(page.locator(".rx-bubble-user")
+      .filter({ hasText: "fallback queued follow-up" }).first())
+      .toBeVisible({ timeout: 25_000 });
+  });
+
 test("cancelled turn: static cancelled icon, no animated dots",
   async ({ page }) => {
     const created = await fetch(BASE + "/api/v1/profiles", {

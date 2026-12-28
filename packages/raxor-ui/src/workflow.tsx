@@ -89,7 +89,7 @@ export function anchorsForDetail(d?: NetDetail | null): string[] {
  *  Search is scoped to the chat viewport inside the same .rx-root
  *  so dialog/queue copies never win. */
 export function scrollToHistoryAnchors(
-  anchors: string[], from?: Element | null,
+  anchors: string[], from?: Element | null, retried = false,
 ): number {
   if (typeof document === "undefined" || !anchors.length) return 0;
   const root = from?.closest(".rx-root") ?? document;
@@ -140,7 +140,25 @@ export function scrollToHistoryAnchors(
   // Keep history (DOM) order so we scroll to the first grouped item.
   found.sort((a, b) => a.compareDocumentPosition(b)
     & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
-  if (!found.length) return 0;
+  if (!found.length) {
+    // Server-paginated history: the anchor may sit in an unloaded
+    // older page. Ask the chat to load every remaining page
+    // (LoadEarlierBar), then retry once. Explicit user click, so
+    // the full-history render cost is opt-in, never on reload.
+    if (!retried && typeof window !== "undefined") {
+      let done = false;
+      const retry = () => {
+        if (done) return;
+        done = true;
+        window.removeEventListener("raxor:history-expanded", retry);
+        scrollToHistoryAnchors(anchors, from, true);
+      };
+      window.addEventListener("raxor:history-expanded", retry);
+      window.setTimeout(retry, 5000);
+      window.dispatchEvent(new CustomEvent("raxor:expand-history"));
+    }
+    return 0;
+  }
   for (const el of found) {
     // Reasoning/tool detail may sit inside a collapsed <details>;
     // open ancestors so the highlight is actually visible.

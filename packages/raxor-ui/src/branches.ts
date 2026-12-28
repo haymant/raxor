@@ -19,8 +19,10 @@ export interface BranchRow {
 
 /** Parent of each row: explicit parent_message_id, else legacy
  *  linear chain (previous row) for pre-branching history. A parent
- *  outside the visible row set falls back to the previous row so the
- *  repository never sees an orphan. */
+ *  outside the loaded row set (server-paginated history: parent in
+ *  an unloaded older page) roots the loaded window — chaining to
+ *  the previous row could pull a sibling branch into the visible
+ *  path. The connection appears when the older page loads. */
 /** Chronological order regardless of API order: the generic list
  *  endpoint returns created_at DESC (newest first), so unsorted
  *  fallback parents/head pointed at NEWER messages and the
@@ -39,7 +41,7 @@ export function branchParents(input: BranchRow[]): Map<string, string | null> {
     if (explicit && ids.has(explicit)) {
       parents.set(row.id, explicit);
     } else if (explicit) {
-      parents.set(row.id, i > 0 ? rows[i - 1].id : null);
+      parents.set(row.id, null);
     } else if (row.branch_id && row.branch_id !== "main"
       && !row.branch_id.startsWith("workflow:")) {
       // Fork root (edited first message): parent is null by design.

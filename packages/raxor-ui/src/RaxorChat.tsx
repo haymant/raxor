@@ -99,13 +99,17 @@ import {
   FrontendTools, useFrontendToolConfirms, type RaxorFrontendTool,
 } from "./frontendTools.js";
 import {
-  branchHeadId, branchParents, branchSessionLabel, sortBranchRows,
+  branchSessionLabel,
 } from "./branches.js";
 import {
   SLASH_WORKFLOW_ENTRY, publishedSlashWorkflows,
   slashWorkflowDescription, slashWorkflowInsertText,
   slashWorkflowLabel, type SlashWorkflowTemplate,
 } from "./slashWorkflow.js";
+import {
+  HISTORY_PAGE_SIZE, buildHistoryItems, mergeHistoryRows,
+  type HistoryPageInfo,
+} from "./historyPage.js";
 export type { RaxorFrontendTool } from "./frontendTools.js";
 export type { RaxorDialogId } from "./dialogs.js";
 
@@ -229,10 +233,51 @@ function MoreActions() {
 }
 
 const MessageCtx = React.createContext<{ agent: RaxorHttpAgent; conversationId: string } | null>(null);
+
+/** Reasoning group: shimmer + open while THIS message streams,
+ *  collapsed otherwise, children mounted only once opened.
+ *  Previously `open={isRunning}` expanded every historical
+ *  reasoning group during any run and React rendered all their
+ *  markdown even when closed — a long-chat reload freeze
+ *  (LI 2026-12-28). */
+function ReasoningGroup({ streaming, children }: {
+  streaming: boolean; children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(streaming);
+  const [mounted, setMounted] = useState(streaming);
+  const wasStreaming = useRef(streaming);
+  useEffect(() => {
+    if (streaming && !wasStreaming.current) {
+      setOpen(true);
+      setMounted(true);
+    } else if (!streaming && wasStreaming.current) {
+      setOpen(false);
+    }
+    wasStreaming.current = streaming;
+  }, [streaming]);
+  return (
+    <details className="rx-reasoning-group" open={open}
+      onToggle={(e) => {
+        const next = (e.currentTarget as HTMLDetailsElement).open;
+        setOpen(next);
+        if (next) setMounted(true);
+      }}>
+      <summary className={streaming ? "rx-shimmer" : undefined}>
+        {streaming ? "Thinking…" : "Reasoning"}
+      </summary>
+      {mounted ? children : null}
+    </details>
+  );
+}
 function MessageView() {
   const { agent, conversationId } = React.useContext(MessageCtx)!;
   const aui = useAui();
   const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
+  const isLast = useAuiState((st: any) => {
+    const msgs = st.thread?.messages ?? [];
+    return msgs.length > 0
+      && msgs[msgs.length - 1]?.id === st.message?.id;
+  });
   const [editing, setEditing] = useState(false);
   const [editText, setEditText] = useState("");
   // C1: branch identity + visible-path parent + plain user text.
@@ -426,15 +471,13 @@ function MessageView() {
             {({ part, children }: any) => {
               switch (part.type) {
                 case "group-reasoning":
-                  // Thought chunk -> Reasoning: shimmer + open while
-                  // streaming, collapses when the run finishes.
+                  // Thought chunk -> Reasoning: shimmer + open only
+                  // while this (last) message streams; historical
+                  // groups stay collapsed with unmounted children.
                   return (
-                    <details className="rx-reasoning-group" open={isRunning}>
-                      <summary className={isRunning ? "rx-shimmer" : undefined}>
-                        {isRunning ? "Thinking…" : "Reasoning"}
-                      </summary>
+                    <ReasoningGroup streaming={isRunning && isLast}>
                       {children}
-                    </details>
+                    </ReasoningGroup>
                   );
                 case "group-tool":
                   return (
@@ -715,13 +758,20 @@ function AcpStateBridge({ onState, onSessionInfo, composerRef }: {
   const state = useAgUiState<any>();
   const aui = useAui();
   const lastTitle = useRef("");
+  const lastAcp = useRef<any>(undefined);
   useEffect(() => {
     composerRef.current = (text: string) => {
       try { (aui as any).thread.composer().setText(text); } catch { /* not ready */ }
     };
   }, [aui, composerRef]);
   useEffect(() => {
-    if (state?.acp) onState(state.acp);
+    // Only lift actual ACP changes: context/prefill STATE_DELTA
+    // updates create a new state object with the same acp slice,
+    // and lifting those re-rendered the whole shell per delta.
+    if (state?.acp && state.acp !== lastAcp.current) {
+      lastAcp.current = state.acp;
+      onState(state.acp);
+    }
     const title = state?.acp?.sessionInfo?.title;
     if (title && title !== lastTitle.current) {
       lastTitle.current = title;
@@ -942,14 +992,19 @@ function QueueDrainOnSettle() {
 export interface SteerChip {
   id: string;
   text: string;
-  status: "pending" | "error";
+  status: "pending" | "queued" | "error";
   detail?: string;
 }
 
-/** Steer v1 (direct LLM only): inject the composer text into the
- *  running loop at its next turn boundary instead of queueing it
- *  as the next prompt. Never aborts a running tool/provider call.
- *  ACP/workflow profiles get no steer button (queue + note). */
+/** Steer: inject the composer text into the running LLM loop at
+ *  its next turn boundary instead of queueing it as the next
+ *  prompt. Never aborts a running tool/provider call. When the
+ *  server reports no steer channel for the active run (202
+ *  mode=queue: ACP/plain/autonomous loop, run started before a
+ *  server restart, or just settled — LI 2026-12-28 STEER FAILED
+ *  409), the message auto-queues as the next prompt with a
+ *  labelled chip, never a dead-end failure. Old servers answering
+ *  409 get the same fallback. */
 function SteerButton({ agent, conversationId, onChip, onClear }: {
   agent: RaxorHttpAgent;
   conversationId: string;
@@ -979,19 +1034,49 @@ function SteerButton({ agent, conversationId, onChip, onClear }: {
         const chipId = `steer-${Date.now()}`;
         onChip({ id: chipId, text, status: "pending" });
         void (async () => {
+          const queueInstead = (reason: string) => {
+            // Runtime queue: appends while running are buffered
+            // and auto-sent in order when the run settles
+            // (QueueDrainOnSettle covers cancel too).
+            try {
+              (aui as any).thread.append({
+                role: "user",
+                content: [{ type: "text", text }],
+              });
+              onChip({ id: chipId, text, status: "queued",
+                detail: `steer unavailable (${reason}) — queued, `
+                  + "sends when the current run finishes" });
+            } catch {
+              try { (aui as any).thread.composer().setText(text); }
+              catch { /* noop */ }
+              onChip({ id: chipId, text, status: "error",
+                detail: "could not steer or queue — text restored "
+                  + "to the composer" });
+            }
+          };
           try {
             const res = await agent.rest(
               `/conversations/${encodeURIComponent(conversationId)}/steer`,
               { method: "POST", body: JSON.stringify({ text }) });
-            if (!res.ok) {
-              const body = await res.json().catch(() => ({}));
-              onChip({ id: chipId, text, status: "error",
-                detail: body?.error?.message ?? body?.message
-                  ?? `steer refused (${res.status}) — queue it instead` });
+            const body = await res.json().catch(() => ({}));
+            if (res.ok && body?.mode !== "queue") return;
+            if (res.status === 202 || res.status === 409
+                || body?.mode === "queue") {
+              queueInstead(body?.reason
+                ?? "no steer channel for the active run");
+              return;
             }
+            queueInstead(body?.error?.message
+              ?? (typeof body?.error === "string" ? body.error : null)
+              ?? `steer refused (${res.status})`);
           } catch {
+            // Network failure: restore the text rather than
+            // queueing blind (the run state is unknown).
+            try { (aui as any).thread.composer().setText(text); }
+            catch { /* noop */ }
             onChip({ id: chipId, text, status: "error",
-              detail: "steer request failed — queue it instead" });
+              detail: "steer request failed — text restored to "
+                + "the composer" });
           }
         })();
       }}>
@@ -1009,6 +1094,165 @@ function SteerUnavailableNote() {
       role="note">
       Steer is direct-LLM only — ACP/workflow messages queue and
       send when the run finishes.
+    </div>
+  );
+}
+
+/** Loaded history pages for one conversation (server-paginated,
+ *  latest first). Rows/cursor live in a ref shared between the
+ *  history adapter load and the scroll-up loader; React state
+ *  mirrors counts for the bar. */
+interface HistoryStore {
+  rows: any[];
+  cursor: string | null;
+  hasMore: boolean;
+  total: number;
+  runTiming: Map<string, number>;
+  runBranchMode: Map<string, string>;
+  activeHeadId: string | null;
+  loading: boolean;
+}
+
+/** Scroll-up / button loading of older history pages. Merges the
+ *  fetched page into the runtime repository (live messages
+ *  preserved), preserving scroll position. Petri anchor clicks
+ *  into unloaded history dispatch `raxor:expand-history`, which
+ *  loads every remaining page in one merge, then the anchor
+ *  scroll retries. */
+function LoadEarlierBar({ agent, conversationId, storeRef, page, setPage }: {
+  agent: RaxorHttpAgent;
+  conversationId: string;
+  storeRef: React.MutableRefObject<HistoryStore>;
+  page: HistoryPageInfo;
+  setPage: React.Dispatch<React.SetStateAction<HistoryPageInfo>>;
+}) {
+  const aui = useAui();
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const armedRef = useRef(false);
+
+  const loadOlder = useCallback(async (all: boolean) => {
+    const store = storeRef.current;
+    if (store.loading || !store.hasMore || !store.cursor) {
+      if (all && !store.loading) {
+        window.dispatchEvent(new CustomEvent("raxor:history-expanded"));
+      }
+      return;
+    }
+    store.loading = true;
+    setPage((p) => ({ ...p, loading: true, error: "" }));
+    const viewport = barRef.current?.closest(".rx-viewport") as
+      HTMLElement | null;
+    const prevHeight = viewport?.scrollHeight ?? 0;
+    const prevTop = viewport?.scrollTop ?? 0;
+    try {
+      let rows = store.rows;
+      let cursor: string | null = store.cursor;
+      let hasMore: boolean = store.hasMore;
+      let total = store.total;
+      do {
+        const res = await agent.rest(
+          `/conversations/${encodeURIComponent(conversationId)}/messages`
+          + `?limit=${HISTORY_PAGE_SIZE}`
+          + `&before=${encodeURIComponent(cursor ?? "")}`);
+        if (!res.ok) throw new Error(`history page failed (${res.status})`);
+        const body = await res.json();
+        rows = mergeHistoryRows(items(body), rows);
+        cursor = body?.page?.next_before ?? null;
+        hasMore = !!body?.page?.has_more && !!cursor;
+        total = body?.page?.total ?? total;
+      } while (all && hasMore && cursor);
+      store.rows = rows;
+      store.cursor = cursor;
+      store.hasMore = hasMore;
+      store.total = total;
+      const exported = (aui as any).thread.export();
+      const built = buildHistoryItems(
+        rows, store.runTiming, store.runBranchMode, {
+          activeHeadId: store.activeHeadId,
+          liveItems: exported?.messages ?? [],
+          headId: exported?.headId ?? null,
+        });
+      (aui as any).thread.import({
+        messages: built.items, headId: built.headId,
+      });
+      setPage({
+        hasMore, total, loaded: rows.length,
+        loading: false, error: "",
+      });
+      // Keep the message the user was reading in place: content
+      // prepended above shifts everything down by the height delta.
+      if (viewport) {
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          viewport.scrollTop = prevTop
+            + (viewport.scrollHeight - prevHeight);
+        }));
+      }
+    } catch (e: any) {
+      setPage((p) => ({
+        ...p, loading: false,
+        error: `Could not load earlier messages (${e?.message ?? e}).`,
+      }));
+    } finally {
+      store.loading = false;
+      if (all) {
+        window.dispatchEvent(new CustomEvent("raxor:history-expanded"));
+      }
+    }
+  }, [agent, aui, conversationId, setPage, storeRef]);
+
+  // Scroll-up trigger, armed after mount so the initial
+  // scroll-to-bottom cannot immediately pull older pages.
+  useEffect(() => {
+    const arm = setTimeout(() => { armedRef.current = true; }, 900);
+    const viewport = barRef.current?.closest(".rx-viewport") as
+      HTMLElement | null;
+    if (!viewport) return () => clearTimeout(arm);
+    const onScroll = () => {
+      if (armedRef.current && viewport.scrollTop < 240) {
+        void loadOlder(false);
+      }
+    };
+    viewport.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      clearTimeout(arm);
+      viewport.removeEventListener("scroll", onScroll);
+    };
+  }, [loadOlder, page.hasMore]);
+
+  useEffect(() => {
+    const onExpand = () => { void loadOlder(true); };
+    window.addEventListener("raxor:expand-history", onExpand);
+    return () => window.removeEventListener(
+      "raxor:expand-history", onExpand);
+  }, [loadOlder]);
+
+  if (!page.hasMore && page.total <= HISTORY_PAGE_SIZE && !page.error)
+    return null;
+  return (
+    <div ref={barRef} className="rx-history-bar" role="note"
+      data-slot="history-page-bar">
+      {page.hasMore ? (
+        <>
+          <button type="button" className="btn btn-ghost"
+            data-slot="load-earlier"
+            disabled={page.loading}
+            onClick={() => void loadOlder(false)}>
+            {page.loading ? "Loading earlier…" : "Load earlier messages"}
+          </button>
+          <span className="muted">
+            Showing latest {page.loaded} of {page.total} messages —
+            scroll up for older. Older branch forks appear as
+            earlier pages load.
+          </span>
+        </>
+      ) : (
+        <span className="muted">
+          All {page.total} messages loaded.
+        </span>
+      )}
+      {page.error ? (
+        <span className="rx-history-error" role="alert">{page.error}</span>
+      ) : null}
     </div>
   );
 }
@@ -1033,6 +1277,16 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
     });
   }, []);
   const clearSteerChips = useCallback(() => setSteerChips([]), []);
+  // Server-paginated history: latest page on load, older pages on
+  // scroll-up (LoadEarlierBar). Chat remounts per conversation.
+  const historyStoreRef = useRef<HistoryStore>({
+    rows: [], cursor: null, hasMore: false, total: 0,
+    runTiming: new Map(), runBranchMode: new Map(),
+    activeHeadId: null, loading: false,
+  });
+  const [historyPage, setHistoryPage] = useState<HistoryPageInfo>({
+    hasMore: false, total: 0, loaded: 0, loading: false, error: "",
+  });
   const registerComposer = ctx.onRegisterComposer;
   useEffect(() => {
     registerComposer((text) => composerRef.current?.(text));
@@ -1277,16 +1531,73 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
         },
       },
       history: {
-        // Server is authoritative (ADR §7): load persisted messages for
-        // this conversation; append is a no-op because the bridge already
-        // persists user + assistant messages as runs execute.
+        // Server is authoritative (ADR §7) and paginated: load
+        // only the LATEST page (LI 2026-12-28 lazy loading is
+        // mandatory); older pages load on scroll-up via
+        // LoadEarlierBar. Append is a no-op because the bridge
+        // already persists user + assistant messages as runs
+        // execute.
         load: async () => {
-          const res = await agent.rest(
-            `/messages?conversation_id=${encodeURIComponent(ctx.conversationId)}`);
-          if (!res.ok) return ExportedMessageRepository.fromArray([]);
-          const allRows = items(await res.json())
-            .sort((a: any, b: any) => (a.sequence ?? 0) - (b.sequence ?? 0)
-              || String(a.created_at).localeCompare(String(b.created_at)));
+          const cid = encodeURIComponent(ctx.conversationId);
+          const safe = (path: string) =>
+            agent.rest(path).catch(() => null);
+          const [pageRes, convRes, runsRes] = await Promise.all([
+            safe(`/conversations/${cid}/messages?limit=${HISTORY_PAGE_SIZE}`),
+            safe(`/conversations/${cid}`),
+            safe(`/runs?conversation_id=${cid}`),
+          ]);
+          let activeHeadId: string | null = null;
+          if (convRes?.ok) {
+            activeHeadId = (await convRes.json().catch(() => null))
+              ?.active_head_message_id ?? null;
+          }
+          let allRows: any[] = [];
+          let cursor: string | null = null;
+          let hasMore = false;
+          let total = 0;
+          let legacyNote = "";
+          if (pageRes?.ok) {
+            const body = await pageRes.json();
+            allRows = items(body);
+            cursor = body?.page?.next_before ?? null;
+            hasMore = !!body?.page?.has_more && !!cursor;
+            total = body?.page?.total ?? allRows.length;
+            // C1: a persisted active head older than the latest
+            // page (user left the chat on an old branch) must
+            // reopen on that branch, not silently switch to the
+            // newest. Walk older pages until the head is loaded,
+            // bounded so a pathological head cannot pull the
+            // whole history at once.
+            for (let pages = 0; pages < 10 && hasMore && cursor
+                && activeHeadId
+                && !allRows.some((r: any) => r.id === activeHeadId);
+                pages++) {
+              const older = await safe(
+                `/conversations/${cid}/messages`
+                + `?limit=${HISTORY_PAGE_SIZE}`
+                + `&before=${encodeURIComponent(cursor)}`);
+              if (!older?.ok) break;
+              const olderBody = await older.json();
+              allRows = mergeHistoryRows(items(olderBody), allRows);
+              cursor = olderBody?.page?.next_before ?? null;
+              hasMore = !!olderBody?.page?.has_more && !!cursor;
+              total = olderBody?.page?.total ?? total;
+            }
+          } else if (pageRes?.status === 404 && convRes?.ok) {
+            // Older raxor-server without the paginated endpoint:
+            // fall back to the generic list but still render only
+            // the latest page, labelled in the history bar.
+            const res = await safe(`/messages?conversation_id=${cid}`);
+            if (!res?.ok) return ExportedMessageRepository.fromArray([]);
+            const all = items(await res.json()).sort(
+              (a: any, b: any) => (a.sequence ?? 0) - (b.sequence ?? 0));
+            total = all.length;
+            allRows = all.slice(-HISTORY_PAGE_SIZE);
+            legacyNote = "Server pagination unavailable (restart "
+              + "raxor-server) — showing the latest page only.";
+          } else {
+            return ExportedMessageRepository.fromArray([]);
+          }
           // A1 reattach: if this conversation has a run still in
           // flight (or parked on a gate), resume it after hydration.
           // Replay from seq:0 — the partial assistant message is not
@@ -1305,7 +1616,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               run = null;
               for (const status of ["running", "waiting_approval"]) {
                 const r = await agent.rest(
-                  `/runs?conversation_id=${encodeURIComponent(ctx.conversationId)}&status=${status}`);
+                  `/runs?conversation_id=${cid}&status=${status}`);
                 if (r.ok) {
                   const found = items(await r.json());
                   if (found.length) { run = found[0]; break; }
@@ -1316,8 +1627,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               // Only reattach a park whose gate is still pending; a
               // decided gate's continuation already persisted.
               const [a, e] = await Promise.all([
-                agent.rest(`/approvals?status=pending&conversation_id=${encodeURIComponent(ctx.conversationId)}`),
-                agent.rest(`/elicitations?status=pending&conversation_id=${encodeURIComponent(ctx.conversationId)}`),
+                agent.rest(`/approvals?status=pending&conversation_id=${cid}`),
+                agent.rest(`/elicitations?status=pending&conversation_id=${cid}`),
               ]);
               const pending = (a.ok ? items(await a.json()).length : 0)
                 + (e.ok ? items(await e.json()).length : 0);
@@ -1341,86 +1652,34 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           // session mode for the edited-message chip.
           const runTiming = new Map<string, number>();
           const runBranchMode = new Map<string, string>();
-          try {
-            const rr = await agent.rest(
-              `/runs?conversation_id=${encodeURIComponent(ctx.conversationId)}`);
-            if (rr.ok) {
-              for (const run of items(await rr.json())) {
-                const start = Date.parse(run.started_at ?? run.created_at ?? "");
-                const end = Date.parse(run.completed_at ?? "");
-                if (run.id && Number.isFinite(start) && Number.isFinite(end)
-                    && end >= start) {
-                  runTiming.set(run.id, end - start);
-                }
-                if (run.id && run.branch_session_mode) {
-                  runBranchMode.set(run.id, run.branch_session_mode);
-                }
+          if (runsRes?.ok) {
+            for (const run of items(await runsRes.json().catch(() => null))) {
+              const start = Date.parse(run.started_at ?? run.created_at ?? "");
+              const end = Date.parse(run.completed_at ?? "");
+              if (run.id && Number.isFinite(start) && Number.isFinite(end)
+                  && end >= start) {
+                runTiming.set(run.id, end - start);
+              }
+              if (run.id && run.branch_session_mode) {
+                runBranchMode.set(run.id, run.branch_session_mode);
               }
             }
-          } catch { /* timing is best-effort */ }
-          // C1: reopen the persisted active branch/head.
-          let activeHeadId: string | null = null;
-          try {
-            const cr = await agent.rest(
-              `/conversations/${encodeURIComponent(ctx.conversationId)}`);
-            if (cr.ok) {
-              activeHeadId = (await cr.json())?.active_head_message_id ?? null;
-            }
-          } catch { /* newest head fallback */ }
-          // API lists newest-first; repository/branch logic is
-          // chronological (sequence ascending).
-          const visibleRows = sortBranchRows(rows)
-            .filter((r: any) => {
-              const c = r.content_json ?? r.content ?? {};
-              const text = String(c.text ?? "");
-              return !String(c.name ?? "").startsWith("acp")
-                && !text.startsWith("acp.session_update");
-            });
-          const messages = visibleRows
-            .map((r: any) => {
-              const text = String((r.content_json ?? r.content)?.text ?? "");
-              // Durable parts (reasoning/tool/approval) restore the
-              // full rendered message; pre-parts rows fall back to text.
-              const rawParts = r.parts_json ?? r.parts;
-              const parts = Array.isArray(rawParts)
-                ? rawParts.filter((p: any) =>
-                    !(p?.type === "tool-call"
-                      && String(p.toolName ?? "").startsWith("acp."))
-                    && !(p?.type === "data"
-                      && String(p.name ?? "").startsWith("acp")))
-                : null;
-              return {
-                id: r.id, role: r.role,
-                createdAt: r.created_at ? new Date(r.created_at) : new Date(),
-                metadata: { custom: {
-                  raxorCreatedAt: r.created_at ?? null,
-                  runId: r.run_id ?? null,
-                  sequence: r.sequence ?? null,
-                  elapsedMs: r.run_id ? runTiming.get(r.run_id) ?? null : null,
-                  branchId: r.branch_id ?? null,
-                  parentMessageId: r.parent_message_id ?? null,
-                  editedFromMessageId: r.edited_from_message_id ?? null,
-                  branchSessionMode: r.run_id
-                    ? runBranchMode.get(r.run_id) ?? null : null,
-                } },
-                content: parts?.length
-                  ? parts
-                  : [{ type: "text", text }],
-              };
-            })
-            .filter((m: any) => m.content.length
-              && !(m.content.length === 1 && m.content[0].type === "text"
-                && !m.content[0].text));
-          // C1: branchable repository — both branches retained,
-          // BranchPicker navigates, active head reopens.
-          const keptIds = new Set(messages.map((m: any) => m.id));
-          const keptRows = visibleRows.filter((r: any) => keptIds.has(r.id));
-          const parents = branchParents(keptRows);
+          }
+          historyStoreRef.current = {
+            rows, cursor, hasMore, total,
+            runTiming, runBranchMode, activeHeadId, loading: false,
+          };
+          setHistoryPage({
+            hasMore, total, loaded: rows.length,
+            loading: false, error: legacyNote,
+          });
+          // C1: branchable repository over the loaded pages —
+          // BranchPicker navigates forks inside them; older forks
+          // appear as earlier pages load (labelled in the bar).
+          const built = buildHistoryItems(
+            rows, runTiming, runBranchMode, { activeHeadId });
           const repo = ExportedMessageRepository.fromBranchableArray(
-            messages.map((m: any) => ({
-              message: m, parentId: parents.get(m.id) ?? null,
-            })) as any,
-            { headId: branchHeadId(keptRows, activeHeadId) });
+            built.items as any, { headId: built.headId });
           return resumeRunId
             ? { ...repo, unstable_resume: true } as any
             : repo;
@@ -1459,6 +1718,10 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               </div>
             </div>
           </ThreadPrimitive.Empty>
+          <LoadEarlierBar agent={agent}
+            conversationId={ctx.conversationId}
+            storeRef={historyStoreRef}
+            page={historyPage} setPage={setHistoryPage} />
           <MessageCtx.Provider value={{ agent, conversationId: ctx.conversationId }}>
             <ThreadPrimitive.Messages components={{ Message: MessageView }} />
           </MessageCtx.Provider>
@@ -1518,13 +1781,15 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                 <span key={chip.id} className="rx-queued-chip rx-steer-chip"
                   data-slot="steer-chip" data-status={chip.status}>
                   <span className="rx-queued-label">
-                    {chip.status === "error" ? "Steer failed" : "Steering"}
+                    {chip.status === "error" ? "Steer failed"
+                      : chip.status === "queued" ? "Queued"
+                      : "Steering"}
                   </span>
                   <span className="rx-queued-text" dir="auto">{chip.text}</span>
                   <span className="muted">
-                    {chip.status === "error"
-                      ? chip.detail
-                      : "applies at next turn boundary"}
+                    {chip.status === "pending"
+                      ? "applies at next turn boundary"
+                      : chip.detail}
                   </span>
                 </span>
               ))}

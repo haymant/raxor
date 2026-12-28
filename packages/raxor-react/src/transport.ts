@@ -126,6 +126,23 @@ export class RaxorHttpAgent extends HttpAgent {
     const decoder = new TextDecoder();
     let buf = "";
     let runId: string | undefined;
+    // Cursor persistence is throttled: replaying a long run emits
+    // thousands of SSE ids, and a synchronous localStorage write
+    // per event froze the page on reload (LI 2026-12-28). The
+    // cursor only needs to be recent, not exact — reattach
+    // replays from seq:0 for the partial message anyway.
+    let lastStoreAt = 0;
+    const storeCursor = (force = false) => {
+      if (!runId) return;
+      const now = Date.now();
+      if (!force && now - lastStoreAt < 1000) return;
+      lastStoreAt = now;
+      this.storeActiveRun({
+        runId,
+        cursor: this.lastEventCursor,
+        conversationId: this.cfg.conversationId,
+      });
+    };
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
@@ -135,14 +152,13 @@ export class RaxorHttpAgent extends HttpAgent {
       for (const line of lines) {
         if (line.startsWith("id:")) {
           this.lastEventCursor = line.slice(3).trim();
-          if (runId) {
-            this.storeActiveRun({
-              runId,
-              cursor: this.lastEventCursor,
-              conversationId: this.cfg.conversationId,
-            });
-          }
-        } else if (line.startsWith("data:")) {
+          storeCursor();
+        } else if (line.startsWith("data:")
+            // Only run-lifecycle events matter here; parsing every
+            // text/tool delta duplicated the aggregator's work.
+            && (line.includes('"RUN_STARTED"')
+              || line.includes('"RUN_FINISHED"')
+              || line.includes('"RUN_ERROR"'))) {
           try {
             const ev = JSON.parse(line.slice(5).trim());
             if (ev.type === "RUN_STARTED" && ev.runId) {
@@ -176,6 +192,7 @@ export class RaxorHttpAgent extends HttpAgent {
         }
       }
     }
+    storeCursor(true);
   }
 
   restBase(): string {

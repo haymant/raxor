@@ -4202,6 +4202,36 @@ pub fn steer_pending(inbox: &SteerInbox) -> usize {
     inbox.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
+/// Register a live LLM loop's steer inbox for its conversation.
+/// Call BEFORE tool preparation (MCP spawn can take seconds):
+/// registering after prepare left a window where the UI showed a
+/// running direct-LLM run but steer 409'd (LI 2026-12-28).
+/// Latest run wins when runs overlap in one conversation.
+pub fn register_steer(st: &crate::AppState, conversation_id: &str, run_id: &str) -> SteerInbox {
+    let inbox = new_steer_inbox();
+    st.llm_steer
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            conversation_id.to_string(),
+            (run_id.to_string(), inbox.clone()),
+        );
+    inbox
+}
+
+/// Unregister only if this run still owns the entry (a newer
+/// overlapping run's inbox must survive this run settling).
+pub fn unregister_steer(st: &crate::AppState, conversation_id: &str, run_id: &str) {
+    let mut registry = st.llm_steer.lock().unwrap_or_else(|e| e.into_inner());
+    if registry
+        .get(conversation_id)
+        .map(|(rid, _)| rid == run_id)
+        .unwrap_or(false)
+    {
+        registry.remove(conversation_id);
+    }
+}
+
 /// Append drained steer messages as labelled user turns.
 /// Returns how many were applied.
 pub fn apply_steer_messages(messages: &mut Vec<Value>, drained: &[SteerMessage]) -> usize {

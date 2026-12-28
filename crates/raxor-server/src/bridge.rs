@@ -4685,6 +4685,11 @@ async fn run_llm_profile_ag_ui(
         tx,
         sequence: Arc::new(AtomicI64::new(0)),
     };
+    // Steer: register the inbox BEFORE tool preparation (MCP
+    // spawn) and snapshot — the UI shows the run as running from
+    // RUN_STARTED, so steer must be accepted from that moment,
+    // including continue/resume runs (each is a fresh run here).
+    let steer_inbox = crate::llm_tools::register_steer(&st, &conversation_id, &run_id);
     tokio::spawn(async move {
         emitter
             .emit(json!({"type":"RUN_STARTED","threadId":thread_id.clone(),"runId":run_id}))
@@ -4710,6 +4715,20 @@ async fn run_llm_profile_ag_ui(
                 emitter
                     .emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}))
                     .await;
+                crate::llm_tools::unregister_steer(&st, &conversation_id, &run_id);
+                let unapplied = crate::llm_tools::steer_drain(&steer_inbox);
+                let parts: Vec<Value> = if unapplied.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![json!({"type":"data","name":"raxor.steer","data":{
+                        "applied": false,
+                        "text": unapplied.iter().map(|m| m.text.clone())
+                            .collect::<Vec<_>>().join("\n"),
+                        "detail": "Steering message was not applied \
+                                   (tool preparation failed) — queue \
+                                   it as a new message.",
+                    }})]
+                };
                 finish_llm_run(
                     &st,
                     &emitter,
@@ -4719,7 +4738,7 @@ async fn run_llm_profile_ag_ui(
                     &message_id,
                     &user_msg_id,
                     "",
-                    &[],
+                    &parts,
                     Some((message, "llm_config".into())),
                 )
                 .await;
@@ -4755,17 +4774,6 @@ async fn run_llm_profile_ag_ui(
             .await;
         let rules = crate::llm_tools::load_approval_rules(&st, &profile).await;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // Steer v1: register this conversation's inbox so
-        // POST /conversations/{id}/steer can inject at the next
-        // turn boundary. Removed when the run settles.
-        let steer_inbox = crate::llm_tools::new_steer_inbox();
-        st.llm_steer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                conversation_id.clone(),
-                (run_id.clone(), steer_inbox.clone()),
-            );
         let (event_tx, mut event_rx) = mpsc::channel::<crate::llm_tools::LoopEvent>(256);
         let loop_ctx = crate::llm_tools::LoopContext {
             st: st.clone(),
@@ -4986,16 +4994,7 @@ async fn run_llm_profile_ag_ui(
         };
         // Steer cleanup: unregister, and never silently drop a
         // steer that arrived after the last turn boundary.
-        {
-            let mut registry = st.llm_steer.lock().unwrap_or_else(|e| e.into_inner());
-            if registry
-                .get(&conversation_id)
-                .map(|(rid, _)| rid == &run_id)
-                .unwrap_or(false)
-            {
-                registry.remove(&conversation_id);
-            }
-        }
+        crate::llm_tools::unregister_steer(&st, &conversation_id, &run_id);
         let unapplied = crate::llm_tools::steer_drain(&steer_inbox);
         if !unapplied.is_empty() {
             let note = json!({
@@ -6249,11 +6248,20 @@ async fn backfill_tool_results(
     }
 }
 
-/// Steer v1: POST /api/v1/conversations/{id}/steer {text}.
-/// Direct-LLM runs only: the message is injected at the next
-/// turn boundary (never aborts a running tool/provider call).
-/// ACP/workflow conversations have no registered inbox and get
-/// a 409 with the queue note — no fake steer.
+/// Steer: POST /api/v1/conversations/{id}/steer {text}.
+/// A live LLM loop (direct-LLM chat incl. continue/resume runs,
+/// workflow agent_task) registers an inbox for the whole run —
+/// from before tool preparation until settle — and the message
+/// injects at the next turn boundary (never aborts a running
+/// tool/provider call).
+///
+/// No inbox is NOT a failure (LI 2026-12-28 STEER FAILED 409):
+/// the run may have just settled, started before a server
+/// restart (replay only), be an ACP/plain-completion/autonomous
+/// loop with no turn boundary, or belong to another profile than
+/// the one now selected. The endpoint answers 202 mode=queue
+/// with the reason and the client auto-queues the message as the
+/// next prompt, labelled — never a dead-end error chip.
 pub async fn steer_conversation(
     State(st): State<AppState>,
     Path(conversation_id): Path<String>,
@@ -6263,6 +6271,15 @@ pub async fn steer_conversation(
     if text.is_empty() {
         return Err(bad("steer text is required"));
     }
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT id FROM conversations WHERE id = ?",
+        &[json!(conversation_id.clone())],
+    )
+    .await?;
+    if conv.is_none() {
+        return Err(not_found("conversation"));
+    }
     let entry = st
         .llm_steer
         .lock()
@@ -6270,12 +6287,38 @@ pub async fn steer_conversation(
         .get(&conversation_id)
         .cloned();
     let Some((run_id, inbox)) = entry else {
-        return Err(err(
-            StatusCode::CONFLICT,
-            "no direct-LLM run is active for this conversation; \
-             steering is only available for direct LLM profiles — \
-             queue the message instead (ACP/workflow runs queue)",
-        ));
+        let active = fetch_one(
+            &st.pool,
+            "SELECT id, status FROM runs WHERE conversation_id = ? \
+             AND status IN ('running','waiting_approval','cancel_requested') \
+             ORDER BY created_at DESC LIMIT 1",
+            &[json!(conversation_id.clone())],
+        )
+        .await
+        .ok()
+        .flatten();
+        let reason = if active.is_some() {
+            "the active run has no steer channel (ACP, plain \
+             completion, autonomous loop, or it started before a \
+             server restart)"
+        } else {
+            "no direct-LLM run is active (it may have just \
+             finished)"
+        };
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "accepted": false,
+                "mode": "queue",
+                "reason": reason,
+                "active_run_id": active
+                    .as_ref().map(|r| r["id"].clone())
+                    .unwrap_or(Value::Null),
+                "applies": "queued as the next prompt; sends when \
+                            the current run finishes",
+            })),
+        )
+            .into_response());
     };
     let id = new_id();
     let pending = crate::llm_tools::steer_push(
@@ -6287,6 +6330,7 @@ pub async fn steer_conversation(
     );
     Ok(Json(json!({
         "accepted": true,
+        "mode": "steer",
         "id": id,
         "run_id": run_id,
         "pending": pending,

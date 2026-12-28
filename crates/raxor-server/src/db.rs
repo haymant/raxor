@@ -118,6 +118,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0028_token_lake_subworkflow",
         include_str!("../../../migrations/sqlite/0028_token_lake_subworkflow.sql"),
     ),
+    (
+        "0029_message_history_page",
+        include_str!("../../../migrations/sqlite/0029_message_history_page.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -231,6 +235,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0028_token_lake_subworkflow",
         include_str!("../../../migrations/postgres/0028_token_lake_subworkflow.sql"),
+    ),
+    (
+        "0029_message_history_page",
+        include_str!("../../../migrations/postgres/0029_message_history_page.sql"),
     ),
 ];
 

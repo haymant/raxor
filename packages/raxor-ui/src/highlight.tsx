@@ -63,7 +63,28 @@ function loadMermaid(): Promise<any> {
 export function MermaidBlock({ code }: { code: string }) {
   const [svg, setSvg] = useState<string | null>(null);
   const lastGood = useRef<string | null>(null);
+  // Lazy: mermaid render is heavy main-thread work; a long
+  // history can hold many diagrams. Render only near the
+  // viewport (source block shows until then).
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [nearViewport, setNearViewport] = useState(false);
   useEffect(() => {
+    const el = hostRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") {
+      setNearViewport(true);
+      return;
+    }
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) {
+        setNearViewport(true);
+        io.disconnect();
+      }
+    }, { rootMargin: "600px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  useEffect(() => {
+    if (!nearViewport) return;
     let live = true;
     // Debounce: streaming chunks re-render at most every 300ms,
     // and a partial diagram keeps the last good render.
@@ -87,16 +108,18 @@ export function MermaidBlock({ code }: { code: string }) {
       });
     }, 300);
     return () => { live = false; clearTimeout(timer); };
-  }, [code]);
+  }, [code, nearViewport]);
   if (!svg) {
     return (
-      <pre className="rx-code-block rx-md-code" data-language="mermaid">
-        <code>{code}</code>
-      </pre>
+      <div ref={hostRef}>
+        <pre className="rx-code-block rx-md-code" data-language="mermaid">
+          <code>{code}</code>
+        </pre>
+      </div>
     );
   }
   return (
-    <div className="rx-mermaid" data-slot="mermaid-diagram"
+    <div ref={hostRef} className="rx-mermaid" data-slot="mermaid-diagram"
       role="img" aria-label="Mermaid diagram"
       dangerouslySetInnerHTML={{ __html: svg }} />
   );
@@ -114,6 +137,14 @@ export function CodeBlock({ code, language, className }: {
     let live = true;
     setHtml(null);
     if (!lang || lang === "text" || lang === "plaintext") return;
+    // Highlighting is synchronous main-thread work. Huge blocks
+    // (cat of a .d.ts, grep dumps) stay plain text — readable,
+    // never a freeze — and normal blocks highlight on idle so a
+    // page of them cannot block first paint / scroll.
+    if (code.length > 30_000) return;
+    let idleId: number | undefined;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    const run = () => {
     loadHljs().then((hljs) => {
       if (!live || !hljs.getLanguage(lang)) return;
       try {
@@ -126,7 +157,19 @@ export function CodeBlock({ code, language, className }: {
         setHtml(value);
       } catch { /* plain-text fallback */ }
     }).catch(() => undefined);
-    return () => { live = false; };
+    };
+    if (typeof requestIdleCallback === "function") {
+      idleId = requestIdleCallback(run, { timeout: 1500 });
+    } else {
+      timerId = setTimeout(run, 50);
+    }
+    return () => {
+      live = false;
+      if (idleId !== undefined
+          && typeof cancelIdleCallback === "function")
+        cancelIdleCallback(idleId);
+      if (timerId !== undefined) clearTimeout(timerId);
+    };
   }, [code, lang]);
   return (
     <pre className={`rx-code-block${className ? ` ${className}` : ""}`}
@@ -149,7 +192,7 @@ export function MarkdownCodeHighlighter({ language, code }: {
 /** Guess a language for tool request/result payloads. */
 export function guessCodeLanguage(text: string): string | undefined {
   const t = text.trimStart();
-  if ((t.startsWith("{") || t.startsWith("["))) {
+  if (t.length <= 30_000 && (t.startsWith("{") || t.startsWith("["))) {
     try { JSON.parse(t); return "json"; } catch { return undefined; }
   }
   return undefined;

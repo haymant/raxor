@@ -532,7 +532,12 @@ test("reload + switch restore reasoning/tools/plan/approval/title/usage", async 
     // Reasoning + tool timeline from persisted parts.
     await expect(page.locator("details.rx-reasoning-group").first())
       .toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText("Planning the tool calls.")).toBeAttached();
+    // Lazy reasoning (2026-12-28 long-chat perf): children mount
+    // on first open, not on history load.
+    await page.locator("details.rx-reasoning-group").first()
+      .locator("summary").click();
+    await expect(page.getByText("Planning the tool calls."))
+      .toBeVisible({ timeout: 15_000 });
     await expect(page.locator("details.rx-tool-step").first()).toBeVisible();
     await expect(page.getByText("Run shell command").first()).toBeVisible();
     // Approval notes persisted.

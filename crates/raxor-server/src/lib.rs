@@ -570,6 +570,10 @@ pub fn router(state: AppState) -> Router {
             post(bridge::steer_conversation),
         )
         .route(
+            "/api/v1/conversations/{id}/messages",
+            get(routes::conversation_messages),
+        )
+        .route(
             "/api/v1/conversations/{id}/acp-session",
             post(bridge::acp_session_state),
         )

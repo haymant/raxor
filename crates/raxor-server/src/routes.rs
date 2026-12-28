@@ -523,6 +523,128 @@ pub async fn list_entity(
     Ok(Json(json!({ "items": rows })).into_response())
 }
 
+/// GET /api/v1/conversations/{id}/messages?limit=30&before=<cursor>
+///
+/// Server-paginated chat history (LI 2026-12-28: lazy loading is
+/// mandatory — reloading a long chat froze the browser when the
+/// whole history, parts_json included, rendered at once). The
+/// first page is the LATEST `limit` messages; pass the returned
+/// `page.next_before` cursor back as `before` to walk older pages
+/// (scroll-up). Items are chronological (oldest first) within the
+/// page. The cursor is opaque: sequence|created_at|id of the
+/// oldest row in the page, so duplicate sequences (imports/seeds)
+/// cannot skip or repeat rows. `before_sequence=<n>` is accepted
+/// as a simpler cursor for API callers. The generic
+/// GET /api/v1/messages list is unchanged for on-demand consumers
+/// (Petri projection, workflow conversion scope) that genuinely
+/// need the full history; the chat surface must not use it.
+pub async fn conversation_messages(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT id FROM conversations WHERE id = ?",
+        &[json!(id.clone())],
+    )
+    .await?;
+    if conv.is_none() {
+        return Err(not_found("conversation"));
+    }
+    let limit: i64 = match q.get("limit") {
+        Some(v) => v
+            .parse::<i64>()
+            .map_err(|_| bad("limit must be an integer"))?
+            .clamp(1, 200),
+        None => 30,
+    };
+    // Cursor: (sequence, created_at, id) strictly-older tuple.
+    let cursor: Option<(i64, String, String)> = if let Some(raw) = q.get("before") {
+        let mut parts = raw.splitn(3, '|');
+        let seq = parts
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or_else(|| bad("before cursor is malformed"))?;
+        let created = parts.next().unwrap_or("").to_string();
+        let mid = parts.next().unwrap_or("").to_string();
+        Some((seq, created, mid))
+    } else if let Some(raw) = q.get("before_sequence") {
+        let seq = raw
+            .parse::<i64>()
+            .map_err(|_| bad("before_sequence must be an integer"))?;
+        // Empty created_at/id sort before every real row at the
+        // same sequence, so this means sequence < seq exactly.
+        Some((seq, String::new(), String::new()))
+    } else {
+        None
+    };
+    let total_row = fetch_one(
+        &st.pool,
+        "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?",
+        &[json!(id.clone())],
+    )
+    .await?;
+    let total = total_row
+        .as_ref()
+        .and_then(|r| r["n"].as_i64())
+        .unwrap_or(0);
+    let (sql, binds): (String, Vec<Value>) = match &cursor {
+        Some((seq, created, mid)) => (
+            "SELECT * FROM messages WHERE conversation_id = ? AND (\
+               sequence < ? \
+               OR (sequence = ? AND created_at < ?) \
+               OR (sequence = ? AND created_at = ? AND id < ?)) \
+             ORDER BY sequence DESC, created_at DESC, id DESC LIMIT ?"
+                .to_string(),
+            vec![
+                json!(id.clone()),
+                json!(seq),
+                json!(seq),
+                json!(created),
+                json!(seq),
+                json!(created),
+                json!(mid),
+                json!(limit + 1),
+            ],
+        ),
+        None => (
+            "SELECT * FROM messages WHERE conversation_id = ? \
+             ORDER BY sequence DESC, created_at DESC, id DESC LIMIT ?"
+                .to_string(),
+            vec![json!(id.clone()), json!(limit + 1)],
+        ),
+    };
+    let mut rows = fetch_all(&st.pool, &sql, &binds).await?;
+    let has_more = rows.len() as i64 > limit;
+    if has_more {
+        rows.truncate(limit as usize);
+    }
+    let next_before = if has_more {
+        rows.last().map(|r| {
+            format!(
+                "{}|{}|{}",
+                r["sequence"].as_i64().unwrap_or(0),
+                r["created_at"].as_str().unwrap_or(""),
+                r["id"].as_str().unwrap_or("")
+            )
+        })
+    } else {
+        None
+    };
+    rows.reverse(); // chronological within the page
+    Ok(Json(json!({
+        "items": rows,
+        "page": {
+            "limit": limit,
+            "has_more": has_more,
+            "next_before": next_before,
+            "total": total,
+        },
+    }))
+    .into_response())
+}
+
 pub async fn get_entity(
     State(st): State<AppState>,
     Path((name, id)): Path<(String, String)>,

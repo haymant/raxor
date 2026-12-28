@@ -8,6 +8,7 @@ import {
 } from "@assistant-ui/react";
 import { CodeBlock, guessCodeLanguage } from "./highlight.js";
 import { GenerativeView, SourcesView } from "./dataparts.js";
+import { threadCharCount } from "./historyPage.js";
 import { ReasoningMarkdown } from "./math.js";
 
 /**
@@ -226,10 +227,26 @@ export function ToolTimelineStep(props: any) {
   const { args, title, kind, chip, failed, running } = toolMeta(props);
   const Icon = KIND_ICONS[kind] ?? Wrench;
   const status = failed ? "failed" : running ? "running" : "complete";
-  const request = args?.input !== undefined
-    ? JSON.stringify(args.input, null, 2) : props.argsText;
+  // Lazy detail (LI 2026-12-28 reload freeze): a closed <details>
+  // still mounts its children in React, so hundreds of tool steps
+  // each rendered request+result CodeBlocks (JSON.stringify +
+  // highlight.js) on history load. Detail mounts only on first
+  // open; the summary line (chip/status/anchor) always renders.
+  // Find-in-page therefore covers opened details only.
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [detailMounted, setDetailMounted] = useState(false);
+  const request = detailMounted
+    ? (args?.input !== undefined
+      ? JSON.stringify(args.input, null, 2) : props.argsText)
+    : undefined;
   return (
     <details className="rx-tool-step" data-status={status} data-slot="tool-timeline-step"
+      open={detailOpen}
+      onToggle={(e) => {
+        const open = (e.currentTarget as HTMLDetailsElement).open;
+        setDetailOpen(open);
+        if (open) setDetailMounted(true);
+      }}
       data-rx-anchor={props.anchor ?? (props.toolCallId
         ? `tool:${props.__messageId ? `${props.__messageId}:` : ""}${props.toolCallId}`
         : undefined)}>
@@ -243,6 +260,7 @@ export function ToolTimelineStep(props: any) {
         </span>
         <ChevronDown className="rx-tool-chevron" size={14} aria-hidden />
       </summary>
+      {detailMounted ? (
       <div className="rx-tool-detail">
         {request ? (looksLikeDiff(request)
           ? <DiffView text={request} />
@@ -288,6 +306,7 @@ export function ToolTimelineStep(props: any) {
             language={guessCodeLanguage(text)} />;
         })() : null}
       </div>
+      ) : null}
     </details>
   );
 }
@@ -539,24 +558,13 @@ export function ContextRing({ limit, limitSource, conversationId,
   const live = liveRaw && (!conversationId
     || !liveRaw.conversationId
     || liveRaw.conversationId === conversationId) ? liveRaw : undefined;
-  const chars = useAuiState((s: any) => {
-    let n = String(s.thread?.composer?.text ?? "").length;
-    for (const m of s.thread?.messages ?? []) {
-      for (const p of m?.content ?? []) {
-        // Idle fallback only: count reasoning and tool
-        // calls/results too, not just visible text.
-        if (p?.type === "text" || p?.type === "reasoning")
-          n += String(p.text ?? "").length;
-        else if (p?.type === "tool-call") {
-          n += String(p.argsText ?? "").length;
-          n += typeof p.result === "string"
-            ? p.result.length
-            : JSON.stringify(p.result ?? "").length;
-        }
-      }
-    }
-    return n;
-  });
+  // Idle fallback only: count reasoning and tool calls/results
+  // too, not just visible text. Per-part WeakMap cache — this
+  // selector runs on every store update, and JSON.stringify-ing
+  // every tool result each time froze long-chat reload/replay.
+  const chars = useAuiState((s: any) => threadCharCount(
+    s.thread?.messages ?? [],
+    String(s.thread?.composer?.text ?? "")));
   const ring = resolveContextRing({
     limit, usage, estimatedTokens: Math.round(chars / 4), live,
     persisted,
@@ -962,7 +970,12 @@ export function mergeSessionState(prev: any, next: any): any {
 export function useAcpState(): any {
   const state = useAgUiState<any>();
   const seed = useSeedState();
-  const merged = mergeAcpState(seed?.acp ?? {}, state?.acp ?? {});
+  // Memoized: mergeAcpState allocates a fresh object per call, so
+  // unmemoized consumers re-rendered on every AG-UI state delta
+  // (context/prefill updates included), not just ACP changes.
+  const merged = React.useMemo(
+    () => mergeAcpState(seed?.acp ?? {}, state?.acp ?? {}),
+    [seed, state?.acp]);
   return merged && Object.keys(merged).length ? merged : undefined;
 }
 

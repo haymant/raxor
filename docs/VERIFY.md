@@ -1334,8 +1334,9 @@ stop with the named reason + Continue — never idle silently.
   A steer arriving after the last boundary is reported
   not-applied, never silently dropped.
 - ACP/workflow profiles: no Steer button; note says steer is
-  direct-LLM only and messages queue. Server
-  `POST /api/v1/conversations/{id}/steer` returns 409 there.
+  direct-LLM only and messages queue. (Superseded below:
+  workflow agent_task LLM loops now accept steer, and a missing
+  steer channel auto-queues instead of 409.)
 - Cancelled turn: three-dot indicator and prefill heartbeat row
   switch to a static cancelled (Ban) icon + "Cancelled" label;
   no animated dots remain.
@@ -1355,3 +1356,43 @@ floor 40% and at most 2 lowerings per run; slow prefill
 (>=15s/>=30s) shrinks tool-result cap to 8k/4k chars.
 L3: oMLX library-study task — confirm digest stubs, outline,
 nudge, and no repeated adaptive notices.
+
+## Long-chat reload: server-paginated history + steer fallback — 2026-12-28
+
+Reloading a long chat froze the browser ("Page Unresponsive"):
+the whole history rendered at once, closed tool/reasoning
+details mounted heavy children (JSON stringify, highlight.js,
+markdown), historical reasoning groups expanded during runs,
+and the context ring re-stringified every tool result per
+update.
+
+- Server: `GET /api/v1/conversations/{id}/messages?limit=30`
+  latest page first, `before=<cursor>` walks older pages
+  (opaque sequence/created_at/id cursor, limit clamped
+  1..200, response `page.{has_more,next_before,total}`).
+  Chat loads only the latest page; scroll-up (or the
+  "Load earlier messages" bar) loads older pages with scroll
+  position preserved. Bar labels loaded/total; end state
+  "All N messages loaded".
+- Lazy heavy parts: tool-step detail and reasoning children
+  mount on first open; mermaid renders near viewport; code
+  highlight deferred and skipped over 30k chars; messages use
+  content-visibility; reattach cursor persistence throttled.
+- Branch/Petri/search, labelled: BranchPicker sees forks in
+  loaded pages (older forks appear as pages load; a parent in
+  an unloaded page roots the window). Petri/conversion fetch
+  full history on demand when opened; Petri anchor into
+  unloaded history expands all pages then scrolls. Browser
+  find-in-page covers loaded pages/opened details only; no
+  server search yet.
+- Steer fallback: inbox registers before tool preparation for
+  direct-LLM chat (incl. continue/resume runs) and workflow
+  agent_task LLM loops (dry runs excluded). No steer channel
+  (ACP/plain/autonomous loop, run started before a server
+  restart, or just settled) answers 202 mode=queue with the
+  reason; the UI auto-queues the message as the next prompt
+  with a "Queued — steer unavailable" chip, never STEER FAILED.
+- L3/L7 (LI Mac): restart server + UI, reload the long Inkling
+  chat — latest 30 first, responsive composer, scroll up loads
+  older; open a bash step/reasoning to see detail mount; steer
+  during a running direct-LLM task and after Continue.

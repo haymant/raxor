@@ -6185,9 +6185,25 @@ async fn execute_llm_agent_task(
             .await;
         }
     };
+    // Steer: workflow agent_task LLM loops accept steering like
+    // direct-LLM chat (registered before tool preparation).
+    // Dry runs are excluded — steering would contaminate the
+    // equivalence evidence; steer then falls back to queue.
+    let steer_inbox = if dry_ctx.is_none() {
+        Some(crate::llm_tools::register_steer(
+            st,
+            &conversation_id,
+            &provider_run_id,
+        ))
+    } else {
+        None
+    };
     let prepared = match crate::llm_tools::prepare_tools(&tools_cfg, root, &st.cfg.sandbox).await {
         Ok(prepared) => prepared,
         Err(message) => {
+            if steer_inbox.is_some() {
+                crate::llm_tools::unregister_steer(st, &conversation_id, &provider_run_id);
+            }
             finish_provider("failed").await;
             return Err(agent_failure("llm_config", message, false));
         }
@@ -6225,7 +6241,7 @@ async fn execute_llm_agent_task(
         deadline: Instant::now() + Duration::from_millis(timeout_ms),
         deadline_label: format!("workflow transition timeout ({timeout_ms}ms)"),
         cancel: cancel.clone(),
-        steer: None,
+        steer: steer_inbox.clone(),
     };
     let mut loop_handle = tokio::spawn(crate::llm_tools::run_loop(loop_ctx, messages, event_tx));
     let mut text = String::new();
@@ -6335,6 +6351,15 @@ async fn execute_llm_agent_task(
                                    "provider_run_id": provider_run_id}),
                             Some(&claim.execution_id), Some(&claim.task_id)).await;
                     }
+                    Some(crate::llm_tools::LoopEvent::SteerApplied {
+                        id: _id, text: steer_text, turn,
+                    }) => {
+                        parts.push(json!({"type": "data",
+                            "name": "raxor.steer",
+                            "data": {"applied": true,
+                                     "text": steer_text,
+                                     "turn": turn}}));
+                    }
                     Some(_) => {} // approval requested/decided: wait_for_gate events cover it
                     None => {
                         match (&mut loop_handle).await {
@@ -6360,6 +6385,9 @@ async fn execute_llm_agent_task(
             }
         }
     };
+    if steer_inbox.is_some() {
+        crate::llm_tools::unregister_steer(st, &conversation_id, &provider_run_id);
+    }
     let done = match outcome {
         Ok(done) => done,
         Err(error) => {
