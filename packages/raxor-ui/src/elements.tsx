@@ -340,12 +340,19 @@ const fmtTokens = (n: number) =>
   n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n);
 /** Pure ContextDisplay element (ring + label + breakdown), shared by
  *  the composer (live usage) and Petri context-token detail. */
-export function ContextDisplayView({ tokens, limit, real, cost, limitSource }: {
+export function ContextDisplayView({ tokens, limit, real, cost, limitSource, sourceLabel, trigger }: {
   tokens: number; limit: number; real?: boolean; cost?: string;
   /** Where the limit came from when not agent-reported:
    *  profile context_window_tokens / provider model metadata /
    *  server default. Shown so a wrong-looking limit is traceable. */
   limitSource?: string;
+  /** Where the token count came from (provider-reported /
+   *  provider-projected / estimate incl. tool schemas / thread
+   *  estimate). Shown in the breakdown, never hidden. */
+  sourceLabel?: string;
+  /** Compaction trigger in tokens, same number the server
+   *  compares the live count against. */
+  trigger?: number;
 }) {
   const [open, setOpen] = useState(false);
   const frac = Math.min(1, limit > 0 ? tokens / limit : 0);
@@ -376,9 +383,14 @@ export function ContextDisplayView({ tokens, limit, real, cost, limitSource }: {
         <span className="rx-context-breakdown" role="dialog" aria-label="Context breakdown">
           <strong>Context window</strong>
           <span>{tokens.toLocaleString()} / {limit.toLocaleString()} tokens ({pct}%)</span>
-          <span className="muted">{real
-            ? "Agent-reported via usage_update."
-            : `Estimate from thread text; limit from ${limitSource ?? "the agent's real window"}.`}</span>
+          <span className="muted">{sourceLabel
+            ?? (real
+              ? "Agent-reported via usage_update."
+              : `Estimate from thread text; limit from ${limitSource ?? "the agent's real window"}.`)}</span>
+          {trigger ? <span className="muted">
+            Compaction triggers at {trigger.toLocaleString()} tokens
+            ({Math.round((trigger / Math.max(1, limit)) * 100)}% of window).
+          </span> : null}
           {cost ? <span>Session cost: {cost}</span> : null}
         </span>
       ) : null}
@@ -391,9 +403,39 @@ export function ContextDisplayView({ tokens, limit, real, cost, limitSource }: {
  *  conversation (LI 2026-12-27: profile 65536, ring showed the old
  *  agent's 128,000). ACP usage only drives the ring when no
  *  explicit limit is supplied. */
+export interface LiveContext {
+  tokens: number; limitTokens?: number; triggerTokens?: number;
+  source?: string; turn?: number; conversationId?: string;
+}
+export const LIVE_CONTEXT_SOURCE_LABEL: Record<string, string> = {
+  provider_reported: "Provider-reported input_tokens (last turn).",
+  provider_projected:
+    "Projected from provider-reported input_tokens + message/tool-result delta since.",
+  estimate_incl_schemas:
+    "Server estimate incl. system prompt, tool schemas and tool results (no provider report yet).",
+};
 export function resolveContextRing(input: {
   limit?: number; usage?: any; estimatedTokens: number;
-}): { tokens: number; limit: number; real: boolean } {
+  /** Live server context state (/context): wins over every
+   *  client-side estimate during and after a direct-LLM run. */
+  live?: LiveContext | null;
+}): { tokens: number; limit: number; real: boolean;
+       sourceLabel?: string; trigger?: number } {
+  const live = input.live;
+  if (live && typeof live.tokens === "number" && live.tokens >= 0) {
+    const limit = (input.limit && input.limit > 0)
+      ? input.limit
+      : (live.limitTokens && live.limitTokens > 0 ? live.limitTokens : 64_000);
+    return {
+      tokens: Math.round(live.tokens), limit,
+      real: live.source === "provider_reported"
+        || live.source === "provider_projected",
+      sourceLabel: (live.source
+        ? LIVE_CONTEXT_SOURCE_LABEL[live.source] : undefined)
+        ?? "Live server context count.",
+      ...(live.triggerTokens ? { trigger: live.triggerTokens } : {}),
+    };
+  }
   if (input.limit && input.limit > 0) {
     return { tokens: input.estimatedTokens, limit: input.limit, real: false };
   }
@@ -404,27 +446,48 @@ export function resolveContextRing(input: {
   return { tokens: input.estimatedTokens, limit: 64_000, real: false };
 }
 
-export function ContextRing({ limit, limitSource }: {
+export function ContextRing({ limit, limitSource, conversationId }: {
   /** Resolved context-window limit for direct-LLM profiles
    *  (profile/provider/default); wins over stale ACP usage. */
   limit?: number; limitSource?: string;
+  /** Live /context state from another conversation is ignored. */
+  conversationId?: string;
 } = {}) {
   const acp = useAcpState();
   const usage = acp?.usage;
+  // Live server context state, updated before every provider
+  // attempt and on every provider usage report — the ring moves
+  // during the run instead of showing a stale thread estimate.
+  const liveRaw = useAgUiState<any>()?.context as LiveContext | undefined;
+  const live = liveRaw && (!conversationId
+    || !liveRaw.conversationId
+    || liveRaw.conversationId === conversationId) ? liveRaw : undefined;
   const chars = useAuiState((s: any) => {
     let n = String(s.thread?.composer?.text ?? "").length;
     for (const m of s.thread?.messages ?? []) {
-      for (const p of m?.content ?? []) if (p?.type === "text") n += String(p.text ?? "").length;
+      for (const p of m?.content ?? []) {
+        // Idle fallback only: count reasoning and tool
+        // calls/results too, not just visible text.
+        if (p?.type === "text" || p?.type === "reasoning")
+          n += String(p.text ?? "").length;
+        else if (p?.type === "tool-call") {
+          n += String(p.argsText ?? "").length;
+          n += typeof p.result === "string"
+            ? p.result.length
+            : JSON.stringify(p.result ?? "").length;
+        }
+      }
     }
     return n;
   });
   const ring = resolveContextRing({
-    limit, usage, estimatedTokens: Math.round(chars / 4),
+    limit, usage, estimatedTokens: Math.round(chars / 4), live,
   });
-  const cost = ring.real && usage?.cost
+  const cost = ring.real && !live && usage?.cost
     ? `${usage.cost.currency ?? ""} ${Number(usage.cost.amount ?? 0).toFixed(4)}` : "";
   return <ContextDisplayView real={ring.real} cost={cost}
-    limitSource={limitSource}
+    limitSource={limitSource} sourceLabel={ring.sourceLabel}
+    trigger={ring.trigger}
     tokens={ring.tokens} limit={ring.limit} />;
 }
 

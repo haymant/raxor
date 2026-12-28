@@ -4884,6 +4884,19 @@ async fn run_llm_profile_ag_ui(
                                     "estimatedInputTokens":estimated_input_tokens,
                                     "turn":turn}})).await;
                         }
+                        Some(crate::llm_tools::LoopEvent::Context {
+                            turn, tokens, source, limit_tokens, trigger_tokens,
+                        }) => {
+                            // Live context occupancy -> AG-UI state
+                            // /context; the composer ring reads it
+                            // during the run (never persisted).
+                            let value = json!({"tokens":tokens,
+                                "limitTokens":limit_tokens,
+                                "triggerTokens":trigger_tokens,
+                                "source":source,"turn":turn,
+                                "conversationId":conversation_id});
+                            emitter.emit(state_delta("/context", value)).await;
+                        }
                         Some(crate::llm_tools::LoopEvent::TurnUsage { turn, usage, model }) => {
                             crate::llm::record_llm_usage_ordered(
                                 &st.pool,

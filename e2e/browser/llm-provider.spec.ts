@@ -157,6 +157,44 @@ test.beforeAll(async () => {
           }, 3000);
           return;
         }
+        if (String(lastUser).includes("contextringtest")) {
+          // LI 2026-12-28: provider reports 9,435 input tokens on
+          // turn 1; turn 2 prefills slowly so the ring can be
+          // checked mid-run — it must show the live projected
+          // count, not a thread-text estimate.
+          res.writeHead(200, {
+            "content-type": "text/event-stream",
+            "cache-control": "no-cache", connection: "keep-alive",
+          });
+          res.flushHeaders();
+          const frame = (delta: any, finish: string | null,
+              promptTokens: number) =>
+            `data: ${JSON.stringify({
+              id: "chatcmpl-fake-context-ring", object: "chat.completion.chunk",
+              created: 0, model: MODEL,
+              choices: [{ index: 0, delta, finish_reason: finish }],
+              usage: { prompt_tokens: promptTokens, completion_tokens: 5 },
+            })}\n\n`;
+          if (!toolResult) {
+            res.write(frame({ role: "assistant", tool_calls: [{
+              index: 0, id: "call_ring", type: "function",
+              function: { name: "read",
+                arguments: JSON.stringify({ path: "note.txt" }) },
+            }] }, null, 9435));
+            res.write(frame({}, "tool_calls", 9435));
+            res.write("data: [DONE]\n\n");
+            res.end();
+          } else {
+            setTimeout(() => {
+              res.write(frame({ role: "assistant",
+                content: "Context ring reply done" }, null, 9800));
+              res.write(frame({}, "stop", 9800));
+              res.write("data: [DONE]\n\n");
+              res.end();
+            }, 4000);
+          }
+          return;
+        }
         if (String(lastUser).includes("tooltest")) {
           res.writeHead(200, {
             "content-type": "text/event-stream",
@@ -841,4 +879,68 @@ test("slow local prefill: transient heartbeat status, then reply",
       .toBeVisible({ timeout: 15_000 });
     await expect(page.locator('[data-slot="prefill-status"]'))
       .toHaveCount(0);
+  });
+
+test("context ring live during run: provider count, not thread estimate",
+  async ({ page }) => {
+    const wsRoot = mkdtempSync(join(tmpdir(), "raxor-pw-ring-ws-"));
+    writeFileSync(join(wsRoot, "note.txt"), "ring note\n");
+    const created = await fetch(BASE + "/api/v1/profiles", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`,
+        "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "llm-context-ring-e2e", name: "Fake LLM context ring",
+        executor_kind: "llm", agent_id: "", llm_preset: "generic",
+        llm_base_url: providerBaseUrl, llm_model: MODEL,
+        approval_policy_id: "default",
+        llm_tools_json: { enabled: true, builtin: ["read"],
+          mcp_servers: [], context_window_tokens: 32000,
+          heartbeat_secs: 1 },
+      }),
+    });
+    expect(created.ok, await created.clone().text()).toBeTruthy();
+    await page.goto("/");
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toBeVisible();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+    const dlg = await openDialog(page, "ACP service");
+    await dlg.getByLabel("Profile", { exact: true })
+      .selectOption("llm-context-ring-e2e");
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+    await openDialog(page, "Workspace");
+    await page.getByLabel("Workspace root path").fill(wsRoot);
+    await page.getByRole("button", { name: "Register workspace" }).click();
+    await page.getByRole("button", { name: "Close Workspace", exact: true })
+      .click().catch(() => undefined);
+
+    await page.getByPlaceholder(/Send a message/)
+      .fill("contextringtest read note.txt");
+    await page.getByRole("button", { name: "Send" }).click();
+
+    // Mid-run (turn 2 prefilling): ring shows live projected
+    // >= 9,435 of 32,000 with labelled source + trigger.
+    const ring = page.locator('[data-slot="context-display"] button');
+    await expect(ring).toContainText(/9\.\dk\/32k/, { timeout: 15_000 });
+    await ring.click();
+    const breakdown = page.locator(".rx-context-breakdown");
+    await expect(breakdown).toContainText(/9,[4-9]\d\d \/ 32,000 tokens/);
+    await expect(breakdown)
+      .toContainText("Projected from provider-reported input_tokens");
+    await expect(breakdown).toContainText(/Compaction triggers at [\d,]+ tokens/);
+    await expect(breakdown).not.toContainText("Estimate from thread text");
+    await page.screenshot({
+      path: join(root, "../your_files/raxor-context-ring-2026-12-28.png"),
+    });
+    await ring.click();
+
+    await expect(page.getByText("Context ring reply done"))
+      .toBeVisible({ timeout: 20_000 });
+    await ring.click();
+    await expect(breakdown).toContainText("9,800 / 32,000 tokens");
+    await expect(breakdown)
+      .toContainText("Provider-reported input_tokens (last turn).");
   });

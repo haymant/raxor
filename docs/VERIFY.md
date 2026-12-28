@@ -1052,6 +1052,16 @@ actually running (approval gate still applies), or a bounded
 nudge / resumable stop — never a quiet exit. Paste back: ring
 breakdown line + any recovery note.
 
+Live context ring (2026-12-28): during a direct-LLM run the ring
+must move with the server's live count — provider-reported
+`input_tokens` after each turn, projected by the message/tool-result
+delta before the next attempt, or a schema-inclusive server estimate
+before any report — never a thread-text-only estimate (LI saw
+4,641/32,000 while ~9,435 tokens prefilled). The breakdown labels
+the source and shows the compaction trigger; the trigger compares
+the same live number. Paste back: mid-run ring breakdown vs the
+prefill heartbeat token count (they should match).
+
 ## Reload persistence + profile editing (2026-12-27)
 
 - Profiles are stored server-side in the `profiles` table of the

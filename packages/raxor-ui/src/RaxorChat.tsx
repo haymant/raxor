@@ -1530,6 +1530,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             )}
             <span className="rx-composer-spacer" />
             <ContextRing limit={contextWindow?.tokens}
+              conversationId={ctx.conversationId}
               limitSource={contextWindow
                 ? contextWindow.source === "profile"
                   ? "profile context_window_tokens"

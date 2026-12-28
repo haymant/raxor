@@ -11,6 +11,22 @@ describe("context ring limit resolution", () => {
       usage: { used: 5671, size: 128000 },
     })).toEqual({ tokens: 5671, limit: 65536, real: false });
   });
+  it("live server context wins over thread estimate (LI 2026-12-28)", () => {
+    // Ring showed 4,641 thread-text estimate while ~9,435 tokens
+    // prefilled: live provider-projected count must drive it.
+    expect(resolveContextRing({
+      limit: 32000, estimatedTokens: 4641,
+      live: { tokens: 9435, limitTokens: 32000, triggerTokens: 22323,
+        source: "provider_projected", turn: 27 },
+    })).toEqual({ tokens: 9435, limit: 32000, real: true,
+      sourceLabel: "Projected from provider-reported input_tokens "
+        + "+ message/tool-result delta since.",
+      trigger: 22323 });
+    expect(resolveContextRing({
+      limit: 32000, estimatedTokens: 4641,
+      live: { tokens: 7000, source: "estimate_incl_schemas" },
+    }).real).toBe(false);
+  });
   it("ACP usage drives the ring without an explicit limit", () => {
     expect(resolveContextRing({
       estimatedTokens: 10, usage: { used: 900, size: 128000 },

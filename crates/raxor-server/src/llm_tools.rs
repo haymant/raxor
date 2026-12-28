@@ -3324,6 +3324,33 @@ pub fn projected_input_tokens(
     (last_input_tokens as i128 + delta_chars / 4).max(0) as u64
 }
 
+/// The one live context-token number: provider-reported
+/// `input_tokens` projected by the message-char delta since that
+/// request (tool results / new turns included in the delta), or —
+/// before any provider report — messages + tool schemas at
+/// ~4 chars/token. The compaction trigger, the prefill heartbeat
+/// and the UI context ring all use this same value, so the ring
+/// can never show a thread-text-only estimate far below what is
+/// actually being prefilled (LI 2026-12-28: ring 4,641 while
+/// ~9,435 tokens prefilled at turn 27). Returns (tokens, source).
+pub fn live_context_tokens(
+    last_input_tokens: Option<u64>,
+    last_request_message_chars: usize,
+    request_message_chars: usize,
+    overhead_chars: usize,
+) -> (u64, &'static str) {
+    match last_input_tokens {
+        Some(last) => (
+            projected_input_tokens(last, last_request_message_chars, request_message_chars),
+            "provider_projected",
+        ),
+        None => (
+            ((request_message_chars + overhead_chars) / 4) as u64,
+            "estimate_incl_schemas",
+        ),
+    }
+}
+
 /// A usable structured summary carries every heading (markdown
 /// hashes/bold tolerated) and some body text.
 pub fn structured_summary_valid(text: &str) -> bool {
@@ -4187,6 +4214,17 @@ pub enum LoopEvent {
         usage: Option<LlmUsage>,
         model: Option<String>,
     },
+    /// Live context occupancy for the UI ring: emitted before
+    /// every provider attempt (projected/estimated, the same
+    /// number the compaction trigger compares) and after every
+    /// turn the provider reports `input_tokens` for.
+    Context {
+        turn: usize,
+        tokens: u64,
+        source: &'static str,
+        limit_tokens: usize,
+        trigger_tokens: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -4497,20 +4535,23 @@ pub async fn run_loop(
         // Actual-usage trigger: the estimate can say "fits" while
         // the provider's own count (schemas + real tokenizer, or
         // a real window smaller than configured) says otherwise.
-        let usage_force = last_input_tokens.and_then(|last| {
-            let projected = projected_input_tokens(
-                last,
-                last_request_message_chars,
-                estimate_context_chars(&messages),
-            );
-            let trigger_tokens = (ctx.tools_cfg.compaction_trigger_chars() / 4) as u64;
-            (projected > trigger_tokens).then(|| {
+        // Same live number the ring shows (live_context_tokens):
+        // compaction fires exactly when the displayed occupancy
+        // crosses the displayed trigger.
+        let (live_tokens, _live_source) = live_context_tokens(
+            last_input_tokens,
+            last_request_message_chars,
+            estimate_context_chars(&messages),
+            overhead_chars,
+        );
+        let trigger_tokens = (ctx.tools_cfg.compaction_trigger_chars() / 4) as u64;
+        let usage_force =
+            (last_input_tokens.is_some() && live_tokens > trigger_tokens).then(|| {
                 format!(
-                    "last turn reported {last} input tokens, projected {projected} \
-                     exceeds the {trigger_tokens}-token compaction trigger"
+                    "live context {live_tokens} tokens exceeds the \
+                     {trigger_tokens}-token compaction trigger"
                 )
-            })
-        });
+            });
         if let Some(info) = maybe_compact_structured_with(
             &ctx.cfg,
             &ctx.tools_cfg,
@@ -4550,7 +4591,22 @@ pub async fn run_loop(
             // already present, as in a normal tool loop.
             ensure_user_query(&mut messages);
             request_message_chars = estimate_context_chars(&messages);
-            let estimated_input_tokens = (request_message_chars + overhead_chars) / 4;
+            let (live_tokens, live_source) = live_context_tokens(
+                last_input_tokens,
+                last_request_message_chars,
+                request_message_chars,
+                overhead_chars,
+            );
+            let estimated_input_tokens = live_tokens as usize;
+            let _ = events
+                .send(LoopEvent::Context {
+                    turn,
+                    tokens: live_tokens,
+                    source: live_source,
+                    limit_tokens: ctx.tools_cfg.context_window_tokens,
+                    trigger_tokens: ctx.tools_cfg.compaction_trigger_chars() / 4,
+                })
+                .await;
             let request_started = Instant::now();
             let mut connected = false;
             let mut first_token_at: Option<Instant> = None;
@@ -4845,7 +4901,13 @@ pub async fn run_loop(
         };
         if ctx.tools_cfg.adaptive_context {
             if let Some(prefill) = turn_prefill_secs {
-                let est = (request_message_chars + overhead_chars) / 4;
+                let est = live_context_tokens(
+                    last_input_tokens,
+                    last_request_message_chars,
+                    request_message_chars,
+                    overhead_chars,
+                )
+                .0 as usize;
                 if let Some(next) =
                     adaptive_trigger_percent(ctx.tools_cfg.compaction_trigger_percent, prefill, est)
                 {
@@ -4867,6 +4929,17 @@ pub async fn run_loop(
         }
         last_input_tokens = usage.and_then(|u| u.input_tokens);
         last_request_message_chars = request_message_chars;
+        if let Some(reported) = last_input_tokens {
+            let _ = events
+                .send(LoopEvent::Context {
+                    turn,
+                    tokens: reported,
+                    source: "provider_reported",
+                    limit_tokens: ctx.tools_cfg.context_window_tokens,
+                    trigger_tokens: ctx.tools_cfg.compaction_trigger_chars() / 4,
+                })
+                .await;
+        }
         usage_turns.push(usage);
         let _ = events
             .send(LoopEvent::TurnUsage {
@@ -5744,6 +5817,17 @@ mod tests {
         // Projection: growth adds, compaction shrink subtracts.
         assert_eq!(projected_input_tokens(1_000, 4_000, 8_000), 2_000);
         assert_eq!(projected_input_tokens(1_000, 8_000, 4_000), 0);
+        // Live ring number: provider projection once reported
+        // (tool-result delta included), schema-inclusive estimate
+        // before that — never thread-text-only.
+        assert_eq!(
+            live_context_tokens(Some(9_435), 20_000, 24_000, 8_000),
+            (10_435, "provider_projected")
+        );
+        assert_eq!(
+            live_context_tokens(None, 0, 20_000, 8_000),
+            (7_000, "estimate_incl_schemas")
+        );
         assert_eq!(projected_input_tokens(1_000, 4_000, 4_000), 1_000);
     }
 
