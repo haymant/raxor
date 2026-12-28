@@ -528,11 +528,18 @@ pub fn parse_tools_config(raw: Option<&Value>) -> Result<LlmToolsConfig, String>
             *slot = Some(bounded_usize(obj, key, 0, range)?);
         }
     }
+    // Local mode may compact much earlier (memory-guarded KV
+    // stalls well below the effective window); non-local keeps
+    // the historical 50..=95 validation.
+    let local_mode_early = obj
+        .get("local_mode")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     cfg.compaction_trigger_percent = bounded_usize(
         obj,
         "compaction_trigger_percent",
         cfg.compaction_trigger_percent,
-        50..=95,
+        if local_mode_early { 20..=95 } else { 50..=95 },
     )?;
     cfg.max_retries = bounded_usize(obj, "max_retries", cfg.max_retries, 0..=5)?;
     cfg.output_reserve_tokens = bounded_usize(
@@ -4752,6 +4759,9 @@ pub fn retryable_provider_error(message: &str) -> bool {
         "temporarily",
         "overloaded",
         "eof",
+        "error decoding response body",
+        "incomplete message",
+        "connection reset",
     ]
     .iter()
     .any(|needle| m.contains(needle))
@@ -4792,11 +4802,25 @@ pub fn adaptive_trigger_percent(
     prefill_secs: f64,
     estimated_input_tokens: usize,
 ) -> Option<usize> {
+    adaptive_trigger_percent_floor(current, prefill_secs, estimated_input_tokens, 40)
+}
+
+/// Local mode floor 35%: Qwen run 2026-12-28 showed a 20% floor
+/// compacting every 2-5 turns (summarizer cost + detail loss)
+/// when slow prefill was model size, not context size. 35% of
+/// the effective window still compacts well before KV stall.
+/// Cloud/non-local keeps the historical 40% floor.
+pub fn adaptive_trigger_percent_floor(
+    current: usize,
+    prefill_secs: f64,
+    estimated_input_tokens: usize,
+    floor: usize,
+) -> Option<usize> {
     let slow = prefill_secs >= 30.0
         || (prefill_secs >= 15.0 && estimated_input_tokens >= 16_000)
         || (prefill_secs >= 8.0 && estimated_input_tokens >= 32_000);
-    if slow && current > 40 {
-        Some(current.saturating_sub(10).max(40))
+    if slow && current > floor {
+        Some(current.saturating_sub(10).max(floor))
     } else {
         None
     }
@@ -5009,8 +5033,11 @@ pub fn bash_is_readonly(command: &str) -> bool {
     any
 }
 
-pub fn read_streak_nudge(streak: usize, has_write_tools: bool) -> Option<String> {
-    if has_write_tools && streak > 0 && streak.is_multiple_of(12) {
+pub fn read_streak_nudge(streak: usize, has_write_tools: bool, local_mode: bool) -> Option<String> {
+    // Local models fall into study loops that burn scarce KV;
+    // checkpoint twice as often. Cloud interval unchanged.
+    let interval = if local_mode { 6 } else { 12 };
+    if has_write_tools && streak > 0 && streak.is_multiple_of(interval) {
         Some(format!(
             "[raxor harness] {streak} read-only tool calls since the \
              last write. You likely have enough context: start \
@@ -5046,6 +5073,57 @@ pub fn prefill_aware_result_cap(
 /// with a notice every turn.
 pub fn adaptive_lowering_allowed(lowerings_so_far: usize) -> bool {
     lowerings_so_far < 2
+}
+
+/// Local mode may lower up to 4 times (to the 35% floor);
+/// non-local keeps the historical budget of 2.
+pub fn adaptive_lowering_allowed_for(lowerings_so_far: usize, local_mode: bool) -> bool {
+    lowerings_so_far < if local_mode { 4 } else { 2 }
+}
+
+/// Local mode only: digest large OLD tool-call arguments in the
+/// provider history. A `write` call carries the whole file in
+/// `arguments`; keeping every written file in KV makes each later
+/// prefill grow by the file size (observed 2026-12-28: context
+/// 6.6k -> 15k tokens over five file writes, then prefill stall).
+/// The file itself is on disk / in the working set; history only
+/// needs path + size + hash. The most recent assistant tool-call
+/// message is kept intact. Returns messages changed.
+/// Non-local (cloud) history is never rewritten this way.
+pub fn digest_old_tool_call_args(messages: &mut [Value]) -> usize {
+    let last_tool_msg = messages.iter().rposition(|m| m["tool_calls"].is_array());
+    let mut changed = 0usize;
+    for (i, m) in messages.iter_mut().enumerate() {
+        if Some(i) == last_tool_msg {
+            continue;
+        }
+        let Some(calls) = m["tool_calls"].as_array_mut() else {
+            continue;
+        };
+        for call in calls.iter_mut() {
+            let name = call["function"]["name"].as_str().unwrap_or("").to_string();
+            let Some(args) = call["function"]["arguments"].as_str().map(str::to_string) else {
+                continue;
+            };
+            if args.chars().count() <= 2_000 || args.contains("[raxor digest]") {
+                continue;
+            }
+            let parsed: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
+            let path = parsed["path"].as_str().unwrap_or("");
+            let head: String = args.chars().take(160).collect();
+            let digest = json!({
+                "raxor_digest": format!(
+                    "[raxor digest] {name} arguments digested in local mode:                      {} chars, hash {}, path {path:?}; full content is on                      disk / recallable, re-read the file if needed. head: {head}",
+                    args.chars().count(),
+                    content_hash(&args),
+                )
+            })
+            .to_string();
+            call["function"]["arguments"] = json!(digest);
+            changed += 1;
+        }
+    }
+    changed
 }
 
 // ---------- oMLX memory-limit coding support (2026-12-28) ----------
@@ -5549,8 +5627,12 @@ pub async fn run_loop(
                  digests) is appended as you study/change files. \
                  Offload library study/search/verification to \
                  delegate (fresh context, summary only) instead of \
-                 flooding this context. After ~12 read-only calls \
-                 without a write you will be nudged to start writing."
+                 flooding this context. After ~6 read-only calls \
+                 without a write you will be nudged to start writing. \
+                 Think briefly: reasoning tokens are scarce and slow \
+                 on this machine — decide in a few sentences and make \
+                 your first action a tool call, not a long analysis. \
+                 One file per turn; finish it before studying more."
             } else {
                 ""
             }
@@ -5659,6 +5741,9 @@ pub async fn run_loop(
         // `messages`): inject any steering messages before the
         // next provider request. A running tool is never aborted.
         drain_steer!(turn);
+        if ctx.tools_cfg.local_mode {
+            digest_old_tool_call_args(&mut messages);
+        }
         // Working-set delta at the tail (never the prefix):
         // what was studied/changed, outline+digest only.
         if ctx.tools_cfg.local_mode {
@@ -5695,6 +5780,22 @@ pub async fn run_loop(
                      {trigger_tokens}-token compaction trigger"
                 )
             });
+        if ctx.tools_cfg.compaction_enabled
+            && (usage_force.is_some()
+                || estimate_context_chars(&messages) > ctx.tools_cfg.compaction_trigger_chars())
+        {
+            // Compaction summarizer can run silently for minutes
+            // on a local model: surface it like prefill.
+            let _ = events
+                .send(LoopEvent::Status {
+                    turn,
+                    phase: "compacting",
+                    detail: "Compacting context (summarizing older turns)\u{2026}".into(),
+                    elapsed_secs: 0,
+                    estimated_input_tokens: live_tokens as usize,
+                })
+                .await;
+        }
         if let Some(info) = maybe_compact_structured_with(
             &ctx.cfg,
             &ctx.tools_cfg,
@@ -5707,6 +5808,10 @@ pub async fn run_loop(
         .await
         {
             outcome.compactions += 1;
+            // Compaction erased file details the digest cache
+            // assumes the model still has: invalidate so the
+            // next read returns full text, not a stub.
+            digest_cache.clear();
             send_compaction_events(&events, &info).await;
         }
         outcome.turns = turn;
@@ -5922,6 +6027,7 @@ pub async fn run_loop(
                     .await
                     {
                         outcome.compactions += 1;
+                        digest_cache.clear();
                         let shrank = materially_smaller(info.before_chars, info.after_chars);
                         send_compaction_events(&events, &info).await;
                         if shrank {
@@ -6003,6 +6109,7 @@ pub async fn run_loop(
                 .await
                 {
                     outcome.compactions += 1;
+                    digest_cache.clear();
                     let shrank = materially_smaller(info.before_chars, info.after_chars);
                     send_compaction_events(&events, &info).await;
                     if shrank {
@@ -6067,7 +6174,9 @@ pub async fn run_loop(
         if turn_prefill_secs.is_some() {
             last_prefill_secs = turn_prefill_secs;
         }
-        if ctx.tools_cfg.adaptive_context && adaptive_lowering_allowed(adaptive_lowerings) {
+        if ctx.tools_cfg.adaptive_context
+            && adaptive_lowering_allowed_for(adaptive_lowerings, ctx.tools_cfg.local_mode)
+        {
             if let Some(prefill) = turn_prefill_secs {
                 let est = live_context_tokens(
                     last_input_tokens,
@@ -6076,9 +6185,12 @@ pub async fn run_loop(
                     overhead_chars,
                 )
                 .0 as usize;
-                if let Some(next) =
-                    adaptive_trigger_percent(ctx.tools_cfg.compaction_trigger_percent, prefill, est)
-                {
+                if let Some(next) = adaptive_trigger_percent_floor(
+                    ctx.tools_cfg.compaction_trigger_percent,
+                    prefill,
+                    est,
+                    if ctx.tools_cfg.local_mode { 35 } else { 40 },
+                ) {
                     let _ = events
                         .send(LoopEvent::Retry {
                             turn,
@@ -6087,9 +6199,10 @@ pub async fn run_loop(
                                 "prefill took {prefill:.1}s for ~{est} tokens; \
                                  adaptive context budget lowers the compaction \
                                  trigger {}% -> {next}% for later turns \
-                                 (lowering {}/2, floor 40%)",
+                                 (lowering {}, floor {}%)",
                                 ctx.tools_cfg.compaction_trigger_percent,
-                                adaptive_lowerings + 1
+                                adaptive_lowerings + 1,
+                                if ctx.tools_cfg.local_mode { 35 } else { 40 }
                             ),
                         })
                         .await;
@@ -6633,7 +6746,11 @@ pub async fn run_loop(
                 Some(EffectClass::ReadOnly) => {
                     read_streak += 1;
                     if loop_nudge.is_none() {
-                        loop_nudge = read_streak_nudge(read_streak, has_write_tools);
+                        loop_nudge = read_streak_nudge(
+                            read_streak,
+                            has_write_tools,
+                            ctx.tools_cfg.local_mode,
+                        );
                     }
                 }
                 _ => read_streak = 0,
@@ -7700,11 +7817,14 @@ diff --git a/src/a.txt b/src/a.txt
         let outline = outline_lines(&lines, 40);
         assert_eq!(outline.len(), 4);
         assert!(outline[0].starts_with("2: pub fn alpha"));
-        assert!(read_streak_nudge(11, true).is_none());
-        assert!(read_streak_nudge(12, true)
+        assert!(read_streak_nudge(11, true, false).is_none());
+        assert!(read_streak_nudge(12, true, false)
             .unwrap()
             .contains("writing code"));
-        assert!(read_streak_nudge(12, false).is_none());
+        assert!(read_streak_nudge(12, false, false).is_none());
+        assert!(read_streak_nudge(5, true, true).is_none());
+        assert!(read_streak_nudge(6, true, true).is_some());
+        assert!(read_streak_nudge(6, true, false).is_none());
         assert_eq!(prefill_aware_result_cap(12_000, true, Some(31.0)), 4_000);
         assert_eq!(prefill_aware_result_cap(12_000, true, Some(16.0)), 8_000);
         assert_eq!(prefill_aware_result_cap(12_000, true, Some(2.0)), 12_000);
@@ -7712,6 +7832,38 @@ diff --git a/src/a.txt b/src/a.txt
         assert!(adaptive_lowering_allowed(0));
         assert!(adaptive_lowering_allowed(1));
         assert!(!adaptive_lowering_allowed(2));
+        assert!(adaptive_lowering_allowed_for(3, true));
+        assert!(!adaptive_lowering_allowed_for(4, true));
+        assert!(!adaptive_lowering_allowed_for(2, false));
+        assert_eq!(
+            adaptive_trigger_percent_floor(30, 60.0, 12_000, 20),
+            Some(20)
+        );
+        assert_eq!(adaptive_trigger_percent_floor(20, 60.0, 12_000, 20), None);
+        assert!(retryable_provider_error(
+            "LLM provider request failed: error decoding response body"
+        ));
+        // Local digest: old large write args shrink, latest kept.
+        let big = "x".repeat(5_000);
+        let mut msgs = vec![
+            json!({"role":"assistant","content":null,"tool_calls":[
+                {"id":"c1","type":"function","function":{"name":"write",
+                 "arguments": json!({"path":"src/a.ts","content":big}).to_string()}}]}),
+            json!({"role":"tool","tool_call_id":"c1","content":"created"}),
+            json!({"role":"assistant","content":null,"tool_calls":[
+                {"id":"c2","type":"function","function":{"name":"write",
+                 "arguments": json!({"path":"src/b.ts","content":big}).to_string()}}]}),
+        ];
+        assert_eq!(digest_old_tool_call_args(&mut msgs), 1);
+        let a0 = msgs[0]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        assert!(a0.contains("[raxor digest]") && a0.len() < 600);
+        let a1 = msgs[2]["tool_calls"][0]["function"]["arguments"]
+            .as_str()
+            .unwrap();
+        assert!(a1.len() > 5_000, "latest tool call kept intact");
+        assert_eq!(digest_old_tool_call_args(&mut msgs), 0, "idempotent");
         // Floor still 40 even when budget remains.
         assert_eq!(adaptive_trigger_percent(45, 60.0, 40_000), Some(40));
         assert_eq!(adaptive_trigger_percent(40, 60.0, 40_000), None);

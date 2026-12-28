@@ -55,7 +55,25 @@ use std::path::{Path, PathBuf};
 
 /// Base environment names copied from the server environment.
 /// Everything else a child sees must be declared by the caller.
-pub const BASE_ENV_ALLOWLIST: [&str; 7] = ["PATH", "HOME", "LANG", "TZ", "USER", "SHELL", "TERM"];
+pub const BASE_ENV_ALLOWLIST: [&str; 13] = [
+    "PATH",
+    "HOME",
+    "LANG",
+    "TZ",
+    "USER",
+    "SHELL",
+    "TERM",
+    // CA bundle *paths* (not secrets): without them package
+    // managers behind a TLS-intercepting egress proxy fail with
+    // SELF_SIGNED_CERT_IN_CHAIN and retry-hang (observed with
+    // npm in a VM, 2026-12-28).
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+    "AWS_CA_BUNDLE",
+];
 
 /// Proxy variables stripped whenever network egress is denied,
 /// so a denied child cannot be silently routed through a proxy
@@ -774,6 +792,24 @@ fn resolve_program(program: &str, env: &[(String, String)]) -> Option<PathBuf> {
 /// env, caller-declared vars on top, proxy vars stripped when
 /// egress is denied, HOME/TMPDIR redirected into the sandbox
 /// tmp dir when sandboxed (unless HOME is already writable).
+/// Remove `user:pass@` userinfo from a proxy URL value.
+pub fn strip_url_userinfo(value: &str) -> String {
+    if let Some(scheme_end) = value.find("://") {
+        let rest = &value[scheme_end + 3..];
+        if let Some(at) = rest.find('@') {
+            let after = &rest[at + 1..];
+            // Only strip when the @ is in the authority, not path.
+            if !after.contains('/') || after.find('/').unwrap() > 0 {
+                let authority_end = after.find('/').unwrap_or(after.len());
+                if !rest[..at].contains('/') && authority_end > 0 {
+                    return format!("{}://{}", &value[..scheme_end], after);
+                }
+            }
+        }
+    }
+    value.to_string()
+}
+
 pub fn build_env(
     request: &ExecutionRequest,
     sandboxed: bool,
@@ -795,6 +831,20 @@ pub fn build_env(
     }
     for (name, value) in &request.env {
         env.insert(name.clone(), value.clone());
+    }
+    // Proxy routing from the server env, with any userinfo
+    // stripped so a credential embedded in the proxy URL never
+    // reaches the child (or the model driving it). Without this,
+    // npm/pip/curl in proxied environments hang on direct egress.
+    if !(sandboxed && !network_allowed) {
+        for name in PROXY_ENV {
+            if env.contains_key(name) {
+                continue;
+            }
+            if let Ok(value) = std::env::var(name) {
+                env.insert(name.to_string(), strip_url_userinfo(&value));
+            }
+        }
     }
     if sandboxed && !network_allowed {
         for name in PROXY_ENV {
@@ -1404,6 +1454,15 @@ mod tests {
         // Network allowed: proxy declaration is honoured.
         let env = build_env(&req, true, true, Some(&tmp), std::slice::from_ref(&tmp));
         assert!(env.contains_key("HTTPS_PROXY"));
+        assert_eq!(
+            strip_url_userinfo("http://user:pass@proxy:3128"),
+            "http://proxy:3128"
+        );
+        assert_eq!(strip_url_userinfo("http://proxy:3128"), "http://proxy:3128");
+        assert_eq!(
+            strip_url_userinfo("localhost,127.0.0.1"),
+            "localhost,127.0.0.1"
+        );
         // Unsandboxed: caller env passes through unchanged.
         let env = build_env(&req, false, true, None, &[]);
         assert_eq!(env["HOME"], "/home/someone");
