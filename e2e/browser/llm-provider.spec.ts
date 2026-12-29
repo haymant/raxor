@@ -240,6 +240,37 @@ test.beforeAll(async () => {
           }
           return;
         }
+        if (String(lastUser).includes("narrationtest")) {
+          // Real Qwen4 shape (2026-12-30): reasoning_content +
+          // short narration content before each tool call.
+          res.writeHead(200, { "content-type": "text/event-stream",
+            "cache-control": "no-cache", connection: "keep-alive" });
+          const frame = (delta: any, finish: string | null = null) =>
+            `data: ${JSON.stringify({ id: "chatcmpl-fake-narration",
+              object: "chat.completion.chunk", created: 0, model: MODEL,
+              choices: [{ index: 0, delta, finish_reason: finish }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 } })}\n\n`;
+          const rounds = messages.filter((m: any) => m.role === "tool").length;
+          if (rounds < 2) {
+            res.write(frame({ role: "assistant",
+              reasoning_content: `Thinking about round ${rounds + 1}.`,
+              content: "" }));
+            res.write(frame({ role: "assistant",
+              content: rounds === 0
+                ? "Let me check the first file."
+                : "Now let me check it again." }));
+            res.write(frame({ role: "assistant", tool_calls: [{
+              index: 0, id: `call_narr_${rounds}`, type: "function",
+              function: { name: "read",
+                arguments: JSON.stringify({ path: "note.txt" }) } }] }));
+            res.write(frame({}, "tool_calls"));
+          } else {
+            res.write(frame({ role: "assistant",
+              content: "Narration rounds done." }));
+            res.write(frame({}, "stop"));
+          }
+          res.write("data: [DONE]\n\n"); res.end(); return;
+        }
         if (String(lastUser).includes("tooltest")) {
           res.writeHead(200, {
             "content-type": "text/event-stream",
@@ -610,6 +641,8 @@ test("direct LLM tool loop: read step, edit approval card, reload",
     await writeCard.getByRole("button", { name: "Allow Once" }).click();
     await expect(page.getByText(/Tool result seen:.*hello\.rs/))
       .toBeVisible({ timeout: 20_000 });
+    await expect.poll(() => existsSync(join(wsRoot, "src/hello.rs")),
+      { timeout: 20_000 }).toBe(true);
     expect(readFileSync(join(wsRoot, "src/hello.rs"), "utf8"))
       .toContain("fn main()");
     // Decided: one-line receipt, preview collapsed into Details.
@@ -719,6 +752,77 @@ test("direct LLM tool loop: read step, edit approval card, reload",
       .toBeVisible({ timeout: 15_000 });
     await expect(page.getByText(/Tool result seen:/).first())
       .toBeVisible({ timeout: 15_000 });
+  });
+
+test("direct LLM narration+reasoning fold into segment, live+reload",
+  async ({ page }) => {
+    // Qwen4 real shape: reasoning_content + short narration
+    // before each tool call must fold into one Thought segment,
+    // not accumulate as a paragraph above the tool group live
+    // and interleaved rows after reload (LI 2026-12-30).
+    const wsRoot = mkdtempSync(join(tmpdir(), "raxor-pw-narr-ws-"));
+    writeFileSync(join(wsRoot, "note.txt"), "hello narration\n");
+    const created = await fetch(BASE + "/api/v1/profiles", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`,
+        "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "llm-narration-e2e", name: "Fake LLM narration",
+        executor_kind: "llm", agent_id: "", llm_preset: "generic",
+        llm_base_url: providerBaseUrl, llm_model: MODEL,
+        approval_policy_id: "default",
+        llm_tools_json: { enabled: true, builtin: ["read"],
+          mcp_servers: [] },
+      }),
+    });
+    expect(created.ok).toBeTruthy();
+    await page.goto("/");
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+    const dlg = await openDialog(page, "ACP service");
+    await dlg.getByLabel("Profile", { exact: true })
+      .selectOption("llm-narration-e2e");
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+    await openDialog(page, "Workspace");
+    await page.getByLabel("Workspace root path").fill(wsRoot);
+    await page.getByRole("button", { name: "Register workspace" }).click();
+    await page.getByRole("button", { name: "Close Workspace", exact: true })
+      .click().catch(() => undefined);
+    await page.getByPlaceholder(/Send a message/)
+      .fill("narrationtest read note.txt twice");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByText("Narration rounds done."))
+      .toBeVisible({ timeout: 20_000 });
+    const assertFolded = async (shot: string) => {
+      const seg = page.locator("[data-slot=\"segment-group\"]").first();
+      await expect(seg).toBeVisible();
+      await expect(seg).not.toHaveAttribute("open", "");
+      await expect(seg.locator("> summary")).toContainText("Thought");
+      await expect(seg.locator("> summary"))
+        .toContainText("2 tool calls");
+      // Narration rounds are inside the fold, not paragraphs
+      // above it; expanded they are separate paragraphs.
+      await expect(page.getByText("Let me check the first file."))
+        .toBeHidden();
+      await seg.locator("> summary").click();
+      const nested = seg.locator("details.rx-segment-group > summary")
+        .filter({ hasNotText: "tool calls" });
+      for (let i = 0; i < await nested.count(); i++)
+        await nested.nth(i).click();
+      await expect(seg).toContainText("Let me check the first file.");
+      await expect(seg).toContainText("Now let me check it again.");
+      await expect(seg).not.toContainText("file.Now");
+      await page.screenshot({ path: shot });
+    };
+    await assertFolded(
+      "../../your_files/raxor-narration-segment-live-2026-12-30.png");
+    await page.reload();
+    await expect(page.getByText("Narration rounds done."))
+      .toBeVisible({ timeout: 15_000 });
+    await assertFolded(
+      "../../your_files/raxor-narration-segment-reload-2026-12-30.png");
   });
 
 test("structured compaction note + profile limit fields + screenshot",

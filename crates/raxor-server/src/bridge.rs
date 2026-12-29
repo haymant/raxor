@@ -4925,9 +4925,11 @@ async fn run_llm_profile_ag_ui(
         emitter
             .emit(json!({"type":"STATE_SNAPSHOT","snapshot":snapshot}))
             .await;
-        emitter
-            .emit(json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}))
-            .await;
+        // No initial TEXT_MESSAGE_START: it creates an empty
+        // text part at position 0, so the final answer renders
+        // ABOVE the Thought/tool segment live while reload
+        // renders it below (parity, LI 2026-12-30). The first
+        // answer flush opens the text segment in place.
         let rules = crate::llm_tools::load_approval_rules(&st, &profile).await;
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (event_tx, mut event_rx) = mpsc::channel::<crate::llm_tools::LoopEvent>(256);
@@ -4963,9 +4965,87 @@ async fn run_llm_profile_ag_ui(
         // narration interleaves with tools exactly as the
         // persisted parts render after reload, instead of
         // merging into one paragraph above the tool group.
-        let mut text_segment = 1usize;
-        let mut text_open = true;
+        let mut text_open = false;
         let mut current_text_id = message_id.clone();
+        // Real direct-LLM shape (Qwen4 verified 2026-12-30):
+        // provider reasoning_content was dropped, and short
+        // narration text rounds ("Now let me check…") between
+        // tool calls rendered as one accumulated paragraph
+        // above the tool group live, interleaved-but-ungrouped
+        // after reload. Fix: reasoning deltas become folded
+        // Thought segments, and short text is HELD per round —
+        // flushed as a reasoning segment when a tool call
+        // follows (narration), as answer text when the run
+        // ends or it grows past the narration threshold
+        // (substantive answer, streams from then on).
+        let mut held_text = String::new();
+        let mut text_streaming = false;
+        let mut reasoning_segment = 0usize;
+        let mut reasoning_open = false;
+        let mut current_reasoning_id = String::new();
+        macro_rules! emit_reasoning {
+            ($delta:expr) => {{
+                if !reasoning_open {
+                    reasoning_segment += 1;
+                    current_reasoning_id = if reasoning_segment <= 1 {
+                        format!("{message_id}:r1")
+                    } else {
+                        format!("{message_id}:r{reasoning_segment}")
+                    };
+                    reasoning_open = true;
+                    emitter.emit(json!({"type":"REASONING_START",
+                        "messageId":current_reasoning_id})).await;
+                    emitter.emit(json!({"type":"REASONING_MESSAGE_START",
+                        "messageId":current_reasoning_id,
+                        "role":"reasoning"})).await;
+                }
+                let delta = upd_state.push_text_part("reasoning", &$delta);
+                emitter.emit(json!({"type":"REASONING_MESSAGE_CONTENT",
+                    "messageId":current_reasoning_id,"delta":delta})).await;
+            }};
+        }
+        macro_rules! close_reasoning {
+            () => {{
+                if reasoning_open {
+                    #[allow(unused_assignments)]
+                    { reasoning_open = false; }
+                    emitter.emit(json!({"type":"REASONING_MESSAGE_END",
+                        "messageId":current_reasoning_id})).await;
+                    emitter.emit(json!({"type":"REASONING_END",
+                        "messageId":current_reasoning_id})).await;
+                }
+            }};
+        }
+        macro_rules! flush_held_as_text {
+            () => {{
+                if !held_text.is_empty() {
+                    close_reasoning!();
+                    if !text_open {
+                        // Reuse the base id: a fresh `:t2` id
+                        // makes the AG-UI runtime open a SECOND
+                        // assistant message live (final answer
+                        // split from its Thought segment), while
+                        // reload renders one message. Narration
+                        // no longer needs text segments — it
+                        // folds as reasoning above.
+                        current_text_id = message_id.clone();
+                        text_open = true;
+                        emitter.emit(json!({
+                            "type":"TEXT_MESSAGE_START",
+                            "messageId":current_text_id,
+                            "role":"assistant",
+                        })).await;
+                    }
+                    let held = std::mem::take(&mut held_text);
+                    let delta = upd_state.push_text_part("text", &held);
+                    text.push_str(&delta);
+                    emitter.emit(json!({
+                        "type":"TEXT_MESSAGE_CONTENT",
+                        "messageId":current_text_id,"delta":delta,
+                    })).await;
+                }
+            }};
+        }
         // Backstop: profile execution deadline + one approval wait +
         // slack. The loop itself enforces the real bounds.
         let hard_deadline = tokio::time::Instant::now()
@@ -4976,28 +5056,46 @@ async fn run_llm_profile_ag_ui(
             tokio::select! {
                 event = event_rx.recv() => {
                     match event {
+                        Some(crate::llm_tools::LoopEvent::Reasoning(delta)) => {
+                            emit_reasoning!(delta);
+                        }
                         Some(crate::llm_tools::LoopEvent::Delta(delta)) => {
-                            if !text_open {
-                                text_segment += 1;
-                                current_text_id =
-                                    format!("{message_id}:t{text_segment}");
-                                text_open = true;
+                            if text_streaming {
+                                let delta =
+                                    upd_state.push_text_part("text", &delta);
+                                text.push_str(&delta);
                                 emitter.emit(json!({
-                                    "type":"TEXT_MESSAGE_START",
-                                    "messageId":current_text_id,
-                                    "role":"assistant",
+                                    "type":"TEXT_MESSAGE_CONTENT",
+                                    "messageId":current_text_id,"delta":delta,
                                 })).await;
+                            } else {
+                                held_text.push_str(&delta);
+                                if held_text.len() > 1500 {
+                                    text_streaming = true;
+                                    flush_held_as_text!();
+                                }
                             }
-                            // Round break after a tool boundary
-                            // rides the emitted+persisted delta.
-                            let delta = upd_state.push_text_part("text", &delta);
-                            text.push_str(&delta);
-                            emitter.emit(json!({
-                                "type":"TEXT_MESSAGE_CONTENT",
-                                "messageId":current_text_id,"delta":delta,
-                            })).await;
                         }
                         Some(crate::llm_tools::LoopEvent::ToolStarted { call_id, name, args, effect }) => {
+                            // Held short text before a tool call
+                            // is narration: fold it into the
+                            // Thought segment, never a paragraph
+                            // above the tool group.
+                            if !held_text.trim().is_empty() {
+                                let held = std::mem::take(&mut held_text);
+                                let held = if upd_state.parts.last()
+                                    .is_some_and(|p| p["type"] == "reasoning")
+                                {
+                                    format!("\n\n{}", held.trim_start())
+                                } else {
+                                    held
+                                };
+                                emit_reasoning!(held);
+                            } else {
+                                held_text.clear();
+                            }
+                            text_streaming = false;
+                            close_reasoning!();
                             if text_open {
                                 text_open = false;
                                 emitter.emit(json!({
@@ -5177,6 +5275,8 @@ async fn run_llm_profile_ag_ui(
                 }
             }
         };
+        // Run ended: held short text is the answer.
+        flush_held_as_text!();
         // Steer cleanup: unregister, and never silently drop a
         // steer that arrived after the last turn boundary.
         crate::llm_tools::unregister_steer(&st, &conversation_id, &run_id);

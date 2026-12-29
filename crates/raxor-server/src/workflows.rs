@@ -6275,6 +6275,16 @@ async fn execute_llm_agent_task(
                         }
                         parts.push(json!({"type": "text", "text": delta}));
                     }
+                    Some(crate::llm_tools::LoopEvent::Reasoning(delta)) => {
+                        if let Some(last) = parts.last_mut() {
+                            if last["type"] == "reasoning" {
+                                let prev = last["text"].as_str().unwrap_or("").to_string();
+                                last["text"] = json!(format!("{prev}{delta}"));
+                                continue;
+                            }
+                        }
+                        parts.push(json!({"type": "reasoning", "text": delta}));
+                    }
                     Some(crate::llm_tools::LoopEvent::ToolStarted { call_id, name, args, effect }) => {
                         let kind = match effect {
                             crate::llm_tools::EffectClass::ReadOnly => "read",

@@ -491,6 +491,10 @@ pub enum LlmStreamEvent {
     /// distinguish slow KV prefill from a connection hang.
     Connected,
     Delta(String),
+    /// Provider reasoning/thinking delta (`reasoning_content`,
+    /// Qwen/oMLX/Unsloth shape) — folded Thought segment in
+    /// chat, never part of the answer text.
+    Reasoning(String),
     Done {
         usage: Option<LlmUsage>,
         finish_reason: Option<String>,
@@ -693,6 +697,13 @@ async fn stream_chat_inner(
         if !tool_calls.is_empty() && !tools_offered {
             return Err(TOOL_CALLS_UNSUPPORTED.into());
         }
+        if let Some(reasoning) = choice["message"]["reasoning_content"].as_str() {
+            if !reasoning.is_empty() {
+                let _ = tx
+                    .send(LlmStreamEvent::Reasoning(reasoning.to_string()))
+                    .await;
+            }
+        }
         if let Some(content) = choice["message"]["content"].as_str() {
             if !content.is_empty() {
                 let _ = tx.send(LlmStreamEvent::Delta(content.to_string())).await;
@@ -746,6 +757,16 @@ async fn stream_chat_inner(
             tool_acc.ingest_legacy_function_call(&choice["message"]["function_call"]);
             if let Some(reason) = choice["finish_reason"].as_str() {
                 finish_reason = Some(reason.to_string());
+            }
+            if let Some(reasoning) = choice["delta"]["reasoning_content"].as_str() {
+                if !reasoning.is_empty()
+                    && tx
+                        .send(LlmStreamEvent::Reasoning(reasoning.to_string()))
+                        .await
+                        .is_err()
+                {
+                    return Ok(());
+                }
             }
             if let Some(content) = choice["delta"]["content"].as_str() {
                 if !content.is_empty()

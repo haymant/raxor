@@ -252,6 +252,7 @@ async fn llm_text(
             match event {
                 crate::llm::LlmStreamEvent::Connected => {}
                 crate::llm::LlmStreamEvent::Delta(d) => text.push_str(&d),
+                crate::llm::LlmStreamEvent::Reasoning(_) => {}
                 crate::llm::LlmStreamEvent::Done {
                     usage: u, model: m, ..
                 } => {

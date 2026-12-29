@@ -1461,3 +1461,12 @@ once (never "0s elapsed · 0s elapsed"), ticks every second
 between heartbeats, and after 25s without a heartbeat says the
 provider may be stalled (Stop, then Continue) instead of
 animating dots forever on a frozen replay.
+
+Direct-LLM narration/reasoning (LI 2026-12-30, Qwen4 verified):
+provider `reasoning_content` folds into the Thought segment
+(previously dropped), and short narration text before a tool
+call ("Now let me check…") folds with it instead of
+accumulating as a paragraph above the tool group live /
+interleaved rows after reload. Final answer stays visible
+below the segment; live and reload summaries identical
+("Thought · 7 steps · 6 tool calls · …" on the Qwen4 run).

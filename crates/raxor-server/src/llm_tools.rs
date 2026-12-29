@@ -3789,6 +3789,7 @@ async fn summarize_with_llm(
             event = rx.recv() => match event {
                 Some(LlmStreamEvent::Connected) => {}
                 Some(LlmStreamEvent::Delta(d)) => text.push_str(&d),
+                Some(LlmStreamEvent::Reasoning(_)) => {}
                 Some(LlmStreamEvent::Done { usage: u, .. }) => {
                     usage = u;
                     break;
@@ -4506,6 +4507,7 @@ pub fn apply_steer_messages(messages: &mut Vec<Value>, drained: &[SteerMessage])
 #[derive(Debug, Clone)]
 pub enum LoopEvent {
     Delta(String),
+    Reasoning(String),
     ToolStarted {
         /// Unique per run/turn (provider ids repeat across turns).
         call_id: String,
@@ -5889,6 +5891,16 @@ pub async fn run_loop(
                         match event {
                             Some(LlmStreamEvent::Connected) => {
                                 connected = true;
+                            }
+                            Some(LlmStreamEvent::Reasoning(delta)) => {
+                                if first_token_at.is_none() {
+                                    first_token_at = Some(Instant::now());
+                                    turn_prefill_secs = Some(
+                                        request_started.elapsed().as_secs_f64(),
+                                    );
+                                }
+                                last_token_at = Some(Instant::now());
+                                let _ = events.send(LoopEvent::Reasoning(delta)).await;
                             }
                             Some(LlmStreamEvent::Delta(delta)) => {
                                 if first_token_at.is_none() {
