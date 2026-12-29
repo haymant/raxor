@@ -456,4 +456,17 @@ describe("reasoning segment fold (LI 2026-12-29)", () => {
     // Tool-only segment: no reasoning, caller renders drawer direct.
     expect(summarizeSegmentIndices("TT", [0, 1]).reasoning).toBe(0);
   });
+  it("merged legacy rounds: summary is latest sentence only", () => {
+    // One live-merged reasoning part, rounds concatenated with
+    // no separator (LI 2026-12-29 example shape).
+    const parts = [{ type: "reasoning",
+      text: "Wire everything together.The missing pieces are App.tsx."
+        + "First, let me check the Tailwind config:" }];
+    expect(JSON.parse(encodeReasoningLines(parts)))
+      .toEqual(["First, let me check the Tailwind config:"]);
+    const broken = [{ type: "reasoning",
+      text: "Round one.\n\nAll APIs confirmed. Writing files." }];
+    expect(JSON.parse(encodeReasoningLines(broken)))
+      .toEqual(["Writing files."]);
+  });
 });

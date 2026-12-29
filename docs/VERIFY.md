@@ -1449,9 +1449,13 @@ running and are never persisted.
 
 Reasoning segment + heartbeat (LI 2026-12-29): fake prompt
 `parallel batch please` — reasoning+tools fold into one closed
-"Thought · 4 tool calls · <latest thought>" segment, live and
+"Thought · 4 tool calls · <latest sentence>" segment, live and
 after reload; expanding shows tool rows plus a nested thought
-fold. Small segments (<=3 calls) keep tool rows visible with
+fold, and each reasoning/narration round separated by tool
+calls is its own paragraph (never "...together.The missing
+pieces..." merged into one block) in the emitted delta, the
+persisted parts, and the expanded render, live and reload
+identical. Legacy merged rounds are split at render. Small segments (<=3 calls) keep tool rows visible with
 reasoning folded alone. Local-model heartbeat line shows elapsed
 once (never "0s elapsed · 0s elapsed"), ticks every second
 between heartbeats, and after 25s without a heartbeat says the

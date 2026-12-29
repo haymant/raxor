@@ -486,6 +486,11 @@ body {
 .rx-segment-group[open] > .rx-segment-summary::before { content: "▾ "; }
 .rx-reasoning-text { padding: 6px 0 2px 14px; border-left: 2px solid var(--rx-border);
   margin-top: 6px; white-space: pre-wrap; }
+/* Each reasoning round is its own paragraph (LI 2026-12-29):
+   visible separation inside the expanded thought, live and
+   after reload alike. */
+.rx-reasoning-text .rx-md p { margin: 0 0 8px; }
+.rx-reasoning-text .rx-md p:last-child { margin-bottom: 0; }
 /* ToolGroup/TaskGroup drawer: consecutive calls fold closed by
    default; expanded body scrolls internally (LI 2026-12-29). */
 .rx-tool-group, .rx-task-group { margin: 8px 0; }

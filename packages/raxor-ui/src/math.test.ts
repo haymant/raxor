@@ -78,3 +78,23 @@ describe("inline table with prose prefix", () => {
       .toBe("Hello from agent.\n\n| Item | Qty |\n| --- | ---: |\n| Apples | 12 |");
   });
 });
+
+import { insertRoundBreaks } from "./math";
+describe("reasoning round breaks (LI 2026-12-29)", () => {
+  it("legacy merged rounds become separate paragraphs", () => {
+    expect(insertRoundBreaks(
+      "Wire everything together.The missing pieces are App.tsx."
+      + "First, let me check the config:"))
+      .toBe("Wire everything together.\n\n"
+        + "The missing pieces are App.tsx.\n\n"
+        + "First, let me check the config:");
+  });
+  it("already-broken, code and filenames untouched", () => {
+    const broken = "Round one.\n\nRound two.";
+    expect(insertRoundBreaks(broken)).toBe(broken);
+    expect(insertRoundBreaks("```\na.B\n``` and `c.D` in App.tsx"))
+      .toBe("```\na.B\n``` and `c.D` in App.tsx");
+    expect(insertRoundBreaks("Version 1.2 is out. Done"))
+      .toBe("Version 1.2 is out. Done");
+  });
+});

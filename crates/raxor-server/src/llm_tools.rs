@@ -6236,6 +6236,17 @@ pub async fn run_loop(
             outcome.model = model;
         }
         outcome.finish_reason = finish_reason;
+        // Rounds separated by tool calls are separate
+        // paragraphs in the accumulated text, never one
+        // concatenated "...together.The missing..." block
+        // (LI 2026-12-29).
+        if !outcome.text.trim().is_empty()
+            && !outcome.text.ends_with("\n\n")
+            && !turn_text.trim().is_empty()
+            && !turn_text.starts_with("\n\n")
+        {
+            outcome.text.push_str("\n\n");
+        }
         outcome.text.push_str(&turn_text);
         // Malformed tool call as text (finish_reason=stop, no
         // structured calls): repair unambiguous shapes and run

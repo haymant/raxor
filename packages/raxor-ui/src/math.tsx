@@ -109,9 +109,26 @@ export function normalizeInlineTable(text: string): string {
   }).join("\n");
 }
 
+/** Rounds separated by tool calls used to merge live (and in
+ *  legacy persisted parts) into one paragraph with no break:
+ *  "...wire everything together.The missing pieces are..."
+ *  (LI 2026-12-29). New runs carry an explicit paragraph break
+ *  in the delta; this repairs already-merged text at render:
+ *  a sentence end immediately followed by a capital starts a
+ *  new paragraph. Code fences/spans are protected. */
+export function insertRoundBreaks(text: string): string {
+  const convert = (seg: string) => seg.replace(
+    /([.!?]["'”’)\]]?)(?=[A-Z])/g, "$1\n\n");
+  return text.split(/(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$))/g)
+    .map((part, i) => i % 2 === 1 ? part
+      : part.split(/(`[^`\n]*`)/g)
+        .map((seg, j) => j % 2 === 1 ? seg : convert(seg)).join(""))
+    .join("");
+}
+
 const preprocessMath = (text: string) =>
-  normalizeInlineTable(
-    normalizeMathDelimiters(escapeCurrencyDollars(fenceDisplayMath(text))));
+  normalizeInlineTable(insertRoundBreaks(
+    normalizeMathDelimiters(escapeCurrencyDollars(fenceDisplayMath(text)))));
 
 /** $…$ / $$…$$ / \(…\) / \[…\] present (cheap stream-time check). */
 export function hasMath(text: string): boolean {

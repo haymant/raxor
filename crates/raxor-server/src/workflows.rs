@@ -6252,6 +6252,19 @@ async fn execute_llm_agent_task(
             event = event_rx.recv() => {
                 match event {
                     Some(crate::llm_tools::LoopEvent::Delta(delta)) => {
+                        // New narration round after a tool
+                        // boundary: paragraph break, never
+                        // "...together.The missing..." (LI
+                        // 2026-12-29).
+                        let delta = if parts.last().is_some_and(|p| p["type"] != "text")
+                            && !text.trim().is_empty()
+                            && !text.ends_with("\n\n")
+                            && !delta.starts_with("\n\n")
+                        {
+                            format!("\n\n{}", delta.trim_start_matches([' ', '\t']))
+                        } else {
+                            delta
+                        };
                         text.push_str(&delta);
                         if let Some(last) = parts.last_mut() {
                             if last["type"] == "text" {

@@ -350,10 +350,11 @@ export function encodeReasoningLines(
   return JSON.stringify((parts ?? []).map((part) => {
     if (part?.type !== "reasoning") return "";
     // Runtime merges consecutive thought chunks into one part
-    // with no separator; split sentences too so the summary
-    // shows only the latest thought, not every round.
+    // (new runs carry paragraph breaks; legacy parts may have
+    // none); split paragraphs and sentences so the summary
+    // shows only the latest sentence, not every round.
     const lines = String(part.text ?? "")
-      .split(/\n+|(?<=[.!?])\s*(?=[A-Z])/)
+      .split(/\n+|(?<=[.!?]["'”’)\]]?)\s*(?=[A-Z])/)
       .map((l: string) => l.trim()).filter(Boolean);
     return (lines[lines.length - 1] ?? "").slice(0, 160);
   }));

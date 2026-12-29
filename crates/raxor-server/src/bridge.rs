@@ -2154,6 +2154,17 @@ pub(crate) async fn find_grant_scoped(
 pub struct UpdateState {
     pub text_started: bool,
     pub reasoning_started: bool,
+    /// Round counters + current AG-UI segment ids. Each
+    /// text/reasoning round separated by a tool boundary is a
+    /// distinct segment (`<message>:t2`, `<message>:r2`, …):
+    /// the runtime merges deltas by messageId, so reusing the
+    /// base id for every round concatenated them live into
+    /// one part/paragraph while reload kept separate parts
+    /// (LI 2026-12-29 live/reload parity).
+    text_segment: usize,
+    reasoning_segment: usize,
+    text_message_id: String,
+    reasoning_message_id: String,
     pub text_acc: String,
     /// Ordered assistant-ui-shaped parts ({type:text|reasoning|tool-call|
     /// data,...}) accumulated for durable persistence in
@@ -2174,16 +2185,43 @@ pub struct UpdateState {
 }
 
 impl UpdateState {
-    pub(crate) fn push_text_part(&mut self, kind: &str, delta: &str) {
+    /// Append a text/reasoning delta to the persisted parts and
+    /// return the delta to emit live. A new round after a tool
+    /// (or data) boundary gets a paragraph break prefix: the
+    /// AG-UI runtime merges live deltas by messageId into ONE
+    /// part, so without the break every round's narration/
+    /// reasoning concatenated into a single paragraph
+    /// ("...wire everything together.The missing pieces...")
+    /// even though persistence kept separate parts (LI
+    /// 2026-12-29). The same prefixed delta is persisted, so
+    /// live and reload render identical paragraphs.
+    pub(crate) fn push_text_part(&mut self, kind: &str, delta: &str) -> String {
         if let Some(last) = self.parts.last_mut() {
             if last["type"] == kind {
                 if let Some(t) = last["text"].as_str().map(|s| s.to_string()) {
                     last["text"] = json!(format!("{t}{delta}"));
-                    return;
+                    return delta.to_string();
                 }
             }
         }
+        let prior = self
+            .parts
+            .iter()
+            .rev()
+            .find(|p| p["type"] == kind)
+            .and_then(|p| p["text"].as_str())
+            .unwrap_or("");
+        let delta = if prior.trim().is_empty() || delta.starts_with("\n\n") {
+            delta.to_string()
+        } else if prior.ends_with("\n\n") {
+            delta.trim_start_matches([' ', '\t']).to_string()
+        } else if prior.ends_with('\n') || delta.starts_with('\n') {
+            format!("\n{}", delta.trim_start_matches([' ', '\t']))
+        } else {
+            format!("\n\n{}", delta.trim_start_matches([' ', '\t']))
+        };
         self.parts.push(json!({"type": kind, "text": delta}));
+        delta
     }
 
     pub(crate) fn upsert_tool_part(&mut self, tc: &str, name: &str, args: &Value) {
@@ -2227,18 +2265,72 @@ impl UpdateState {
 }
 
 impl UpdateState {
-    /// Close open text/reasoning streams; returns events to emit.
-    pub fn finish(&mut self, message_id: &str) -> Vec<Value> {
-        let mut ev = Vec::new();
-        if self.reasoning_started {
-            self.reasoning_started = false;
-            ev.push(json!({"type":"REASONING_MESSAGE_END","messageId":message_id}));
-            ev.push(json!({"type":"REASONING_END","messageId":message_id}));
+    fn segment_id(base: &str, kind: &str, segment: usize) -> String {
+        if segment <= 1 {
+            base.to_string()
+        } else {
+            format!("{base}:{kind}{segment}")
         }
+    }
+    /// Open the next text segment if none is open; returns
+    /// (segment id, START event if newly opened).
+    fn open_text(&mut self, message_id: &str) -> (String, Option<Value>) {
+        if self.text_started {
+            return (self.text_message_id.clone(), None);
+        }
+        self.text_started = true;
+        self.text_segment += 1;
+        self.text_message_id = Self::segment_id(message_id, "t", self.text_segment);
+        let id = self.text_message_id.clone();
+        (
+            id.clone(),
+            Some(json!({"type":"TEXT_MESSAGE_START","messageId":id,
+                "role":"assistant"})),
+        )
+    }
+    fn open_reasoning(&mut self, message_id: &str) -> (String, Vec<Value>) {
+        if self.reasoning_started {
+            return (self.reasoning_message_id.clone(), Vec::new());
+        }
+        self.reasoning_started = true;
+        self.reasoning_segment += 1;
+        self.reasoning_message_id = Self::segment_id(message_id, "r", self.reasoning_segment);
+        let id = self.reasoning_message_id.clone();
+        (
+            id.clone(),
+            vec![
+                json!({"type":"REASONING_START","messageId":id}),
+                json!({"type":"REASONING_MESSAGE_START","messageId":id,
+                    "role":"reasoning"}),
+            ],
+        )
+    }
+    fn close_text(&mut self, ev: &mut Vec<Value>) {
         if self.text_started {
             self.text_started = false;
-            ev.push(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}));
+            ev.push(json!({"type":"TEXT_MESSAGE_END",
+                "messageId":self.text_message_id}));
         }
+    }
+    fn close_reasoning(&mut self, ev: &mut Vec<Value>) {
+        if self.reasoning_started {
+            self.reasoning_started = false;
+            ev.push(json!({"type":"REASONING_MESSAGE_END",
+                "messageId":self.reasoning_message_id}));
+            ev.push(json!({"type":"REASONING_END",
+                "messageId":self.reasoning_message_id}));
+        }
+    }
+    /// Tool boundary: close both rounds so the next
+    /// text/reasoning round opens a fresh segment.
+    fn close_rounds(&mut self, ev: &mut Vec<Value>) {
+        self.close_reasoning(ev);
+        self.close_text(ev);
+    }
+    /// Close open text/reasoning streams; returns events to emit.
+    pub fn finish(&mut self, _message_id: &str) -> Vec<Value> {
+        let mut ev = Vec::new();
+        self.close_rounds(&mut ev);
         ev
     }
 }
@@ -2758,37 +2850,32 @@ fn translate_update_inner(upd: &Value, message_id: &str, st: &mut UpdateState) -
             if delta.is_empty() {
                 return ev;
             }
-            if st.reasoning_started {
-                st.reasoning_started = false;
-                ev.push(json!({"type":"REASONING_MESSAGE_END","messageId":message_id}));
-                ev.push(json!({"type":"REASONING_END","messageId":message_id}));
+            st.close_reasoning(&mut ev);
+            let (segment_id, start) = st.open_text(message_id);
+            if let Some(start) = start {
+                ev.push(start);
             }
-            if !st.text_started {
-                st.text_started = true;
-                ev.push(
-                    json!({"type":"TEXT_MESSAGE_START","messageId":message_id,"role":"assistant"}),
-                );
-            }
+            let delta = st.push_text_part("text", &delta);
             st.text_acc.push_str(&delta);
-            st.push_text_part("text", &delta);
-            ev.push(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":message_id,"delta":delta}));
+            ev.push(json!({"type":"TEXT_MESSAGE_CONTENT","messageId":segment_id,"delta":delta}));
         }
         "agent_thought_chunk" => {
             let delta = content_text(&upd["content"]);
             if delta.is_empty() {
                 return ev;
             }
-            if !st.reasoning_started {
-                st.reasoning_started = true;
-                ev.push(json!({"type":"REASONING_START","messageId":message_id}));
-                ev.push(json!({"type":"REASONING_MESSAGE_START","messageId":message_id,"role":"reasoning"}));
-            }
-            st.push_text_part("reasoning", &delta);
+            st.close_text(&mut ev);
+            let (segment_id, start) = st.open_reasoning(message_id);
+            ev.extend(start);
+            let delta = st.push_text_part("reasoning", &delta);
             ev.push(
-                json!({"type":"REASONING_MESSAGE_CONTENT","messageId":message_id,"delta":delta}),
+                json!({"type":"REASONING_MESSAGE_CONTENT","messageId":segment_id,"delta":delta}),
             );
         }
         "tool_call" => {
+            // Round boundary: next thought/narration is a new
+            // segment, not a continuation of the merged part.
+            st.close_rounds(&mut ev);
             let tc = upd["toolCallId"].as_str().unwrap_or("").to_string();
             let title = upd["title"].as_str().unwrap_or("Tool call").to_string();
             let kind = upd["kind"].as_str().unwrap_or("other").to_string();
@@ -2857,6 +2944,7 @@ fn translate_update_inner(upd: &Value, message_id: &str, st: &mut UpdateState) -
             // Update for a call we never saw start (e.g. resumed run):
             // synthesize the start so the UI has a labelled step.
             if !st.tools.contains_key(&tc) {
+                st.close_rounds(&mut ev);
                 let known = st.known_tools.get(&tc);
                 let title = upd["title"]
                     .as_str()
@@ -4803,6 +4891,7 @@ async fn run_llm_profile_ag_ui(
                     &run_id,
                     &thread_id,
                     &message_id,
+                    &message_id,
                     &user_msg_id,
                     "",
                     &parts,
@@ -4869,6 +4958,14 @@ async fn run_llm_profile_ag_ui(
             tokio::spawn(crate::llm_tools::run_loop(loop_ctx, messages, event_tx));
         let mut upd_state = UpdateState::default();
         let mut text = String::new();
+        // Text rounds separated by tool calls are distinct
+        // AG-UI segments (base id, then `<id>:t2`, …) so live
+        // narration interleaves with tools exactly as the
+        // persisted parts render after reload, instead of
+        // merging into one paragraph above the tool group.
+        let mut text_segment = 1usize;
+        let mut text_open = true;
+        let mut current_text_id = message_id.clone();
         // Backstop: profile execution deadline + one approval wait +
         // slack. The loop itself enforces the real bounds.
         let hard_deadline = tokio::time::Instant::now()
@@ -4880,14 +4977,34 @@ async fn run_llm_profile_ag_ui(
                 event = event_rx.recv() => {
                     match event {
                         Some(crate::llm_tools::LoopEvent::Delta(delta)) => {
+                            if !text_open {
+                                text_segment += 1;
+                                current_text_id =
+                                    format!("{message_id}:t{text_segment}");
+                                text_open = true;
+                                emitter.emit(json!({
+                                    "type":"TEXT_MESSAGE_START",
+                                    "messageId":current_text_id,
+                                    "role":"assistant",
+                                })).await;
+                            }
+                            // Round break after a tool boundary
+                            // rides the emitted+persisted delta.
+                            let delta = upd_state.push_text_part("text", &delta);
                             text.push_str(&delta);
-                            upd_state.push_text_part("text", &delta);
                             emitter.emit(json!({
                                 "type":"TEXT_MESSAGE_CONTENT",
-                                "messageId":message_id,"delta":delta,
+                                "messageId":current_text_id,"delta":delta,
                             })).await;
                         }
                         Some(crate::llm_tools::LoopEvent::ToolStarted { call_id, name, args, effect }) => {
+                            if text_open {
+                                text_open = false;
+                                emitter.emit(json!({
+                                    "type":"TEXT_MESSAGE_END",
+                                    "messageId":current_text_id,
+                                })).await;
+                            }
                             let kind = match effect {
                                 crate::llm_tools::EffectClass::ReadOnly => "read",
                                 crate::llm_tools::EffectClass::Mutating => "edit",
@@ -5088,6 +5205,7 @@ async fn run_llm_profile_ag_ui(
                     &run_id,
                     &thread_id,
                     &message_id,
+                    &current_text_id,
                     &user_msg_id,
                     &text,
                     &upd_state.parts,
@@ -5119,9 +5237,12 @@ async fn run_llm_profile_ag_ui(
                     &[json!(now_rfc3339()), json!(run_id)],
                 )
                 .await;
-                emitter
-                    .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
-                    .await;
+                if text_open {
+                    emitter
+                        .emit(json!({"type":"TEXT_MESSAGE_END",
+                            "messageId":current_text_id}))
+                        .await;
+                }
                 emitter
                     .emit(json!({"type":"RUN_ERROR","message":"run cancelled",
                                 "code":"cancelled"}))
@@ -5146,6 +5267,7 @@ async fn run_llm_profile_ag_ui(
                     &run_id,
                     &thread_id,
                     &message_id,
+                    &current_text_id,
                     &user_msg_id,
                     &text,
                     &upd_state.parts,
@@ -5170,6 +5292,7 @@ async fn finish_llm_run(
     run_id: &str,
     thread_id: &str,
     message_id: &str,
+    text_message_id: &str,
     user_msg_id: &str,
     text: &str,
     parts: &[Value],
@@ -5218,7 +5341,7 @@ async fn finish_llm_run(
         move_token(st, run_id, "done", "completed").await;
     }
     emitter
-        .emit(json!({"type":"TEXT_MESSAGE_END","messageId":message_id}))
+        .emit(json!({"type":"TEXT_MESSAGE_END","messageId":text_message_id}))
         .await;
     match error {
         Some((message, code)) => {
@@ -6860,10 +6983,12 @@ mod tests {
             "m1",
             &mut st,
         );
-        assert_eq!(ev[0]["type"], "TOOL_CALL_START");
-        assert_eq!(ev[0]["toolCallName"], "Run tests");
+        // Tool boundary closes the reasoning round first.
+        assert_eq!(ev[0]["type"], "REASONING_MESSAGE_END");
+        assert_eq!(ev[2]["type"], "TOOL_CALL_START");
+        assert_eq!(ev[2]["toolCallName"], "Run tests");
         let args: serde_json::Value =
-            serde_json::from_str(ev[1]["delta"].as_str().unwrap()).unwrap();
+            serde_json::from_str(ev[3]["delta"].as_str().unwrap()).unwrap();
         assert_eq!(args["kind"], "execute");
         assert_eq!(args["input"]["command"], "cargo test");
         // Non-terminal update: no event, step stays running.
@@ -6901,8 +7026,7 @@ mod tests {
             "m1",
             &mut st,
         );
-        assert_eq!(ev[0]["type"], "REASONING_MESSAGE_END");
-        assert_eq!(ev[2]["type"], "TEXT_MESSAGE_START");
+        assert_eq!(ev[0]["type"], "TEXT_MESSAGE_START");
         assert_eq!(st.text_acc, "done");
         let ev = st.finish("m1");
         assert_eq!(ev[0]["type"], "TEXT_MESSAGE_END");
@@ -6980,6 +7104,89 @@ mod tests {
         assert_eq!(st.parts[1]["args"]["input"]["command"], "echo hello");
         assert_eq!(st.parts[1]["result"], "hello\n");
         assert_eq!(st.parts[3]["name"], "raxor.approval.auto_granted");
+    }
+
+    #[test]
+    fn reasoning_and_text_rounds_get_paragraph_breaks() {
+        // LI 2026-12-29: rounds separated by tool calls merged
+        // live into one paragraph with no line breaks. The
+        // emitted delta AND the persisted part must carry the
+        // break, so live (runtime merges by messageId) and
+        // reload (separate parts) render the same paragraphs.
+        let mut st = super::UpdateState::default();
+        let thought = |text: &str| {
+            serde_json::json!({"sessionUpdate":"agent_thought_chunk",
+                "content":{"type":"text","text":text}})
+        };
+        let tool = |tc: &str| {
+            serde_json::json!({"sessionUpdate":"tool_call","toolCallId":tc,
+                "title":"Read","kind":"read","status":"completed",
+                "content":[{"type":"content",
+                    "content":{"type":"text","text":"ok\n"}}]})
+        };
+        let say = |text: &str| {
+            serde_json::json!({"sessionUpdate":"agent_message_chunk",
+                "content":{"type":"text","text":text}})
+        };
+        super::translate_update(&thought("Wire everything together."), "m1", &mut st);
+        super::translate_update(&tool("tc1"), "m1", &mut st);
+        let ev =
+            super::translate_update(&thought("The missing pieces are App.tsx."), "m1", &mut st);
+        let delta = ev
+            .iter()
+            .find(|e| e["type"] == "REASONING_MESSAGE_CONTENT")
+            .unwrap()["delta"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(delta, "\n\nThe missing pieces are App.tsx.");
+        // Distinct segment id per round: live parts match the
+        // persisted parts one-for-one (summary step count too).
+        assert_eq!(
+            ev.iter()
+                .find(|e| e["type"] == "REASONING_MESSAGE_CONTENT")
+                .unwrap()["messageId"],
+            "m1:r2"
+        );
+        super::translate_update(&tool("tc2"), "m1", &mut st);
+        super::translate_update(&say("Checking the store."), "m1", &mut st);
+        super::translate_update(&tool("tc3"), "m1", &mut st);
+        let ev = super::translate_update(&say("Now writing files."), "m1", &mut st);
+        let delta = ev
+            .iter()
+            .find(|e| e["type"] == "TEXT_MESSAGE_CONTENT")
+            .unwrap()["delta"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(delta, "\n\nNow writing files.");
+        assert_eq!(
+            ev.iter()
+                .find(|e| e["type"] == "TEXT_MESSAGE_CONTENT")
+                .unwrap()["messageId"],
+            "m1:t2"
+        );
+        assert_eq!(st.text_acc, "Checking the store.\n\nNow writing files.");
+        let texts: Vec<&str> = st
+            .parts
+            .iter()
+            .filter(|p| p["type"] == "reasoning" || p["type"] == "text")
+            .map(|p| p["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Wire everything together.",
+                "\n\nThe missing pieces are App.tsx.",
+                "Checking the store.",
+                "\n\nNow writing files."
+            ]
+        );
+        // Same-round continuation chunks never gain a break.
+        let mut st = super::UpdateState::default();
+        assert_eq!(st.push_text_part("reasoning", "think "), "think ");
+        assert_eq!(st.push_text_part("reasoning", "more"), "more");
+        assert_eq!(st.parts.len(), 1);
     }
 
     #[test]

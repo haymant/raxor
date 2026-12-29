@@ -162,6 +162,8 @@ test("reasoning+tools fold into one segment, live and reload", async ({ page }) 
   await expect(seg).toHaveCount(1);
   await expect(seg).not.toHaveAttribute("open", "");
   await expect(seg.locator("> summary")).toContainText("Thought");
+  await expect(seg.locator("> summary")).toContainText("2 steps");
+  await expect(seg.locator("> summary")).toContainText("2 steps");
   await expect(seg.locator("> summary")).toContainText("4 tool calls");
   await expect(seg.locator("> summary"))
     .not.toContainText("Fan out three reads");
@@ -172,18 +174,45 @@ test("reasoning+tools fold into one segment, live and reload", async ({ page }) 
   await page.screenshot({
     path: "../../your_files/raxor-reasoning-segment-2026-12-29.png" });
   // Expand reveals tool rows + nested thought fold; expand
-  // that to read the full reasoning.
-  await seg.locator("> summary").click();
-  await seg.locator("details.rx-segment-group > summary").click();
-  await expect(page.getByText(/Fan out three reads in parallel/))
-    .toBeVisible();
-  // Reload: same single closed segment (parity).
+  // that to read the full reasoning. Rounds separated by tool
+  // calls are separate paragraphs, never one merged block
+  // ("...parallel.Results in...") — live and reload alike
+  // (LI 2026-12-29).
+  const assertRounds = async (shot: string) => {
+    const outer = seg.first();
+    await outer.locator("> summary").click();
+    // Live merges rounds into one nested thought fold; reload
+    // keeps one fold per round. Expand however many exist.
+    const nested = outer.locator("details.rx-segment-group > summary")
+      .filter({ hasNotText: "tool calls" });
+    await expect.poll(async () => nested.count()).toBeGreaterThan(0);
+    for (let i = 0; i < await nested.count(); i++)
+      await nested.nth(i).click();
+    const paras = outer.locator('[data-slot="reasoning-text"] p');
+    await expect(paras).toHaveCount(2);
+    await expect(paras.nth(0))
+      .toHaveText("Fan out three reads in parallel.");
+    await expect(paras.nth(1))
+      .toHaveText("Results in; now verify sequentially.");
+    await expect(outer).not.toContainText("parallel.Results");
+    await page.screenshot({ path: shot });
+  };
+  await assertRounds(
+    "../../your_files/raxor-reasoning-rounds-live-2026-12-29.png");
+  // Reload: same single closed segment (parity), summary
+  // still latest sentence only, expanded rounds identical.
   await page.reload();
   await expect(page.getByText("Parallel batch complete."))
     .toBeVisible({ timeout: 15_000 });
   await expect(seg).toHaveCount(1);
   await expect(seg).not.toHaveAttribute("open", "");
   await expect(seg.locator("> summary")).toContainText("4 tool calls");
+  await expect(seg.locator("> summary"))
+    .not.toContainText("Fan out three reads");
+  await expect(seg.locator("> summary"))
+    .toContainText("Results in; now verify sequentially.");
+  await assertRounds(
+    "../../your_files/raxor-reasoning-rounds-reload-2026-12-29.png");
 });
 
 test("auto-granted notes fold into tool group, live and reload identical", async ({ page }) => {
