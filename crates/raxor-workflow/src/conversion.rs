@@ -365,9 +365,7 @@ fn interpreter_language(token: &str) -> Option<(&'static str, String)> {
 /// attaches to the final command); a mere mention of an
 /// interpreter as another command's argument does not count.
 fn command_interpreter(prefix: &str) -> Option<(&'static str, String)> {
-    let segments: Vec<&str> = prefix
-        .split([';', '|', '&'])
-        .collect();
+    let segments: Vec<&str> = prefix.split([';', '|', '&']).collect();
     for segment in segments.iter().rev() {
         for token in segment.split_whitespace() {
             if token.contains('=') && !token.starts_with('-') {

@@ -2324,7 +2324,11 @@ async fn compaction_to_tool_only_tail_inserts_synthetic_user_query() {
         roles[..user_at].iter().all(|r| *r == "system"),
         "synthetic user after system prefix: {roles:?}"
     );
-    assert_eq!(roles[user_at + 1], "system", "summary after objective: {roles:?}");
+    assert_eq!(
+        roles[user_at + 1],
+        "system",
+        "summary after objective: {roles:?}"
+    );
     assert_eq!(roles.last(), Some(&"tool"), "tool tail retained: {roles:?}");
 }
 
