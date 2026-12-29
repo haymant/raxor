@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Ban } from "lucide-react";
 
 /**
@@ -278,10 +278,19 @@ const PREFILL_PHASE_LABEL: Record<PrefillPhase, string> = {
 
 /** One neat status line: server detail (or phase label) + elapsed,
  *  estimated input size, and turn when past the first. */
-export function prefillStatusLabel(status: PrefillStatus): string {
-  const bits = [status.detail ?? PREFILL_PHASE_LABEL[status.phase]];
-  if (status.elapsedSecs !== undefined)
-    bits.push(`${Math.round(status.elapsedSecs)}s elapsed`);
+export function prefillStatusLabel(status: PrefillStatus,
+  displayElapsedSecs?: number): string {
+  // Server detail historically embedded "Ns elapsed" AND the
+  // payload carried elapsedSecs, so the line read "0s elapsed ·
+  // 0s elapsed" (LI 2026-12-29). Strip the embedded copy; the
+  // structured field (locally ticked, below) is the one shown.
+  const detail = (status.detail ?? PREFILL_PHASE_LABEL[status.phase])
+    .replace(/\s*\d+(?:\.\d+)?s elapsed\b/g, "")
+    .replace(/\s{2,}/g, " ").trim();
+  const bits = [detail];
+  const elapsed = displayElapsedSecs ?? status.elapsedSecs;
+  if (elapsed !== undefined)
+    bits.push(`${Math.round(elapsed)}s elapsed`);
   if (status.estimatedInputTokens !== undefined
       && status.estimatedInputTokens > 0)
     bits.push(`~${status.estimatedInputTokens.toLocaleString("en-US")} `
@@ -313,7 +322,16 @@ export function visiblePrefillIndex(
   return latest;
 }
 
-/** Transient prefill heartbeat line (data-slot="prefill-status"). */
+/** No heartbeat for this long = probably stalled, say so
+ *  instead of animating forever (LI 2026-12-29: after reload
+ *  the replayed "Connecting… 0s elapsed" froze while dots
+ *  kept moving). Heartbeats are ~10s apart locally. */
+export const PREFILL_STALE_SECS = 25;
+
+/** Transient prefill heartbeat line (data-slot="prefill-status").
+ *  Elapsed ticks locally every second from the last heartbeat's
+ *  structured value, so the timer advances between heartbeats
+ *  and a frozen replay is visible as stale, not live. */
 export function PrefillStatusView({ data, cancelled = false }: {
   data: any;
   /** Cancelled turn: static cancelled icon, no animated dots
@@ -321,22 +339,48 @@ export function PrefillStatusView({ data, cancelled = false }: {
   cancelled?: boolean;
 }) {
   const status = parsePrefillStatus(data);
+  const heartbeatKey = JSON.stringify(data ?? {});
+  const receivedAt = useRef(Date.now());
+  const lastKey = useRef(heartbeatKey);
+  if (lastKey.current !== heartbeatKey) {
+    lastKey.current = heartbeatKey;
+    receivedAt.current = Date.now();
+  }
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (cancelled) return;
+    const t = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [cancelled]);
   if (!status) return null;
+  const sinceHeartbeat = Math.max(0,
+    (Date.now() - receivedAt.current) / 1000);
+  const displayElapsed = status.elapsedSecs !== undefined
+    ? status.elapsedSecs + (cancelled ? 0 : sinceHeartbeat)
+    : undefined;
+  const stale = !cancelled && sinceHeartbeat > PREFILL_STALE_SECS;
   if (cancelled) {
     return (
       <div className="rx-prefill-status rx-cancelled-status" role="status"
         data-slot="prefill-status" data-phase={status.phase}
         data-cancelled="true">
         <Ban size={14} aria-hidden />
-        <span>Cancelled · {prefillStatusLabel(status)}</span>
+        <span>Cancelled · {prefillStatusLabel(status, displayElapsed)}</span>
       </div>
     );
   }
   return (
     <div className="rx-prefill-status" role="status" aria-live="polite"
-      data-slot="prefill-status" data-phase={status.phase}>
-      <span className="rx-typing-dots" aria-hidden><i /><i /><i /></span>
-      <span>{prefillStatusLabel(status)}</span>
+      data-slot="prefill-status" data-phase={status.phase}
+      data-stale={stale || undefined}>
+      {stale
+        ? <Ban size={14} aria-hidden />
+        : <span className="rx-typing-dots" aria-hidden><i /><i /><i /></span>}
+      <span>{prefillStatusLabel(status, displayElapsed)}
+        {stale
+          ? ` · no heartbeat for ${Math.round(sinceHeartbeat)}s — `
+            + "provider may be stalled; Stop, then Continue to resume"
+          : ""}</span>
     </div>
   );
 }

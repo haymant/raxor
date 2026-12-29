@@ -147,6 +147,45 @@ test("tool group: 24 calls fold closed, expand scrolls, table standalone", async
     path: "../../your_files/raxor-tool-group-expanded-2026-12-29.png" });
 });
 
+test("reasoning+tools fold into one segment, live and reload", async ({ page }) => {
+  // LI 2026-12-29: accumulated reasoning rounds filled the chat
+  // expanded. Consecutive reasoning+tools now fold into one
+  // closed segment, latest thought line in the summary.
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await login(page);
+  await page.getByPlaceholder("Send a message…")
+    .fill("parallel batch please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Parallel batch complete."))
+    .toBeVisible({ timeout: 15_000 });
+  const seg = page.locator('[data-slot="segment-group"]');
+  await expect(seg).toHaveCount(1);
+  await expect(seg).not.toHaveAttribute("open", "");
+  await expect(seg.locator("> summary")).toContainText("Thought");
+  await expect(seg.locator("> summary")).toContainText("4 tool calls");
+  await expect(seg.locator("> summary"))
+    .not.toContainText("Fan out three reads");
+  await expect(seg.locator("> summary"))
+    .toContainText("Results in; now verify sequentially.");
+  await expect(page.getByText("Fan out three reads in parallel."))
+    .toBeHidden();
+  await page.screenshot({
+    path: "../../your_files/raxor-reasoning-segment-2026-12-29.png" });
+  // Expand reveals tool rows + nested thought fold; expand
+  // that to read the full reasoning.
+  await seg.locator("> summary").click();
+  await seg.locator("details.rx-segment-group > summary").click();
+  await expect(page.getByText(/Fan out three reads in parallel/))
+    .toBeVisible();
+  // Reload: same single closed segment (parity).
+  await page.reload();
+  await expect(page.getByText("Parallel batch complete."))
+    .toBeVisible({ timeout: 15_000 });
+  await expect(seg).toHaveCount(1);
+  await expect(seg).not.toHaveAttribute("open", "");
+  await expect(seg.locator("> summary")).toContainText("4 tool calls");
+});
+
 test("auto-granted notes fold into tool group, live and reload identical", async ({ page }) => {
   // LI 2026-12-29 screenshots: live, 24 folded calls + a separate
   // long auto-granted shield list; after reload, interleaved

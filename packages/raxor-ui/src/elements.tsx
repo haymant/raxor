@@ -314,7 +314,7 @@ export function toolGroupPath<T extends string>(
 ): readonly T[] {
   return isAutoGrantedApprovalPart(part) || isStatusNoticePart(part)
     || isPrefillHeartbeatPart(part)
-    ? ["group-tool" as T] : basePath;
+    ? ["group-segment" as T, "group-tool" as T] : basePath;
 }
 
 /** Compact per-part kind signature (T tool-call, A auto-granted
@@ -325,6 +325,7 @@ export function toolGroupPath<T extends string>(
 export function encodePartKinds(parts: readonly any[] | undefined): string {
   return (parts ?? []).map((part) =>
     part?.type === "tool-call" ? "T"
+      : part?.type === "reasoning" ? "R"
       : isAutoGrantedApprovalPart(part) ? "A"
       : isStatusNoticePart(part) ? "N"
       : isPrefillHeartbeatPart(part) ? "P" : ".").join("");
@@ -337,6 +338,56 @@ export function encodeNoticeLabels(
 ): string {
   return JSON.stringify((parts ?? []).map((part) =>
     isStatusNoticePart(part) ? statusNoticeLabel(part) : ""));
+}
+
+/** Latest non-empty reasoning line per part index ("" elsewhere),
+ *  so a folded segment can show the current thought in its
+ *  summary without mounting every round's reasoning markdown
+ *  (LI 2026-12-29: accumulated reasoning filled the chat). */
+export function encodeReasoningLines(
+  parts: readonly any[] | undefined,
+): string {
+  return JSON.stringify((parts ?? []).map((part) => {
+    if (part?.type !== "reasoning") return "";
+    // Runtime merges consecutive thought chunks into one part
+    // with no separator; split sentences too so the summary
+    // shows only the latest thought, not every round.
+    const lines = String(part.text ?? "")
+      .split(/\n+|(?<=[.!?])\s*(?=[A-Z])/)
+      .map((l: string) => l.trim()).filter(Boolean);
+    return (lines[lines.length - 1] ?? "").slice(0, 160);
+  }));
+}
+
+export function summarizeSegmentIndices(
+  partKinds: string, indices: readonly number[],
+  reasoningLines?: readonly string[],
+): { reasoning: number; tools: number; latestReasoning: string } {
+  let reasoning = 0;
+  let tools = 0;
+  let latestReasoning = "";
+  for (const index of indices) {
+    if (partKinds[index] === "R") {
+      reasoning += 1;
+      if (reasoningLines?.[index])
+        latestReasoning = reasoningLines[index];
+    } else if (partKinds[index] === "T") tools += 1;
+  }
+  return { reasoning, tools, latestReasoning };
+}
+
+/** Folded reasoning+tools segment summary: state, step/tool
+ *  counts, and only the latest thought line. */
+export function segmentSummaryLabel(summary: {
+  reasoning: number; tools: number; latestReasoning: string;
+}, streaming: boolean): string {
+  const bits = [streaming ? "Thinking…" : "Thought"];
+  if (summary.reasoning > 1)
+    bits.push(`${summary.reasoning} steps`);
+  if (summary.tools > 0)
+    bits.push(`${summary.tools} tool call${summary.tools === 1 ? "" : "s"}`);
+  if (summary.latestReasoning) bits.push(summary.latestReasoning);
+  return bits.join(" · ");
 }
 
 export function summarizeToolGroupIndices(

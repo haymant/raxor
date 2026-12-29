@@ -41,8 +41,10 @@ import {
   ReasoningText, RestContext, SessionActivityView, ToolCallGroup, ToolTimelineStep, mergeAcpState, mergeSessionState,
   acpShapeSummary, daySeparatorLabel, formatElapsed, formatMessageTime, sameDay,
   RunsPanel, SessionStatusStrip, SubagentList, UsageTotalsPanel,
-  encodeNoticeLabels, encodePartKinds, isAutoGrantedApprovalPart,
-  summarizeToolGroupIndices,
+  encodeNoticeLabels, encodePartKinds, encodeReasoningLines,
+  isAutoGrantedApprovalPart, segmentSummaryLabel,
+  summarizeSegmentIndices, summarizeToolGroupIndices,
+  toolGroupAttention,
   toolGroupPath,
 } from "./elements.js";
 import {
@@ -241,36 +243,40 @@ const MessageCtx = React.createContext<{
   standaloneTools?: Record<string, RaxorFrontendTool>;
 } | null>(null);
 
-/** Reasoning group: shimmer + open while THIS message streams,
- *  collapsed otherwise, children mounted only once opened.
- *  Previously `open={isRunning}` expanded every historical
- *  reasoning group during any run and React rendered all their
- *  markdown even when closed — a long-chat reload freeze
- *  (LI 2026-12-28). */
-function ReasoningGroup({ streaming, children }: {
-  streaming: boolean; children: React.ReactNode;
+/** Reasoning+tools segment (LI 2026-12-29): consecutive
+ *  reasoning and tool calls fold into ONE collapsed drawer by
+ *  default — live and after reload alike — summarised as
+ *  "Thinking…/Thought · N steps · M tool calls · <latest
+ *  thought line>". Previously the reasoning group opened while
+ *  streaming, so every round's thinking accumulated expanded
+ *  in the chat. Auto-opens only on error/approval attention.
+ *  Children mount on first open (markdown cost); a segment
+ *  with no reasoning renders its tool group directly. */
+function SegmentGroup({ streaming, attention, summary, children }: {
+  streaming: boolean; attention: boolean; summary: string;
+  children: React.ReactNode;
 }) {
-  const [open, setOpen] = useState(streaming);
-  const [mounted, setMounted] = useState(streaming);
-  const wasStreaming = useRef(streaming);
+  const [open, setOpen] = useState(attention);
+  const [mounted, setMounted] = useState(attention);
+  const prevAttention = useRef(attention);
   useEffect(() => {
-    if (streaming && !wasStreaming.current) {
+    if (attention && !prevAttention.current) {
       setOpen(true);
       setMounted(true);
-    } else if (!streaming && wasStreaming.current) {
-      setOpen(false);
     }
-    wasStreaming.current = streaming;
-  }, [streaming]);
+    prevAttention.current = attention;
+  }, [attention]);
   return (
-    <details className="rx-reasoning-group" open={open}
+    <details className="rx-reasoning-group rx-segment-group"
+      data-slot="segment-group" open={open}
       onToggle={(e) => {
         const next = (e.currentTarget as HTMLDetailsElement).open;
         setOpen(next);
         if (next) setMounted(true);
       }}>
-      <summary className={streaming ? "rx-shimmer" : undefined}>
-        {streaming ? "Thinking…" : "Reasoning"}
+      <summary className={streaming
+        ? "rx-shimmer rx-segment-summary" : "rx-segment-summary"}>
+        {summary}
       </summary>
       {mounted ? children : null}
     </details>
@@ -311,6 +317,8 @@ function MessageView() {
     encodePartKinds(st.message?.parts));
   const noticeLabelsKey = useAuiState((st: any) =>
     encodeNoticeLabels(st.message?.parts));
+  const reasoningLinesKey = useAuiState((st: any) =>
+    encodeReasoningLines(st.message?.parts));
   // Transient raxor.prefill heartbeat (local-model KV prefill):
   // CUSTOM events fold into live data parts; show only the latest,
   // only while streaming and before any text/tool output follows.
@@ -399,7 +407,7 @@ function MessageView() {
   // shield-note list. The base helper's memo fingerprint is
   // carried over so GroupedParts keeps its tree memo.
   const baseGroupBy = groupPartByType({
-    reasoning: ["group-reasoning"],
+    reasoning: ["group-segment", "group-reasoning"],
     // Standalone display: registered standalone/human/
     // generative tools, plus host display:"standalone"
     // tools, stay outside the folded group. Delegate
@@ -407,8 +415,8 @@ function MessageView() {
     "standalone-tool-call": [],
     ...Object.fromEntries(Object.keys(standaloneTools ?? {})
       .map((name) => [`tool-call:${name}`, []])),
-    "tool-call:delegate": ["group-task"],
-    "tool-call": ["group-tool"],
+    "tool-call:delegate": ["group-segment", "group-task"],
+    "tool-call": ["group-segment", "group-tool"],
   } as any);
   const toolGroupBy = ((part: any, context: any) =>
     toolGroupPath(part, baseGroupBy(part, context))) as any;
@@ -503,15 +511,43 @@ function MessageView() {
           <MessagePrimitive.GroupedParts groupBy={toolGroupBy}>
             {({ part, children }: any) => {
               switch (part.type) {
-                case "group-reasoning":
-                  // Thought chunk -> Reasoning: shimmer + open only
-                  // while this (last) message streams; historical
-                  // groups stay collapsed with unmounted children.
+                case "group-segment": {
+                  let reasoningLines: string[] = [];
+                  try { reasoningLines = JSON.parse(reasoningLinesKey); }
+                  catch { reasoningLines = []; }
+                  const seg = summarizeSegmentIndices(
+                    partKinds, part.indices, reasoningLines);
+                  // Tool-only segment: the tool drawer is the
+                  // fold; no extra layer. Small segment (<=3
+                  // calls, one thought): reasoning folds alone
+                  // below, tool rows stay visible progress.
+                  if (seg.reasoning === 0
+                      || (seg.tools <= 3 && seg.reasoning === 1))
+                    return <>{children}</>;
                   return (
-                    <ReasoningGroup streaming={isRunning && isLast}>
+                    <SegmentGroup streaming={isRunning && isLast}
+                      attention={toolGroupAttention(part.counts, part.status)}
+                      summary={segmentSummaryLabel(seg,
+                        isRunning && isLast)}>
                       {children}
-                    </ReasoningGroup>
+                    </SegmentGroup>
                   );
+                }
+                case "group-reasoning": {
+                  let reasoningLines: string[] = [];
+                  try { reasoningLines = JSON.parse(reasoningLinesKey); }
+                  catch { reasoningLines = []; }
+                  const seg = summarizeSegmentIndices(
+                    partKinds, part.indices, reasoningLines);
+                  return (
+                    <SegmentGroup streaming={isRunning && isLast}
+                      attention={false}
+                      summary={segmentSummaryLabel(
+                        { ...seg, tools: 0 }, isRunning && isLast)}>
+                      {children}
+                    </SegmentGroup>
+                  );
+                }
                 case "group-tool":
                 case "group-task": {
                   // Indices include folded auto-granted notes;

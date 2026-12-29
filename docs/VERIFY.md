@@ -1446,3 +1446,14 @@ summary; expanding shows the notice history. A notices-only
 segment is a closed group summarised by its latest notice.
 Transient prefill heartbeats stay a single latest line while
 running and are never persisted.
+
+Reasoning segment + heartbeat (LI 2026-12-29): fake prompt
+`parallel batch please` — reasoning+tools fold into one closed
+"Thought · 4 tool calls · <latest thought>" segment, live and
+after reload; expanding shows tool rows plus a nested thought
+fold. Small segments (<=3 calls) keep tool rows visible with
+reasoning folded alone. Local-model heartbeat line shows elapsed
+once (never "0s elapsed · 0s elapsed"), ticks every second
+between heartbeats, and after 25s without a heartbeat says the
+provider may be stalled (Stop, then Continue) instead of
+animating dots forever on a frozen replay.

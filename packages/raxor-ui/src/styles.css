@@ -480,6 +480,10 @@ body {
 .rx-reasoning-group { margin: 4px 0 8px; color: var(--rx-muted); font-size: var(--rx-text-sm); }
 .rx-reasoning-group > summary { cursor: pointer; font-weight: 600; list-style: none; }
 .rx-reasoning-group > summary::-webkit-details-marker { display: none; }
+.rx-segment-summary { white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; max-width: 100%; }
+.rx-segment-summary::before { content: "▸ "; }
+.rx-segment-group[open] > .rx-segment-summary::before { content: "▾ "; }
 .rx-reasoning-text { padding: 6px 0 2px 14px; border-left: 2px solid var(--rx-border);
   margin-top: 6px; white-space: pre-wrap; }
 /* ToolGroup/TaskGroup drawer: consecutive calls fold closed by

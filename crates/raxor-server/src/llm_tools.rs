@@ -5958,17 +5958,17 @@ pub async fn run_loop(
                             let detail = match phase {
                                 "prefill" => format!(
                                     "Prefilling ~{estimated_input_tokens} tokens on {}… \
-                                     {elapsed}s elapsed, no token yet (large KV prefill \
+                                     no token yet (large KV prefill \
                                      under a memory guard can be slow)",
                                     ctx.cfg.model
                                 ),
                                 "generating" => format!(
-                                    "Generating on {}… {elapsed}s elapsed, waiting for \
+                                    "Generating on {}… waiting for \
                                      the next token",
                                     ctx.cfg.model
                                 ),
                                 _ => format!(
-                                    "Connecting to {}… {elapsed}s elapsed",
+                                    "Connecting to {}…",
                                     ctx.cfg.base_url
                                 ),
                             };

@@ -346,8 +346,9 @@ describe("effective window ring", () => {
 });
 
 import {
-  encodeNoticeLabels, encodePartKinds, humanToolLabel,
-  isAutoGrantedApprovalPart, isStatusNoticePart,
+  encodeNoticeLabels, encodePartKinds, encodeReasoningLines,
+  humanToolLabel, isAutoGrantedApprovalPart, isStatusNoticePart,
+  segmentSummaryLabel, summarizeSegmentIndices,
   summarizeToolGroupIndices, toolGroupAttention, toolGroupPath,
 } from "./elements";
 describe("tool group labels + auto-open (LI 2026-12-29)", () => {
@@ -386,8 +387,8 @@ describe("tool group labels + auto-open (LI 2026-12-29)", () => {
     const reload = [note, tool, note, tool, note, tool, note, tool];
     for (const parts of [live, reload]) {
       expect(parts.map((p) => toolGroupPath(p,
-        p.type === "tool-call" ? ["group-tool"] : [])))
-        .toEqual(parts.map(() => ["group-tool"]));
+        p.type === "tool-call" ? ["group-segment", "group-tool"] : [])))
+        .toEqual(parts.map(() => ["group-segment", "group-tool"]));
       expect(summarizeToolGroupIndices(encodePartKinds(parts),
         parts.map((_, i) => i)))
         .toMatchObject({ tools: 4, autoGranted: 4, notices: 0 });
@@ -417,8 +418,8 @@ describe("tool group labels + auto-open (LI 2026-12-29)", () => {
     const reloadN = [adaptive, tool, heartbeat, compacted, tool];
     for (const parts of [liveN, reloadN]) {
       expect(parts.map((p) => toolGroupPath(p,
-        p.type === "tool-call" ? ["group-tool"] : [])))
-        .toEqual(parts.map(() => ["group-tool"]));
+        p.type === "tool-call" ? ["group-segment", "group-tool"] : [])))
+        .toEqual(parts.map(() => ["group-segment", "group-tool"]));
       const summary = summarizeToolGroupIndices(
         encodePartKinds(parts), parts.map((_, i) => i),
         JSON.parse(encodeNoticeLabels(parts)));
@@ -431,5 +432,28 @@ describe("tool group labels + auto-open (LI 2026-12-29)", () => {
       .toBe("Context compacted");
     expect(isStatusNoticePart(adaptive)).toBe(true);
     expect(isStatusNoticePart(heartbeat)).toBe(false);
+  });
+});
+
+describe("reasoning segment fold (LI 2026-12-29)", () => {
+  it("reasoning+tools summarise as one segment, latest line only", () => {
+    const parts = [
+      { type: "reasoning", text: "Check store first.\nNow chart actions:" },
+      { type: "tool-call", toolName: "grep" },
+      { type: "reasoning", text: "All APIs confirmed. Writing files." },
+      { type: "tool-call", toolName: "write" },
+      { type: "tool-call", toolName: "bash" },
+    ];
+    const seg = summarizeSegmentIndices(encodePartKinds(parts),
+      parts.map((_, i) => i), JSON.parse(encodeReasoningLines(parts)));
+    expect(seg).toEqual({ reasoning: 2, tools: 3,
+      latestReasoning: "Writing files." });
+    expect(segmentSummaryLabel(seg, true)).toBe(
+      "Thinking… · 2 steps · 3 tool calls · "
+      + "Writing files.");
+    expect(segmentSummaryLabel(seg, false)).toContain("Thought ·");
+    expect(encodePartKinds(parts)).toBe("RTRTT");
+    // Tool-only segment: no reasoning, caller renders drawer direct.
+    expect(summarizeSegmentIndices("TT", [0, 1]).reasoning).toBe(0);
   });
 });

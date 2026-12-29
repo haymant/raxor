@@ -99,6 +99,16 @@ describe("raxor.prefill transient heartbeat", () => {
       .toBe("Connecting to local model…");
     expect(prefillStatusLabel({ detail: "Server detail", phase: "prefill",
       elapsedSecs: 3, turn: 1 })).toBe("Server detail · 3s elapsed");
+    // LI 2026-12-29 duplicate: server detail embedded elapsed
+    // AND structured field appended it again.
+    expect(prefillStatusLabel({ detail:
+      "Connecting to http://127.0.0.1:8888/v1… 0s elapsed",
+      phase: "connecting", elapsedSecs: 0, turn: 69 }))
+      .toBe("Connecting to http://127.0.0.1:8888/v1… · 0s elapsed"
+        + " · turn 69");
+    // Locally ticked display elapsed overrides the frozen value.
+    expect(prefillStatusLabel({ phase: "connecting", elapsedSecs: 0 }, 42))
+      .toBe("Connecting to local model… · 42s elapsed");
   });
   it("only the latest heartbeat shows, only while streaming pre-output", () => {
     const parts = [hb(1), hb(2)];
