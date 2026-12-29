@@ -159,14 +159,20 @@ test("long chat reload: latest page only, scroll-up loads older, lazy details",
       /\/api\/v1\/messages\?conversation_id=/.test(u))).toBe(false);
 
     // Lazy heavy parts: closed tool details + reasoning children
-    // are not mounted on load.
-    await expect(page.locator("details.rx-tool-step").first())
+    // are not mounted on load. Each message's 4 calls fold into a
+    // closed tool group (auto-granted note folded in as badge).
+    await expect(page.locator('[data-slot="tool-group"]').first())
       .toBeVisible();
+    await expect(page.locator("details.rx-tool-step").first())
+      .toBeHidden();
     await expect(page.locator(".rx-tool-detail")).toHaveCount(0);
     await expect(page.locator('[data-slot="reasoning-text"]'))
       .toHaveCount(0);
-    // Opening one tool step mounts only its detail.
+    // Opening one group + one tool step mounts only its detail.
+    await page.locator('[data-slot="tool-group"]').last()
+      .locator("> summary").click();
     const step = page.locator("details.rx-tool-step").last();
+    await expect(step).toBeVisible();
     await step.locator("> summary").click();
     await expect(step.locator(".rx-tool-detail"))
       .toContainText("grep hit line", { timeout: 15_000 });

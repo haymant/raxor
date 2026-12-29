@@ -147,6 +147,147 @@ test("tool group: 24 calls fold closed, expand scrolls, table standalone", async
     path: "../../your_files/raxor-tool-group-expanded-2026-12-29.png" });
 });
 
+test("auto-granted notes fold into tool group, live and reload identical", async ({ page }) => {
+  // LI 2026-12-29 screenshots: live, 24 folded calls + a separate
+  // long auto-granted shield list; after reload, interleaved
+  // notes broke the group into separate rows. Both must now show
+  // one folded group with an auto-granted badge, no shield list.
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await login(page);
+  await page.getByRole("button", { name: "New conversation", exact: true }).click();
+  // Grant first: Always Allow on the same shell command.
+  await page.getByPlaceholder("Send a message…").fill("permission please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByRole("alertdialog", { name: "Approval required" }))
+    .toBeVisible({ timeout: 15_000 });
+  await page.getByRole("button", { name: "Always Allow" }).click();
+  await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
+
+  await page.getByPlaceholder("Send a message…").fill("granted calls please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Granted calls finished."))
+    .toBeVisible({ timeout: 15_000 });
+
+  const assertParity = async (shot: string) => {
+    const group = page.locator('[data-slot="tool-group"]');
+    await expect(group).toHaveCount(1);
+    await expect(group).toHaveAttribute("data-count", "8");
+    await expect(group).toHaveAttribute("data-auto-granted", "8");
+    await expect(group).not.toHaveAttribute("open", "");
+    await expect(group.locator("> summary")).toContainText("8 tool calls");
+    await expect(group.locator("> summary")).toContainText("8 done");
+    await expect(group.locator('[data-slot="auto-granted-badge"]'))
+      .toContainText("8 auto-granted");
+    await expect(group.locator("details.rx-tool-step")).toHaveCount(8);
+    // No separate shield-note list, live or reload.
+    await expect(page.getByText(/auto-granted by policy/)).toHaveCount(0);
+    await expect(page.locator('[data-slot="auto-granted-summary"]'))
+      .toHaveCount(0);
+    await page.screenshot({ path: shot });
+  };
+  await assertParity(
+    "../../your_files/raxor-tool-group-live-parity-2026-12-29.png");
+
+  await page.reload();
+  await expect(page.getByPlaceholder(/Send a message/))
+    .toBeVisible({ timeout: 15_000 });
+  await expect(page.getByText("Granted calls finished."))
+    .toBeVisible({ timeout: 15_000 });
+  await assertParity(
+    "../../your_files/raxor-tool-group-reload-parity-2026-12-29.png");
+});
+
+test("status notices stack into tool group, both part orders identical", async ({ page }) => {
+  // Adaptive prefill notices (raxor.retry) + compaction + auto-
+  // granted notes: live order appends CUSTOM notes after calls,
+  // reload interleaves them. Seed both orders plus a notices-only
+  // message; all must fold with latest notice visible.
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await login(page);
+  const convId = `notices-${Date.now()}`;
+  const headers = { authorization: `Bearer ${token}`,
+    "content-type": "application/json" };
+  await fetch(`${BASE}/api/v1/conversations`, { method: "POST", headers,
+    body: JSON.stringify({ id: convId, title: "Notice stacking" }) });
+  const tool = (i: number) => ({ type: "tool-call",
+    toolCallId: `tc-notice-${i}`, toolName: "bash",
+    args: { title: "bash", kind: "execute", status: "completed",
+      input: { command: `echo ${i}` } },
+    argsText: JSON.stringify({ command: `echo ${i}` }),
+    result: "hello\n" });
+  const auto = { type: "data", name: "raxor.approval.auto_granted",
+    data: { capability: "shell.exec", toolTitle: "bash" } };
+  const adaptive = (secs: number, from: number, to: number) => ({
+    type: "data", name: "raxor.retry", data: { detail:
+      `prefill took ${secs.toFixed(1)}s for ~9000 tokens; adaptive `
+      + `context budget lowers the compaction trigger ${from}% -> ${to}%` } });
+  const notices = [adaptive(88, 50, 40), adaptive(64, 40, 35),
+    { type: "data", name: "raxor.compaction",
+      data: { detail: "Context compacted", summary: "Objective: notices" } }];
+  const tools = [0, 1, 2, 3].map(tool);
+  const messages: Array<[number, string, unknown[]]> = [
+    [1, "user", [{ type: "text", text: "notice stacking probe" }]],
+    // Live order: calls first, CUSTOM notes appended after.
+    [2, "assistant", [...tools, auto, auto, auto, auto, ...notices,
+      { type: "text", text: "Live order done." }]],
+    // Reload order: notes interleaved with calls.
+    [3, "assistant", [notices[0], tools[0], auto, notices[1], tools[1],
+      auto, tools[2], auto, notices[2], tools[3], auto,
+      { type: "text", text: "Reload order done." }]],
+    // Notices only: latest is the summary, expand for history.
+    [4, "assistant", [...notices,
+      { type: "text", text: "Notices only done." }]],
+  ];
+  for (const [seq, role, parts] of messages) {
+    const r = await fetch(`${BASE}/api/v1/messages`, { method: "POST",
+      headers, body: JSON.stringify({ conversation_id: convId, role,
+        sequence: seq, content: { text: `m${seq}` }, parts }) });
+    expect(r.ok).toBe(true);
+  }
+  await page.evaluate((id) =>
+    localStorage.setItem("raxor-conversation", id), convId);
+  await page.reload();
+  await expect(page.getByText("Notices only done."))
+    .toBeVisible({ timeout: 15_000 });
+
+  const groups = page.locator('[data-slot="tool-group"]');
+  await expect(groups).toHaveCount(3);
+  for (const i of [0, 1]) {
+    const group = groups.nth(i);
+    await expect(group).toHaveAttribute("data-count", "4");
+    await expect(group).toHaveAttribute("data-auto-granted", "4");
+    await expect(group).toHaveAttribute("data-notices", "3");
+    await expect(group).not.toHaveAttribute("open", "");
+    await expect(group.locator("> summary")).toContainText("4 tool calls");
+    await expect(group.locator("> summary")).toContainText("4 done");
+    await expect(group.locator('[data-slot="auto-granted-badge"]'))
+      .toContainText("4 auto-granted");
+    await expect(group.locator('[data-slot="notices-badge"]'))
+      .toContainText("3 notices");
+    await expect(page.locator('[data-slot="latest-notice"]').nth(i))
+      .toBeVisible();
+    await expect(page.locator('[data-slot="latest-notice"]').nth(i))
+      .toContainText("Context compacted");
+    // Notice history is inside the drawer, not a visible list.
+    await expect(group.getByText(/prefill took 88/)).toBeHidden();
+  }
+  const noticesOnly = groups.nth(2);
+  await expect(noticesOnly).toHaveAttribute("data-count", "0");
+  await expect(noticesOnly).toHaveAttribute("data-notices", "3");
+  await expect(noticesOnly.locator("> summary"))
+    .toContainText("Context compacted");
+  await expect(noticesOnly.locator('[data-slot="notices-badge"]'))
+    .toContainText("3 notices");
+  await page.screenshot({
+    path: "../../your_files/raxor-notice-group-parity-2026-12-29.png" });
+  // Expand: full notice history in order.
+  await noticesOnly.locator("> summary").click();
+  await expect(noticesOnly.getByText(/prefill took 88/)).toBeVisible();
+  await expect(noticesOnly.getByText(/prefill took 64/)).toBeVisible();
+  await expect(noticesOnly.getByText("Context compacted").last())
+    .toBeVisible();
+});
+
 test("approval card: Allow Once resumes the run", async ({ page }) => {
   await login(page);
   await page.getByPlaceholder("Send a message…").fill("permission please");

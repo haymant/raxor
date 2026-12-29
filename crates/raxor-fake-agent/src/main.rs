@@ -852,6 +852,61 @@ fn main() {
                             }
                         }
                     }
+                } else if text.contains("granted calls") {
+                    // Live/reload parity fixture (LI 2026-12-29):
+                    // 8 shell calls, each gated by request_permission
+                    // for the same command, so a prior Always-Allow
+                    // grant auto-grants every one and the server
+                    // emits an auto_granted note per call. Live the
+                    // notes must fold into the tool group badge;
+                    // after reload the persisted interleaved parts
+                    // must render the identical group.
+                    for i in 0..8 {
+                        let tc = format!("tc-grant-{i}");
+                        update(
+                            &mut out,
+                            &session,
+                            json!({"sessionUpdate":"tool_call",
+                            "toolCallId":tc,"title":"bash","kind":"execute",
+                            "status":"pending",
+                            "rawInput":{"command":"echo hello"}}),
+                        );
+                        send(
+                            &mut out,
+                            &json!({"jsonrpc":"2.0","id":format!("perm-grant-{i}"),
+                            "method":"session/request_permission",
+                            "params":{"sessionId":session,
+                                "toolCall":{"toolCallId":tc,"title":"bash",
+                                    "kind":"execute","status":"pending",
+                                    "rawInput":{"command":"echo hello"}},
+                                "options":[
+                                    {"optionId":"allow_once","name":"Allow once","kind":"allow_once"},
+                                    {"optionId":"allow_always","name":"Always allow","kind":"allow_always"},
+                                    {"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}),
+                        );
+                        let mut approved = false;
+                        for resp_line in lines.by_ref() {
+                            let Ok(resp_line) = resp_line else { break };
+                            if let Ok(resp) = serde_json::from_str::<Value>(&resp_line) {
+                                if resp["id"] == format!("perm-grant-{i}") {
+                                    approved = resp["result"]["outcome"]["optionId"]
+                                        .as_str()
+                                        .is_some_and(|o| o.starts_with("allow"));
+                                    break;
+                                }
+                            }
+                        }
+                        update(
+                            &mut out,
+                            &session,
+                            json!({"sessionUpdate":"tool_call_update",
+                            "toolCallId":tc,
+                            "status": if approved {"completed"} else {"failed"},
+                            "content":[{"type":"content","content":
+                                {"type":"text","text":"hello\n"}}]}),
+                        );
+                    }
+                    chunk(&mut out, &session, "Granted calls finished.");
                 } else if text.contains("permission") || outside {
                     // Ask permission and block for the client's response.
                     send(

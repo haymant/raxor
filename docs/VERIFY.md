@@ -1429,3 +1429,20 @@ Context ring: edit an LLM profile setting both Context window and
 Effective window to 128000, save, click the ring — breakdown must
 read `128,000 tokens`, limit from memory-aware effective window,
 never the previous run's 64,000.
+
+Auto-granted parity (LI 2026-12-29): approve a shell command with
+Always Allow, then run a prompt with many auto-granted shell
+calls (fake: `permission please` → Always Allow, then
+`granted calls please`). Live and after reload the calls must
+render identically: one closed tool-group drawer with an
+"N auto-granted" badge, no separate shield-note list, and no
+interleaved note rows breaking the group. Requested/decided
+approval notes stay visible; full auto-granted notes remain in
+Session activity. Status notices stack the same way: adaptive
+prefill notices (`prefill took … trigger 50% -> 40%`), provider
+retries and compaction fold into the adjacent tool group as an
+"N notices" badge with the latest notice visible under the
+summary; expanding shows the notice history. A notices-only
+segment is a closed group summarised by its latest notice.
+Transient prefill heartbeats stay a single latest line while
+running and are never persisted.

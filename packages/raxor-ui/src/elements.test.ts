@@ -345,7 +345,11 @@ describe("effective window ring", () => {
   });
 });
 
-import { humanToolLabel, toolGroupAttention } from "./elements";
+import {
+  encodeNoticeLabels, encodePartKinds, humanToolLabel,
+  isAutoGrantedApprovalPart, isStatusNoticePart,
+  summarizeToolGroupIndices, toolGroupAttention, toolGroupPath,
+} from "./elements";
 describe("tool group labels + auto-open (LI 2026-12-29)", () => {
   it("plain-English tensed labels, human title wins", () => {
     expect(humanToolLabel({ toolName: "fetch_user_db_v2", status: "running" }))
@@ -371,5 +375,61 @@ describe("tool group labels + auto-open (LI 2026-12-29)", () => {
     expect(toolGroupAttention({ complete: 9 }, { type: "complete" })).toBe(false);
     expect(toolGroupAttention({ incomplete: 1 },
       { type: "incomplete", reason: "cancelled" })).toBe(false);
+  });
+  it("auto-granted notes fold into group-tool, live and reload alike", () => {
+    const tool = { type: "tool-call", toolName: "bash" };
+    const note = { type: "data", name: "raxor.approval.auto_granted",
+      data: { capability: "shell.exec", toolTitle: "bash" } };
+    // Live order (notes appended after calls) and reload order
+    // (notes interleaved) must summarise identically.
+    const live = [tool, tool, tool, tool, note, note, note, note];
+    const reload = [note, tool, note, tool, note, tool, note, tool];
+    for (const parts of [live, reload]) {
+      expect(parts.map((p) => toolGroupPath(p,
+        p.type === "tool-call" ? ["group-tool"] : [])))
+        .toEqual(parts.map(() => ["group-tool"]));
+      expect(summarizeToolGroupIndices(encodePartKinds(parts),
+        parts.map((_, i) => i)))
+        .toMatchObject({ tools: 4, autoGranted: 4, notices: 0 });
+    }
+    // Human decision points stay standalone segment boundaries.
+    for (const name of ["raxor.approval.requested",
+      "raxor.approval.decided"]) {
+      const part = { type: "data", name };
+      expect(isAutoGrantedApprovalPart(part)).toBe(false);
+      expect(toolGroupPath(part, [])).toEqual([]);
+    }
+    expect(isAutoGrantedApprovalPart(note)).toBe(true);
+    expect(encodePartKinds([tool, note, { type: "text" }])).toBe("TA.");
+    expect(summarizeToolGroupIndices("", [0, 1]))
+      .toMatchObject({ tools: 2, autoGranted: 0 });
+    // Status notices (adaptive prefill / compaction) + transient
+    // prefill heartbeats fold the same way, latest notice wins
+    // the summary, in live (appended) and reload (interleaved)
+    // order alike.
+    const adaptive = { type: "data", name: "raxor.retry", data: {
+      detail: "prefill took 88.0s; trigger 50% -> 40%" } };
+    const compacted = { type: "data", name: "raxor.compaction",
+      data: { detail: "Context compacted" } };
+    const heartbeat = { type: "data", name: "raxor.prefill",
+      data: { phase: "prefill" } };
+    const liveN = [tool, tool, adaptive, compacted, heartbeat];
+    const reloadN = [adaptive, tool, heartbeat, compacted, tool];
+    for (const parts of [liveN, reloadN]) {
+      expect(parts.map((p) => toolGroupPath(p,
+        p.type === "tool-call" ? ["group-tool"] : [])))
+        .toEqual(parts.map(() => ["group-tool"]));
+      const summary = summarizeToolGroupIndices(
+        encodePartKinds(parts), parts.map((_, i) => i),
+        JSON.parse(encodeNoticeLabels(parts)));
+      expect(summary).toMatchObject({ tools: 2, notices: 2,
+        heartbeats: 1 });
+    }
+    expect(summarizeToolGroupIndices(encodePartKinds(reloadN),
+      reloadN.map((_, i) => i),
+      JSON.parse(encodeNoticeLabels(reloadN))).latestNotice)
+      .toBe("Context compacted");
+    expect(isStatusNoticePart(adaptive)).toBe(true);
+    expect(isStatusNoticePart(heartbeat)).toBe(false);
   });
 });

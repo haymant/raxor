@@ -41,6 +41,9 @@ import {
   ReasoningText, RestContext, SessionActivityView, ToolCallGroup, ToolTimelineStep, mergeAcpState, mergeSessionState,
   acpShapeSummary, daySeparatorLabel, formatElapsed, formatMessageTime, sameDay,
   RunsPanel, SessionStatusStrip, SubagentList, UsageTotalsPanel,
+  encodeNoticeLabels, encodePartKinds, isAutoGrantedApprovalPart,
+  summarizeToolGroupIndices,
+  toolGroupPath,
 } from "./elements.js";
 import {
   ApprovalDecisionProvider, ApprovalInterruptCards, ApprovalsQueue,
@@ -301,6 +304,13 @@ function MessageView() {
     branchKey.split("\u0001");
   const parentId = parentIdRaw || null;
   const messageId = useAuiState((st: any) => String(st.message?.id ?? ""));
+  // Tool/auto-granted-note kind per part index, so a folded group
+  // reports call count + auto-granted badge without counting the
+  // folded notes as calls (live/reload parity, LI 2026-12-29).
+  const partKinds = useAuiState((st: any) =>
+    encodePartKinds(st.message?.parts));
+  const noticeLabelsKey = useAuiState((st: any) =>
+    encodeNoticeLabels(st.message?.parts));
   // Transient raxor.prefill heartbeat (local-model KV prefill):
   // CUSTOM events fold into live data parts; show only the latest,
   // only while streaming and before any text/tool output follows.
@@ -382,6 +392,30 @@ function MessageView() {
   const elapsedMs = elapsedRaw ? Number(elapsedRaw) : NaN;
   const timeLabel = at && !Number.isNaN(at.getTime())
     ? formatMessageTime(at) : "";
+  // Grouping: groupPartByType for tool/reasoning/standalone, plus
+  // auto-granted approval notes folded into group-tool so live
+  // (notes appended after calls) and reload (notes interleaved
+  // with calls) render the same drawer + badge, never a second
+  // shield-note list. The base helper's memo fingerprint is
+  // carried over so GroupedParts keeps its tree memo.
+  const baseGroupBy = groupPartByType({
+    reasoning: ["group-reasoning"],
+    // Standalone display: registered standalone/human/
+    // generative tools, plus host display:"standalone"
+    // tools, stay outside the folded group. Delegate
+    // (sub-agent) calls fold separately as tasks.
+    "standalone-tool-call": [],
+    ...Object.fromEntries(Object.keys(standaloneTools ?? {})
+      .map((name) => [`tool-call:${name}`, []])),
+    "tool-call:delegate": ["group-task"],
+    "tool-call": ["group-tool"],
+  } as any);
+  const toolGroupBy = ((part: any, context: any) =>
+    toolGroupPath(part, baseGroupBy(part, context))) as any;
+  const groupByMemoKey = Symbol.for("@assistant-ui/groupBy.memoKey");
+  if ((baseGroupBy as any)[groupByMemoKey] !== undefined)
+    toolGroupBy[groupByMemoKey] =
+      `${(baseGroupBy as any)[groupByMemoKey]}:fold-auto-granted`;
   return (
     <MessagePrimitive.Root className="rx-msg">
       {showDay ? (
@@ -466,20 +500,7 @@ function MessageView() {
       </MessagePrimitive.If>
       <MessagePrimitive.If assistant>
         <div className="rx-bubble rx-bubble-assistant" dir="auto" data-rx-anchor={msgAnchor}>
-          <MessagePrimitive.GroupedParts
-            groupBy={groupPartByType({
-              reasoning: ["group-reasoning"],
-              // Standalone display: registered standalone/human/
-              // generative tools, plus host display:"standalone"
-              // tools, stay outside the folded group. Delegate
-              // (sub-agent) calls fold separately as tasks.
-              "standalone-tool-call": [],
-              ...Object.fromEntries(Object.keys(standaloneTools ?? {})
-                .map((name) => [`tool-call:${name}`, []])),
-              "tool-call:delegate": ["group-task"],
-              "tool-call": ["group-tool"],
-            } as any)}
-          >
+          <MessagePrimitive.GroupedParts groupBy={toolGroupBy}>
             {({ part, children }: any) => {
               switch (part.type) {
                 case "group-reasoning":
@@ -492,14 +513,32 @@ function MessageView() {
                     </ReasoningGroup>
                   );
                 case "group-tool":
-                case "group-task":
+                case "group-task": {
+                  // Indices include folded auto-granted notes;
+                  // count calls and notes separately and take
+                  // the notes back out of the done tally.
+                  let noticeLabels: string[] = [];
+                  try { noticeLabels = JSON.parse(noticeLabelsKey); }
+                  catch { noticeLabels = []; }
+                  const summary = summarizeToolGroupIndices(
+                    partKinds, part.indices, noticeLabels);
+                  const counts = part.counts ? {
+                    ...part.counts,
+                    complete: Math.max(0,
+                      (part.counts.complete ?? 0) - summary.autoGranted
+                      - summary.notices - summary.heartbeats),
+                  } : part.counts;
                   return (
-                    <ToolCallGroup count={part.indices.length}
-                      counts={part.counts} status={part.status}
+                    <ToolCallGroup count={summary.tools}
+                      counts={counts} status={part.status}
+                      autoGranted={summary.autoGranted}
+                      notices={summary.notices}
+                      latestNotice={summary.latestNotice}
                       task={part.type === "group-task"}>
                       {children}
                     </ToolCallGroup>
                   );
+                }
                 case "text":
                   return (
                     <div data-rx-anchor={messageId
@@ -563,6 +602,11 @@ function MessageView() {
                   if (part.name === "raxor.approval.requested"
                       && part.data?.llmTool)
                     return <LlmToolApprovalCard agent={agent} data={part.data} />;
+                  // Auto-granted notes are folded into the tool
+                  // group badge/summary (groupBy above); the leaf
+                  // itself renders nothing. Empty fragment, not
+                  // null, so no registered data UI takes over.
+                  if (isAutoGrantedApprovalPart(part)) return <></>;
                   if (String(part.name ?? "").startsWith("raxor.approval."))
                     return <ApprovalNote name={part.name} data={part.data} />;
                   if (part.name === "raxor.compaction")
@@ -579,7 +623,7 @@ function MessageView() {
                   // Transient prefill heartbeat parts never render
                   // inline (they would stack); the latest one is
                   // shown once below the parts while streaming.
-                  if (part.name === "raxor.prefill") return null;
+                  if (part.name === "raxor.prefill") return <></>;
                   if (part.name === "raxor.steer")
                     return <div className="rx-approval-note rx-steer-applied"
                       role="note" data-slot="steer-note">

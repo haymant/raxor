@@ -501,10 +501,12 @@ body {
 .rx-tool-group-spin { animation: rx-spin 1.1s linear infinite; flex: none; }
 @keyframes rx-spin { to { transform: rotate(360deg); } }
 .rx-tool-badge {
+  display: inline-flex; align-items: center; gap: 4px;
   font-size: var(--rx-text-caption); font-weight: 600; color: var(--rx-muted);
   background: var(--rx-surface); border: 1px solid var(--rx-border);
   border-radius: var(--rx-radius-full, 999px); padding: 1px 8px; flex: none;
 }
+.rx-tool-badge[data-slot="auto-granted-badge"] svg { color: #22c55e; }
 .rx-tool-badge-failed { color: var(--rx-danger); border-color: var(--rx-danger); }
 .rx-tool-badge-action { color: var(--rx-text); border-color: var(--rx-text); }
 .rx-tool-group-body {
@@ -722,6 +724,9 @@ body {
   white-space: pre-wrap; margin: 4px 0 0; font-size: var(--rx-text-xs);
   color: var(--rx-muted);
 }
+/* Latest folded status notice, visible under a closed tool group. */
+.rx-latest-notice { padding-left: 12px; margin-top: -4px; }
+.rx-latest-notice svg { color: var(--rx-muted); }
 /* Session status strip above composer: title/mode/model/context/plan. */
 .rx-session-strip {
   max-width: 48rem; width: calc(100% - 32px); margin: 0 auto 8px;

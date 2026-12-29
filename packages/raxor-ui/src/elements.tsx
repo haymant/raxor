@@ -266,6 +266,106 @@ export function toolGroupAttention(counts: any, status: any): boolean {
     || (status?.type === "incomplete" && status?.reason === "error");
 }
 
+/** Auto-granted approval notes fold INTO the tool group (LI
+ *  2026-12-29 live/reload parity): live, the AG-UI runtime appends
+ *  the CUSTOM notes after the tool calls, so they formed a second
+ *  long list under the folded group; after reload the persisted
+ *  parts interleave note/tool/note/tool, so each note broke the
+ *  group and every call rendered as a separate row. Assigning the
+ *  notes the group-tool path makes both orders coalesce into the
+ *  same drawer, summarised as one auto-granted badge/count instead
+ *  of N shield lines. Requested/decided notes stay standalone:
+ *  a human decision point is a real segment boundary. The full
+ *  notes remain in Session activity / Petri detail (audit). */
+export function isAutoGrantedApprovalPart(part: any): boolean {
+  return part?.type === "data"
+    && part?.name === "raxor.approval.auto_granted";
+}
+
+/** Persisted system/status notices (adaptive-context prefill
+ *  notices ride raxor.retry; compaction likewise) stack the same
+ *  way (LI 2026-12-29): they fold into the adjacent tool group
+ *  as a notices badge with the latest notice visible, expanding
+ *  to the full notice history, instead of a long list live or
+ *  group-breaking rows after reload. Transient raxor.prefill
+ *  heartbeats are grouping glue only: the latest heartbeat line
+ *  renders separately while running and is never persisted, so
+ *  it must not break live grouping either. */
+export function isStatusNoticePart(part: any): boolean {
+  return part?.type === "data"
+    && (part?.name === "raxor.retry"
+      || part?.name === "raxor.compaction");
+}
+export function isPrefillHeartbeatPart(part: any): boolean {
+  return part?.type === "data" && part?.name === "raxor.prefill";
+}
+export function statusNoticeLabel(part: any): string {
+  const detail = part?.data?.detail;
+  if (typeof detail === "string" && detail.trim()) return detail.trim();
+  return part?.name === "raxor.compaction"
+    ? "Context compacted" : "Retrying provider request";
+}
+
+/** Group path for one part: auto-granted notes, status notices
+ *  and prefill heartbeats join group-tool; everything else keeps
+ *  its groupPartByType path. */
+export function toolGroupPath<T extends string>(
+  part: any, basePath: readonly T[],
+): readonly T[] {
+  return isAutoGrantedApprovalPart(part) || isStatusNoticePart(part)
+    || isPrefillHeartbeatPart(part)
+    ? ["group-tool" as T] : basePath;
+}
+
+/** Compact per-part kind signature (T tool-call, A auto-granted
+ *  note, N status notice, P prefill heartbeat, . other) so a
+ *  group can report counts from its indices: GroupedParts counts
+ *  every index, notes included, which would double the
+ *  displayed call count. */
+export function encodePartKinds(parts: readonly any[] | undefined): string {
+  return (parts ?? []).map((part) =>
+    part?.type === "tool-call" ? "T"
+      : isAutoGrantedApprovalPart(part) ? "A"
+      : isStatusNoticePart(part) ? "N"
+      : isPrefillHeartbeatPart(part) ? "P" : ".").join("");
+}
+
+/** Notice labels aligned with part indices ("" elsewhere), so a
+ *  folded group can show its latest notice in the summary. */
+export function encodeNoticeLabels(
+  parts: readonly any[] | undefined,
+): string {
+  return JSON.stringify((parts ?? []).map((part) =>
+    isStatusNoticePart(part) ? statusNoticeLabel(part) : ""));
+}
+
+export function summarizeToolGroupIndices(
+  partKinds: string, indices: readonly number[],
+  noticeLabels?: readonly string[],
+): { tools: number; autoGranted: number; notices: number;
+     heartbeats: number; latestNotice: string } {
+  let tools = 0;
+  let autoGranted = 0;
+  let notices = 0;
+  let heartbeats = 0;
+  let latestNotice = "";
+  for (const index of indices) {
+    if (partKinds[index] === "T") tools += 1;
+    else if (partKinds[index] === "A") autoGranted += 1;
+    else if (partKinds[index] === "N") {
+      notices += 1;
+      if (noticeLabels?.[index]) latestNotice = noticeLabels[index];
+    } else if (partKinds[index] === "P") heartbeats += 1;
+  }
+  // Signature unavailable/misaligned (should not happen): fall
+  // back to counting every index as a call, as before.
+  if (tools === 0 && autoGranted === 0 && notices === 0
+      && heartbeats === 0 && indices.length > 0)
+    return { tools: indices.length, autoGranted: 0, notices: 0,
+      heartbeats: 0, latestNotice: "" };
+  return { tools, autoGranted, notices, heartbeats, latestNotice };
+}
+
 /** ToolGroup / TaskGroup drawer (assistant-ui elements, LI
  *  2026-12-29): consecutive calls fold into one collapsible group,
  *  closed by default, auto-opening only on error / approval.
@@ -273,8 +373,15 @@ export function toolGroupAttention(counts: any, status: any): boolean {
  *  scroll/highlight still finds steps (ancestors auto-open);
  *  per-step detail bodies remain lazy. Expanded body scrolls
  *  internally so 20+ steps never push the composer off-screen. */
-export function ToolCallGroup({ count, counts, status, task, children }: {
+export function ToolCallGroup({ count, counts, status, task,
+  autoGranted = 0, notices = 0, latestNotice = "", children }: {
   count: number; counts?: any; status?: any; task?: boolean;
+  /** Auto-granted approval notes folded into this group. */
+  autoGranted?: number;
+  /** Status notices (adaptive/retry/compaction) folded in. */
+  notices?: number;
+  /** Latest folded notice, visible in the group summary. */
+  latestNotice?: string;
   children: React.ReactNode;
 }) {
   const attention = toolGroupAttention(counts, status);
@@ -285,37 +392,81 @@ export function ToolCallGroup({ count, counts, status, task, children }: {
     prevAttention.current = attention;
   }, [attention]);
   // 1-3 calls stay visible compact rows (workflow runs show their
-  // 2 steps as primary progress); longer lists fold.
-  if (count <= 3)
-    return <div className="rx-tool-timeline" aria-label="Tool timeline">{children}</div>;
+  // 2 steps as primary progress); longer lists fold. Folded
+  // auto-granted notes collapse to ONE summary line here (and to
+  // a badge on the folded drawer below), never one line per call.
+  // A notes-only segment (count 0, e.g. beside a TaskGroup) is
+  // just that line.
+  // A stack of notices folds even beside few/no calls, with the
+  // latest notice as the visible summary (below).
+  if (count <= 3 && notices <= 1)
+    return (
+      <div className="rx-tool-timeline" aria-label="Tool timeline">
+        {children}
+        {autoGranted ? (
+          <div className="rx-approval-note" role="note"
+            data-slot="auto-granted-summary"
+            data-count={autoGranted}>
+            <ShieldCheck size={13} aria-hidden />
+            <span>{autoGranted} auto-granted by policy</span>
+          </div>
+        ) : null}
+      </div>
+    );
   const running = (counts?.running ?? 0) > 0 || status?.type === "running";
   const failed = status?.type === "incomplete" && status?.reason === "error"
     ? Math.max(1, counts?.incomplete ?? 0) : 0;
   const action = counts?.requiresAction ?? 0;
   const noun = task ? "sub-agent tasks" : "tool calls";
+  const noticesOnly = count === 0 && notices > 0;
   return (
+    <div className="rx-tool-group-wrap">
     <details className="rx-tool-group" data-slot={task ? "task-group" : "tool-group"}
-      data-count={count} data-status={running ? "running" : failed ? "failed" : "complete"}
+      data-count={count} data-auto-granted={autoGranted || undefined}
+      data-notices={notices || undefined}
+      data-slot-notices={noticesOnly ? "status-group" : undefined}
+      data-status={running ? "running" : failed ? "failed" : "complete"}
       open={open}
       onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
       <summary className="rx-tool-group-summary"
-        aria-label={`${count} ${noun}${running ? ", running" : ""}${failed ? `, ${failed} failed` : ""}${action ? `, ${action} need approval` : ""}`}>
+        aria-label={`${count} ${noun}${running ? ", running" : ""}${failed ? `, ${failed} failed` : ""}${action ? `, ${action} need approval` : ""}${autoGranted ? `, ${autoGranted} auto-granted by policy` : ""}`}>
         {running
           ? <LoaderCircle className="rx-tool-group-spin" size={14} aria-hidden />
+          : noticesOnly ? <Info size={14} aria-hidden />
           : task ? <Bot size={14} aria-hidden /> : <Wrench size={14} aria-hidden />}
         <span className={running ? "rx-shimmer" : undefined}>
-          {running ? `Running ${count} ${noun}…` : `${count} ${noun}`}
+          {noticesOnly
+            ? (latestNotice || `${notices} status notices`)
+            : running ? `Running ${count} ${noun}…` : `${count} ${noun}`}
         </span>
         {action ? <span className="rx-tool-badge rx-tool-badge-action">{action} need approval</span> : null}
         {failed ? <span className="rx-tool-badge rx-tool-badge-failed">{failed} failed</span> : null}
-        {!running && !failed && !action
+        {!running && !failed && !action && count > 0
           ? <span className="rx-tool-badge">{counts?.complete ?? count} done</span> : null}
+        {autoGranted ? (
+          <span className="rx-tool-badge" data-slot="auto-granted-badge">
+            <ShieldCheck size={12} aria-hidden /> {autoGranted} auto-granted
+          </span>
+        ) : null}
+        {notices ? (
+          <span className="rx-tool-badge" data-slot="notices-badge">
+            {notices} {notices === 1 ? "notice" : "notices"}
+          </span>
+        ) : null}
         <ChevronDown className="rx-tool-chevron" size={14} aria-hidden />
       </summary>
       <div className="rx-tool-group-body">
         <div className="rx-tool-timeline" aria-label="Tool timeline">{children}</div>
       </div>
     </details>
+    {!noticesOnly && latestNotice ? (
+      <div className="rx-approval-note rx-latest-notice" role="note"
+        data-slot="latest-notice">
+        <Info size={13} aria-hidden />
+        <span>{latestNotice}</span>
+      </div>
+    ) : null}
+    </div>
   );
 }
 
