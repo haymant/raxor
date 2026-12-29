@@ -96,6 +96,24 @@ describe("LLM health", () => {
       .toEqual({ tokens: 64000, source: "default" });
     expect(resolveContextWindow(null, null))
       .toEqual({ tokens: 64000, source: "default" });
+    // LI 2026-12-29: both windows 128k must ring at 128k, not 64k.
+    expect(resolveContextWindow({ llm_preset: "omlx",
+      llm_tools_json: { context_window_tokens: 128000,
+        effective_context_window_tokens: 128000 } }, null))
+      .toEqual({ tokens: 128000, source: "effective" });
+    // Effective clamps to configured; local default caps advertised.
+    expect(resolveContextWindow({ llm_preset: "omlx",
+      llm_tools_json: { context_window_tokens: 1000000 } }, null))
+      .toEqual({ tokens: 65536, source: "effective" });
+    expect(resolveContextWindow({ llm_preset: "generic",
+      llm_tools_json: { context_window_tokens: 128000,
+        effective_context_window_tokens: 256000 } }, null))
+      .toEqual({ tokens: 128000, source: "effective" });
+    // String-stored tools JSON (TEXT column) parses the same.
+    expect(resolveContextWindow({ llm_preset: "omlx",
+      llm_tools_json: JSON.stringify({ context_window_tokens: 128000,
+        effective_context_window_tokens: 128000 }) }, null).tokens)
+      .toBe(128000);
   });
 });
 

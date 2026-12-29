@@ -38,7 +38,7 @@ import {
   AcpSeedContext, AgentStatusPill, ApprovalNote, ArtifactsPanel, CommandPalette,
   ContextRing, DataPartView, DraftRestore, FeedbackDialogButton,
   GrantsPanel, ModeConfigSelects, NoticeToasts, PlanList, QuoteToolbar,
-  ReasoningText, RestContext, SessionActivityView, ToolTimelineStep, mergeAcpState, mergeSessionState,
+  ReasoningText, RestContext, SessionActivityView, ToolCallGroup, ToolTimelineStep, mergeAcpState, mergeSessionState,
   acpShapeSummary, daySeparatorLabel, formatElapsed, formatMessageTime, sameDay,
   RunsPanel, SessionStatusStrip, SubagentList, UsageTotalsPanel,
 } from "./elements.js";
@@ -232,7 +232,11 @@ function MoreActions() {
   );
 }
 
-const MessageCtx = React.createContext<{ agent: RaxorHttpAgent; conversationId: string } | null>(null);
+const MessageCtx = React.createContext<{
+  agent: RaxorHttpAgent; conversationId: string;
+  /** Host tools kept outside the folded tool group. */
+  standaloneTools?: Record<string, RaxorFrontendTool>;
+} | null>(null);
 
 /** Reasoning group: shimmer + open while THIS message streams,
  *  collapsed otherwise, children mounted only once opened.
@@ -270,7 +274,7 @@ function ReasoningGroup({ streaming, children }: {
   );
 }
 function MessageView() {
-  const { agent, conversationId } = React.useContext(MessageCtx)!;
+  const { agent, conversationId, standaloneTools } = React.useContext(MessageCtx)!;
   const aui = useAui();
   const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
   const isLast = useAuiState((st: any) => {
@@ -465,8 +469,16 @@ function MessageView() {
           <MessagePrimitive.GroupedParts
             groupBy={groupPartByType({
               reasoning: ["group-reasoning"],
+              // Standalone display: registered standalone/human/
+              // generative tools, plus host display:"standalone"
+              // tools, stay outside the folded group. Delegate
+              // (sub-agent) calls fold separately as tasks.
+              "standalone-tool-call": [],
+              ...Object.fromEntries(Object.keys(standaloneTools ?? {})
+                .map((name) => [`tool-call:${name}`, []])),
+              "tool-call:delegate": ["group-task"],
               "tool-call": ["group-tool"],
-            })}
+            } as any)}
           >
             {({ part, children }: any) => {
               switch (part.type) {
@@ -480,15 +492,13 @@ function MessageView() {
                     </ReasoningGroup>
                   );
                 case "group-tool":
+                case "group-task":
                   return (
-                    <div className="rx-tool-timeline" aria-label="Tool timeline">
-                      {part.indices.length > 1 ? (
-                        <div className="rx-tool-timeline-head">
-                          {part.indices.length} steps
-                        </div>
-                      ) : null}
+                    <ToolCallGroup count={part.indices.length}
+                      counts={part.counts} status={part.status}
+                      task={part.type === "group-task"}>
                       {children}
-                    </div>
+                    </ToolCallGroup>
                   );
                 case "text":
                   return (
@@ -508,7 +518,25 @@ function MessageView() {
                   // Legacy history: pre-fix CUSTOM acp.session_update
                   // parts must never render (spec-sheet spam).
                   if (String(part.toolName ?? "").startsWith("acp.")) return null;
-                  return part.toolUI ?? (
+                  if (part.toolUI) return part.toolUI;
+                  const hostTool = standaloneTools?.[String(part.toolName ?? "")];
+                  if (hostTool?.render) {
+                    let hostArgs = part.args;
+                    if (!hostArgs && part.argsText) {
+                      try { hostArgs = JSON.parse(part.argsText); }
+                      catch { hostArgs = undefined; }
+                    }
+                    return (
+                      <div className="rx-tool-standalone"
+                        data-slot="tool-standalone"
+                        data-rx-anchor={messageId && part.toolCallId
+                          ? `tool:${messageId}:${part.toolCallId}` : undefined}>
+                        {hostTool.render({ args: hostArgs,
+                          result: part.result, status: part.status })}
+                      </div>
+                    );
+                  }
+                  return (
                     <ToolTimelineStep {...part}
                       anchor={messageId && part.toolCallId
                         ? `tool:${messageId}:${part.toolCallId}` : undefined} />
@@ -1722,7 +1750,10 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             conversationId={ctx.conversationId}
             storeRef={historyStoreRef}
             page={historyPage} setPage={setHistoryPage} />
-          <MessageCtx.Provider value={{ agent, conversationId: ctx.conversationId }}>
+          <MessageCtx.Provider value={{ agent, conversationId: ctx.conversationId,
+            standaloneTools: Object.fromEntries((ctx.frontendTools ?? [])
+              .filter((t) => t.display === "standalone" || t.render)
+              .map((t) => [t.name, t])) }}>
             <ThreadPrimitive.Messages components={{ Message: MessageView }} />
           </MessageCtx.Provider>
           <PlanList />
@@ -1935,14 +1966,18 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                 onSetConfig={(id, v) => void setConfig(id, v)} />
             )}
             <span className="rx-composer-spacer" />
-            <ContextRing limit={contextWindow?.tokens}
+            <ContextRing
+              limit={contextWindow && contextWindow.source !== "default"
+                ? contextWindow.tokens : undefined}
               conversationId={ctx.conversationId}
               limitSource={contextWindow
                 ? contextWindow.source === "profile"
                   ? "profile context_window_tokens"
-                  : contextWindow.source === "provider"
-                    ? "provider model metadata"
-                    : "server default (set context_window_tokens on the profile)"
+                  : contextWindow.source === "effective"
+                    ? "memory-aware effective window"
+                    : contextWindow.source === "provider"
+                      ? "provider model metadata"
+                      : "server default (set context_window_tokens on the profile)"
                 : undefined} />
             <ComposerPrimitive.Dictate
               className="rx-icon-btn" aria-label="Dictate" title="Dictate (browser speech recognition)">

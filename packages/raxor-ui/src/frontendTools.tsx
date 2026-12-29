@@ -30,6 +30,10 @@ export interface RaxorFrontendTool {
   /** Mutating tools ask the user to confirm before executing. */
   mutating?: boolean;
   handler: (args: any) => unknown | Promise<unknown>;
+  /** "standalone" keeps charts/tables/approval-style results
+   *  outside the folded tool group (assistant-ui display opt-in);
+   *  a custom render implies standalone. Default inline/folded. */
+  display?: "standalone" | "inline";
   /** Optional custom renderer for the tool-call part. */
   render?: (props: { args: any; result?: any; status?: any }) => React.ReactNode;
 }

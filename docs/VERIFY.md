@@ -1414,3 +1414,18 @@ update.
 - Reload mid-run: server coalesces replay batch (merged text/reasoning/tool-arg deltas, latest state/heartbeat only) — latest history paints, UI should not stuck re-rendering every delta.
 - Local model studying via bash cat/grep: readonly bash now counts toward read-streak nudge and digest cache (approval effect unchanged). L3: rerun dashboard prompt; expect nudge at 12 readonly calls and digest stubs on identical re-reads.
 - Assessment from chat.log/omlx.log: prefix cache reuse now high (e.g. 22528/24809), decode ~27-30 tok/s; remaining cost is model behavior (36 read steps, no writes, max_tokens=16384) and prompt growth to ~37k with throttle predicted >10GB. Not good enough yet: write-checkpoint enforcement and smaller compaction summaries are next candidates.
+
+## Tool group folding + context ring 128k (2026-12-29, L7)
+
+Fake agent prompt `many tools please`: 24 consecutive tool calls
+fold into one closed "24 tool calls · 24 done" drawer; expanding
+shows plain-English one-line rows in an internally scrolling body;
+the generative table stays standalone; 3 sub-agents fold into a
+closed TaskGroup with approvals standalone below it. Single tool
+calls stay one line; groups auto-open only on error/approval.
+Stop remains in the composer while running.
+
+Context ring: edit an LLM profile setting both Context window and
+Effective window to 128000, save, click the ring — breakdown must
+read `128,000 tokens`, limit from memory-aware effective window,
+never the previous run's 64,000.

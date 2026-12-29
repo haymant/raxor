@@ -323,11 +323,53 @@ describe("grants dialog scope/pattern/expiry", () => {
 });
 
 describe("effective window ring", () => {
-  it("server effective limit wins over advertised 1M", () => {
+  it("live effective limit wins when no explicit profile limit", () => {
     expect(resolveContextRing({
-      limit: 1_000_000, estimatedTokens: 53000,
+      estimatedTokens: 53000,
       live: { tokens: 53000, limitTokens: 65536, triggerTokens: 31744,
         source: "provider_reported", turn: 9 },
     })).toMatchObject({ tokens: 53000, limit: 65536, trigger: 31744 });
+  });
+  it("explicit profile limit wins over stale live limit (LI 2026-12-29)", () => {
+    // Both windows edited to 128k after a run whose live state
+    // still carries limitTokens 64000: ring must show 128k.
+    expect(resolveContextRing({
+      limit: 128000, estimatedTokens: 1000,
+      live: { tokens: 53000, limitTokens: 64000,
+        source: "provider_reported", turn: 9 },
+    })).toMatchObject({ tokens: 53000, limit: 128000 });
+    expect(resolveContextRing({
+      limit: 128000, estimatedTokens: 1000,
+      persisted: { tokens: 53000, source: "provider_reported" },
+    })).toMatchObject({ tokens: 53000, limit: 128000 });
+  });
+});
+
+import { humanToolLabel, toolGroupAttention } from "./elements";
+describe("tool group labels + auto-open (LI 2026-12-29)", () => {
+  it("plain-English tensed labels, human title wins", () => {
+    expect(humanToolLabel({ toolName: "fetch_user_db_v2", status: "running" }))
+      .toBe("Searching records");
+    expect(humanToolLabel({ toolName: "fetch_user_db_v2", status: "complete" }))
+      .toBe("Searched records");
+    expect(humanToolLabel({ toolName: "grep", status: "running" }))
+      .toBe("Searching code");
+    expect(humanToolLabel({ toolName: "bash", status: "complete" }))
+      .toBe("Ran command");
+    expect(humanToolLabel({ toolName: "delegate", status: "running" }))
+      .toBe("Delegating sub-task");
+    expect(humanToolLabel({ toolName: "read", title: "Read README.md",
+      status: "complete" })).toBe("Read README.md");
+    expect(humanToolLabel({ toolName: "validate_schema", status: "running" }))
+      .toBe("Validating schema");
+  });
+  it("auto-open only on error or approval", () => {
+    expect(toolGroupAttention({ requiresAction: 1 }, { type: "running" })).toBe(true);
+    expect(toolGroupAttention({ incomplete: 1 },
+      { type: "incomplete", reason: "error" })).toBe(true);
+    expect(toolGroupAttention({ running: 3 }, { type: "running" })).toBe(false);
+    expect(toolGroupAttention({ complete: 9 }, { type: "complete" })).toBe(false);
+    expect(toolGroupAttention({ incomplete: 1 },
+      { type: "incomplete", reason: "cancelled" })).toBe(false);
   });
 });

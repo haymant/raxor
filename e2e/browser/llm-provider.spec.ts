@@ -852,6 +852,57 @@ test("context ring uses provider metadata; malformed tool call recovered",
     });
   });
 
+test("context ring: both windows edited to 128k in UI, ring shows 128k",
+  async ({ page }) => {
+    // LI 2026-12-29: context_window + effective both 128k, ring
+    // stuck at 64,000. Create at defaults, edit via profile UI.
+    const created = await fetch(BASE + "/api/v1/profiles", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`,
+        "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "llm-ring128-e2e", name: "Fake LLM ring 128k",
+        executor_kind: "llm", agent_id: "", llm_preset: "omlx",
+        llm_base_url: providerBaseUrl, llm_model: MODEL,
+        approval_policy_id: "default",
+        llm_tools_json: { enabled: true, builtin: ["read"],
+          mcp_servers: [] },
+      }),
+    });
+    expect(created.ok).toBeTruthy();
+    await page.goto("/");
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toBeVisible();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+    const dlg = await openDialog(page, "ACP service");
+    await dlg.getByLabel("Profile", { exact: true })
+      .selectOption("llm-ring128-e2e");
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+    const agentDlg = await openDialog(page, "Agent");
+    await agentDlg.getByLabel("LLM context window tokens")
+      .fill("128000");
+    await agentDlg.getByLabel("LLM effective context window tokens")
+      .fill("128000");
+    await agentDlg.getByRole("button",
+      { name: "Save profile (new revision)" }).click();
+    await expect(agentDlg.getByText(/Profile saved as revision/))
+      .toBeVisible({ timeout: 15_000 });
+    await page.getByRole("button", { name: "Close Agent", exact: true })
+      .click();
+    const ring = page.locator('[data-slot="context-display"] button');
+    await ring.click();
+    const breakdown = page.locator(".rx-context-breakdown");
+    await expect(breakdown).toContainText("128,000", { timeout: 15_000 });
+    await expect(breakdown).toContainText("effective window");
+    await expect(breakdown).not.toContainText("64,000");
+    await page.screenshot({
+      path: join(root, "../your_files/raxor-context-ring-128k-2026-12-29.png"),
+    });
+  });
+
 test("slow local prefill: transient heartbeat status, then reply",
   async ({ page }) => {
     // oMLX preset + explicit local-mode knobs via API: 1s heartbeat

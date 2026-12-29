@@ -2952,7 +2952,19 @@ fn translate_update_inner(upd: &Value, message_id: &str, st: &mut UpdateState) -
         "compaction_update" | "compaction_summary_chunk" => {
             ev.push(state_delta("/acp/compaction", upd.clone()))
         }
-        "subagent_update" => ev.push(state_delta("/acp/subagentUpdate", upd.clone())),
+        "subagent_update" => {
+            ev.push(state_delta("/acp/subagentUpdate", upd.clone()));
+            // Per-id map delta: sibling sub-agents must survive
+            // STATE_DELTA coalescing (same-path supersede) so the
+            // UI can fold them into one TaskGroup (LI 2026-12-29).
+            if let Some(id) = upd["sessionId"].as_str().filter(|id| !id.is_empty()) {
+                let escaped = id.replace('~', "~0").replace('/', "~1");
+                ev.push(state_delta(
+                    &format!("/acp/subagents/{escaped}"),
+                    upd.clone(),
+                ));
+            }
+        }
         "session_message" | "session_message_chunk" => {
             ev.push(state_delta("/acp/sessionMessage", upd.clone()))
         }
@@ -5800,6 +5812,10 @@ pub async fn ag_ui(
     let mut acp_snapshot = folded["acp"].clone();
     if !acp_snapshot.is_object() {
         acp_snapshot = json!({});
+    }
+    if !acp_snapshot["subagents"].is_object() {
+        // Per-id /acp/subagents/<id> deltas need the parent map.
+        acp_snapshot["subagents"] = json!({});
     }
     acp_snapshot["branch"] = json!({
         "branchId": branch.branch_id,

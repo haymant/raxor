@@ -189,7 +189,7 @@ Draft restore (per-conversation, silent), agent-status pill + thinking/typing do
 | [Attachment](https://www.assistant-ui.com/elements/attachment) | §8 | used | exploit now (already) | thumb/name/remove; page 429 |
 | [Follow-up suggestions](https://www.assistant-ui.com/elements/follow-up-suggestions) | §14 (proposed §3.5) | partial: static chips | exploit now (already) | static suggestions; generated follow-ups deferred; page 429 |
 | [Tool fallback](https://www.assistant-ui.com/elements/tool-fallback) | §5 | used (own view) | exploit now (already) | no elapsed timer/receipt states |
-| [Tool group](https://www.assistant-ui.com/elements/tool-group) | §5 | used | exploit now (already) | details group; no failed/interrupted counts in label |
+| [Tool group](https://www.assistant-ui.com/elements/tool-group) | §5 | used | done 2026-12-29 | GroupedParts fold consecutive calls closed by default, count/done/failed/approval badges, auto-open error/approval only, internal scroll; standalone display for generative/host tools, delegate + sub-agents as TaskGroup, plain-English labels |
 | [Quote](https://www.assistant-ui.com/elements/quote) | §14 | absent→added | implemented this pass | selection toolbar Quote primitive wired |
 | [Sources](https://www.assistant-ui.com/elements/sources) | none | absent | defer | source chips when bridge emits source parts |
 | [Image](https://www.assistant-ui.com/elements/image) | §8 | partial | exploit now (already) | img part renders; no fullscreen zoom/actions |

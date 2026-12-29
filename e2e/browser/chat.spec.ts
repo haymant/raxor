@@ -107,6 +107,46 @@ test("chat UI streams agent text and tool call", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Attach file" })).toBeVisible();
 });
 
+test("tool group: 24 calls fold closed, expand scrolls, table standalone", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await login(page);
+  await page.getByPlaceholder("Send a message…").fill("many tools please");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Many tools finished.")).toBeVisible({ timeout: 15_000 });
+  const group = page.locator('[data-slot="tool-group"]');
+  await expect(group).toHaveCount(1);
+  await expect(group).toHaveAttribute("data-count", "24");
+  await expect(group).not.toHaveAttribute("open", "");
+  await expect(group.locator("> summary")).toContainText("24 tool calls");
+  await expect(group.locator("> summary")).toContainText("24 done");
+  const steps = group.locator("details.rx-tool-step");
+  await expect(steps).toHaveCount(24);
+  await expect(steps.first()).toBeHidden();
+  // Standalone generative table + folded TaskGroup stay readable.
+  await expect(page.getByText("Standalone result")).toBeVisible();
+  const tasks = page.locator('[data-slot="task-group"]');
+  await expect(tasks).toHaveCount(1);
+  await expect(tasks).not.toHaveAttribute("open", "");
+  await expect(tasks.locator("> summary")).toContainText("3 sub-agents");
+  await page.screenshot({
+    path: "../../your_files/raxor-tool-group-2026-12-29.png" });
+  // Expand: plain-English labels, internal scroll caps height.
+  await group.locator("> summary").click();
+  await expect(steps.first()).toBeVisible();
+  await expect(steps.first()).toContainText("Searched records");
+  await expect(steps.nth(1)).toContainText("Searched code");
+  const body = group.locator(".rx-tool-group-body");
+  const dims = await body.evaluate((el) => ({
+    client: el.clientHeight, scroll: el.scrollHeight,
+    overflowY: getComputedStyle(el).overflowY,
+  }));
+  expect(dims.overflowY).toBe("auto");
+  expect(dims.client).toBeLessThanOrEqual(340);
+  expect(dims.scroll).toBeGreaterThan(dims.client);
+  await page.screenshot({
+    path: "../../your_files/raxor-tool-group-expanded-2026-12-29.png" });
+});
+
 test("approval card: Allow Once resumes the run", async ({ page }) => {
   await login(page);
   await page.getByPlaceholder("Send a message…").fill("permission please");
@@ -1710,14 +1750,15 @@ test("A6: approvals queue across conversations resumes only decided run", async 
   await expect(page.getByText(/Permission granted/)).toBeVisible({ timeout: 15_000 });
 });
 
-test("A7: subagent approval answered in task card, not duplicated", async ({ page }) => {
+test("A7: subagent approval standalone by task card, not duplicated", async ({ page }) => {
   await login(page);
   await page.getByPlaceholder(/Send a message/)
     .fill("subagent permission please");
   await page.getByRole("button", { name: "Send" }).click();
   const taskCard = page.locator('[data-slot="task-card"]');
   await expect(taskCard).toBeVisible({ timeout: 15_000 });
-  const inCard = taskCard.locator('[data-slot="subagent-approval"]');
+  const inCard = page.getByLabel("Subagents")
+    .locator('[data-slot="subagent-approval"]');
   await expect(inCard.getByRole("alertdialog", { name: "Approval required" }))
     .toBeVisible({ timeout: 15_000 });
   // Exactly one approval card on the page (no main-thread duplicate).

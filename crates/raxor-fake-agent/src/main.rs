@@ -475,7 +475,11 @@ fn main() {
                 let parallel = text.contains("parallel");
                 let frontend_result = text.starts_with("[frontend tool result]");
                 let frontend_call = text.contains("frontend") && !frontend_result;
-                if text.contains("tool") && !frontend_call && !frontend_result {
+                if text.contains("tool")
+                    && !text.contains("many tools")
+                    && !frontend_call
+                    && !frontend_result
+                {
                     // Plan + notice + subagent + thought + tool all arrive
                     // BEFORE any agent_message_chunk: the client must
                     // initialize the assistant container for early events.
@@ -913,6 +917,62 @@ fn main() {
                             "Permission denied; skipped."
                         },
                     );
+                } else if text.contains("many tools") {
+                    // ToolGroup fixture (LI 2026-12-29): 24 consecutive
+                    // calls fold into one drawer; sub-agents fold as a
+                    // TaskGroup; the generative table stays standalone.
+                    for i in 1..=3 {
+                        update(
+                            &mut out,
+                            &session,
+                            json!({"sessionUpdate":"subagent_update",
+                            "sessionId":format!("fake-many-{i}"),
+                            "title":format!("Helper {i}"),
+                            "description":"Parallel scan",
+                            "state":{"status":"completed"}}),
+                        );
+                    }
+                    let names = [
+                        "fetch_user_db_v2",
+                        "grep",
+                        "read",
+                        "bash",
+                        "glob",
+                        "edit",
+                        "validate_schema",
+                        "search",
+                    ];
+                    for i in 0..24 {
+                        let name = names[i % names.len()];
+                        update(
+                            &mut out,
+                            &session,
+                            json!({"sessionUpdate":"tool_call",
+                            "toolCallId":format!("tc-many-{i}"),
+                            "name":name,"title":name,
+                            "kind": if name == "bash" { "execute" }
+                                else if name == "edit" { "edit" }
+                                else if name == "grep" || name == "search" { "search" }
+                                else { "read" },
+                            "status":"completed",
+                            "rawInput":{"path":format!("src/file-{i}.rs"),
+                                "command":format!("check {i}"),
+                                "query":format!("symbol-{i}")},
+                            "content":[{"type":"content","content":
+                                {"type":"text","text":format!("result {i}\n")}}]}),
+                        );
+                    }
+                    update(
+                        &mut out,
+                        &session,
+                        json!({"sessionUpdate":"raxor_data_part",
+                        "name":"raxor.generative",
+                        "data":{"version":1,"kind":"table",
+                            "title":"Standalone result",
+                            "columns":["Metric","Value"],
+                            "rows":[["Files scanned",24],["Failures",0]]}}),
+                    );
+                    chunk(&mut out, &session, "Many tools finished.");
                 } else if text.contains("tool") {
                     update(
                         &mut out,

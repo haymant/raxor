@@ -286,15 +286,52 @@ export function profileContextWindowTokens(profile: any): number | null {
   return Number.isFinite(n) && n >= 1024 ? Math.floor(n) : null;
 }
 
-export type ContextWindowSource = "profile" | "provider" | "default";
+export type ContextWindowSource =
+  "profile" | "effective" | "provider" | "default";
 
-/** Context-ring limit resolution: explicit profile value wins,
- *  then provider model metadata (e.g. oMLX "context": 65536),
- *  then the server default. Never a hardcoded 128k. */
+function profileTools(profile: any): any {
+  let tools: any = profile?.llm_tools_json;
+  if (typeof tools === "string") {
+    try { tools = JSON.parse(tools); } catch { tools = null; }
+  }
+  return tools;
+}
+
+/** Context-ring limit resolution, mirroring the server's
+ *  effective-window calculation (llm_tools.rs): configured window
+ *  is explicit profile context_window_tokens, else provider model
+ *  metadata (oMLX "context": 65536), else the 64k server default;
+ *  the ring limit is then the memory-aware effective window —
+ *  explicit effective_context_window_tokens, else KV budget
+ *  derived, else the local-mode default — clamped to configured.
+ *  LI 2026-12-29: both windows set to 128k still showed 64,000
+ *  because the client ignored the effective window and a stale
+ *  live limit overrode the profile. */
 export function resolveContextWindow(
   profile: any, providerTokens?: number | null,
 ): { tokens: number; source: ContextWindowSource } {
   const fromProfile = profileContextWindowTokens(profile);
+  const configured = fromProfile
+    ?? (providerTokens && providerTokens >= 1024
+      ? Math.floor(providerTokens) : DEFAULT_CONTEXT_WINDOW_TOKENS);
+  const tools = profileTools(profile);
+  const explicit = Number(tools?.effective_context_window_tokens);
+  const budgetGb = Number(tools?.local_memory_budget_gb);
+  const kvKb = Number(tools?.kv_kb_per_token);
+  const derived = budgetGb > 0 && kvKb > 0
+    ? Math.floor((budgetGb * 1024 * 1024) / kvKb) : null;
+  const localMode = typeof tools?.local_mode === "boolean"
+    ? tools.local_mode : isLocalLlmPreset(profile?.llm_preset);
+  const candidate = Number.isFinite(explicit) && explicit >= 1024
+    ? Math.floor(explicit)
+    : derived ?? (localMode ? LOCAL_EFFECTIVE_WINDOW_TOKENS : null);
+  if (candidate) {
+    return {
+      tokens: Math.max(Math.min(candidate, configured),
+        Math.min(4_000, configured)),
+      source: "effective",
+    };
+  }
   if (fromProfile) return { tokens: fromProfile, source: "profile" };
   if (providerTokens && providerTokens >= 1024)
     return { tokens: Math.floor(providerTokens), source: "provider" };

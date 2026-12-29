@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Bot, Brain, Check, ChevronDown, Circle, FileSearch, FolderInput, Globe, Info, ListTodo, Paperclip, PenLine, Search, ShieldAlert, Square, ShieldCheck, SlidersHorizontal, Terminal, ThumbsDown, Trash2, Wrench, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, Check, ChevronDown, Circle, FileSearch, FolderInput, Globe, Info, ListTodo, Paperclip, PenLine, Search, ShieldAlert, Square, LoaderCircle, ShieldCheck, SlidersHorizontal, Terminal, ThumbsDown, Trash2, Wrench, X } from "lucide-react";
 import { useAgUiState } from "@assistant-ui/react-ag-ui";
 import {
   SelectionToolbarPrimitive,
@@ -202,12 +202,128 @@ const KIND_ICONS: Record<string, any> = {
   fetch: Globe, delete: Trash2, move: FolderInput, think: Brain,
 };
 
+export type ToolStepStatus = "running" | "complete" | "failed" | "action";
+
+/** Plain-English tool label (LI 2026-12-29): raw function names
+ *  (fetch_user_db_v2, grep, bash) become verb phrases, tensed by
+ *  status. An agent-supplied human title ("Read README.md") wins. */
+export function humanToolLabel(input: {
+  toolName?: string; title?: string; kind?: string;
+  status?: ToolStepStatus;
+}): string {
+  const running = input.status === "running" || input.status === "action";
+  const title = String(input.title ?? "").trim();
+  if (title && title !== input.toolName && /\s/.test(title)) return title;
+  const raw = String(input.toolName ?? title ?? input.kind ?? "tool")
+    .split("__").pop()!.split(":").pop()!.split(".").pop()!;
+  const words = raw.replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase().split(/[\s_-]+/)
+    .filter((w) => w && !/^v\d+$/.test(w));
+  const key = words.join("_");
+  const known: Record<string, [string, string]> = {
+    read: ["Reading file", "Read file"],
+    write: ["Writing file", "Wrote file"],
+    edit: ["Editing file", "Edited file"],
+    patch: ["Editing files", "Edited files"],
+    grep: ["Searching code", "Searched code"],
+    search: ["Searching", "Searched"],
+    glob: ["Finding files", "Found files"],
+    bash: ["Running command", "Ran command"],
+    shell: ["Running command", "Ran command"],
+    execute: ["Running command", "Ran command"],
+    fetch: ["Fetching page", "Fetched page"],
+    recall: ["Recalling saved result", "Recalled saved result"],
+    delegate: ["Delegating sub-task", "Delegated sub-task"],
+    delete: ["Deleting", "Deleted"],
+    move: ["Moving", "Moved"],
+    think: ["Thinking", "Thought"],
+  };
+  if (known[key]) return known[key][running ? 0 : 1];
+  if (words.includes("db") || words.includes("database")
+      || words.includes("records"))
+    return running ? "Searching records" : "Searched records";
+  const verbs: Record<string, [string, string]> = {
+    fetch: ["Fetching", "Fetched"], search: ["Searching", "Searched"],
+    find: ["Finding", "Found"], list: ["Listing", "Listed"],
+    get: ["Loading", "Loaded"], load: ["Loading", "Loaded"],
+    run: ["Running", "Ran"], create: ["Creating", "Created"],
+    update: ["Updating", "Updated"], delete: ["Deleting", "Deleted"],
+    edit: ["Editing", "Edited"], write: ["Writing", "Wrote"],
+    read: ["Reading", "Read"], check: ["Checking", "Checked"],
+    validate: ["Validating", "Validated"], build: ["Building", "Built"],
+    test: ["Testing", "Tested"],
+  };
+  const [first, ...rest] = words.length ? words : ["tool"];
+  const verb = verbs[first];
+  const label = verb
+    ? [verb[running ? 0 : 1], ...rest].join(" ")
+    : words.join(" ");
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+export function toolGroupAttention(counts: any, status: any): boolean {
+  return (counts?.requiresAction ?? 0) > 0
+    || (status?.type === "incomplete" && status?.reason === "error");
+}
+
+/** ToolGroup / TaskGroup drawer (assistant-ui elements, LI
+ *  2026-12-29): consecutive calls fold into one collapsible group,
+ *  closed by default, auto-opening only on error / approval.
+ *  Children stay mounted inside <details> so Petri anchor
+ *  scroll/highlight still finds steps (ancestors auto-open);
+ *  per-step detail bodies remain lazy. Expanded body scrolls
+ *  internally so 20+ steps never push the composer off-screen. */
+export function ToolCallGroup({ count, counts, status, task, children }: {
+  count: number; counts?: any; status?: any; task?: boolean;
+  children: React.ReactNode;
+}) {
+  const attention = toolGroupAttention(counts, status);
+  const [open, setOpen] = useState(attention);
+  const prevAttention = useRef(attention);
+  useEffect(() => {
+    if (attention && !prevAttention.current) setOpen(true);
+    prevAttention.current = attention;
+  }, [attention]);
+  // 1-3 calls stay visible compact rows (workflow runs show their
+  // 2 steps as primary progress); longer lists fold.
+  if (count <= 3)
+    return <div className="rx-tool-timeline" aria-label="Tool timeline">{children}</div>;
+  const running = (counts?.running ?? 0) > 0 || status?.type === "running";
+  const failed = status?.type === "incomplete" && status?.reason === "error"
+    ? Math.max(1, counts?.incomplete ?? 0) : 0;
+  const action = counts?.requiresAction ?? 0;
+  const noun = task ? "sub-agent tasks" : "tool calls";
+  return (
+    <details className="rx-tool-group" data-slot={task ? "task-group" : "tool-group"}
+      data-count={count} data-status={running ? "running" : failed ? "failed" : "complete"}
+      open={open}
+      onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
+      <summary className="rx-tool-group-summary"
+        aria-label={`${count} ${noun}${running ? ", running" : ""}${failed ? `, ${failed} failed` : ""}${action ? `, ${action} need approval` : ""}`}>
+        {running
+          ? <LoaderCircle className="rx-tool-group-spin" size={14} aria-hidden />
+          : task ? <Bot size={14} aria-hidden /> : <Wrench size={14} aria-hidden />}
+        <span className={running ? "rx-shimmer" : undefined}>
+          {running ? `Running ${count} ${noun}…` : `${count} ${noun}`}
+        </span>
+        {action ? <span className="rx-tool-badge rx-tool-badge-action">{action} need approval</span> : null}
+        {failed ? <span className="rx-tool-badge rx-tool-badge-failed">{failed} failed</span> : null}
+        {!running && !failed && !action
+          ? <span className="rx-tool-badge">{counts?.complete ?? count} done</span> : null}
+        <ChevronDown className="rx-tool-chevron" size={14} aria-hidden />
+      </summary>
+      <div className="rx-tool-group-body">
+        <div className="rx-tool-timeline" aria-label="Tool timeline">{children}</div>
+      </div>
+    </details>
+  );
+}
+
 function toolMeta(props: any) {
   let args = props.args;
   if (!args && props.argsText) {
     try { args = JSON.parse(props.argsText); } catch { args = undefined; }
   }
-  const title = args?.title ?? props.toolName ?? "Tool call";
   const kind = args?.kind ?? "other";
   const input = args?.input ?? args;
   const chip = [input?.command, input?.path, input?.query, input?.url,
@@ -215,26 +331,40 @@ function toolMeta(props: any) {
     .find((v) => typeof v === "string" && v) as string | undefined;
   const failed = props.isError === true || args?.status === "failed"
     || (props.status?.type === "incomplete" && props.status?.reason === "error");
-  const running = !failed && props.result === undefined
+  const action = !failed && props.status?.type === "requires-action";
+  const running = !failed && !action && props.result === undefined
     && props.status?.type !== "complete";
-  return { args, title, kind, chip, failed, running };
+  const status: ToolStepStatus = failed ? "failed" : action ? "action"
+    : running ? "running" : "complete";
+  const title = humanToolLabel({
+    toolName: props.toolName, title: args?.title, kind, status });
+  return { args, title, kind, chip, failed, running, action, status };
 }
 
 /** One timeline step: status dot on the rail, kind icon, verb/title,
  *  primary-argument chip, check/cross when settled; one-line disclosure
  *  expanding to request + result (elements 19/21). */
 export function ToolTimelineStep(props: any) {
-  const { args, title, kind, chip, failed, running } = toolMeta(props);
+  const { args, title, kind, chip, failed, running, action, status } = toolMeta(props);
   const Icon = KIND_ICONS[kind] ?? Wrench;
-  const status = failed ? "failed" : running ? "running" : "complete";
   // Lazy detail (LI 2026-12-28 reload freeze): a closed <details>
   // still mounts its children in React, so hundreds of tool steps
   // each rendered request+result CodeBlocks (JSON.stringify +
   // highlight.js) on history load. Detail mounts only on first
   // open; the summary line (chip/status/anchor) always renders.
   // Find-in-page therefore covers opened details only.
-  const [detailOpen, setDetailOpen] = useState(false);
-  const [detailMounted, setDetailMounted] = useState(false);
+  // Auto-open only on error / approval; normal rows stay one line.
+  const attention = failed || action;
+  const [detailOpen, setDetailOpen] = useState(attention);
+  const [detailMounted, setDetailMounted] = useState(attention);
+  const prevAttention = useRef(attention);
+  useEffect(() => {
+    if (attention && !prevAttention.current) {
+      setDetailOpen(true);
+      setDetailMounted(true);
+    }
+    prevAttention.current = attention;
+  }, [attention]);
   const request = detailMounted
     ? (args?.input !== undefined
       ? JSON.stringify(args.input, null, 2) : props.argsText)
@@ -256,7 +386,11 @@ export function ToolTimelineStep(props: any) {
         <span className={`rx-tool-title${running ? " rx-shimmer" : ""}`}>{title}</span>
         {chip ? <code className="rx-tool-chip">{chip}</code> : null}
         <span className="rx-tool-state" aria-label={status}>
-          {failed ? <X size={14} /> : running ? null : <Check size={14} />}
+          <span className="rx-tool-state-text">
+            {failed ? "Failed" : action ? "Needs approval"
+              : running ? "Running" : "Done"}
+          </span>
+          {failed ? <X size={14} /> : running || action ? null : <Check size={14} />}
         </span>
         <ChevronDown className="rx-tool-chevron" size={14} aria-hidden />
       </summary>
@@ -348,7 +482,7 @@ export function AgentStatusPill() {
     <div className="rx-agent-status" role="status" aria-label="Agent status"
       data-slot="agent-status" data-state="working">
       <span className="rx-status-dot rx-status-dot-working" aria-hidden />
-      <span>{toolName ? `Running ${toolName}` : "Thinking"}</span>
+      <span>{toolName ? humanToolLabel({ toolName, status: "running" }) : "Thinking"}</span>
       <span className="rx-agent-elapsed">{elapsed}s</span>
     </div>
   );
@@ -459,12 +593,16 @@ export function resolveContextRing(input: {
        sourceLabel?: string; trigger?: number } {
   const live = input.live;
   if (live && typeof live.tokens === "number" && live.tokens >= 0) {
-    // Server live limit is the memory-aware effective window;
-    // it wins over the configured/advertised profile window
-    // (53k/1M must not read as 5% while prefill throttles).
-    const limit = (live.limitTokens && live.limitTokens > 0)
-      ? live.limitTokens
-      : (input.limit && input.limit > 0 ? input.limit : 64_000);
+    // Explicit profile limit (already the memory-aware effective
+    // window, resolved client-side) wins over the live limit:
+    // live state can be stale from a run before the profile was
+    // edited (LI 2026-12-29: both windows 128k, ring stuck at
+    // the previous run's 64,000). Without an explicit profile
+    // limit the server live effective window wins over default.
+    const limit = (input.limit && input.limit > 0)
+      ? input.limit
+      : (live.limitTokens && live.limitTokens > 0
+        ? live.limitTokens : 64_000);
     return {
       tokens: Math.round(live.tokens), limit,
       real: live.source === "provider_reported"
@@ -1287,12 +1425,26 @@ export function PlanListView({ plan }: { plan: any[] }) {
 /** 58 Subagent list + 59 Task card: worker cards with status/model,
  *  expandable to the child transcript (session_message) when present. */
 export function SubagentList({ renderApproval }: {
-  /** A7: approval card rendered inside the matching task card. */
+  /** A7: approval card rendered standalone by the task group. */
   renderApproval?: (sessionId: string) => React.ReactNode;
 } = {}) {
   const acp = useAcpState();
-  const map: Record<string, any> = { ...(acp?.subagents ?? {}) };
+  // Live deltas carry only the latest subagentUpdate; accumulate
+  // by sessionId so sibling sub-agents form a TaskGroup instead
+  // of each replacing the previous card.
+  const [liveSubs, setLiveSubs] = useState<Record<string, any>>({});
   const latest = acp?.subagentUpdate;
+  const latestKey = latest?.sessionId
+    ? `${latest.sessionId}|${JSON.stringify(latest)}` : "";
+  useEffect(() => {
+    if (!latest?.sessionId) return;
+    setLiveSubs((prev) => ({
+      ...prev,
+      [latest.sessionId]: { ...(prev[latest.sessionId] ?? {}), ...latest },
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [latestKey]);
+  const map: Record<string, any> = { ...(acp?.subagents ?? {}), ...liveSubs };
   if (latest?.sessionId) {
     map[latest.sessionId] = { ...(map[latest.sessionId] ?? {}), ...latest };
   }
@@ -1315,58 +1467,99 @@ export function SubagentListView({ subs, renderApproval }: {
   renderApproval?: (sessionId: string) => React.ReactNode;
 }) {
   const [openId, setOpenId] = useState<string>("");
+  const failedCount = subs.filter((x: any) =>
+    ["failed", "error", "cancelled"].includes(String(x.state?.status ?? ""))).length;
+  const [groupOpen, setGroupOpen] = useState(failedCount > 0);
+  const prevFailed = useRef(failedCount);
+  useEffect(() => {
+    if (failedCount > prevFailed.current) setGroupOpen(true);
+    prevFailed.current = failedCount;
+  }, [failedCount]);
   if (!subs.length) return null;
   const doneCount = subs.filter((x: any) =>
     ["done", "completed", "complete"].includes(String(x.state?.status ?? ""))).length;
+  const working = subs.length - doneCount - failedCount;
+  const cards = subs.map((sub: any) => {
+    const status = String(sub.state?.status ?? "working");
+    const isDone = ["done", "completed", "complete"].includes(status);
+    const isFailed = ["failed", "error", "cancelled"].includes(status);
+    const transcript: any[] = Array.isArray(sub.transcript) ? sub.transcript : [];
+    const open = openId === sub.sessionId;
+    return (
+      <div key={sub.sessionId} className="rx-subagent-card"
+        data-slot="task-card" data-state={status}
+        data-rx-anchor={`subagent:${sub.sessionId}`}>
+        <button type="button" className="rx-task-head"
+          aria-expanded={transcript.length ? open : undefined}
+          disabled={!transcript.length}
+          onClick={() => setOpenId(open ? "" : sub.sessionId)}>
+          {isDone
+            ? <Check size={14} className="rx-plan-done" aria-hidden />
+            : isFailed
+              ? <X size={14} className="rx-task-failed" aria-hidden />
+              : <span className="rx-status-dot rx-status-dot-working" aria-hidden />}
+          <Bot size={14} aria-hidden />
+          <span className="rx-subagent-title">{sub.title ?? sub.sessionId}</span>
+          {sub.model ? <span className="rx-tool-chip">{sub.model}</span> : null}
+          {sub.description ? <span className="muted">{sub.description}</span> : null}
+          <span className="rx-status-chip">{status}</span>
+          {transcript.length
+            ? <ChevronDown size={14} aria-hidden
+                className={open ? "rx-chevron-open" : undefined} /> : null}
+        </button>
+        {open && transcript.length ? (
+          <div className="rx-task-transcript" aria-label="Subagent transcript">
+            {transcript.map((t: any, i: number) => (
+              <div key={i} className="rx-task-msg">
+                <span className="muted">{t.role ?? "assistant"}</span>
+                <span>{t.text}</span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    );
+  });
+  // Approvals are standalone: always visible below the folded
+  // TaskGroup, never hidden inside a collapsed drawer.
+  const approvals = renderApproval
+    ? subs.map((sub: any) => (
+        <React.Fragment key={`approval:${sub.sessionId}`}>
+          {renderApproval(sub.sessionId)}
+        </React.Fragment>))
+    : null;
+  if (subs.length === 1) {
+    return (
+      <section className="rx-subagents" aria-label="Subagents"
+        data-slot="subagent-list">
+        {cards}
+        {approvals}
+      </section>
+    );
+  }
   return (
     <section className="rx-subagents" aria-label="Subagents"
       data-slot="subagent-list">
-      <div className="rx-subagents-head muted">
-        {subs.length} subagent{subs.length === 1 ? "" : "s"}
-        {doneCount ? ` · ${doneCount} done` : ""}
-      </div>
-      {subs.map((sub: any) => {
-        const status = String(sub.state?.status ?? "working");
-        const isDone = ["done", "completed", "complete"].includes(status);
-        const isFailed = ["failed", "error", "cancelled"].includes(status);
-        const transcript: any[] = Array.isArray(sub.transcript) ? sub.transcript : [];
-        const open = openId === sub.sessionId;
-        return (
-          <div key={sub.sessionId} className="rx-subagent-card"
-            data-slot="task-card" data-state={status}
-            data-rx-anchor={`subagent:${sub.sessionId}`}>
-            <button type="button" className="rx-task-head"
-              aria-expanded={transcript.length ? open : undefined}
-              disabled={!transcript.length}
-              onClick={() => setOpenId(open ? "" : sub.sessionId)}>
-              {isDone
-                ? <Check size={14} className="rx-plan-done" aria-hidden />
-                : isFailed
-                  ? <X size={14} className="rx-task-failed" aria-hidden />
-                  : <span className="rx-status-dot rx-status-dot-working" aria-hidden />}
-              <Bot size={14} aria-hidden />
-              <span className="rx-subagent-title">{sub.title ?? sub.sessionId}</span>
-              {sub.model ? <span className="rx-tool-chip">{sub.model}</span> : null}
-              {sub.description ? <span className="muted">{sub.description}</span> : null}
-              <span className="rx-status-chip">{status}</span>
-              {transcript.length
-                ? <ChevronDown size={14} aria-hidden
-                    className={open ? "rx-chevron-open" : undefined} /> : null}
-            </button>
-            {renderApproval ? renderApproval(sub.sessionId) : null}
-            {open && transcript.length ? (
-              <div className="rx-task-transcript" aria-label="Subagent transcript">
-                {transcript.map((t: any, i: number) => (
-                  <div key={i} className="rx-task-msg">
-                    <span className="muted">{t.role ?? "assistant"}</span>
-                    <span>{t.text}</span>
-                  </div>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        );
-      })}
+      <details className="rx-task-group" data-slot="task-group"
+        data-count={subs.length} open={groupOpen}
+        onToggle={(e) => setGroupOpen((e.currentTarget as HTMLDetailsElement).open)}>
+        <summary className="rx-tool-group-summary">
+          {working > 0
+            ? <LoaderCircle className="rx-tool-group-spin" size={14} aria-hidden />
+            : <Bot size={14} aria-hidden />}
+          <span className={working > 0 ? "rx-shimmer" : undefined}>
+            {subs.length} sub-agents
+            {doneCount ? ` · ${doneCount} done` : ""}
+            {working > 0 ? ` · ${working} working` : ""}
+          </span>
+          {failedCount
+            ? <span className="rx-tool-badge rx-tool-badge-failed">{failedCount} failed</span>
+            : null}
+          <ChevronDown className="rx-tool-chevron" size={14} aria-hidden />
+        </summary>
+        <div className="rx-tool-group-body rx-task-group-body">{cards}</div>
+      </details>
+      {approvals}
     </section>
   );
 }
