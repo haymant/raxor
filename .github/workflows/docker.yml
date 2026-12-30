@@ -50,9 +50,10 @@ jobs:
             docker exec pg pg_isready -U raxor -d raxor && break; sleep 2
           done
           docker run -d --name raxor --network raxor-smoke \
+            -e DATABASE_URL=postgres://raxor:raxor@pg:5432/raxor \
             -p 8787:8787 ghcr.io/${{ github.repository }}:sha-$(echo ${{ github.sha }} | cut -c1-7)
           for i in $(seq 1 30); do
             curl -fsS http://127.0.0.1:8787/api/v1/health && break; sleep 2
           done
-          curl -fsS http://127.0.0.1:8787/api/v1/health
+          curl -fsS http://127.0.0.1:8787/api/v1/health || { docker logs raxor; exit 1; }
           curl -fsS http://127.0.0.1:8787/ | grep -qi raxor
