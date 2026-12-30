@@ -3191,3 +3191,41 @@ test("auto: fake fails, corrections escalate to qwen", async ({ page }) => {
     path: "../../your_files/raxor-auto-escalation-2026-12-30.png" });
   mock.close();
 });
+
+// Manual override (LI 2026-12-30): explicit profile selection
+// wins over Auto routing and escalation — corrections do not
+// switch away from a manually selected profile.
+test("manual profile override beats auto escalation", async ({ page }) => {
+  const headers = { authorization: `Bearer ${token}`,
+    "content-type": "application/json" };
+  await fetch(`${BASE}/api/v1/profiles/default`, {
+    method: "PATCH", headers,
+    body: JSON.stringify({ strength: 1, auto_role: "coder" }) });
+  await login(page);
+  const pill = page.locator('[data-slot="profile-pill"] select');
+  await expect(pill.locator('option[value="auto"]')).toBeAttached();
+  // Explicitly select fake (default), not Auto.
+  await pill.selectOption("default");
+  await expect(page.locator('[data-slot="auto-pill"]')).toHaveCount(0);
+  const send = async (text: string) => {
+    const input = page.getByPlaceholder(/Send a message|Queue|Steer/);
+    await input.fill(text);
+    await input.press("Enter");
+  };
+  await send("What is the full name of USA?");
+  await expect(page.getByText(/Hello from fake ACP agent/).first())
+    .toBeVisible({ timeout: 20_000 });
+  await send("That's wrong. What is the full name of USA?");
+  await page.waitForTimeout(3000);
+  await send("Still wrong, try again. Answer directly.");
+  await page.waitForTimeout(3000);
+  // Still fake: manual selection is never overridden.
+  const monitor = await openDialog(page, "Monitor");
+  await expect(monitor.locator('[data-slot="task-profile"]')
+    .filter({ hasText: "default" }).first()).toBeVisible();
+  await expect(monitor.locator('[data-slot="task-profile"]')
+    .filter({ hasText: "qwen" })).toHaveCount(0);
+  // Switching back to Auto re-enables routing.
+  await pill.selectOption("auto");
+  await expect(page.locator('[data-slot="auto-pill"]')).toBeVisible();
+});
