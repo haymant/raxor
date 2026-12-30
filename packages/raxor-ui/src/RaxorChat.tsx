@@ -27,7 +27,7 @@ import { useAui, useAuiState } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
   Activity, Archive, Ban, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
-  ChevronRight, Compass, Copy, Download, Ellipsis, FolderGit2, History, ListPlus,
+  ChevronRight, Compass, Copy, Download, Ellipsis, FolderGit2, History, ListPlus, ChevronDown,
   BookMarked, BrainCircuit, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Package, Paperclip, PlugZap, Plus, RefreshCw,
   PanelTopClose, PanelTopOpen, PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
   Server, Store, Workflow as WorkflowIcon, Wrench, X,
@@ -1273,6 +1273,7 @@ function DispatchControls({ agent, conversationId, profileId, isLlm,
         ? saved : "queue";
     } catch { return "queue"; }
   });
+  const [menuOpen, setMenuOpen] = useState(false);
   const choose = (m: DispatchMode) => {
     setMode(m);
     try { localStorage.setItem("raxor-dispatch-mode", m); } catch { /* noop */ }
@@ -1362,16 +1363,38 @@ function DispatchControls({ agent, conversationId, profileId, isLlm,
         ))}
       </span>
       {/* Narrow composer: segmented control collapses to a
-          select so the full mode list stays reachable. */}
-      <select className="rx-dispatch-select" aria-label="Mid-run dispatch mode"
-        data-slot="dispatch-mode-select" value={mode}
-        onChange={(e) => choose(e.target.value as DispatchMode)}>
-        {modes.map((m) => (
-          <option key={m.id} value={m.id}
-            disabled={(m.id === "steer" || m.id === "parallel") && !isLlm}>
-            {m.label}</option>
-        ))}
-      </select>
+          Models-style dropdown (assistant-ui element 79) so
+          the full mode list stays reachable with descriptions. */}
+      <span className="rx-dispatch-dropdown">
+        <button type="button" className="rx-dispatch-dropdown-btn"
+          aria-haspopup="listbox" aria-expanded={menuOpen}
+          aria-label="Mid-run dispatch mode"
+          data-slot="dispatch-mode-dropdown"
+          onClick={() => setMenuOpen((v) => !v)}>
+          {modes.find((m) => m.id === mode)?.label}
+          <ChevronDown size={13} aria-hidden />
+        </button>
+        {menuOpen ? (
+          <span className="rx-dispatch-menu" role="listbox"
+            aria-label="Dispatch modes">
+            {modes.map((m) => {
+              const disabled =
+                (m.id === "steer" || m.id === "parallel") && !isLlm;
+              return (
+                <button key={m.id} type="button" role="option"
+                  aria-selected={mode === m.id} disabled={disabled}
+                  className="rx-dispatch-menu-item"
+                  onClick={() => { choose(m.id); setMenuOpen(false); }}>
+                  <span className="rx-dispatch-menu-label">
+                    {mode === m.id ? "✓ " : ""}{m.label}</span>
+                  <span className="rx-dispatch-menu-desc">
+                    {m.title.split(": ")[1] ?? m.title}</span>
+                </button>
+              );
+            })}
+          </span>
+        ) : null}
+      </span>
       <button type="button" className="rx-send rx-send-queue"
         data-slot="dispatch-send" disabled={!text}
         aria-label={`Send (${mode})`}
