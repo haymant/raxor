@@ -58,7 +58,10 @@ impl Config {
                     PathBuf::from(".raxor-lake")
                 }
             });
+        // Marketplace Postgres (Supabase/Neon) injects
+        // POSTGRES_URL; accept both.
         let database_url = std::env::var("DATABASE_URL")
+            .or_else(|_| std::env::var("POSTGRES_URL"))
             .unwrap_or_else(|_| format!("sqlite://{}/raxor.db", lake_dir.display()));
         Self {
             database_url,

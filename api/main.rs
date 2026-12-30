@@ -9,9 +9,7 @@ use vercel_runtime::{axum::VercelLayer, run, Error};
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let cfg = raxor_server::config::Config::from_env();
-    let state = raxor_server::build_state(cfg)
-        .await
-        .expect("build_state");
+    let state = raxor_server::build_state(cfg).await.expect("build_state");
     let app = raxor_server::router(state);
     run(VercelLayer::new().layer(app)).await
 }
