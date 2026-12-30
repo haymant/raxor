@@ -6099,7 +6099,31 @@ pub async fn ag_ui(
         .as_ref()
         .and_then(|r| r["seed_mode"].as_str().map(str::to_string));
     let mut just_seeded = false;
-    if seed_mode.as_deref() == Some("pending") && tool_results.is_empty() {
+    // Catch-up seed (LI 2026-12-30): existing session created
+    // before seeding existed, or profile switched away and
+    // back — if the previous run used a different profile,
+    // this agent missed that history; seed it once per switch.
+    let catch_up = if tool_results.is_empty() && seed_mode.as_deref() != Some("pending") {
+        let prev = fetch_one(
+            &st.pool,
+            "SELECT profile_id, created_at FROM runs              WHERE conversation_id=? ORDER BY created_at DESC LIMIT 1",
+            &[json!(conversation_id.clone())],
+        ).await.ok().flatten();
+        match prev {
+            Some(r) => {
+                let prev_profile = r["profile_id"].as_str().unwrap_or("");
+                let seeded_at = sess_row
+                    .as_ref()
+                    .and_then(|s| s["state_json"]["seeded_at"].as_str().map(str::to_string));
+                prev_profile != profile["id"].as_str().unwrap_or("")
+                    && seeded_at.as_deref() < r["created_at"].as_str()
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+    if (seed_mode.as_deref() == Some("pending") || catch_up) && tool_results.is_empty() {
         let ancestors = branch
             .prompt_parent_message_id
             .as_deref()
@@ -6117,6 +6141,20 @@ pub async fn ag_ui(
             &[json!(session_record_id.clone())],
         )
         .await;
+        // Record seed time for catch-up detection.
+        if let Some(row) = &sess_row {
+            let mut state = row["state_json"].clone();
+            if !state.is_object() {
+                state = json!({});
+            }
+            state["seeded_at"] = json!(now_rfc3339());
+            let _ = execute(
+                &st.pool,
+                "UPDATE acp_sessions SET state_json=? WHERE id=?",
+                &[json!(state.to_string()), json!(session_record_id.clone())],
+            )
+            .await;
+        }
         just_seeded = true;
     }
     let session_mode = if just_seeded {
