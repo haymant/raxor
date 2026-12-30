@@ -786,7 +786,14 @@ function MessageView() {
                   if (part.name === "raxor.artifact")
                     return <ArtifactCard data={part.data}
                       onDownload={(id, name) => void downloadArtifact(agent, id, name)}
-                      onPreview={(id, name) => void previewArtifact(agent, id, name)} />;
+                      fetchBlob={async (id) => {
+                        const r = await agent.rest(`/artifacts/${id}/download`);
+                        return r.ok ? r.blob() : null;
+                      }}
+                      fetchEntries={async (id) => {
+                        const r = await agent.rest(`/artifacts/${id}/entries`);
+                        return r.ok ? items(await r.json()) : [];
+                      }} />;
                   if (String(part.name ?? "").startsWith("raxor.elicitation."))
                     return <div className="rx-approval-note" role="note">
                       Agent question{part.data?.action
@@ -882,12 +889,6 @@ async function downloadArtifact(agent: RaxorHttpAgent, id: string, name: string)
   const link = document.createElement("a");
   link.href = url; link.download = name; link.click();
   URL.revokeObjectURL(url);
-}
-async function previewArtifact(agent: RaxorHttpAgent, id: string, _name: string) {
-  const r = await agent.rest(`/artifacts/${id}/download`);
-  if (!r.ok) return;
-  const url = URL.createObjectURL(await r.blob());
-  window.open(url, "_blank", "noopener");
 }
 
 function humanizeError(raw: string): string {

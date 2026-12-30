@@ -45,7 +45,7 @@ describe("workflow profile executor fields", () => {
       llm: { preset: "generic", baseUrl: "", model: "",
         apiKeySecretRef: "", temperature: "", maxTokens: "",
         toolsEnabled: true,
-        builtinTools: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate"],
+        builtinTools: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate", "publish_artifact"],
         mcpServersJson: "", maxTurns: "",
         executionDeadlineSecs: "", perTurnTimeoutSecs: "",
         contextWindowTokens: "", effectiveContextWindowTokens: "",
@@ -80,7 +80,7 @@ describe("workflow profile executor fields", () => {
       llm_api_key_secret_ref: null, llm_temperature: null,
       llm_max_tokens: null,
       llm_tools_json: { enabled: true,
-        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate"],
+        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate", "publish_artifact"],
         mcp_servers: [] },
     });
     expect(executorSaveFields({
@@ -101,7 +101,7 @@ describe("workflow profile executor fields", () => {
       llm_api_key_secret_ref: null, llm_temperature: null,
       llm_max_tokens: null,
       llm_tools_json: { enabled: true,
-        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate"],
+        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate", "publish_artifact"],
         mcp_servers: [] },
     });
   });
@@ -134,7 +134,7 @@ describe("workflow profile executor fields", () => {
       llm_model: "llama3.1", llm_api_key_secret_ref: null,
       llm_temperature: 0.2, llm_max_tokens: 512,
       llm_tools_json: { enabled: true,
-        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate"],
+        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate", "publish_artifact"],
         mcp_servers: [] },
     });
   });

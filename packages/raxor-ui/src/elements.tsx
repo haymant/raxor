@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Bot, Brain, Check, ChevronDown, Circle, FileSearch, FolderInput, Globe, Info, ListTodo, Paperclip, PenLine, Search, ShieldAlert, Square, LoaderCircle, ShieldCheck, SlidersHorizontal, Terminal, ThumbsDown, Trash2, Wrench, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, Check, ChevronDown, Circle, Download, Eye, FileSearch, FileText, FolderInput, Globe, Info, ListTodo, Paperclip, PenLine, Search, ShieldAlert, Square, LoaderCircle, ShieldCheck, SlidersHorizontal, Terminal, ThumbsDown, Trash2, Wrench, X } from "lucide-react";
 import { useAgUiState } from "@assistant-ui/react-ag-ui";
 import {
   SelectionToolbarPrimitive,
@@ -1329,12 +1329,161 @@ export function RunsPanel({ rest, conversationId, bare = false,
   );
 }
 
+export type ArtifactKind =
+  "image" | "audio" | "video" | "pdf" | "text" | "archive" | "file";
+
+export function artifactKind(data: any): ArtifactKind {
+  if (data?.kind) return data.kind;
+  const mime = String(data?.mimeType ?? data?.mime_type ?? "");
+  if (mime.startsWith("image/")) return "image";
+  if (mime.startsWith("audio/")) return "audio";
+  if (mime.startsWith("video/")) return "video";
+  if (mime === "application/pdf") return "pdf";
+  if (mime === "application/zip" || mime === "application/gzip")
+    return "archive";
+  if (mime.startsWith("text/")) return "text";
+  const ext = String(data?.name ?? "").split(".").pop() ?? "";
+  const byExt: Record<string, ArtifactKind> = {
+    png: "image", jpg: "image", jpeg: "image", gif: "image",
+    webp: "image", svg: "image", mp3: "audio", wav: "audio",
+    m4a: "audio", ogg: "audio", flac: "audio", mp4: "video",
+    mov: "video", webm: "video", pdf: "pdf", zip: "archive",
+    md: "text", txt: "text", log: "text", csv: "text", json: "text",
+  };
+  return byExt[String(ext).toLowerCase()] ?? "file";
+}
+
+export function fmtBytes(n?: number): string {
+  if (typeof n !== "number") return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/** Media artifact card: image/audio/video/pdf/text/zip preview
+ *  inline (blob fetched with auth, revoked on unmount), download
+ *  always. Images load eagerly; heavier media loads on expand
+ *  so a long chat with recordings stays light. SVG renders via
+ *  <img> (no script execution); HTML previews as text. */
+export function ArtifactCard({ data, onDownload, onPreview, fetchBlob, fetchEntries }: {
+  data: any;
+  onDownload?: (artifactId: string, name: string) => void;
+  onPreview?: (artifactId: string, name: string) => void;
+  fetchBlob?: (artifactId: string) => Promise<Blob | null>;
+  fetchEntries?: (artifactId: string) => Promise<any[]>;
+}) {
+  const name = data?.name ?? "artifact";
+  const kind = artifactKind(data);
+  const id = data?.artifactId ?? data?.id;
+  const [open, setOpen] = useState(kind === "image");
+  const [url, setUrl] = useState<string>("");
+  const [text, setText] = useState<string>("");
+  const [entries, setEntries] = useState<any[] | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!open || !id || !fetchBlob || url || text || entries) return;
+    let live = true;
+    void (async () => {
+      try {
+        if (kind === "archive" && fetchEntries) {
+          const items = await fetchEntries(id);
+          if (live) setEntries(items);
+          return;
+        }
+        const blob = await fetchBlob(id);
+        if (!live || !blob) return;
+        if (kind === "text") setText((await blob.text()).slice(0, 20_000));
+        else setUrl(URL.createObjectURL(blob));
+      } catch {
+        if (live) setError("preview failed to load");
+      }
+    })();
+    return () => { live = false; };
+  }, [open, id, kind, fetchBlob, fetchEntries, url, text, entries]);
+  useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]);
+  const meta = [
+    data?.title || null,
+    kind !== "file" ? kind : null,
+    data?.words ? `${data.words} words` : null,
+    fmtBytes(data?.byteSize ?? data?.byte_size) || null,
+    data?.path && data.path !== name ? data.path : null,
+  ].filter(Boolean).join(" · ");
+  const canPreview = !!fetchBlob && kind !== "file";
+  return (
+    <div className="rx-artifact-card" data-slot="artifact-card"
+      data-kind={kind}
+      data-rx-anchor={id ? `artifact:${id}` : undefined}
+      aria-label={`Artifact ${name}`}>
+      <div className="rx-artifact-head">
+        <FileText size={18} aria-hidden className="rx-artifact-icon" />
+        <span className="rx-artifact-main">
+          <span className="rx-artifact-title">{name}</span>
+          <span className="rx-artifact-meta">{meta || "artifact"}</span>
+        </span>
+        {canPreview && id ? (
+          <button type="button" className="ghost-btn"
+            aria-label={`${open ? "Hide" : "Preview"} ${name}`}
+            aria-expanded={open}
+            onClick={() => setOpen(!open)}>
+            <Eye size={14} aria-hidden /> {open ? "Hide" : "Preview"}
+          </button>
+        ) : onPreview && id ? (
+          <button type="button" className="ghost-btn"
+            aria-label={`Preview ${name}`}
+            onClick={() => onPreview(id, name)}>
+            <Eye size={14} aria-hidden /> Preview
+          </button>
+        ) : null}
+        {onDownload && id ? (
+          <button type="button" className="ghost-btn"
+            aria-label={`Download ${name}`}
+            onClick={() => onDownload(id, name)}>
+            <Download size={14} aria-hidden /> Download
+          </button>
+        ) : null}
+      </div>
+      {open && canPreview ? (
+        <div className="rx-artifact-media">
+          {error ? <p className="hint">{error}</p> : null}
+          {kind === "image" && url
+            ? <img src={url} alt={name} className="rx-artifact-img" /> : null}
+          {kind === "audio" && url
+            ? <audio controls src={url} aria-label={name} /> : null}
+          {kind === "video" && url
+            ? <video controls src={url} aria-label={name}
+                className="rx-artifact-video" /> : null}
+          {kind === "pdf" && url
+            ? <iframe src={url} title={name}
+                className="rx-artifact-pdf" /> : null}
+          {kind === "text" && text
+            ? <pre className="rx-artifact-text">{text}</pre> : null}
+          {kind === "archive" && entries ? (
+            <ul className="rx-artifact-entries">
+              {entries.slice(0, 100).map((e, i) => (
+                <li key={i}><span>{e.name}</span>
+                  <span className="muted"> {fmtBytes(e.size)}</span></li>
+              ))}
+              {entries.length > 100
+                ? <li className="muted">… {entries.length - 100} more</li>
+                : null}
+            </ul>
+          ) : null}
+          {!url && !text && !entries && !error
+            ? <p className="hint">Loading preview…</p> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+
 export function ArtifactsPanel({ rest, conversationId, bare = false }: { rest: RestFn; conversationId: string; bare?: boolean }) {
+  const [kindFilter, setKindFilter] = useState<string>("all");
+  const [limit, setLimit] = useState(20);
   const artifacts = usePoll(async () => {
     const r = await rest("/artifacts");
     return r.ok ? items(await r.json())
-      .filter((a) => !a.conversation_id || a.conversation_id === conversationId)
-      .slice(0, 8) : [];
+      .filter((a) => !a.conversation_id || a.conversation_id === conversationId) : [];
   }, [rest, conversationId]);
   if (!artifacts?.length) return bare
     ? <p className="hint">No artifacts yet — attachments and agent-produced files appear here.</p> : null;
@@ -1348,17 +1497,39 @@ export function ArtifactsPanel({ rest, conversationId, bare = false }: { rest: R
     link.click();
     URL.revokeObjectURL(url);
   };
+  const kinds = ["all", ...Array.from(new Set(
+    artifacts.map((a) => artifactKind(a))))];
+  const shown = artifacts
+    .filter((a) => kindFilter === "all" || artifactKind(a) === kindFilter)
+    .slice(0, limit);
   return (
     <section className={bare ? "rx-dialog-content" : "card"} aria-label={bare ? undefined : "Artifacts"}>
       {bare ? null : <h2 className="rx-section-title">Artifacts</h2>}
-      {artifacts.map((a) => (
-        <div key={a.id} className="rx-panel-row">
-          <span><Paperclip size={12} aria-hidden /> {a.name ?? a.id.slice(0, 8)}
-            <span className="muted"> · {a.byte_size ?? 0} B</span></span>
-          <button type="button" className="ghost-btn" onClick={() => void download(a)}
-            aria-label={`Download ${a.name ?? "artifact"}`}>Download</button>
-        </div>
+      <div className="rx-artifact-filter" role="group" aria-label="Filter artifacts by kind">
+        {kinds.map((k) => (
+          <button key={k} type="button" className="ghost-btn"
+            aria-pressed={kindFilter === k}
+            onClick={() => setKindFilter(k)}>{k}</button>
+        ))}
+      </div>
+      {shown.map((a) => (
+        <ArtifactCard key={a.id} data={a}
+          onDownload={() => void download(a)}
+          fetchBlob={async (id) => {
+            const r = await rest(`/artifacts/${id}/download`);
+            return r.ok ? r.blob() : null;
+          }}
+          fetchEntries={async (id) => {
+            const r = await rest(`/artifacts/${id}/entries`);
+            return r.ok ? items(await r.json()) : [];
+          }} />
       ))}
+      {artifacts.length > limit ? (
+        <button type="button" className="ghost-btn"
+          onClick={() => setLimit(limit + 20)}>
+          Show more ({artifacts.length - limit} remaining)
+        </button>
+      ) : null}
     </section>
   );
 }

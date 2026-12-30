@@ -110,7 +110,7 @@ export function normalizeLlmPresets(data: any): LlmPreset[] {
  *  (server-side, bound workspace only; mutating/shell gated). */
 export const BUILTIN_LLM_TOOLS = [
   "read", "write", "edit", "patch", "grep", "glob", "bash",
-  "recall", "delegate",
+  "recall", "delegate", "publish_artifact",
 ] as const;
 
 /** Default memory-aware effective window in local mode (server

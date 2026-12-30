@@ -1546,3 +1546,18 @@ running/cancel_requested to failed + terminal RUN_ERROR
 (server_restart, Continue resumes); waiting_approval gates
 and workflow runs excluded. Status pill labels only
 unsettled tool calls.
+
+## Media artifacts (2026-12-30)
+
+publish_artifact tool (direct-LLM, workspace-contained,
+auto-added when a workspace is bound): snapshots a file
+into the artifact lake with magic-byte MIME sniff + kind
+(image/audio/video/pdf/text/archive/file), emits
+raxor.artifact card note. Card previews inline: image
+eager, audio/video/pdf/text/zip-entries on expand (auth
+blob URL; SVG via <img>, HTML as text). Artifacts panel
+reuses the card with kind filter + paging. Download
+supports HTTP Range (206); GET /artifacts/{id}/entries
+lists zip central directory (never extracts). Inline
+player still loads a blob (auth headers); Range endpoint
+serves API clients/seeking once a signed-URL route exists.

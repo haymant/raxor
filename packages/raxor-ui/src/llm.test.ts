@@ -143,7 +143,7 @@ describe("LLM profile payloads", () => {
       llm_api_key_secret_ref: null, llm_temperature: null,
       llm_max_tokens: null,
       llm_tools_json: { enabled: true,
-        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate"],
+        builtin: ["read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate", "publish_artifact"],
         mcp_servers: [] },
     });
   });
@@ -169,7 +169,7 @@ describe("LLM profile payloads", () => {
       model: "llama3.1", apiKeySecretRef: "", temperature: "0",
       maxTokens: "", toolsEnabled: true,
       builtinTools: ["read", "write", "edit", "patch", "grep", "glob",
-        "bash", "recall", "delegate"],
+        "bash", "recall", "delegate", "publish_artifact"],
       mcpServersJson: "", maxTurns: "",
       executionDeadlineSecs: "", perTurnTimeoutSecs: "",
       contextWindowTokens: "", effectiveContextWindowTokens: "",

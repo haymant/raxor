@@ -1268,43 +1268,7 @@ export function RecommendationCards() {
 }
 
 // ---------- 65 Artifact card ----------
-export function ArtifactCard({ data, onDownload, onPreview }: {
-  data: any;
-  onDownload?: (artifactId: string, name: string) => void;
-  onPreview?: (artifactId: string, name: string) => void;
-}) {
-  const name = data?.name ?? "artifact";
-  const meta = [
-    data?.words ? `${data.words} words` : null,
-    typeof data?.byteSize === "number" ? `${data.byteSize} B` : null,
-    data?.path && data.path !== name ? data.path : null,
-  ].filter(Boolean).join(" · ");
-  return (
-    <div className="rx-artifact-card" data-slot="artifact-card"
-      data-rx-anchor={data?.artifactId ? `artifact:${data.artifactId}` : undefined}
-      aria-label={`Artifact ${name}`}>
-      <FileText size={18} aria-hidden className="rx-artifact-icon" />
-      <span className="rx-artifact-main">
-        <span className="rx-artifact-title">{name}</span>
-        <span className="rx-artifact-meta">{meta || "artifact"}</span>
-      </span>
-      {onPreview && data?.artifactId ? (
-        <button type="button" className="ghost-btn"
-          aria-label={`Preview ${name}`}
-          onClick={() => onPreview(data.artifactId, name)}>
-          <Eye size={14} aria-hidden /> Preview
-        </button>
-      ) : null}
-      {onDownload && data?.artifactId ? (
-        <button type="button" className="ghost-btn"
-          aria-label={`Download ${name}`}
-          onClick={() => onDownload(data.artifactId, name)}>
-          <Download size={14} aria-hidden /> Download
-        </button>
-      ) : null}
-    </div>
-  );
-}
+export { ArtifactCard, artifactKind, fmtBytes } from "./elements.js";
 
 // ---------- A6/A7 shared approval decision + queue ----------
 

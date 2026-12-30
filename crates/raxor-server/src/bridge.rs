@@ -5152,7 +5152,7 @@ async fn run_llm_profile_ag_ui(
                                 "delta":part_args.to_string()})).await;
                             emitter.emit(json!({"type":"TOOL_CALL_END","toolCallId":call_id})).await;
                         }
-                        Some(crate::llm_tools::LoopEvent::ToolFinished { call_id, content, is_error, .. }) => {
+                        Some(crate::llm_tools::LoopEvent::ToolFinished { call_id, name, content, is_error, .. }) => {
                             upd_state.set_tool_result(&call_id, &content, is_error);
                             let mut ev = json!({"type":"TOOL_CALL_RESULT",
                                 "messageId":new_id(),"toolCallId":call_id,
@@ -5161,6 +5161,21 @@ async fn run_llm_profile_ag_ui(
                                 ev["error"] = json!(content);
                             }
                             emitter.emit(ev).await;
+                            // publish_artifact success note becomes
+                            // the inline media card (data part +
+                            // CUSTOM, persisted like ACP diff cards).
+                            if name == "publish_artifact" && !is_error {
+                                if let Some(note) = content
+                                    .strip_prefix("[raxor artifact] ")
+                                    .and_then(|j| serde_json::from_str::<Value>(j).ok())
+                                {
+                                    upd_state.push_data_part(
+                                        "raxor.artifact", note.clone());
+                                    emitter.emit(json!({"type":"CUSTOM",
+                                        "name":"raxor.artifact",
+                                        "value":note})).await;
+                                }
+                            }
                         }
                         Some(crate::llm_tools::LoopEvent::ApprovalRequested {
                             approval_id, capability, tool_name, title, target_path, args,

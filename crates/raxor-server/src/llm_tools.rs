@@ -57,8 +57,17 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-pub const BUILTIN_TOOLS: [&str; 9] = [
-    "read", "write", "edit", "patch", "grep", "glob", "bash", "recall", "delegate",
+pub const BUILTIN_TOOLS: [&str; 10] = [
+    "read",
+    "write",
+    "edit",
+    "patch",
+    "grep",
+    "glob",
+    "bash",
+    "recall",
+    "delegate",
+    "publish_artifact",
 ];
 /// Default memory-aware effective window for local mode when the
 /// profile gives no explicit effective window / memory budget.
@@ -783,6 +792,22 @@ fn builtin_def(name: &str) -> ToolDef {
             EffectClass::ReadOnly,
             "fs.read",
         ),
+        "publish_artifact" => (
+            "Publish a workspace file as a user-visible artifact card in the \
+             chat (image/audio/video/pdf/text/zip or any file): snapshots the \
+             file into the artifact lake with sniffed MIME type so the user \
+             can preview/play/download it inline and from the Artifacts \
+             panel. Use after generating media or a downloadable bundle \
+             (TTS audio, picture, video, Playwright recording, zip). Path \
+             is workspace-relative and must stay inside the workspace.",
+            json!({"type": "object", "properties": {
+                "path": {"type": "string", "description": "Workspace-relative file path"},
+                "name": {"type": "string", "description": "Display filename (default: file name)"},
+                "title": {"type": "string", "description": "Short card title/description"},
+            }, "required": ["path"]}),
+            EffectClass::ReadOnly,
+            "artifact.publish",
+        ),
         "delegate" => (
             "Offload a bounded sub-task to a fresh-context subagent (same              profile/tools, no delegate recursion) and get back only its              summary. Use for library study, search, or verification that              would flood this context; the subagent's tool results stay in              its own working set. Mutating/shell calls inside still pass              the approval gate.",
             json!({"type": "object", "properties": {
@@ -1167,6 +1192,14 @@ pub async fn prepare_tools(
     // and coding within a memory limit needs `delegate` offload,
     // even when an older saved profile lists only the original
     // builtins. Auto-added and labelled, never silent.
+    // publish_artifact auto-added when a workspace is bound, so
+    // profiles saved before it existed can still surface media.
+    if root.is_some() && cfg.enabled && prepared.def("publish_artifact").is_none() {
+        prepared.defs.push(builtin_def("publish_artifact"));
+        prepared
+            .notes
+            .push("publish_artifact tool auto-added (media/file artifact cards)".into());
+    }
     if cfg.local_mode {
         for name in ["recall", "delegate"] {
             if prepared.def(name).is_none() {
@@ -5425,6 +5458,160 @@ async fn externalize_tool_result(
 
 /// `recall` tool execution: by lake ref, or literal search over
 /// this owner's externalized tool results (newest first).
+/// Sniff MIME type from magic bytes, extension as fallback.
+/// Returns (mime, kind) where kind drives card rendering:
+/// image | audio | video | pdf | text | archive | file.
+pub fn sniff_mime(bytes: &[u8], name: &str) -> (&'static str, &'static str) {
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let magic: Option<(&str, &str)> = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("image/png", "image"))
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some(("image/jpeg", "image"))
+    } else if bytes.starts_with(b"GIF8") {
+        Some(("image/gif", "image"))
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(("image/webp", "image"))
+    } else if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        Some(("audio/wav", "audio"))
+    } else if bytes.starts_with(b"ID3")
+        || bytes.starts_with(b"\xff\xfb")
+        || bytes.starts_with(b"\xff\xf3")
+    {
+        Some(("audio/mpeg", "audio"))
+    } else if bytes.starts_with(b"OggS") {
+        Some(if ext == "ogv" {
+            ("video/ogg", "video")
+        } else {
+            ("audio/ogg", "audio")
+        })
+    } else if bytes.starts_with(b"fLaC") {
+        Some(("audio/flac", "audio"))
+    } else if bytes.len() > 12 && &bytes[4..8] == b"ftyp" {
+        Some(if ext == "m4a" {
+            ("audio/mp4", "audio")
+        } else {
+            ("video/mp4", "video")
+        })
+    } else if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
+        Some(("video/webm", "video"))
+    } else if bytes.starts_with(b"%PDF") {
+        Some(("application/pdf", "pdf"))
+    } else if bytes.starts_with(b"PK\x03\x04") {
+        Some(("application/zip", "archive"))
+    } else if bytes.starts_with(b"\x1f\x8b") {
+        Some(("application/gzip", "archive"))
+    } else {
+        None
+    };
+    if let Some(m) = magic {
+        return m;
+    }
+    match ext.as_str() {
+        "svg" => ("image/svg+xml", "image"),
+        "mp3" => ("audio/mpeg", "audio"),
+        "wav" => ("audio/wav", "audio"),
+        "m4a" => ("audio/mp4", "audio"),
+        "mp4" | "mov" => ("video/mp4", "video"),
+        "webm" => ("video/webm", "video"),
+        "pdf" => ("application/pdf", "pdf"),
+        "zip" => ("application/zip", "archive"),
+        "md" | "markdown" => ("text/markdown", "text"),
+        "txt" | "log" | "csv" | "json" | "html" | "htm" => ("text/plain", "text"),
+        _ => ("application/octet-stream", "file"),
+    }
+}
+
+/// publish_artifact: snapshot a workspace file into the artifact
+/// lake and return the card note as JSON. Bridge turns a
+/// successful note into a raxor.artifact data part + CUSTOM
+/// event, so the card renders inline and survives reload.
+async fn tool_publish_artifact(
+    st: &AppState,
+    gate: &GateContext,
+    root: Option<&Path>,
+    args: &Value,
+) -> ToolOutcome {
+    let Some(root) = root else {
+        return ToolOutcome::err("publish_artifact requires a bound workspace/worktree".into());
+    };
+    let Some(rel) = args["path"].as_str().filter(|s| !s.is_empty()) else {
+        return ToolOutcome::err("publish_artifact requires path".into());
+    };
+    let path = match raxor_core::resolve_within(root, rel) {
+        Ok(p) => p,
+        Err(e) => return ToolOutcome::err(format!("publish_artifact: {e}")),
+    };
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return ToolOutcome::err("publish_artifact: not a regular file".into()),
+        Err(e) => return ToolOutcome::err(format!("publish_artifact: {e}")),
+    };
+    if meta.len() as usize > st.cfg.max_artifact_bytes {
+        return ToolOutcome::err(format!(
+            "publish_artifact: {} bytes exceeds artifact cap {}",
+            meta.len(),
+            st.cfg.max_artifact_bytes
+        ));
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => return ToolOutcome::err(format!("publish_artifact: {e}")),
+    };
+    let fallback = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact.bin")
+        .to_string();
+    let name: String = args["name"]
+        .as_str()
+        .unwrap_or(&fallback)
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+        .collect();
+    let name = if name.trim().is_empty() {
+        fallback
+    } else {
+        name
+    };
+    let (mime, kind) = sniff_mime(&bytes, &name);
+    let id = new_id();
+    let storage_key = format!(
+        "conversations/{}/runs/{}/artifacts/{id}/{name}",
+        gate.conversation_id, gate.run_id
+    );
+    let dest = st.cfg.lake_dir.join(&storage_key);
+    if let Some(parent) = dest.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return ToolOutcome::err(format!("publish_artifact: {e}"));
+        }
+    }
+    if let Err(e) = std::fs::write(&dest, &bytes) {
+        return ToolOutcome::err(format!("publish_artifact: {e}"));
+    }
+    let now = now_rfc3339();
+    let title = args["title"].as_str().unwrap_or("");
+    let metadata = json!({
+        "source": "publish_artifact", "path": rel, "kind": kind,
+        "title": title,
+    });
+    if let Err(e) = execute(&st.pool,
+        "INSERT INTO artifacts (id,conversation_id,run_id,name,storage_key,content_hash,mime_type,byte_size,metadata_json,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        &[json!(id), json!(gate.conversation_id), json!(gate.run_id),
+          json!(name), json!(storage_key),
+          json!(raxor_core::sha256_hex(&bytes)), json!(mime),
+          json!(bytes.len() as i64), json!(metadata.to_string()),
+          json!(now), json!(now)]).await
+    {
+        return ToolOutcome::err(format!("publish_artifact: {e}"));
+    }
+    let note = json!({
+        "artifactId": id, "name": name, "path": rel,
+        "byteSize": bytes.len(), "mimeType": mime, "kind": kind,
+        "title": title,
+    });
+    ToolOutcome::ok(format!("[raxor artifact] {note}"))
+}
+
 async fn tool_recall(st: &AppState, gate: &GateContext, args: &Value) -> ToolOutcome {
     let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
     let limit = args["limit"].as_u64().unwrap_or(200).clamp(1, 1000) as usize;
@@ -6541,7 +6728,15 @@ pub async fn run_loop(
                                             .into(),
                                     ));
                                 }
-                                let result = if def.name == "recall" {
+                                let result = if def.name == "publish_artifact" {
+                                    tool_publish_artifact(
+                                        &ctx.st,
+                                        &ctx.gate,
+                                        ctx.prepared.root.as_deref(),
+                                        &args_value,
+                                    )
+                                    .await
+                                } else if def.name == "recall" {
                                     tool_recall(&ctx.st, &ctx.gate, &args_value).await
                                 } else if def.name == "delegate" {
                                     delegate_count += 1;
@@ -6844,7 +7039,7 @@ async fn execute_tool(
         ToolKind::Builtin(name) => {
             // recall/delegate are executed by the loop itself
             // (lake / sub-loop); reaching here is a wiring error.
-            if matches!(name.as_str(), "recall" | "delegate") {
+            if matches!(name.as_str(), "recall" | "delegate" | "publish_artifact") {
                 return ToolOutcome::err(format!(
                     "{name} is executed by the tool loop, not execute_tool"
                 ));

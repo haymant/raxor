@@ -1946,17 +1946,138 @@ pub async fn get_artifact(State(st): State<AppState>, Path(id): Path<String>) ->
     Ok(Json(artifact_row(&st, &id).await?).into_response())
 }
 
-pub async fn download_artifact(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+/// Parse a single HTTP Range (bytes=a-b | a- | -n) against len.
+pub fn parse_range(header: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = header.strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (a, b) = spec.split_once('-')?;
+    if len == 0 {
+        return None;
+    }
+    if a.is_empty() {
+        let n: u64 = b.parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        return Some((len.saturating_sub(n), len - 1));
+    }
+    let start: u64 = a.parse().ok()?;
+    if start >= len {
+        return None;
+    }
+    let end = if b.is_empty() {
+        len - 1
+    } else {
+        b.parse::<u64>().ok()?.min(len - 1)
+    };
+    (end >= start).then_some((start, end))
+}
+
+/// List zip central-directory entries (names/sizes only; never
+/// extracts, so no zip-slip surface). Cap 500 entries.
+pub fn zip_entries(bytes: &[u8]) -> Vec<Value> {
+    let mut out = Vec::new();
+    // Find End Of Central Directory (PK\x05\x06) from the tail.
+    let tail_start = bytes.len().saturating_sub(65_557);
+    let mut eocd = None;
+    for i in (tail_start..bytes.len().saturating_sub(21)).rev() {
+        if &bytes[i..i + 4] == b"PK\x05\x06" {
+            eocd = Some(i);
+            break;
+        }
+    }
+    let Some(eocd) = eocd else { return out };
+    let count = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let mut off = u32::from_le_bytes([
+        bytes[eocd + 16],
+        bytes[eocd + 17],
+        bytes[eocd + 18],
+        bytes[eocd + 19],
+    ]) as usize;
+    for _ in 0..count.min(500) {
+        if off + 46 > bytes.len() || &bytes[off..off + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let u32_at =
+            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let u16_at = |o: usize| u16::from_le_bytes([bytes[o], bytes[o + 1]]) as usize;
+        let compressed = u32_at(off + 20);
+        let size = u32_at(off + 24);
+        let name_len = u16_at(off + 28);
+        let extra_len = u16_at(off + 30);
+        let comment_len = u16_at(off + 32);
+        let name_start = off + 46;
+        let name_end = (name_start + name_len).min(bytes.len());
+        out.push(json!({
+            "name": String::from_utf8_lossy(&bytes[name_start..name_end]),
+            "size": size, "compressedSize": compressed,
+        }));
+        off = name_end + extra_len + comment_len;
+    }
+    out
+}
+
+pub async fn artifact_entries(State(st): State<AppState>, Path(id): Path<String>) -> ApiResult {
+    let row = artifact_row(&st, &id).await?;
+    let key = row["storage_key"].as_str().unwrap_or("");
+    let path = raxor_core::resolve_within(&st.cfg.lake_dir, key).map_err(|e| bad(e.to_string()))?;
+    let bytes = std::fs::read(&path).map_err(|_| not_found("artifact payload"))?;
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return Err(bad("artifact is not a zip archive"));
+    }
+    Ok(Json(json!({ "items": zip_entries(&bytes) })).into_response())
+}
+
+pub async fn download_artifact(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult {
     let row = artifact_row(&st, &id).await?;
     let key = row["storage_key"].as_str().unwrap_or("");
     // storage_key is server-generated; still verify containment under lake.
     let path = raxor_core::resolve_within(&st.cfg.lake_dir, key).map_err(|e| bad(e.to_string()))?;
-    let bytes = std::fs::read(&path).map_err(|_| not_found("artifact payload"))?;
     let mime = row["mime_type"]
         .as_str()
         .unwrap_or("application/octet-stream")
         .to_string();
-    Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
+    let len = std::fs::metadata(&path)
+        .map_err(|_| not_found("artifact payload"))?
+        .len();
+    // Range support for media seeking (video/audio players).
+    if let Some(range) = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_range(v, len))
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let (start, end) = range;
+        let mut file = std::fs::File::open(&path).map_err(|_| not_found("artifact payload"))?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let mut bytes = Vec::with_capacity((end - start + 1) as usize);
+        file.take(end - start + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        return Ok((
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (header::CONTENT_TYPE, mime),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}")),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
+    let bytes = std::fs::read(&path).map_err(|_| not_found("artifact payload"))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::ACCEPT_RANGES, "bytes".to_string()),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 pub async fn patch_artifact(
@@ -3089,4 +3210,57 @@ pub async fn workspace_git_status(
         cache.insert(cache_key, (std::time::Instant::now(), value.clone()));
     }
     Ok(Json(value).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_parsing() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_range("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=2000-", 1000), None);
+        assert_eq!(parse_range("bytes=0-9999", 1000), Some((0, 999)));
+    }
+
+    #[test]
+    fn zip_central_directory_listing() {
+        // Minimal stored zip built by hand: one entry a.txt.
+        let name = b"a.txt";
+        let data = b"hello";
+        let mut z = Vec::new();
+        z.extend_from_slice(b"PK\x03\x04");
+        z.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        z.extend_from_slice(&0u32.to_le_bytes()); // crc (unchecked)
+        z.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        z.extend_from_slice(name);
+        z.extend_from_slice(data);
+        let cd_start = z.len() as u32;
+        z.extend_from_slice(b"PK\x01\x02");
+        z.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        z.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        z.extend_from_slice(&[0u8; 12]);
+        z.extend_from_slice(&0u32.to_le_bytes());
+        z.extend_from_slice(name);
+        let cd_size = z.len() as u32 - cd_start;
+        z.extend_from_slice(b"PK\x05\x06");
+        z.extend_from_slice(&[0, 0, 0, 0]);
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&1u16.to_le_bytes());
+        z.extend_from_slice(&cd_size.to_le_bytes());
+        z.extend_from_slice(&cd_start.to_le_bytes());
+        z.extend_from_slice(&0u16.to_le_bytes());
+        let entries = zip_entries(&z);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"], "a.txt");
+        assert_eq!(entries[0]["size"], 5);
+    }
 }

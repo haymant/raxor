@@ -686,6 +686,10 @@ pub fn router(state: AppState) -> Router {
             get(routes::download_artifact),
         )
         .route(
+            "/api/v1/artifacts/{id}/entries",
+            get(routes::artifact_entries),
+        )
+        .route(
             "/api/v1/api-keys",
             get(routes::list_api_keys).post(routes::create_api_key),
         )
