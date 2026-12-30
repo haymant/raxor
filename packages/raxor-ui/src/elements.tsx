@@ -769,7 +769,13 @@ export function AgentStatusPill() {
     for (let i = msgs.length - 1; i >= 0; i--) {
       const parts = msgs[i]?.content ?? [];
       for (let j = parts.length - 1; j >= 0; j--) {
-        if (parts[j]?.type === "tool-call") return parts[j].toolName ?? "tool";
+        // Only an unsettled tool call is "Running …": a settled
+        // last tool while the model thinks next is Thinking,
+        // not a command running for the whole elapsed time.
+        if (parts[j]?.type === "tool-call"
+            && parts[j].result === undefined
+            && !parts[j].isError)
+          return parts[j].toolName ?? "tool";
       }
     }
     return "";

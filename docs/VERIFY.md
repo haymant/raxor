@@ -1537,3 +1537,12 @@ replay events no longer re-split all reasoning text.
 Steer chip clears when the raxor.steer applied note lands
 (previously only at run settle); unapplied steer flips the
 chip to error with the server detail.
+
+Orphaned runs (2026-12-30): server restart killed the loop
+task but left the run `running`; reload reattach live-tailed
+a dead producer (last tool "Running" 466s past its 90s
+timeout). Startup now reconciles non-workflow chat runs in
+running/cancel_requested to failed + terminal RUN_ERROR
+(server_restart, Continue resumes); waiting_approval gates
+and workflow runs excluded. Status pill labels only
+unsettled tool calls.

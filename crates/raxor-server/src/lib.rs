@@ -164,6 +164,9 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
     };
     // RSI R6: children are not adopted across server restarts.
     services::reconcile_on_startup(&state).await;
+    // Chat runs orphaned by the restart settle as failed with a
+    // terminal event, instead of reattach live-tailing forever.
+    bridge::reconcile_orphaned_chat_runs(&state).await;
     // Local handler registry (lake/handlers-repo): init/seed on
     // first start, register from existing HEAD afterwards.
     // Idempotent; failures surface as repo status, not startup

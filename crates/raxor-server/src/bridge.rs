@@ -5497,6 +5497,63 @@ async fn finish_llm_run(
     }
 }
 
+/// Startup reconciliation for chat runs orphaned by a server
+/// restart (LI 2026-12-30): the loop task dies with the process
+/// but the run row stays `running`, so reload reattach replays
+/// then live-tails a producer that no longer exists — last tool
+/// call "Running" for 466s+, past its own 90s timeout. Mark
+/// such runs failed and append a terminal RUN_ERROR event so
+/// replay ends with an explanation and Continue can resume.
+/// Workflow chat runs (workflow_run_id set) are excluded: their
+/// worker resumes durably. waiting_approval gates are durable
+/// and stay parked.
+pub async fn reconcile_orphaned_chat_runs(st: &AppState) {
+    let rows = fetch_all(
+        &st.pool,
+        "SELECT id, event_sequence FROM runs \
+         WHERE status IN ('running', 'cancel_requested') \
+           AND workflow_run_id IS NULL LIMIT 500",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    for row in rows {
+        let Some(run_id) = row["id"].as_str().map(str::to_string) else {
+            continue;
+        };
+        let seq = row["event_sequence"].as_i64().unwrap_or(0) + 1;
+        let event = json!({
+            "type": "RUN_ERROR",
+            "message": "run interrupted by a server restart — \
+                        Continue to resume from the persisted history",
+            "code": "server_restart",
+        });
+        let _ = execute(
+            &st.pool,
+            "INSERT INTO workflow_events \
+             (event_id,run_id,workflow_id,sequence,kind,payload_json,source,created_at) \
+             VALUES (?,?,NULL,?,?,?,?,?)",
+            &[
+                json!(new_id()),
+                json!(run_id.clone()),
+                json!(seq),
+                json!("RUN_ERROR"),
+                json!(event.to_string()),
+                json!("reconcile"),
+                json!(now_rfc3339()),
+            ],
+        )
+        .await;
+        let _ = execute(
+            &st.pool,
+            "UPDATE runs SET status='failed', completed_at=?, \
+             event_sequence=? WHERE id=?",
+            &[json!(now_rfc3339()), json!(seq), json!(run_id)],
+        )
+        .await;
+    }
+}
+
 pub async fn ag_ui(
     State(st): State<AppState>,
     identity: Option<Extension<AuthIdentity>>,
