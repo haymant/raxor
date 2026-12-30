@@ -2155,3 +2155,33 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-dispatch-mode { padding:4px 10px; font-size:12px; background:transparent; border:0; cursor:pointer; color:var(--rx-muted); }
 .rx-dispatch-mode[aria-pressed="true"] { background:var(--rx-accent); color:#fff; }
 .rx-dispatch-mode:disabled { opacity:.4; cursor:not-allowed; }
+/* Responsive composer toolbar (LI 2026-12-30): priority order
+   attach > mode/model value > dispatch > send/stop. Lower
+   priority items hide first; dispatch segmented control
+   collapses to a select (full list) instead of truncating. */
+.rx-dispatch-select { display: none; }
+.rx-dispatch-modes { flex: none; }
+.rx-composer-toolbar .rx-select-wrap { min-width: 0; }
+@container (max-width: 900px) {
+  .rx-dispatch-modes { display: none; }
+  .rx-dispatch-select {
+    display: inline-block; flex: none; max-width: 104px;
+    padding: 4px 6px; font-size: 12px; border-radius: 999px;
+    border: 1px solid var(--rx-border); background: transparent;
+    color: inherit;
+  }
+}
+@container (max-width: 720px) {
+  .rx-composer-toolbar [aria-label="Dictate"],
+  .rx-composer-toolbar [aria-label="Stop dictation"] { display: none; }
+  .rx-dispatch-send-label { display: none; }
+  .rx-send-queue { padding: 0 9px; }
+}
+@container (max-width: 640px) {
+  .rx-composer-toolbar .rx-context-wrap { display: none; }
+}
+@container (max-width: 480px) {
+  .rx-composer-toolbar .rx-select-label { display: none; }
+  .rx-mode-select, .rx-select-value { max-width: 64px; }
+  .rx-dispatch-select { max-width: 88px; }
+}

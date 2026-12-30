@@ -1361,12 +1361,23 @@ function DispatchControls({ agent, conversationId, profileId, isLlm,
             onClick={() => choose(m.id)}>{m.label}</button>
         ))}
       </span>
+      {/* Narrow composer: segmented control collapses to a
+          select so the full mode list stays reachable. */}
+      <select className="rx-dispatch-select" aria-label="Mid-run dispatch mode"
+        data-slot="dispatch-mode-select" value={mode}
+        onChange={(e) => choose(e.target.value as DispatchMode)}>
+        {modes.map((m) => (
+          <option key={m.id} value={m.id}
+            disabled={(m.id === "steer" || m.id === "parallel") && !isLlm}>
+            {m.label}</option>
+        ))}
+      </select>
       <button type="button" className="rx-send rx-send-queue"
         data-slot="dispatch-send" disabled={!text}
         aria-label={`Send (${mode})`}
         title={modes.find((m) => m.id === mode)?.title}
         onClick={send}>
-        <ListPlus size={15} /><span>{mode[0].toUpperCase() + mode.slice(1)}</span>
+        <ListPlus size={15} /><span className="rx-dispatch-send-label">{mode[0].toUpperCase() + mode.slice(1)}</span>
       </button>
     </>
   );
