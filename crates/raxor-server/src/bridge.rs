@@ -4911,6 +4911,19 @@ async fn run_llm_profile_ag_ui(
             "content": content,
         }));
     }
+    // RSI coordinator observer (v2): runs for EVERY profile,
+    // including manual selection (notice + ledger only; manual
+    // override still wins routing). A stalled history injects
+    // the evidence ledger so the model starts decontaminated
+    // from its refuted hypothesis instead of repeating it.
+    {
+        let analysis = crate::rsi::analyze_conversation(&st, &conversation_id).await;
+        if analysis.is_stalled() {
+            crate::rsi::distill_lesson(&st, &conversation_id, &analysis).await;
+            messages.push(json!({"role": "system", "content":
+                format!("[raxor RSI coordinator] Prior work in                     this conversation is stalled. {} Do not repeat                     clustered actions or the refuted hypothesis.                     State a new hypothesis and a discriminating                     test first.", analysis.ledger)}));
+        }
+    }
     messages.push(json!({"role": "user", "content": prompt.text}));
 
     let now = now_rfc3339();
@@ -5293,6 +5306,14 @@ async fn run_llm_profile_ag_ui(
                             upd_state.push_data_part("raxor.compaction", note.clone());
                             emitter.emit(json!({"type":"CUSTOM",
                                 "name":"raxor.compaction","value":note})).await;
+                        }
+                        Some(crate::llm_tools::LoopEvent::RsiNotice { detail }) => {
+                            let note = json!({"text": detail,
+                                "kind": "rsi_stall"});
+                            upd_state.push_data_part(
+                                "raxor.notice", note.clone());
+                            emitter.emit(json!({"type":"CUSTOM",
+                                "name":"raxor.notice","value":note})).await;
                         }
                         Some(crate::llm_tools::LoopEvent::Retry { detail, .. }) => {
                             let note = json!({"detail":detail});

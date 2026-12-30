@@ -102,10 +102,24 @@ summary suitable for context compaction or escalation handoff.
   passes), a draft `Lesson` token is written to the token lake
   (Claim color, tier0, review=machine) for later review/promotion.
 
+## Wiring (v2, implemented 2026-12-30)
+
+- Live mid-run projection inside the direct-LLM loop: every tool
+  outcome becomes an `RsiEvent`; verdict checked at each turn
+  boundary. Stall → visible `raxor.notice` + ledger steer
+  injection (new hypothesis + discriminating test demanded),
+  window reset; third stall stops the run with the ledger so
+  Auto escalation / user guidance takes over.
+- Coordinator observer runs for every profile including manual
+  selection: stalled history injects the evidence ledger as a
+  system message before the prompt (decontamination) and
+  distills the draft lesson. Manual override still wins routing;
+  the observer never reroutes.
+
 ## Roadmap
 
-- v2: live mid-run coordinator (interrupt/steer with ledger),
-  hypothesis extraction, Bayesian hypothesis scoring, embedding
-  clusters, browser-verify evidence tool.
+- v2.1: hypothesis extraction, Bayesian hypothesis scoring,
+  embedding clusters, browser-verify evidence tool, ACP live
+  projection (currently prompt-boundary only for ACP).
 - v3: lesson promotion pipeline with A/B outcome evaluation,
   heuristic registry, workflow generation from distilled episodes.

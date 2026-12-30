@@ -107,3 +107,37 @@ pub async fn distill_lesson(st: &AppState, conversation_id: &str, analysis: &Ana
     )
     .await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_detects_clustered_tool_errors() {
+        let parts: Vec<Value> = (0..4)
+            .map(|i| {
+                json!({
+                    "type": "tool-call", "toolName": "bash",
+                    "isError": true,
+                    "result": format!("Resizable invalid element /x/{i}.js:{i}"),
+                })
+            })
+            .collect();
+        let events = project_parts(&parts);
+        let analysis = analyze(&events);
+        assert!(analysis.is_stalled(), "{}", analysis.ledger);
+    }
+
+    #[test]
+    fn projection_counts_file_change_as_progress() {
+        let parts = vec![
+            json!({"type":"tool-call","toolName":"edit",
+                   "isError":false,"result":"ok"}),
+            json!({"type":"tool-call","toolName":"bash",
+                   "isError":false,"result":"ok"}),
+        ];
+        let analysis = analyze(&project_parts(&parts));
+        assert_eq!(analysis.file_changes, 1);
+        assert!(!analysis.is_stalled());
+    }
+}

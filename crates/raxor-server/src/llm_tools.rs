@@ -4586,6 +4586,12 @@ pub enum LoopEvent {
         attempt: usize,
         detail: String,
     },
+    /// RSI coordinator intervention (docs/RSI-COORDINATOR.md):
+    /// live stall verdict with evidence ledger; bridge
+    /// persists it as a visible raxor.notice part.
+    RsiNotice {
+        detail: String,
+    },
     /// Transient waiting status (prefill heartbeat): visible in
     /// chat while a local model prefills a large KV cache, never
     /// persisted as conversation content.
@@ -5893,6 +5899,10 @@ pub async fn run_loop(
     // Empty/truncated final turns (no text, no tool calls, or
     // finish_reason=length): bounded continue nudges.
     let mut empty_nudges = 0usize;
+    // RSI coordinator live projection (v2): every tool outcome
+    // becomes an RsiEvent; verdict checked at turn boundaries.
+    let mut rsi_events: Vec<raxor_workflow::rsi::RsiEvent> = Vec::new();
+    let mut rsi_interventions = 0usize;
     let max_turns = ctx.tools_cfg.max_turns;
     // Steer drain at a turn boundary: append labelled user turns
     // and notify the bridge (persist + chat/Petri label).
@@ -6923,6 +6933,27 @@ pub async fn run_loop(
                     approval_id: approval_id.clone(),
                 })
                 .await;
+            {
+                use raxor_workflow::rsi::RsiEvent;
+                if is_error {
+                    rsi_events.push(RsiEvent::ToolError {
+                        name: call.name.clone(),
+                        error: content.clone(),
+                    });
+                } else {
+                    if matches!(
+                        call.name.as_str(),
+                        "write" | "edit" | "patch" | "publish_artifact"
+                    ) {
+                        rsi_events.push(RsiEvent::FileChange {
+                            path: call.name.clone(),
+                        });
+                    }
+                    rsi_events.push(RsiEvent::ToolCall {
+                        name: call.name.clone(),
+                    });
+                }
+            }
             outcome.tool_records.push(json!({
                 "name": call.name,
                 "external_call_id": call.id,
@@ -7011,6 +7042,34 @@ pub async fn run_loop(
                  resume differently."
                     .into(),
             ));
+        }
+        // RSI live verdict: analyze at every turn boundary once
+        // enough events exist. Bounded interventions: ledger
+        // steer twice, then stop the run with the ledger so a
+        // stronger profile / user guidance can take over.
+        if rsi_events.len() >= 6 {
+            let analysis = raxor_workflow::rsi::analyze(&rsi_events);
+            if analysis.is_stalled() {
+                rsi_interventions += 1;
+                let detail = format!(
+                    "RSI coordinator: stall detected mid-run. {}",
+                    analysis.ledger
+                );
+                let _ = events
+                    .send(LoopEvent::RsiNotice {
+                        detail: detail.clone(),
+                    })
+                    .await;
+                if rsi_interventions >= 3 {
+                    return Err(LoopError::IterationCap(format!(
+                        "Stopped by RSI coordinator after repeated                          stall interventions. {detail} Progress is                          kept; send \"continue\" (Auto will                          escalate) or switch profile.")));
+                }
+                messages.push(json!({"role": "system", "content":
+                    format!("[raxor RSI coordinator] {detail}                         Your current hypothesis is likely refuted.                         Stop repeating clustered actions. State a                         new hypothesis, design a discriminating                         test whose outcome differs between rival                         hypotheses, run it, and only then fix.")}));
+                // Reset window so the next verdict measures the
+                // response to the intervention, not old history.
+                rsi_events.clear();
+            }
         }
         if let Some(nudge) = loop_nudge {
             messages.push(json!({"role": "system", "content": nudge}));
