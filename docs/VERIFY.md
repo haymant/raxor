@@ -1527,3 +1527,13 @@ re-rendering the thread.
   composer focusable immediately, segment appears complete
   instead of counting up, live tail continues; reload while
   parked on approval restores the gate; Continue still works.
+
+Replay v2 (2026-12-30): batched single-chunk release still
+froze (runtime applies events sequentially, render each).
+Replay now releases time-sliced (15 events/frame) so the
+main thread yields between batches; per-part encoder facts
+(kind/notice/reasoning line) cache by part object so live/
+replay events no longer re-split all reasoning text.
+Steer chip clears when the raxor.steer applied note lands
+(previously only at run settle); unapplied steer flips the
+chip to error with the server detail.

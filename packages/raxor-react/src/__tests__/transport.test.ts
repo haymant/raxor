@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { RaxorHttpAgent, ReplaySseBuffer } from "../transport";
+import { RaxorHttpAgent, ReplaySseBuffer, splitSseBlocks } from "../transport";
 
 const sse = [
   'data: {"type":"RUN_STARTED","threadId":"t1","runId":"r1"}',
@@ -189,5 +189,16 @@ describe("ReplaySseBuffer (reattach batched apply)", () => {
     const c = new ReplaySseBuffer();
     expect(c.push('data: {"type":"RUN_STARTED"}\n\n')).toBeNull();
     expect(c.flush()).toContain("RUN_STARTED");
+  });
+});
+
+describe("splitSseBlocks (time-sliced replay release)", () => {
+  it("splits event blocks, keeps partial tail", () => {
+    expect(splitSseBlocks("data: a\n\ndata: b\n\n")).toEqual([
+      "data: a\n\n", "data: b\n\n",
+    ]);
+    expect(splitSseBlocks("id: seq:1\ndata: a\n\ndata: partial"))
+      .toEqual(["id: seq:1\ndata: a\n\n", "data: partial"]);
+    expect(splitSseBlocks("")).toEqual([]);
   });
 });

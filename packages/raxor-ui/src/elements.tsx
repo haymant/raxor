@@ -323,8 +323,12 @@ export function toolGroupPath<T extends string>(
  *  every index, notes included, which would double the
  *  displayed call count. */
 // Selector encoders run on every store update for every mounted
-// message; settled messages keep a stable parts array, so cache
-// by identity instead of rescanning parts/reasoning text.
+// message. Settled messages keep a stable parts array (cache by
+// array identity); the streaming message gets a new array per
+// event but unchanged part objects keep identity, so per-part
+// facts (kind/notice/reasoning line) cache by part object —
+// otherwise every replay/live event re-splits all reasoning
+// text in the message (O(events x reasoning size)).
 const encodeCache = new WeakMap<object, Map<string, string>>();
 function cachedEncode(
   parts: readonly any[] | undefined, key: string, compute: () => string,
@@ -342,13 +346,36 @@ function cachedEncode(
   return value;
 }
 
-export function encodePartKinds(parts: readonly any[] | undefined): string {
-  return cachedEncode(parts, "kinds", () => (parts ?? []).map((part) =>
-    part?.type === "tool-call" ? "T"
-      : part?.type === "reasoning" ? "R"
+interface PartFacts { kind: string; notice: string; reasoning: string }
+const partFactsCache = new WeakMap<object, PartFacts>();
+function partFacts(part: any): PartFacts {
+  if (!part || typeof part !== "object")
+    return { kind: ".", notice: "", reasoning: "" };
+  const hit = partFactsCache.get(part);
+  if (hit) return hit;
+  let reasoning = "";
+  if (part.type === "reasoning") {
+    const lines = String(part.text ?? "")
+      .split(/\n+|(?<=[.!?]["'”’)\]]?)\s*(?=[A-Z])/)
+      .map((l: string) => l.trim()).filter(Boolean);
+    reasoning = (lines[lines.length - 1] ?? "").slice(0, 160);
+  }
+  const facts: PartFacts = {
+    kind: part.type === "tool-call" ? "T"
+      : part.type === "reasoning" ? "R"
       : isAutoGrantedApprovalPart(part) ? "A"
       : isStatusNoticePart(part) ? "N"
-      : isPrefillHeartbeatPart(part) ? "P" : ".").join(""));
+      : isPrefillHeartbeatPart(part) ? "P" : ".",
+    notice: isStatusNoticePart(part) ? statusNoticeLabel(part) : "",
+    reasoning,
+  };
+  partFactsCache.set(part, facts);
+  return facts;
+}
+
+export function encodePartKinds(parts: readonly any[] | undefined): string {
+  return cachedEncode(parts, "kinds", () =>
+    (parts ?? []).map((part) => partFacts(part).kind).join(""));
 }
 
 /** Tool anchors aligned with part indices ("" elsewhere), so a
@@ -370,8 +397,7 @@ export function encodeNoticeLabels(
   parts: readonly any[] | undefined,
 ): string {
   return cachedEncode(parts, "notices", () =>
-    JSON.stringify((parts ?? []).map((part) =>
-      isStatusNoticePart(part) ? statusNoticeLabel(part) : "")));
+    JSON.stringify((parts ?? []).map((part) => partFacts(part).notice)));
 }
 
 /** Latest non-empty reasoning line per part index ("" elsewhere),
@@ -382,17 +408,7 @@ export function encodeReasoningLines(
   parts: readonly any[] | undefined,
 ): string {
   return cachedEncode(parts, "reasoning", () =>
-    JSON.stringify((parts ?? []).map((part) => {
-    if (part?.type !== "reasoning") return "";
-    // Runtime merges consecutive thought chunks into one part
-    // (new runs carry paragraph breaks; legacy parts may have
-    // none); split paragraphs and sentences so the summary
-    // shows only the latest sentence, not every round.
-    const lines = String(part.text ?? "")
-      .split(/\n+|(?<=[.!?]["'”’)\]]?)\s*(?=[A-Z])/)
-      .map((l: string) => l.trim()).filter(Boolean);
-    return (lines[lines.length - 1] ?? "").slice(0, 160);
-    })));
+    JSON.stringify((parts ?? []).map((part) => partFacts(part).reasoning)));
 }
 
 export function summarizeSegmentIndices(

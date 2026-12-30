@@ -1284,6 +1284,45 @@ function SteerButton({ agent, conversationId, onChip, onClear }: {
   );
 }
 
+/** Steer chip lifecycle: a pending chip clears when the server
+ *  applies the steer at a turn boundary (raxor.steer data part
+ *  in the stream, rendered as the in-body note — that note is
+ *  the record). Previously chips only cleared when the whole
+ *  run settled, so an applied steer stayed in the composer for
+ *  the rest of a long run (LI 2026-12-30). Unapplied (arrived
+ *  after last boundary) flips the chip to error with detail. */
+function SteerChipWatcher({ chips, onResolve }: {
+  chips: SteerChip[];
+  onResolve: (notes: { text: string; applied: boolean;
+    detail?: string }[]) => void;
+}) {
+  const notesKey = useAuiState((st: any) => {
+    const msgs = st.thread?.messages ?? [];
+    const notes: any[] = [];
+    for (const m of msgs.slice(-4)) {
+      for (const p of m?.content ?? []) {
+        if (p?.type === "data" && p?.name === "raxor.steer"
+            && p?.data?.text)
+          notes.push({
+            text: String(p.data.text),
+            applied: p.data.applied !== false,
+            detail: p.data.detail ?? "",
+          });
+      }
+    }
+    return JSON.stringify(notes);
+  });
+  useEffect(() => {
+    if (!chips.some((c) => c.status === "pending")) return;
+    try {
+      const notes = JSON.parse(notesKey);
+      if (notes.length) onResolve(notes);
+    } catch { /* ignore */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notesKey]);
+  return null;
+}
+
 /** ACP/workflow while running: no steer channel, queue only. */
 function SteerUnavailableNote() {
   const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
@@ -1476,6 +1515,22 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
     });
   }, []);
   const clearSteerChips = useCallback(() => setSteerChips([]), []);
+  const resolveSteerChips = useCallback((
+    notes: { text: string; applied: boolean; detail?: string }[],
+  ) => {
+    setSteerChips((prev) => prev.flatMap((chip) => {
+      if (chip.status !== "pending") return [chip];
+      const note = notes.find((n) => n.text === chip.text);
+      if (!note) return [chip];
+      // Applied: in-body note is the record, chip goes away.
+      // Unapplied: keep as error so the text isn't lost silently.
+      return note.applied ? [] : [{
+        ...chip, status: "error" as const,
+        detail: note.detail
+          || "steer arrived after the last turn boundary — not applied",
+      }];
+    }));
+  }, []);
   // Server-paginated history: latest page on load, older pages on
   // scroll-up (LoadEarlierBar). Chat remounts per conversation.
   const historyStoreRef = useRef<HistoryStore>({
@@ -1911,6 +1966,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
       <AcpSeedContext.Provider value={ctx.acpSeed}>
       <BranchHeadBridge agent={agent} conversationId={ctx.conversationId} />
       <QueueDrainOnSettle />
+      <SteerChipWatcher chips={steerChips} onResolve={resolveSteerChips} />
       <AcpStateBridge onState={(next) => ctx.onLiveAcp(next)}
         onSessionInfo={ctx.onSessionInfo}
         composerRef={composerRef} />

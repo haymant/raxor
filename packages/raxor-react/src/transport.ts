@@ -86,6 +86,16 @@ export class ReplaySseBuffer {
   }
 }
 
+/** Split SSE text into event blocks (each ending \n\n). */
+export function splitSseBlocks(text: string): string[] {
+  if (!text) return [];
+  const parts = text.split("\n\n");
+  const tail = parts.pop() ?? "";
+  const blocks = parts.filter(Boolean).map((b) => `${b}\n\n`);
+  if (tail) blocks.push(tail);
+  return blocks;
+}
+
 export class RaxorHttpAgent extends HttpAgent {
   lastEventCursor: string | undefined;
   private cfg: RaxorHttpAgentConfig;
@@ -167,8 +177,13 @@ export class RaxorHttpAgent extends HttpAgent {
   }
 
   /** Buffer a reattach replay until its caught-up marker, then
-   *  release as one chunk (see ReplaySseBuffer). A 3s fallback
-   *  flush covers servers that never send the marker. */
+   *  release it time-sliced (15 events / frame): one big chunk
+   *  still froze the page because the runtime applies events
+   *  sequentially with a render each (LI 2026-12-30, fix v1
+   *  insufficient). Slicing yields the main thread between
+   *  batches so composer/tooltip stay responsive while the
+   *  segment counts up. A 3s fallback flush covers servers
+   *  that never send the marker. */
   private bufferReplay(
     body: ReadableStream<Uint8Array>,
   ): ReadableStream<Uint8Array> {
@@ -176,16 +191,44 @@ export class RaxorHttpAgent extends HttpAgent {
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let slicing = false;
+    const pendingLive: string[] = [];
+    const enqueueSliced = async (
+      text: string,
+      controller: TransformStreamDefaultController<Uint8Array>,
+    ) => {
+      const blocks = splitSseBlocks(text);
+      for (let i = 0; i < blocks.length; i += 15) {
+        controller.enqueue(
+          encoder.encode(blocks.slice(i, i + 15).join("")));
+        if (i + 15 < blocks.length)
+          await new Promise((r) => setTimeout(r, 16));
+      }
+    };
     return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
+      async transform(chunk, controller) {
         const out = buffer.push(decoder.decode(chunk, { stream: true }));
+        if (slicing) {
+          if (out) pendingLive.push(out);
+          return;
+        }
         if (out) {
           if (timer) clearTimeout(timer);
-          controller.enqueue(encoder.encode(out));
+          slicing = true;
+          await enqueueSliced(out, controller);
+          slicing = false;
+          for (const live of pendingLive.splice(0))
+            controller.enqueue(encoder.encode(live));
         } else if (!timer) {
           timer = setTimeout(() => {
             const rest = buffer.flush();
-            if (rest) controller.enqueue(encoder.encode(rest));
+            if (!rest) return;
+            slicing = true;
+            void enqueueSliced(rest, controller).then(() => {
+              slicing = false;
+              for (const live of pendingLive.splice(0))
+                controller.enqueue(encoder.encode(live));
+            });
           }, 3000);
         }
       },
