@@ -3653,6 +3653,34 @@ async fn drive_prompt(
             }
         }
     }
+    // Terminal cue (LI 2026-12-30): a run must never end
+    // silently — connection lost, non-end_turn stop, or no
+    // final text all get a persisted notice with Continue.
+    if !parked {
+        let notice = match &prompt_done {
+            None => Some("Run interrupted: the agent connection                 ended before the task finished. Progress above is                 kept — send \"continue\" to resume."),
+            Some(Ok(result)) => {
+                let stop = result["stopReason"].as_str()
+                    .unwrap_or("end_turn");
+                if stop == "cancelled" {
+                    Some("Run cancelled. Progress above is kept —                         send \"continue\" to resume.")
+                } else if stop != "end_turn" {
+                    Some("Run stopped before finishing                         (stop reason reported by agent). Progress                         above is kept — send \"continue\" to resume.")
+                } else if upd_state.text_acc.trim().is_empty() {
+                    Some("Run finished without a final answer.                         Progress above is kept — send \"continue\"                         to resume.")
+                } else { None }
+            }
+            Some(Err(_)) => None, // RUN_ERROR below is the cue
+        };
+        if let Some(text) = notice {
+            upd_state.push_data_part("raxor.notice", json!({"text": text, "kind": "interrupted"}));
+            emitter
+                .emit(json!({"type":"CUSTOM",
+                "name":"raxor.notice",
+                "value":{"text": text, "kind": "interrupted"}}))
+                .await;
+        }
+    }
     persist_assistant_message(
         &st,
         &conversation_id,
@@ -3722,7 +3750,20 @@ async fn drive_prompt(
                 .emit(json!({"type":"RUN_ERROR","message":humanize_acp_error(&e.to_string()),"code":"acp_error"}))
                 .await;
         }
-        None => {}
+        None => {
+            move_token(&st, &run_id, "failed", "failed").await;
+            let _ = execute(
+                &st.pool,
+                "UPDATE runs SET status='failed', completed_at=? WHERE id=?",
+                &[json!(now_rfc3339()), json!(run_id)],
+            )
+            .await;
+            emitter
+                .emit(json!({"type":"RUN_ERROR",
+                "message":"Agent connection ended before the task finished",
+                "code":"acp_disconnected"}))
+                .await;
+        }
     }
 }
 

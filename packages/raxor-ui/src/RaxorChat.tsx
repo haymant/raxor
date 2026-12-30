@@ -772,6 +772,11 @@ function MessageView() {
                     </div>;
                   if (part.name === "raxor.resume")
                     return <ResumeContinueButton detail={part.data?.detail} />;
+                  if (part.name === "raxor.notice")
+                    return <div data-slot="run-notice">
+                      <ResumeContinueButton
+                        detail={part.data?.text} />
+                    </div>;
                   // C1 labelled branch/session-mode note.
                   if (part.name === "raxor.branch")
                     return <div className="rx-branch-note" role="note"
