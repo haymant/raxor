@@ -76,7 +76,7 @@ import {
 } from "./prompts.js";
 import {
   ProfilePolicyPanel, isLlmProfile, isWorkflowProfile,
-  profileOptionLabel,
+  profileIcon, profileOptionLabel,
 } from "./profile.js";
 import {
   EMPTY_LLM_DRAFT, LlmFields, llmDraftError, llmPresetLabel,
@@ -2370,7 +2370,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                 <option value="auto">✨ Auto</option>
                 {ctx.profiles.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {p.icon ? `${p.icon} ` : ""}{p.name ?? p.id}
+                    {profileIcon(p)} {p.name ?? p.id}
                   </option>
                 ))}
               </select>

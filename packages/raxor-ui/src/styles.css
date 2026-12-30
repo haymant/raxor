@@ -2287,3 +2287,4 @@ button.rx-tree-row:hover { background:var(--rx-bg); }
 .rx-scm-commit { display:flex; align-items:center; gap:8px; padding:3px 8px; font-size:13px; }
 .rx-scm-hash { font-family:ui-monospace,monospace; font-size:11px; color:var(--rx-accent); flex:none; }
 .rx-task-profile { font-size:12px; color:var(--rx-muted); }
+.rx-task-profile code { font-size:11px; }

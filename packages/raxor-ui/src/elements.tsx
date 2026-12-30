@@ -9,6 +9,7 @@ import {
 import { CodeBlock, guessCodeLanguage } from "./highlight.js";
 import { GenerativeView, SourcesView } from "./dataparts.js";
 import { threadCharCount } from "./historyPage.js";
+import { profileIcon } from "./profile.js";
 import { ReasoningMarkdown } from "./math.js";
 
 /**
@@ -1289,7 +1290,7 @@ export function GrantsPanel({ rest, bare = false }: { rest: RestFn; bare?: boole
 export function RunsPanel({ rest, conversationId, bare = false,
   renderInspector, profiles }: {
   rest: RestFn; conversationId: string; bare?: boolean;
-  profiles?: { id: string; name?: string; icon?: string | null }[];
+  profiles?: any[];
   /** D1/D2 run inspector (trace + replay), supplied by host. */
   renderInspector?: (run: any) => React.ReactNode;
 }) {
@@ -1313,7 +1314,10 @@ export function RunsPanel({ rest, conversationId, bare = false,
               return (
                 <span className="rx-task-profile" data-slot="task-profile"
                   title={`Profile: ${prof?.name ?? r.profile_id ?? "?"}`}>
-                  {prof?.icon ?? "🤖"} {prof?.name ?? r.profile_id ?? ""}
+                  {prof ? profileIcon(prof) : "🤖"}{" "}
+                  <code>{r.profile_id ?? ""}</code>
+                  {prof?.name && prof.name !== r.profile_id
+                    ? ` · ${prof.name}` : ""}
                 </span>
               );
             })()}

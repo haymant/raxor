@@ -79,6 +79,32 @@ export function profileExecutor(profile: any): {
   };
 }
 
+/** Provider icon inference (LI 2026-12-30): explicit profile
+ *  icon wins; else infer from agent/preset/model so task badges
+ *  are meaningful without configuration. */
+export function profileIcon(profile: any): string {
+  if (profile?.icon) return profile.icon;
+  const agent = String(profile?.agent_id ?? "").toLowerCase();
+  const model = String(profile?.llm_model ?? profile?.model_id ?? "")
+    .toLowerCase();
+  const preset = String(profile?.llm_preset ?? "").toLowerCase();
+  const name = String(profile?.name ?? "").toLowerCase();
+  const hay = `${agent} ${model} ${preset} ${name}`;
+  if (hay.includes("copilot") || hay.includes("github")) return "🐙";
+  if (hay.includes("opencode")) return "⌨️";
+  if (hay.includes("qwen")) return "🐉";
+  if (hay.includes("claude") || hay.includes("anthropic")) return "✳️";
+  if (hay.includes("gpt") || hay.includes("openai")) return "🌀";
+  if (hay.includes("gemini") || hay.includes("google")) return "♊";
+  if (hay.includes("llama") || hay.includes("meta")) return "🦙";
+  if (hay.includes("deepseek")) return "🐋";
+  if (hay.includes("mistral")) return "🌬️";
+  if (hay.includes("ollama")) return "🦙";
+  if (profile?.executor_kind === "workflow") return "🔀";
+  if (profile?.executor_kind === "llm") return "🧠";
+  return "🤖";
+}
+
 export function isWorkflowProfile(profile: any): boolean {
   return profileExecutor(profile).executorKind === "workflow";
 }
