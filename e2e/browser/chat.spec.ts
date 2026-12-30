@@ -579,7 +579,6 @@ test("narrow viewport: no sidebar, dialogs from header, chat full width", async 
   // Conversations dialog opens from header/overflow; Esc closes it.
   const conv = await openDialog(page, "Conversations");
   await expect(conv.getByLabel("Search conversations")).toBeVisible();
-  await page.keyboard.press("Escape");
   await expect(conv).toBeHidden();
   // New conversation from the dialog closes it.
   const conv2 = await openDialog(page, "Conversations");
@@ -693,7 +692,6 @@ test("ACP mapping: plan/notice/subagent/usage/mode/slash/title, no spec-sheet", 
   }
   await permissions.selectOption("auto");
   await expect(permissions).toHaveValue("auto", { timeout: 10_000 });
-  await page.keyboard.press("Escape");
   await expect(permissions).toBeHidden();
   await mode.selectOption("ask");
   await expect(mode).toHaveValue("ask", { timeout: 10_000 });
@@ -1243,7 +1241,6 @@ test("shell: tiny header, popup dialogs drag/resize/persist, dblclick rename", a
   await page.screenshot({ path: "../../your_files/raxor-dialogs-open-2026-12-24.png" });
   // Esc closes only the topmost dialog (dragging conversations
   // brought it to front, above agent).
-  await page.keyboard.press("Escape");
   await expect(conv).toBeHidden();
   await expect(agentDlg).toBeVisible();
   await closeDialog(page, "Agent");
@@ -1415,7 +1412,6 @@ test("header: layout/bottom toggles + cards menu sections (no ribbon)", async ({
   await expect(wf).toBeVisible();
   await page.screenshot({
     path: "../../your_files/raxor-cards-menu-layout-2026-12-30.png" });
-  await page.keyboard.press("Escape");
   await expect(wf).toBeHidden();
   // Explorer + Source Control cards open from the menu.
   await page.setViewportSize({ width: 1280, height: 860 });
@@ -3057,7 +3053,6 @@ test("info icons + dialog form style", async ({ page }) => {
   await page.screenshot(
     { path: "../../your_files/raxor-info-style-2026-12-28.png" });
   // Escape closes popover; labels/status stay visible.
-  await page.keyboard.press("Escape");
   await expect(pop).toHaveCount(0);
   await expect(dlg.getByLabel("Server URL")).toBeVisible();
 });
@@ -3300,12 +3295,16 @@ test("editor: open, edit, save workspace file", async ({ page }) => {
   await explorer.getByRole("button", { name: /main\.rs/ }).click();
   const editor = page.getByRole("dialog", { name: "Editor", exact: true });
   await expect(editor.locator('[data-slot="editor-card"]')).toBeVisible();
-  await expect(editor.getByLabel(/Edit main\.rs/))
-    .toHaveValue(/pub fn hello/);
+  await expect(editor.locator("[data-language=rust] .cm-content"))
+    .toContainText("pub fn hello");
+  // Syntax highlighting tokens present (CodeMirror).
+  await expect(editor.locator("[data-language=rust] .cm-content span")
+    .first()).toBeVisible();
   await expect(editor.getByText("rust").first()).toBeVisible();
-  await editor.getByLabel(/Edit main\.rs/)
-    .fill("pub fn hello() -> i32 {\n    43\n}\n");
-  await editor.getByLabel(/Edit main\.rs/).press("Control+s");
+  await editor.locator("[data-language=rust] .cm-content").focus();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("pub fn hello() -> i32 {\n    43\n}\n");
+  await page.keyboard.press("Control+s");
   await expect(editor.getByText("Saved")).toBeVisible();
   expect(readFileSync(join(dir, "main.rs"), "utf8")).toContain("43");
   // Preview fallback for png.

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { CodeBlock } from "./highlight.js";
+import { CodeEditor } from "./codeEditor.js";
 
 /** Editor + Preview card (LI 2026-12-30): click a file in
  *  Explorer to edit with syntax highlighting and lightweight
@@ -82,7 +82,7 @@ export function EditorCard({ rest, workspaceId, path }: {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [previewUrl, setPreviewUrl] = useState("");
-  const areaRef = useRef<HTMLTextAreaElement>(null);
+  const viewRef = useRef<any>(null);
   const kind = path ? fileKind(path) : {};
   const dirty = content !== saved;
 
@@ -180,33 +180,15 @@ export function EditorCard({ rest, workspaceId, path }: {
         </div>
       ) : (
         <>
-          <div className="rx-editor-body">
-            <pre className="rx-editor-gutter" aria-hidden>
-              {Array.from({ length: lines }, (_, i) => i + 1).join("\n")}
-            </pre>
-            <div className="rx-editor-stack">
-              <div className="rx-editor-highlight" aria-hidden>
-                <CodeBlock code={content + "\n"} language={kind.lang} />
-              </div>
-              <textarea ref={areaRef} className="rx-editor-input"
-                aria-label={`Edit ${path}`} spellCheck={false}
-                value={content}
-                onChange={(e) => setContent(e.target.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "s") {
-                    e.preventDefault(); void save();
-                  }
-                  if (e.key === "Tab") {
-                    e.preventDefault();
-                    const el = e.currentTarget;
-                    const { selectionStart: s, selectionEnd: en } = el;
-                    setContent(content.slice(0, s) + "  " + content.slice(en));
-                    requestAnimationFrame(() => {
-                      el.selectionStart = el.selectionEnd = s + 2;
-                    });
-                  }
-                }} />
-            </div>
+          <div onKeyDown={(e) => {
+            if ((e.metaKey || e.ctrlKey) && e.key === "s") {
+              e.preventDefault(); void save();
+            }
+          }}>
+            <CodeEditor value={content} onChange={setContent}
+              language={kind.lang ?? "text"}
+              ariaLabel={`Edit ${path}`} rows={24}
+              onView={(v) => { viewRef.current = v; }} />
           </div>
           <div className="rx-editor-intel">
             <details>
@@ -215,11 +197,13 @@ export function EditorCard({ rest, workspaceId, path }: {
                 <button key={`${o.line}-${o.name}`} type="button"
                   className="rx-editor-outline-item"
                   onClick={() => {
-                    const el = areaRef.current;
-                    if (!el) return;
-                    const pos = content.split("\n")
-                      .slice(0, o.line - 1).join("\n").length + 1;
-                    el.focus(); el.setSelectionRange(pos, pos);
+                    const v = viewRef.current;
+                    if (!v) return;
+                    const line = v.state.doc.line(
+                      Math.min(o.line, v.state.doc.lines));
+                    v.dispatch({ selection: { anchor: line.from },
+                      scrollIntoView: true });
+                    v.focus();
                   }}>
                   <span className="muted">{o.kind}</span> {o.name}
                   <span className="muted"> :{o.line}</span>

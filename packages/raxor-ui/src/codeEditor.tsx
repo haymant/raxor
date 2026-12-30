@@ -6,6 +6,14 @@ import { python } from "@codemirror/lang-python";
 import { javascript } from "@codemirror/lang-javascript";
 import { StreamLanguage } from "@codemirror/language";
 import { shell } from "@codemirror/legacy-modes/mode/shell";
+import { rust } from "@codemirror/legacy-modes/mode/rust";
+import { css } from "@codemirror/legacy-modes/mode/css";
+import { xml } from "@codemirror/legacy-modes/mode/xml";
+import { yaml } from "@codemirror/legacy-modes/mode/yaml";
+import { toml } from "@codemirror/legacy-modes/mode/toml";
+import { sql } from "@codemirror/legacy-modes/mode/sql";
+import { diff } from "@codemirror/legacy-modes/mode/diff";
+import { go } from "@codemirror/legacy-modes/mode/go";
 
 /** CodeMirror 6 editor themed from --rx-* variables, so it follows
  *  the global light/dark theme (LI 2026-12-26: code textareas were
@@ -45,12 +53,21 @@ function languageExtension(language: string) {
     case "python": return python();
     case "typescript": case "javascript": return javascript({ typescript: true });
     case "bash": case "shell": return StreamLanguage.define(shell);
+    case "rust": return StreamLanguage.define(rust);
+    case "css": return StreamLanguage.define(css);
+    case "xml": case "html": return StreamLanguage.define(xml);
+    case "yaml": return StreamLanguage.define(yaml);
+    case "toml": return StreamLanguage.define(toml);
+    case "sql": return StreamLanguage.define((sql as any)());
+    case "diff": return StreamLanguage.define(diff);
+    case "go": return StreamLanguage.define(go);
+    case "markdown": return StreamLanguage.define(yaml);
     default: return [];
   }
 }
 
 export function CodeEditor({ value, onChange, onBlur, language = "json",
-  ariaLabel, rows = 8, placeholder }: {
+  ariaLabel, rows = 8, placeholder, onView }: {
   value: string;
   onChange: (value: string) => void;
   onBlur?: () => void;
@@ -58,6 +75,7 @@ export function CodeEditor({ value, onChange, onBlur, language = "json",
   ariaLabel: string;
   rows?: number;
   placeholder?: string;
+  onView?: (view: EditorView) => void;
 }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -94,6 +112,7 @@ export function CodeEditor({ value, onChange, onBlur, language = "json",
       }),
     });
     viewRef.current = view;
+    onView?.(view);
     return () => { view.destroy(); viewRef.current = null; };
     // Mount once; value/language sync below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
