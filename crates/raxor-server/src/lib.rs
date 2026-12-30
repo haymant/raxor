@@ -676,6 +676,11 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/workspaces/{id}/git-status",
             get(routes::workspace_git_status),
         )
+        .route("/api/v1/workspaces/{id}/tree", get(routes::workspace_tree))
+        .route(
+            "/api/v1/workspaces/{id}/git-detail",
+            get(routes::workspace_git_detail),
+        )
         .route(
             "/api/v1/messages/{id}/feedback",
             post(routes::message_feedback),

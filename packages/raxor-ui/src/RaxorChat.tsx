@@ -27,7 +27,7 @@ import { useAui, useAuiState } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
   Activity, Archive, Ban, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
-  ChevronRight, Compass, Copy, Download, Ellipsis, FolderGit2, History, ListPlus, ChevronDown,
+  ChevronRight, Compass, Copy, Download, Ellipsis, FolderGit2, GitBranch, History, ListPlus, ChevronDown,
   BookMarked, BrainCircuit, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Package, Paperclip, PlugZap, Plus, RefreshCw,
   Columns2, Columns3, PanelBottom, PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
   Server, Store, Workflow as WorkflowIcon, Wrench, X,
@@ -67,6 +67,7 @@ import {
   type WindowControlsPreference,
 } from "./dialogs.js";
 import { MarkdownCodeHighlighter } from "./highlight.js";
+import { ExplorerCard, SourceControlCard } from "./explorer.js";
 import { TooltipHost } from "./tooltip.js";
 import { AssistantMarkdown } from "./math.js";
 import { EffectsLeasesPanel, RunInspector } from "./ops.js";
@@ -3377,6 +3378,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "connection", title: "ACP service", icon: <PlugZap size={15} />, w: 360, h: 460 },
     { id: "conversations", title: "Conversations", icon: <MessagesSquare size={15} />, w: 360, h: 520 },
     { id: "workspace", title: "Workspace", icon: <FolderGit2 size={15} />, w: 380, h: 420 },
+    { id: "explorer", title: "Explorer", icon: <FolderGit2 size={15} />, w: 340, h: 560 },
+    { id: "sourcecontrol", title: "Source Control", icon: <GitBranch size={15} />, w: 360, h: 560 },
     { id: "agent", title: "Agent", icon: <Bot size={15} />, w: 440, h: 640 },
     { id: "grants", title: "Capability grants", icon: <ShieldCheck size={15} />, w: 400, h: 360 },
     { id: "runs", title: "Runs", icon: <History size={15} />, w: 380, h: 360 },
@@ -3762,6 +3765,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     marketplace: status === "connected" && workflowsEnabled
       ? <MarketplacePanel rest={rest} />
       : notConnected,
+    explorer: status === "connected"
+      ? <ExplorerCard rest={rest} workspaceId={workspaceId} />
+      : notConnected,
+    sourcecontrol: status === "connected"
+      ? <SourceControlCard rest={rest} workspaceId={workspaceId} />
+      : notConnected,
     artifacts: status === "connected"
       ? <ArtifactsPanel rest={rest} conversationId={conversationId} bare />
       : notConnected,
@@ -4039,6 +4048,9 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             ReturnType<typeof dialogAction>>[] }[] = [
             { label: "Chat", actions: [
               dialogAction("conversations"), dialogAction("workspace"),
+            ].filter(Boolean) as any },
+            { label: "Workspace", actions: [
+              dialogAction("explorer"), dialogAction("sourcecontrol"),
             ].filter(Boolean) as any },
             { label: "Workflow", actions: [
               dialogAction("workflow"), dialogAction("workflows"),

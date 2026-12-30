@@ -2589,6 +2589,204 @@ pub async fn workspace_files(
     Ok(Json(json!({"items": items})).into_response())
 }
 
+/// GET /api/v1/workspaces/{id}/tree?path=<rel>
+/// One-level listing for the Explorer card (lazy expand).
+/// Dotfiles shown except .git; symlink escapes excluded.
+pub async fn workspace_tree(
+    State(st): State<AppState>,
+    Path(ws_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let ws = fetch_one(
+        &st.pool,
+        "SELECT * FROM workspaces WHERE id=?",
+        &[json!(ws_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("workspace"))?;
+    let root = canonicalize_existing(ws["root_path"].as_str().unwrap_or(""))
+        .map_err(|e| bad(e.to_string()))?;
+    let rel = q.get("path").cloned().unwrap_or_default();
+    let dir = if rel.is_empty() {
+        root.clone()
+    } else {
+        raxor_core::resolve_within(&root, &rel).map_err(|e| bad(e.to_string()))?
+    };
+    let mut items = Vec::new();
+    let rd = std::fs::read_dir(&dir).map_err(|e| bad(e.to_string()))?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(canon) = path.canonicalize() else {
+            continue;
+        };
+        if !canon.starts_with(&root) {
+            continue;
+        }
+        let is_dir = canon.is_dir();
+        let size = if is_dir {
+            Value::Null
+        } else {
+            json!(std::fs::metadata(&canon).map(|m| m.len()).unwrap_or(0))
+        };
+        items.push(json!({
+            "name": name,
+            "path": canon.strip_prefix(&root).unwrap_or(&canon)
+                .to_string_lossy(),
+            "kind": if is_dir { "dir" } else { "file" },
+            "size": size,
+            "is_submodule": is_dir && path.join(".git").is_file(),
+            "is_repo": is_dir && path.join(".git").exists(),
+        }));
+        if items.len() >= 1000 {
+            break;
+        }
+    }
+    items.sort_by(|a, b| {
+        let ka = if a["kind"] == "dir" { 0 } else { 1 };
+        let kb = if b["kind"] == "dir" { 0 } else { 1 };
+        ka.cmp(&kb)
+            .then(a["name"].as_str().cmp(&b["name"].as_str()))
+    });
+    Ok(Json(json!({ "path": rel, "items": items })).into_response())
+}
+
+async fn git_out(dir: &std::path::Path, args: &[&str]) -> Option<String> {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// GET /api/v1/workspaces/{id}/git-detail?path=<repo rel>
+/// Branches, recent history, submodules and nested repos for
+/// the Source Control card. Changes come from git-status.
+pub async fn workspace_git_detail(
+    State(st): State<AppState>,
+    Path(ws_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let ws = fetch_one(
+        &st.pool,
+        "SELECT * FROM workspaces WHERE id=?",
+        &[json!(ws_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("workspace"))?;
+    let root = canonicalize_existing(ws["root_path"].as_str().unwrap_or(""))
+        .map_err(|e| bad(e.to_string()))?;
+    let rel = q.get("path").cloned().unwrap_or_default();
+    let dir = if rel.is_empty() {
+        root.clone()
+    } else {
+        raxor_core::resolve_within(&root, &rel).map_err(|e| bad(e.to_string()))?
+    };
+    let branches = git_out(
+        &dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)%09%(HEAD)%09%(upstream:short)",
+            "refs/heads",
+        ],
+    )
+    .await
+    .unwrap_or_default()
+    .lines()
+    .map(|l| {
+        let mut p = l.split('\t');
+        json!({ "name": p.next().unwrap_or(""),
+            "current": p.next() == Some("*"),
+            "upstream": p.next().filter(|s| !s.is_empty()) })
+    })
+    .collect::<Vec<_>>();
+    let log = git_out(
+        &dir,
+        &[
+            "log",
+            "-30",
+            "--date=iso-strict",
+            "--format=%h%x09%ad%x09%an%x09%s%x09%D",
+        ],
+    )
+    .await
+    .unwrap_or_default()
+    .lines()
+    .map(|l| {
+        let mut p = l.split('\t');
+        json!({ "hash": p.next().unwrap_or(""), "date": p.next().unwrap_or(""),
+            "author": p.next().unwrap_or(""), "subject": p.next().unwrap_or(""),
+            "refs": p.next().unwrap_or("") })
+    })
+    .collect::<Vec<_>>();
+    let submodules = git_out(&dir, &["submodule", "status", "--recursive"])
+        .await
+        .unwrap_or_default()
+        .lines()
+        .map(|l| {
+            let state = l.chars().next().unwrap_or(' ');
+            let rest = l[1..].trim();
+            let mut p = rest.splitn(2, ' ');
+            json!({ "hash": p.next().unwrap_or(""),
+                "path": p.next().unwrap_or("").split(' ').next().unwrap_or(""),
+                "state": match state {
+                    '-' => "uninitialized", '+' => "modified",
+                    'U' => "conflict", _ => "clean" } })
+        })
+        .collect::<Vec<_>>();
+    // Nested repos (depth <= 2) so multi-repo workspaces list
+    // every repo, submodules included.
+    let mut repos = Vec::new();
+    let mut stack = vec![(root.clone(), 0usize)];
+    while let Some((d, depth)) = stack.pop() {
+        if d.join(".git").exists() {
+            repos.push(json!({
+                "path": d.strip_prefix(&root).unwrap_or(&d)
+                    .to_string_lossy(),
+                "is_submodule": d.join(".git").is_file(),
+            }));
+        }
+        if depth >= 2 {
+            continue;
+        }
+        if let Ok(rd) = std::fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == ".git" || name == "node_modules" || name == "target" {
+                    continue;
+                }
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push((p, depth + 1));
+                }
+            }
+        }
+        if repos.len() >= 100 {
+            break;
+        }
+    }
+    repos.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+    Ok(Json(json!({
+        "path": rel, "branches": branches, "log": log,
+        "submodules": submodules, "repos": repos,
+    }))
+    .into_response())
+}
+
 // ---------- Wave B6: usage ledger (record-only) ----------
 
 /// Fold ledger rows (seq order) into run + conversation totals.
@@ -2998,6 +3196,7 @@ pub fn parse_git_status_porcelain_v2(out: &str) -> Value {
     let (mut ahead, mut behind) = (0i64, 0i64);
     let (mut staged, mut unstaged, mut untracked, mut conflicted, mut entries) =
         (0i64, 0i64, 0i64, 0i64, 0i64);
+    let mut changes: Vec<Value> = Vec::new();
     for line in out.lines() {
         if let Some(rest) = line.strip_prefix("# branch.oid ") {
             if rest != "(initial)" {
@@ -3021,10 +3220,22 @@ pub fn parse_git_status_porcelain_v2(out: &str) -> Value {
         } else if line.starts_with("? ") {
             untracked += 1;
             entries += 1;
+            changes
+                .push(json!({ "path": line.strip_prefix("? ").unwrap_or(line), "status": "??" }));
         } else if line.starts_with("u ") {
             conflicted += 1;
             entries += 1;
+            let path = line.splitn(11, ' ').nth(10).unwrap_or("");
+            changes.push(json!({ "path": path, "status": "UU" }));
         } else if line.starts_with("1 ") || line.starts_with("2 ") {
+            let fields: Vec<&str> = line
+                .splitn(if line.starts_with("2 ") { 10 } else { 9 }, ' ')
+                .collect();
+            if let (Some(xy), Some(path)) = (fields.get(1), fields.last()) {
+                changes.push(json!({
+                    "path": path.split('\t').next().unwrap_or(path),
+                    "status": xy }));
+            }
             entries += 1;
             let xy = line.split_whitespace().nth(1).unwrap_or("..");
             let mut chars = xy.chars();
@@ -3054,6 +3265,7 @@ pub fn parse_git_status_porcelain_v2(out: &str) -> Value {
         "untracked": untracked,
         "conflicted": conflicted,
         "entries": entries,
+        "changes": changes,
     })
 }
 

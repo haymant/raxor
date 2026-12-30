@@ -2263,3 +2263,26 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 }
 .rx-dock-panel-empty { align-items: center; justify-content: center; }
 .rx-dock-empty-hint { padding: 12px 16px; text-align: center; }
+/* Explorer / Source Control cards (VSCode left-panel UX). */
+.rx-card-toolbar { display:flex; align-items:center; gap:6px; padding:4px 2px 8px; }
+.rx-card-filter { flex:1; min-width:0; padding:5px 10px; border-radius:999px;
+  border:1px solid var(--rx-border); background:transparent; color:inherit; font-size:12px; }
+.rx-tree-row { display:flex; align-items:center; gap:6px; width:100%;
+  padding:3px 8px; border:0; border-radius:8px; background:transparent;
+  color:inherit; font-size:13px; cursor:pointer; text-align:left; }
+button.rx-tree-row:hover { background:var(--rx-bg); }
+.rx-tree-row[aria-pressed="true"] { background:var(--rx-bg); font-weight:600; }
+.rx-tree-spacer { width:13px; flex:none; }
+.rx-tree-name { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.rx-tree-meta { font-family:ui-monospace,monospace; font-size:11px; color:var(--rx-muted); flex:none; }
+.rx-tree-badge { font-size:10px; padding:1px 7px; border-radius:999px;
+  border:1px solid var(--rx-border); color:var(--rx-muted); flex:none; }
+.rx-scm-fold-head { display:flex; align-items:center; gap:6px; width:100%;
+  padding:6px 8px 3px; border:0; background:transparent; color:inherit;
+  font-size:11px; font-weight:700; letter-spacing:.06em;
+  text-transform:uppercase; cursor:pointer; text-align:left; }
+.rx-scm-branch { font-weight:600; font-size:13px; }
+.rx-scm-status { font-family:ui-monospace,monospace; font-size:11px;
+  color:#d97706; flex:none; min-width:16px; }
+.rx-scm-commit { display:flex; align-items:center; gap:8px; padding:3px 8px; font-size:13px; }
+.rx-scm-hash { font-family:ui-monospace,monospace; font-size:11px; color:var(--rx-accent); flex:none; }

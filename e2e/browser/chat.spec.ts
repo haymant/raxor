@@ -1405,7 +1405,7 @@ test("header: layout/bottom toggles + cards menu sections (no ribbon)", async ({
   await expect(bottomPanel).toBeVisible();
   await page.setViewportSize({ width: 360, height: 740 });
   await page.locator('[data-slot="cards-menu-toggle"]').click();
-  for (const section of ["Chat", "Workflow", "Agents", "Ops", "Library", "View", "Session"]) {
+  for (const section of ["Chat", "Workspace", "Workflow", "Agents", "Ops", "Library", "View", "Session"]) {
     await expect(page.locator(".rx-cards-menu-heading", { hasText: section }))
       .toBeAttached();
   }
@@ -1417,6 +1417,18 @@ test("header: layout/bottom toggles + cards menu sections (no ribbon)", async ({
     path: "../../your_files/raxor-cards-menu-layout-2026-12-30.png" });
   await page.keyboard.press("Escape");
   await expect(wf).toBeHidden();
+  // Explorer + Source Control cards open from the menu.
+  await page.setViewportSize({ width: 1280, height: 860 });
+  const explorer = await openDialog(page, "Explorer");
+  await expect(explorer.locator('[data-slot="explorer-card"]'))
+    .toBeVisible();
+  const scm = await openDialog(page, "Source Control");
+  await expect(scm.locator('[data-slot="source-control-card"]'))
+    .toBeVisible();
+  // No workspace bound in this fixture: cards prompt to select
+  // one (endpoint evidence is API-level, see VERIFY.md).
+  await page.screenshot({
+    path: "../../your_files/raxor-explorer-scm-2026-12-30.png" });
 });
 
 test("ribbon tooltip is a portal, fully visible, not clipped by ribbon overflow", async ({ page }) => {
