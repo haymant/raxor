@@ -1501,3 +1501,29 @@ reattach probes ran serially.
   chat — composer responsive, folded groups closed; expand a
   tool group/step and a Thought segment — detail loads;
   Petri anchor into a folded tool opens its drawer.
+
+## Reattach replay snapshot + batched apply (2026-12-30)
+
+Reload mid-run froze the page ~20s (Chrome kill prompt):
+history painted/scrolled immediately, but composer focus and
+tooltips were dead while the in-flight segment counted up
+(2 steps/1 tool call -> 38/57 in screenshots). Cause: reattach
+replay from seq:0 applied event-by-event, each event
+re-rendering the thread.
+
+- Server `coalesce_replay` is now a snapshot: text/reasoning/
+  tool-arg deltas merge by id (not only adjacent), superseded
+  STATE_DELTA keep latest, STATE_SNAPSHOT supersedes earlier
+  state, transient raxor.prefill keeps latest; every other
+  CUSTOM (approval/compaction/steer/artifact/sources/...)
+  preserved verbatim. Read-only: persisted events/messages
+  unchanged; Continue (new run, context from DB) unaffected.
+- Server emits synthetic CUSTOM raxor.replay_caught_up after
+  the replay batch (never persisted; older clients render it
+  as nothing). Client transport buffers replay SSE until the
+  marker, strips it, releases one chunk for a single batched
+  apply; 3s flush fallback for servers without the marker.
+- L3/L7 (owner Mac): reload during a long active run —
+  composer focusable immediately, segment appears complete
+  instead of counting up, live tail continues; reload while
+  parked on approval restores the gate; Continue still works.

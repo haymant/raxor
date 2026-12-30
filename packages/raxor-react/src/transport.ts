@@ -46,11 +46,52 @@ export interface RaxorActiveRun {
  * run (success/cancelled/error) clears the record; an interrupt
  * (approval/elicitation park) keeps it so reload restores the gate.
  */
+/**
+ * Reattach replay buffer (LI 2026-12-30): replaying a long run
+ * event-by-event re-rendered the thread per event and froze the
+ * page (~20s, Chrome kill prompt) even though history painted
+ * immediately. Buffer SSE text until the server's synthetic
+ * raxor.replay_caught_up marker, strip the marker, then release
+ * the whole replay as one chunk so the runtime applies it in a
+ * single batch. Live tail after the marker passes through.
+ * Fallback: flush() on stream end / timeout (older server with
+ * no marker) releases whatever buffered — never hangs.
+ */
+export class ReplaySseBuffer {
+  private buf = "";
+  done = false;
+
+  /** Returns text to emit now, or null while still buffering. */
+  push(chunk: string): string | null {
+    if (this.done) return chunk;
+    this.buf += chunk;
+    const markerAt = this.buf.indexOf("raxor.replay_caught_up");
+    if (markerAt < 0) return null;
+    // Strip the marker's whole SSE block (id/event/data lines).
+    const blockStart = this.buf.lastIndexOf("\n\n", markerAt);
+    const blockEnd = this.buf.indexOf("\n\n", markerAt);
+    const before = blockStart >= 0
+      ? this.buf.slice(0, blockStart + 2) : "";
+    const after = blockEnd >= 0 ? this.buf.slice(blockEnd + 2) : "";
+    this.buf = "";
+    this.done = true;
+    return before + after;
+  }
+
+  flush(): string {
+    const out = this.buf;
+    this.buf = "";
+    this.done = true;
+    return out;
+  }
+}
+
 export class RaxorHttpAgent extends HttpAgent {
   lastEventCursor: string | undefined;
   private cfg: RaxorHttpAgentConfig;
   private pendingReattach: RaxorActiveRun | undefined;
   private pendingBranchFork: RaxorBranchFork | undefined;
+  private replayBufferArmed = false;
 
   constructor(cfg: RaxorHttpAgentConfig) {
     super({
@@ -66,6 +107,10 @@ export class RaxorHttpAgent extends HttpAgent {
         if (res.body) {
           const [a, b] = res.body.tee();
           void this.captureStream(b);
+          if (this.replayBufferArmed) {
+            this.replayBufferArmed = false;
+            return new Response(this.bufferReplay(a), res);
+          }
           return new Response(a, res);
         }
         return res;
@@ -119,6 +164,38 @@ export class RaxorHttpAgent extends HttpAgent {
   prepareReattach(run: RaxorActiveRun): void {
     this.pendingReattach = run;
     this.storeActiveRun(run);
+  }
+
+  /** Buffer a reattach replay until its caught-up marker, then
+   *  release as one chunk (see ReplaySseBuffer). A 3s fallback
+   *  flush covers servers that never send the marker. */
+  private bufferReplay(
+    body: ReadableStream<Uint8Array>,
+  ): ReadableStream<Uint8Array> {
+    const buffer = new ReplaySseBuffer();
+    const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        const out = buffer.push(decoder.decode(chunk, { stream: true }));
+        if (out) {
+          if (timer) clearTimeout(timer);
+          controller.enqueue(encoder.encode(out));
+        } else if (!timer) {
+          timer = setTimeout(() => {
+            const rest = buffer.flush();
+            if (rest) controller.enqueue(encoder.encode(rest));
+          }, 3000);
+        }
+      },
+      flush(controller) {
+        if (timer) clearTimeout(timer);
+        const rest = buffer.flush()
+          + decoder.decode();
+        if (rest) controller.enqueue(encoder.encode(rest));
+      },
+    }));
   }
 
   private async captureStream(body: ReadableStream<Uint8Array>): Promise<void> {
@@ -332,6 +409,7 @@ export class RaxorHttpAgent extends HttpAgent {
         new Error("raxor: no active run to reattach"));
     }
     this.pendingReattach = undefined;
+    this.replayBufferArmed = true;
     return this.runAgent(
       {
         ...(parameters as Record<string, unknown>),
@@ -351,6 +429,7 @@ export class RaxorHttpAgent extends HttpAgent {
     const reattach = this.pendingReattach ?? this.activeRun();
     if (!reattach) return super.connect(input);
     this.pendingReattach = undefined;
+    this.replayBufferArmed = true;
     return super.run({
       ...input,
       runId: reattach.runId,

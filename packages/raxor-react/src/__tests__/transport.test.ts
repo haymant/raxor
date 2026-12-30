@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { RaxorHttpAgent } from "../transport";
+import { RaxorHttpAgent, ReplaySseBuffer } from "../transport";
 
 const sse = [
   'data: {"type":"RUN_STARTED","threadId":"t1","runId":"r1"}',
@@ -158,5 +158,36 @@ describe("RaxorHttpAgent branch fork (C1)", () => {
     });
     await agent.runAgent();
     expect(bodies[1].forwardedProps.branchFork).toBeUndefined();
+  });
+});
+
+describe("ReplaySseBuffer (reattach batched apply)", () => {
+  it("buffers until marker, strips it, passes live tail through", () => {
+    const b = new ReplaySseBuffer();
+    expect(b.push('data: {"type":"RUN_STARTED"}\n\n')).toBeNull();
+    expect(b.push('data: {"type":"TEXT_MESSAGE_CONTENT","delta":"hi"}\n\n'))
+      .toBeNull();
+    const out = b.push(
+      'id: seq:9\nevent: CUSTOM\n'
+      + 'data: {"type":"CUSTOM","name":"raxor.replay_caught_up"}\n\n'
+      + 'data: {"type":"TEXT_MESSAGE_CONTENT","delta":"live"}\n\n');
+    expect(out).toContain("RUN_STARTED");
+    expect(out).toContain('"delta":"hi"');
+    expect(out).toContain('"delta":"live"');
+    expect(out).not.toContain("replay_caught_up");
+    expect(b.push('data: {"type":"RUN_FINISHED"}\n\n'))
+      .toContain("RUN_FINISHED");
+  });
+
+  it("marker split across chunks still releases; flush is the fallback", () => {
+    const b = new ReplaySseBuffer();
+    expect(b.push('data: {"type":"RUN_STARTED"}\n\ndata: {"name":"raxor.replay_'))
+      .toBeNull();
+    const out = b.push('caught_up"}\n\n');
+    expect(out).toContain("RUN_STARTED");
+    expect(out).not.toContain("caught_up");
+    const c = new ReplaySseBuffer();
+    expect(c.push('data: {"type":"RUN_STARTED"}\n\n')).toBeNull();
+    expect(c.flush()).toContain("RUN_STARTED");
   });
 });

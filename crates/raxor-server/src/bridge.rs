@@ -2754,59 +2754,94 @@ pub fn fold_session_update(state: &mut Value, upd: &Value) {
     }
 }
 
-/// Reattach snapshot/coalescing (LI 2026-12-28): replaying every
-/// persisted delta from seq:0 re-renders the whole run on the main
-/// thread after reload (UI stuck even though latest history page
-/// paints immediately). Coalesce one replay batch into a snapshot:
-/// adjacent text/reasoning/tool-arg deltas for the same id merge,
-/// superseded STATE_DELTA (same path) and transient CUSTOM
-/// heartbeats (same name) keep only the latest. Order and lifecycle
-/// events are preserved; live tail batches coalesce the same way.
+/// Reattach snapshot/coalescing (LI 2026-12-28, snapshot
+/// 2026-12-30): replaying every persisted delta from seq:0
+/// re-renders the whole run on the main thread after reload —
+/// composer/tooltip dead for ~20s on a 57-tool-call run, Chrome
+/// kill-page prompt. Coalesce one replay batch into a snapshot
+/// with identical final parts/state:
+/// - text/reasoning/tool-arg deltas merge by id (not only when
+///   adjacent), keeping first-occurrence order;
+/// - superseded STATE_DELTA (same paths) keep only the latest;
+///   a STATE_SNAPSHOT supersedes earlier state events;
+/// - transient CUSTOM heartbeats (raxor.prefill) keep only the
+///   latest — every other CUSTOM (approval, compaction, steer,
+///   artifact, sources, ...) is preserved verbatim;
+/// - lifecycle/order otherwise preserved. Read-only transform:
+///   persisted events/messages are never modified, and Continue
+///   (new run, context from DB rows) does not use this path.
 pub fn coalesce_replay(events: Vec<(i64, String, Value)>) -> Vec<(i64, String, Value)> {
-    let mut out: Vec<(i64, String, Value)> = Vec::new();
+    use std::collections::HashMap;
+    let mut out: Vec<Option<(i64, String, Value)>> = Vec::new();
+    let mut delta_at: HashMap<String, usize> = HashMap::new();
+    let mut state_at: HashMap<String, usize> = HashMap::new();
+    let mut prefill_at: Option<usize> = None;
     for (seq, kind, payload) in events {
         let ty = payload["type"].as_str().unwrap_or("").to_string();
-        if matches!(
-            ty.as_str(),
-            "TEXT_MESSAGE_CONTENT" | "REASONING_MESSAGE_CONTENT" | "TOOL_CALL_ARGS"
-        ) {
-            let id_key = if ty == "TOOL_CALL_ARGS" {
-                "toolCallId"
-            } else {
-                "messageId"
-            };
-            if let Some(last) = out.last_mut() {
-                if last.2["type"] == ty && last.2[id_key] == payload[id_key] {
-                    if let (Some(a), Some(b)) = (
-                        last.2["delta"].as_str().map(str::to_string),
-                        payload["delta"].as_str(),
+        match ty.as_str() {
+            "TEXT_MESSAGE_CONTENT" | "REASONING_MESSAGE_CONTENT" | "TOOL_CALL_ARGS" => {
+                let id_key = if ty == "TOOL_CALL_ARGS" {
+                    "toolCallId"
+                } else {
+                    "messageId"
+                };
+                let id = payload[id_key].as_str().unwrap_or("").to_string();
+                if !id.is_empty() {
+                    let key = format!("{ty}:{id}");
+                    if let Some(&idx) = delta_at.get(&key) {
+                        if let Some(entry) = out[idx].as_mut() {
+                            if let (Some(existing), Some(extra)) = (
+                                entry.2["delta"].as_str().map(str::to_string),
+                                payload["delta"].as_str(),
+                            ) {
+                                entry.2["delta"] = json!(format!("{existing}{extra}"));
+                                entry.0 = seq;
+                                continue;
+                            }
+                        }
+                    }
+                    delta_at.insert(key, out.len());
+                }
+            }
+            "STATE_DELTA" => {
+                let paths: Vec<String> = payload["delta"]
+                    .as_array()
+                    .map(|ops| {
+                        ops.iter()
+                            .filter_map(|op| op["path"].as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !paths.is_empty() {
+                    let key = paths.join("\u{1}");
+                    if let Some(&idx) = state_at.get(&key) {
+                        out[idx] = None;
+                    }
+                    state_at.insert(key, out.len());
+                }
+            }
+            "STATE_SNAPSHOT" => {
+                for entry in out.iter_mut() {
+                    if matches!(
+                        entry.as_ref().map(|e| e.2["type"].as_str()),
+                        Some(Some("STATE_DELTA" | "STATE_SNAPSHOT"))
                     ) {
-                        last.2["delta"] = json!(format!("{a}{b}"));
-                        last.0 = seq;
-                        continue;
+                        *entry = None;
                     }
                 }
+                state_at.clear();
             }
-        }
-        if ty == "STATE_DELTA" {
-            if let Some(path) = payload["delta"][0]["path"].as_str().map(str::to_string) {
-                out.retain(|(_, _, v)| {
-                    !(v["type"] == "STATE_DELTA" && v["delta"][0]["path"].as_str() == Some(&path))
-                });
-            }
-        }
-        if ty == "CUSTOM" {
-            if let Some(name) = payload["name"].as_str().map(str::to_string) {
-                if name.starts_with("raxor.") {
-                    out.retain(|(_, _, v)| {
-                        !(v["type"] == "CUSTOM" && v["name"].as_str() == Some(&name))
-                    });
+            "CUSTOM" if payload["name"].as_str() == Some("raxor.prefill") => {
+                if let Some(idx) = prefill_at.take() {
+                    out[idx] = None;
                 }
+                prefill_at = Some(out.len());
             }
+            _ => {}
         }
-        out.push((seq, kind, payload));
+        out.push(Some((seq, kind, payload)));
     }
-    out
+    out.into_iter().flatten().collect()
 }
 
 fn state_delta(path: &str, value: Value) -> Value {
@@ -5499,6 +5534,7 @@ pub async fn ag_ui(
             let pool = st.pool.clone();
             tokio::spawn(async move {
                 let mut last = after;
+                let mut replay_pending = true;
                 // Bounded tail: prompt timeout is 180s; approval
                 // parks flip status to waiting_approval (settled for
                 // this stream — resume is a new run).
@@ -5537,6 +5573,32 @@ pub async fn ag_ui(
                             .is_err()
                         {
                             return; // client went away again
+                        }
+                    }
+                    if replay_pending {
+                        replay_pending = false;
+                        // Synthetic marker separating replay from
+                        // live tail: the client transport buffers
+                        // replay and applies it in one batch, so
+                        // the composer stays responsive. Never
+                        // persisted; older clients render unknown
+                        // raxor.* CUSTOM as state-only (nothing).
+                        let marker = json!({
+                            "type": "CUSTOM",
+                            "name": "raxor.replay_caught_up",
+                            "value": { "seq": last },
+                        });
+                        if tx
+                            .send(
+                                Event::default()
+                                    .id(make_cursor(last))
+                                    .event("CUSTOM")
+                                    .data(marker.to_string()),
+                            )
+                            .await
+                            .is_err()
+                        {
+                            return;
                         }
                     }
                     let status = fetch_one(
@@ -6948,6 +7010,96 @@ mod tests {
         assert_eq!(out[0].0, 2);
         assert_eq!(out[1].2["delta"][0]["value"], 2);
         assert_eq!(out[3].2["type"], "RUN_FINISHED");
+    }
+
+    #[test]
+    fn coalesce_replay_snapshot_preserves_visible_custom() {
+        // Non-adjacent deltas merge by id; visible CUSTOM notes
+        // (compaction x2, approval) are preserved verbatim; only
+        // transient prefill collapses to the latest.
+        let ev = vec![
+            (
+                1,
+                "REASONING_MESSAGE_CONTENT".into(),
+                json!({"type":"REASONING_MESSAGE_CONTENT","messageId":"r1","delta":"think "}),
+            ),
+            (
+                2,
+                "TOOL_CALL_START".into(),
+                json!({"type":"TOOL_CALL_START","toolCallId":"t1","toolCallName":"bash"}),
+            ),
+            (
+                3,
+                "TOOL_CALL_ARGS".into(),
+                json!({"type":"TOOL_CALL_ARGS","toolCallId":"t1","delta":"{\"cmd\":"}),
+            ),
+            (
+                4,
+                "CUSTOM".into(),
+                json!({"type":"CUSTOM","name":"raxor.compaction","value":{"detail":"a"}}),
+            ),
+            (
+                5,
+                "REASONING_MESSAGE_CONTENT".into(),
+                json!({"type":"REASONING_MESSAGE_CONTENT","messageId":"r1","delta":"more"}),
+            ),
+            (
+                6,
+                "TOOL_CALL_ARGS".into(),
+                json!({"type":"TOOL_CALL_ARGS","toolCallId":"t1","delta":"\"ls\"}"}),
+            ),
+            (
+                7,
+                "CUSTOM".into(),
+                json!({"type":"CUSTOM","name":"raxor.compaction","value":{"detail":"b"}}),
+            ),
+            (
+                8,
+                "CUSTOM".into(),
+                json!({"type":"CUSTOM","name":"raxor.approval.requested","value":{"id":"a1"}}),
+            ),
+            (
+                9,
+                "CUSTOM".into(),
+                json!({"type":"CUSTOM","name":"raxor.prefill","value":1}),
+            ),
+            (
+                10,
+                "CUSTOM".into(),
+                json!({"type":"CUSTOM","name":"raxor.prefill","value":2}),
+            ),
+        ];
+        let out = coalesce_replay(ev);
+        let types: Vec<&str> = out.iter().map(|e| e.2["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            types,
+            [
+                "REASONING_MESSAGE_CONTENT",
+                "TOOL_CALL_START",
+                "TOOL_CALL_ARGS",
+                "CUSTOM",
+                "CUSTOM",
+                "CUSTOM",
+                "CUSTOM",
+            ]
+        );
+        assert_eq!(out[0].2["delta"], "think more");
+        assert_eq!(out[2].2["delta"], "{\"cmd\":\"ls\"}");
+        let names: Vec<&str> = out
+            .iter()
+            .filter(|e| e.2["type"] == "CUSTOM")
+            .map(|e| e.2["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "raxor.compaction",
+                "raxor.compaction",
+                "raxor.approval.requested",
+                "raxor.prefill",
+            ]
+        );
+        assert_eq!(out.last().unwrap().2["value"], 2);
     }
 
     #[test]
