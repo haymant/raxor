@@ -7209,6 +7209,28 @@ async fn resolve_auto_profile(
             }
         }
     }
+    // RSI coordinator (docs/RSI-COORDINATOR.md): deterministic
+    // stall/refutation verdict over recent events escalates
+    // even when runs "succeed" (Qwen resize/drag episode).
+    {
+        let analysis = crate::rsi::analyze_conversation(st, conversation_id).await;
+        let bump = analysis.escalation_bump();
+        if bump > 0 {
+            if let Some(last) = recent.first() {
+                let pid = last["profile_id"].as_str().unwrap_or("");
+                if let Some(p) = profiles.iter().find(|p| p["id"].as_str() == Some(pid)) {
+                    let target = profile_strength(p) + bump as i64;
+                    if target > min_strength {
+                        min_strength = target;
+                        reason = format!(
+                            "RSI coordinator: {} (min strength {})",
+                            analysis.ledger, min_strength
+                        );
+                    }
+                }
+            }
+        }
+    }
     // Wrong-answer struggle (LI 2026-12-30): a run can succeed
     // with a wrong answer (fake profile). Repeated correction
     // cues in recent user messages count as failures too.

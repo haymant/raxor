@@ -13,6 +13,7 @@ pub mod dsl;
 pub mod marketplace;
 pub mod package;
 pub mod r3;
+pub mod rsi;
 pub mod script_handler;
 pub mod template;
 pub mod token_lake;

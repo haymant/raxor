@@ -19,6 +19,7 @@ pub mod r3;
 pub use raxor_protocol as protocol;
 pub mod remote;
 pub mod routes;
+pub mod rsi;
 pub mod sandbox;
 pub mod services;
 pub mod slash_workflow;
