@@ -736,6 +736,70 @@ pub fn router(state: AppState) -> Router {
         .layer(CompressionLayer::new().gzip(true))
         .layer(cors)
         .with_state(state)
+        // Container/PaaS parity: serve the built UI same-origin
+        // when RAXOR_UI_DIR points at it (Dockerfile sets
+        // /app/ui), so Android/web clients connect to one URL.
+        // Added after auth layer: UI shell is public, API stays
+        // authenticated, unknown API paths still 404 as JSON.
+        .fallback(ui_fallback)
+}
+
+async fn ui_fallback(
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = uri.path();
+    if path.starts_with("/api/") || path == "/ag-ui" || path.starts_with("/internal/") {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({"error": "not found"})),
+        )
+            .into_response();
+    }
+    let Some(dir) = std::env::var_os("RAXOR_UI_DIR") else {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({"error": "not found"})),
+        )
+            .into_response();
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let rel = path.trim_start_matches('/');
+    let candidate = if rel.is_empty() {
+        dir.join("index.html")
+    } else {
+        dir.join(rel)
+    };
+    // Containment: no escaping the UI dir; SPA fallback to index.
+    let file = match candidate.canonicalize() {
+        Ok(c)
+            if c.starts_with(dir.canonicalize().unwrap_or_else(|_| dir.clone())) && c.is_file() =>
+        {
+            c
+        }
+        _ => dir.join("index.html"),
+    };
+    match tokio::fs::read(&file).await {
+        Ok(bytes) => {
+            let mime = match file.extension().and_then(|e| e.to_str()) {
+                Some("html") => "text/html; charset=utf-8",
+                Some("js") => "text/javascript",
+                Some("css") => "text/css",
+                Some("svg") => "image/svg+xml",
+                Some("png") => "image/png",
+                Some("ico") => "image/x-icon",
+                Some("json") => "application/json",
+                Some("woff2") => "font/woff2",
+                _ => "application/octet-stream",
+            };
+            ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response()
+        }
+        Err(_) => (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({"error": "ui not built"})),
+        )
+            .into_response(),
+    }
 }
 
 pub async fn serve(cfg: Config) -> anyhow::Result<()> {

@@ -29,6 +29,10 @@ on:
         description: 'Also publish the release if it is still a draft'
         type: boolean
         default: false
+      server_url:
+        description: 'Default raxor-server URL baked into APK (PaaS container), empty = user enters on connect screen'
+        required: false
+        type: string
   push:
     tags: ["v*"]
 
@@ -100,7 +104,7 @@ jobs:
         run: |
           set -euo pipefail
           config='{"bundle":{"externalBin":[]},"build":{"beforeBuildCommand":"pnpm --filter @raxor/ui-app build"}}'
-          pnpm exec tauri android build --apk --split-per-abi --config "$config"
+          VITE_RAXOR_SERVER="${{ github.event.inputs.server_url }}" pnpm exec tauri android build --apk --split-per-abi --config "$config"
       - name: Sign the APKs (disposable CI key)
         shell: bash
         run: |

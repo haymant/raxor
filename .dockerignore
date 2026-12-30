@@ -1,0 +1,7 @@
+.git
+target
+node_modules
+**/node_modules
+**/dist
+.raxor-lake
+apps/raxor-desktop/src-tauri/gen

@@ -1,0 +1,37 @@
+# RAXOR self-host: server+workflow+UI container + Postgres
+# (default DB). Usage: docker compose up --build
+# Then open http://localhost:8787 and connect with the API key
+# from RAXOR_API_KEYS (bootstrap:<sha256hex>:read+run+approve+admin)
+# or the first-run key in the lake volume bootstrap-api-key.txt.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: raxor
+      POSTGRES_USER: raxor
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-raxor}
+    volumes:
+      - raxor-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U raxor -d raxor"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  raxor:
+    build: .
+    image: ghcr.io/haymant/raxor:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://raxor:${POSTGRES_PASSWORD:-raxor}@postgres:5432/raxor
+      PORT: "8787"
+      RAXOR_API_KEYS: ${RAXOR_API_KEYS:-}
+      RAXOR_SERVER_PUBLIC_ORIGIN: ${RAXOR_SERVER_PUBLIC_ORIGIN:-}
+    ports:
+      - "${RAXOR_PORT:-8787}:8787"
+    volumes:
+      - raxor-lake:/data/lake
+volumes:
+  raxor-pg:
+  raxor-lake:

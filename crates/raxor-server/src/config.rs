@@ -60,9 +60,23 @@ impl Config {
             });
         // Marketplace Postgres (Supabase/Neon) injects
         // POSTGRES_URL; accept both.
+        // Postgres is the default DB for container/serverless
+        // deployments (docs/DOCKER.md): compose provides the
+        // `postgres` service, PaaS/marketplace injects
+        // DATABASE_URL/POSTGRES_URL. SQLite remains the
+        // zero-config local-dev default only.
+        let container_env = std::env::var("RAXOR_CONTAINER")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let database_url = std::env::var("DATABASE_URL")
             .or_else(|_| std::env::var("POSTGRES_URL"))
-            .unwrap_or_else(|_| format!("sqlite://{}/raxor.db", lake_dir.display()));
+            .unwrap_or_else(|_| {
+                if serverless_env || container_env {
+                    "postgres://raxor:raxor@postgres:5432/raxor".into()
+                } else {
+                    format!("sqlite://{}/raxor.db", lake_dir.display())
+                }
+            });
         Self {
             database_url,
             lake_dir,
