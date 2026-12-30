@@ -100,6 +100,13 @@ body {
 }
 .rx-root input::placeholder, .rx-root textarea::placeholder {
   color: var(--rx-muted); }
+/* Composer placeholder: hint-sized (like .hint, 12px) light grey,
+   not body-sized high-contrast text. Typed text stays base size. */
+.rx-composer-input::placeholder {
+  font-size: var(--rx-text-xs);
+  color: color-mix(in srgb, var(--rx-muted) 62%, transparent);
+  opacity: 1;
+}
 .rx-code-editor { width: 100%; }
 .rx-code-editor .cm-editor { height: 100%; }
 .rx-advanced { border: 1px solid var(--rx-border); border-radius: var(--rx-radius-md);
@@ -743,9 +750,21 @@ body {
   flex-wrap: wrap; font-size: var(--rx-text-sm); color: var(--rx-muted);
   padding: 0 6px;
 }
+.rx-session-title-wrap {
+  display: inline-flex; align-items: center; gap: 6px;
+  max-width: 40%; min-width: 0;
+}
 .rx-session-title {
-  color: var(--rx-text); font-weight: 600; max-width: 40%;
+  color: var(--rx-text); font-weight: 600;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+/* Brain icon after the session name: profile explanation tooltip. */
+.rx-session-profile-note {
+  display: inline-flex; flex: none; align-items: center;
+  color: var(--rx-muted); cursor: help; border-radius: var(--rx-radius-full);
+}
+.rx-session-profile-note:hover, .rx-session-profile-note:focus-visible {
+  color: var(--rx-text); outline: none;
 }
 .rx-session-item strong { color: var(--rx-text); font-weight: 600; }
 /* ContextDisplay: ring + visible % label + click breakdown. */
@@ -1426,8 +1445,6 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
   margin: 8px 0; }
 .rx-workflow-composer { display: grid; gap: 6px; padding: 2px 6px 4px;
   border-bottom: 1px dashed var(--rx-border); }
-.rx-workflow-composer .hint { display: block; }
-.rx-workflow-composer .hint svg { vertical-align: -2px; }
 .rx-workflow-params summary { cursor: pointer; font-size: var(--rx-text-xs);
   color: var(--rx-muted); }
 .rx-workflow-pill { display: inline-flex; align-items: center; gap: 5px;

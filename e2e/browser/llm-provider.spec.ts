@@ -459,10 +459,13 @@ test("direct LLM profile: add, test connection, streamed chat reply",
     await page.getByRole("button",
       { name: "Close ACP service", exact: true }).click();
 
-    // Composer: direct-LLM hint + Model pill (model + preset label),
-    // and no ACP mode/effort seeding controls.
+    // Composer: no profile paragraph over the composer; the
+    // explanation is the brain-icon tooltip by the session name.
+    // Model pill (model + preset label), no ACP mode/effort controls.
     await expect(page.locator('[data-slot="llm-profile-composer"]'))
-      .toContainText("Direct LLM profile");
+      .toHaveCount(0);
+    await expect(page.locator('[data-slot="profile-note"]'))
+      .toHaveAttribute("aria-label", /Direct LLM profile/);
     const pill = page.locator('[data-slot="llm-model-pill"]');
     await expect(pill).toBeVisible();
     await expect(pill).toContainText("Model");

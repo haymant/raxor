@@ -220,10 +220,12 @@ test("workflow profile: select seeded, send prompt, result; editor roundtrip",
     await page.getByRole("button", { name: "Close ACP service" }).click();
     await expect(conn).toBeHidden();
 
-    // Composer hint + Workflow pill; ACP Mode/Model pills hidden.
+    // Profile explanation is the brain-icon tooltip by the session
+    // name; composer keeps only the params form + Workflow pill.
+    await expect(page.locator('[data-slot="profile-note"]'))
+      .toHaveAttribute("aria-label", /latest-file-first-row/);
     const hint = page.locator('[data-slot="workflow-profile-composer"]');
     await expect(hint).toBeVisible();
-    await expect(hint).toContainText("latest-file-first-row");
     await expect(page.locator('[data-slot="workflow-pill"]'))
       .toBeVisible();
     await expect(page.getByLabel("Model", { exact: true })).toHaveCount(0);

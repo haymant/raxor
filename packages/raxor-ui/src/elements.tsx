@@ -1532,8 +1532,14 @@ export function usePlanState(): any[] {
 
 /** Compact session status strip: session_info title, mode, model,
  *  usage and plan progress — the mapped session updates, visible at a
- *  glance above the composer (not a debug dump). */
-export function SessionStatusStrip({ fallbackTitle }: { fallbackTitle?: string }) {
+ *  glance above the composer (not a debug dump). The profile
+ *  explanation (workflow/direct-LLM profiles send somewhere other
+ *  than an ACP agent) rides as a brain icon right after the session
+ *  name, tooltip on hover/focus — not a paragraph over the composer. */
+export function SessionStatusStrip({ fallbackTitle, profileNote }: {
+  fallbackTitle?: string;
+  profileNote?: string;
+}) {
   const acp = useAcpState();
   const plan = usePlanState();
   const title = acp?.sessionInfo?.title ?? fallbackTitle;
@@ -1549,10 +1555,25 @@ export function SessionStatusStrip({ fallbackTitle }: { fallbackTitle?: string }
   const usage = acp?.usage;
   const hasUsage = usage && typeof usage.used === "number" && usage.size > 0;
   const planDone = plan.filter((e) => e.status === "completed").length;
-  if (!title && !modeName && !hasUsage && !plan.length) return null;
+  if (!title && !profileNote && !modeName && !hasUsage && !plan.length)
+    return null;
   return (
     <div className="rx-session-strip" aria-label="Session status">
-      {title ? <span className="rx-session-title" title={title}>{title}</span> : null}
+      {title || profileNote ? (
+        <span className="rx-session-title-wrap">
+          {title
+            ? <span className="rx-session-title" title={title}>{title}</span>
+            : null}
+          {profileNote ? (
+            <span className="rx-session-profile-note"
+              data-slot="profile-note" tabIndex={0} role="img"
+              aria-label={profileNote} title={profileNote}
+              data-tooltip={profileNote}>
+              <Brain size={14} aria-hidden />
+            </span>
+          ) : null}
+        </span>
+      ) : null}
       {modeName ? <span className="rx-session-item">Mode <strong>{modeName}</strong></span> : null}
       {modelName ? <span className="rx-session-item">Model <strong>{modelName}</strong></span> : null}
       {hasUsage ? (

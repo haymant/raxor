@@ -1403,6 +1403,29 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const acp = mergeAcpState(ctx.acpSeed?.acp ?? ctx.acpSeed ?? {}, liveAcp ?? {});
   const selectedProfile = ctx.profiles.find((p) => p.id === ctx.profileId);
   const selectedIsLlm = isLlmProfile(selectedProfile);
+  // Profile explanation: why it exists — workflow/direct-LLM
+  // profiles send somewhere other than an ACP agent, which is not
+  // obvious from the composer. Shown as a brain-icon tooltip after
+  // the session name (SessionStatusStrip), not a paragraph over
+  // the composer.
+  const profileNote = ctx.workflowComposer
+    ? `Workflow profile ${ctx.workflowComposer.profileName} — sending `
+      + `a prompt runs template ${ctx.workflowComposer.templateId} `
+      + `(${ctx.workflowComposer.revisionPolicy} revision) in the bound `
+      + "workspace, instead of an ACP agent."
+      + (ctx.workflowComposer.specs.some((s) => s.name === "prompt")
+        ? " Your prompt fills the template's prompt parameter." : "")
+      + (requiredParamSpecs(ctx.workflowComposer.specs).length
+        ? " Fill the required parameters in the composer."
+        : ctx.workflowComposer.specs.length
+          ? " Template parameters use their defaults unless edited."
+          : "")
+    : selectedIsLlm && selectedProfile
+      ? `Direct LLM profile ${selectedProfile.name ?? selectedProfile.id}`
+        + ` — sending a prompt calls ${selectedProfile.llm_model ?? "(no model)"}`
+        + ` (${llmPresetLabel(selectedProfile.llm_preset)}) directly from `
+        + "raxor-server, instead of an ACP agent. No ACP mode/effort applies."
+      : undefined;
   // Context-ring limit for direct-LLM profiles: explicit profile
   // context_window_tokens wins; otherwise provider model metadata
   // (oMLX /models "context": 65536) via the health endpoint;
@@ -1852,7 +1875,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             <ArrowDown size={16} />
           </ThreadPrimitive.ScrollToBottom>
         </ThreadPrimitive.Viewport>
-        <SessionStatusStrip fallbackTitle={ctx.conversationTitle} />
+        <SessionStatusStrip fallbackTitle={ctx.conversationTitle}
+          profileNote={profileNote} />
         <ComposerPrimitive.TriggerPopoverRoot>
         <ComposerPrimitive.Root className="rx-composer">
             <ComposerPrimitive.TriggerPopover char="/" adapter={slash.adapter} className="rx-trigger-popover">
@@ -1937,27 +1961,15 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           </ComposerPrimitive.Attachments>
           </div>
           {/* Workflow profile: sending launches the template via
-              AG-UI (no ACP agent). Hint + params form for params
-              without defaults; seeded defaults need no form. */}
-          {ctx.workflowComposer ? (
+              AG-UI (no ACP agent) — explained in the brain-icon
+              tooltip by the session name; only the params form
+              (and errors) stay in the composer. */}
+          {ctx.workflowComposer
+            && (ctx.workflowComposer.specs
+              .filter((s) => s.name !== "prompt").length
+              || ctx.workflowComposer.error) ? (
             <div className="rx-workflow-composer"
               data-slot="workflow-profile-composer">
-              <p className="hint" role="status">
-                <FilePlay size={13} aria-hidden /> Workflow profile{" "}
-                <strong>{ctx.workflowComposer.profileName}</strong> —
-                sending a prompt runs template{" "}
-                <code>{ctx.workflowComposer.templateId}</code> (
-                {ctx.workflowComposer.revisionPolicy} revision) in the
-                bound workspace, instead of an ACP agent.
-                {ctx.workflowComposer.specs.some((s) => s.name === "prompt")
-                  ? " Your prompt fills the template's prompt parameter."
-                  : ""}
-                {requiredParamSpecs(ctx.workflowComposer.specs).length
-                  ? " Fill the required parameters below."
-                  : ctx.workflowComposer.specs.length
-                    ? " Template parameters use their defaults unless edited below."
-                    : ""}
-              </p>
               {ctx.workflowComposer.specs
                 .filter((s) => s.name !== "prompt").length ? (
                 <details className="rx-workflow-params"
@@ -1999,20 +2011,6 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           {/* E8: dir="auto" on message bubbles + composer (+ queued
               chips) so mixed-direction content renders sanely; no
               i18n framework / full RTL layout for v1 (WAVES E8). */}
-          {selectedIsLlm && selectedProfile ? (
-            <div className="rx-workflow-composer"
-              data-slot="llm-profile-composer">
-              <p className="hint" role="status">
-                <BrainCircuit size={13} aria-hidden /> Direct LLM profile{" "}
-                <strong>{selectedProfile.name ?? selectedProfile.id}</strong>
-                {" "}— sending a prompt calls{" "}
-                <code>{selectedProfile.llm_model ?? "(no model)"}</code>
-                {" "}({llmPresetLabel(selectedProfile.llm_preset)}) directly
-                from raxor-server, instead of an ACP agent. No ACP
-                mode/effort applies.
-              </p>
-            </div>
-          ) : null}
           <QueueAwareComposerInput workflow={!!ctx.workflowComposer}
             llm={selectedIsLlm} />
           <div className="rx-composer-toolbar">

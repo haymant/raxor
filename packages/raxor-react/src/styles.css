@@ -51,6 +51,8 @@
 .rx-message-assistant { align-self: flex-start; }
 .rx-composer { display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--rx-border); }
 .rx-composer textarea { flex: 1; resize: vertical; border: 1px solid var(--rx-border); border-radius: var(--rx-radius-input); padding: 8px 12px; box-shadow: var(--rx-shadow-xs); font-size: var(--rx-text-base); background: var(--rx-bg); color: var(--rx-text); }
+/* Composer placeholder: hint-sized light grey, not body text. */
+.rx-composer textarea::placeholder { font-size: var(--rx-text-xs); color: color-mix(in srgb, var(--rx-muted) 62%, transparent); opacity: 1; }
 .rx-send, .rx-stop { border: 1px solid var(--rx-text); min-height: var(--rx-control-lg); border-radius: var(--rx-radius-full); padding: 7px 18px; background: var(--rx-text); color: var(--rx-bg); font-size: var(--rx-button-font-size); font-weight: var(--rx-button-font-weight); cursor: pointer; }
 .rx-stop { background: var(--rx-danger); color: #fff; }
 .rx-tool, .rx-approval { border: 1px solid var(--rx-border); border-radius: var(--rx-radius-lg); padding: 10px 14px; background: var(--rx-surface); }
