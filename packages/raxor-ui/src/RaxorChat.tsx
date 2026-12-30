@@ -1250,6 +1250,17 @@ function SteerChipWatcher({ chips, onResolve }: {
  *  model pill live here when the composer is narrow. */
 function ComposerOverflow({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<DispatchMode>(() => {
+    try {
+      const saved = localStorage.getItem("raxor-dispatch-mode");
+      return saved === "steer" || saved === "parallel" || saved === "auto"
+        ? saved : "queue";
+    } catch { return "queue"; }
+  });
+  const chooseMode = (m: DispatchMode) => {
+    setMode(m);
+    try { localStorage.setItem("raxor-dispatch-mode", m); } catch { /* noop */ }
+  };
   return (
     <span className="rx-composer-overflow">
       <button type="button" className="rx-icon-btn"
@@ -1263,6 +1274,21 @@ function ComposerOverflow({ children }: { children: React.ReactNode }) {
       {open ? (
         <span className="rx-composer-overflow-menu" role="menu"
           aria-label="More composer controls">
+          <span className="rx-overflow-row">
+            <span className="rx-overflow-label">Mid-run</span>
+            <span className="rx-overflow-modes" role="group"
+              aria-label="Mid-run dispatch mode (preselect)">
+              {(["queue", "steer", "parallel", "auto"] as DispatchMode[])
+                .map((m) => (
+                  <button key={m} type="button"
+                    className="rx-dispatch-mode"
+                    aria-pressed={mode === m}
+                    title={`When a run is working, send as ${m}`}
+                    onClick={() => chooseMode(m)}>
+                    {m[0].toUpperCase() + m.slice(1)}</button>
+                ))}
+            </span>
+          </span>
           {children}
         </span>
       ) : null}

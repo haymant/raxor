@@ -2226,3 +2226,7 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 }
 .rx-overflow-row { display: flex; align-items: center; gap: 8px; }
 .rx-overflow-label { color: var(--rx-muted); min-width: 52px; }
+/* Overflow is always available (LI 2026-12-30): full control
+   list on demand, not only when items are hidden. */
+.rx-composer-overflow { display: inline-block; }
+.rx-overflow-modes { display: inline-flex; border: 1px solid var(--rx-border); border-radius: 999px; overflow: hidden; }
