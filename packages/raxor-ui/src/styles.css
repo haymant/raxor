@@ -2288,3 +2288,16 @@ button.rx-tree-row:hover { background:var(--rx-bg); }
 .rx-scm-hash { font-family:ui-monospace,monospace; font-size:11px; color:var(--rx-accent); flex:none; }
 .rx-task-profile { font-size:12px; color:var(--rx-muted); }
 .rx-task-profile code { font-size:11px; }
+/* Concise mode (LI 2026-12-30): prompts + final responses +
+   HITL (approvals/elicitations/steer notes) only. Thinking,
+   tool/task groups, timelines, plan lists and status pills
+   hide; approval notes and artifact cards stay. */
+.rx-concise .rx-tool-group-wrap,
+.rx-concise .rx-tool-timeline,
+.rx-concise [data-slot="tool-group"],
+.rx-concise [data-slot="task-group"],
+.rx-concise [data-slot="reasoning-text"],
+.rx-concise .rx-reasoning,
+.rx-concise .rx-plan-list,
+.rx-concise .rx-agent-status,
+.rx-concise .rx-session-activity { display: none !important; }

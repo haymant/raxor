@@ -26,8 +26,8 @@ import {
 import { useAui, useAuiState } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import {
-  Activity, Archive, Ban, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
-  ChevronRight, Compass, Copy, Download, Ellipsis, FolderGit2, GitBranch, History, ListPlus, ChevronDown,
+  Activity, AlignLeft, Archive, Ban, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
+  ChevronRight, Compass, Copy, Download, Ellipsis, FolderGit2, GitBranch, History, ListPlus, ListTree, ChevronDown,
   BookMarked, BrainCircuit, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Package, Paperclip, PlugZap, Plus, RefreshCw,
   Columns2, Columns3, PanelBottom, PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
   Server, Store, Workflow as WorkflowIcon, Wrench, X,
@@ -2487,6 +2487,16 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     ?? ((q) => q === "mac" || q === "standard" ? q : "auto")(
       new URLSearchParams(location.search).get("windowControls"));
   const setTheme = useCallback((t: Theme) => { setThemeState(t); props.onThemeChange?.(t); }, [props.onThemeChange]);
+  // Concise mode (LI 2026-12-30): prompts + final responses +
+  // HITL only, like Muse; detailed mode shows thinking/tools.
+  const [concise, setConcise] = useState(
+    () => localStorage.getItem("raxor-concise") === "1");
+  const toggleConcise = useCallback(() => {
+    setConcise((v) => {
+      localStorage.setItem("raxor-concise", v ? "0" : "1");
+      return !v;
+    });
+  }, []);
   useEffect(() => { if (props.theme) setThemeState(props.theme); }, [props.theme]);
   const [serverUrl, setServerUrl] = useState(
     () => props.serverUrl ?? localStorage.getItem("raxor-server") ?? DEFAULT_SERVER);
@@ -4007,7 +4017,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
 
   return (
     <div ref={rootRef}
-      className={`app rx-root${props.className ? ` ${props.className}` : ""}`} data-theme={theme}>
+      className={`app rx-root${concise ? " rx-concise" : ""}${props.className ? ` ${props.className}` : ""}`} data-theme={theme}>
       <TooltipHost />
       <CommandPalette actions={[
         { id: "new", label: "New conversation", run: newConversation },
@@ -4118,6 +4128,12 @@ export function RaxorChat(props: RaxorChatProps = {}) {
               icon: theme === "dark" ? <Sun size={15} /> : <Moon size={15} />,
               run: () => setTheme(theme === "dark" ? "light" : "dark"),
               expanded: undefined as boolean | undefined,
+            }, {
+              id: "concise",
+              label: concise ? "Detailed mode" : "Concise mode",
+              icon: concise ? <ListTree size={15} /> : <AlignLeft size={15} />,
+              run: toggleConcise,
+              expanded: concise,
             }] },
           ];
           const sessionActions = [

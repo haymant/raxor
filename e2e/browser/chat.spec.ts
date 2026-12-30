@@ -3229,3 +3229,29 @@ test("manual profile override beats auto escalation", async ({ page }) => {
   await pill.selectOption("auto");
   await expect(page.locator('[data-slot="auto-pill"]')).toBeVisible();
 });
+
+// Concise mode (LI 2026-12-30): beside Toggle theme in View;
+// prompts + final responses + HITL only.
+test("concise mode hides thinking/tools, keeps prompts+answers", async ({ page }) => {
+  await login(page);
+  const input = page.getByPlaceholder(/Send a message/);
+  await input.fill("hello concise");
+  await input.press("Enter");
+  await expect(page.getByText(/Hello from fake ACP agent/).first())
+    .toBeVisible({ timeout: 20_000 });
+  await page.locator('[data-slot="cards-menu-toggle"]').click();
+  await page.getByRole("menuitemcheckbox", { name: "Concise mode" }).click();
+  await expect(page.locator(".rx-root.rx-concise")).toBeVisible();
+  // Prompt + final answer remain.
+  await expect(page.getByText("hello concise").first()).toBeVisible();
+  await expect(page.getByText(/Hello from fake ACP agent/).first())
+    .toBeVisible();
+  // Tool/reasoning groups hidden if present.
+  const groups = page.locator('[data-slot="tool-group"]');
+  if (await groups.count()) await expect(groups.first()).toBeHidden();
+  await page.screenshot({
+    path: "../../your_files/raxor-concise-2026-12-30.png" });
+  // Toggle back to detailed (menu stays open).
+  await page.getByRole("menuitemcheckbox", { name: "Detailed mode" }).click();
+  await expect(page.locator(".rx-root.rx-concise")).toHaveCount(0);
+});

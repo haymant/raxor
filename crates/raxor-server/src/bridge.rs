@@ -117,17 +117,31 @@ pub fn branch_seed_text(branch_id: &str, edited_from: Option<&str>, ancestors: &
             .map(|id| format!(", forked by editing message {id}"))
             .unwrap_or_default()
     );
-    for row in ancestors {
-        let role = row["role"].as_str().unwrap_or("message");
-        let text = row["content_json"]["text"].as_str().unwrap_or("");
-        if text.trim().is_empty() {
-            continue;
-        }
-        out.push_str(&format!("{role}: {}\n", text.trim()));
-        if out.len() > 12_000 {
-            out.push_str("[seed truncated]\n");
-            break;
-        }
+    // Keep the most recent history within budget: the latest
+    // task state matters more than the opening messages.
+    let mut lines: Vec<String> = ancestors
+        .iter()
+        .filter_map(|row| {
+            let role = row["role"].as_str().unwrap_or("message");
+            let text = row["content_json"]["text"].as_str().unwrap_or("");
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(format!("{role}: {}\n", text.trim()))
+            }
+        })
+        .collect();
+    let mut total: usize = lines.iter().map(|l| l.len()).sum();
+    let mut dropped = 0;
+    while total > 12_000 && lines.len() > 1 {
+        total -= lines.remove(0).len();
+        dropped += 1;
+    }
+    if dropped > 0 {
+        out.push_str(&format!("[{dropped} earlier messages omitted]\n"));
+    }
+    for line in lines {
+        out.push_str(&line);
     }
     out.push_str("[/raxor branch seed]");
     out
@@ -778,7 +792,22 @@ pub async fn resolve_session_record(
             None => None,
         }
     };
-    let seed_mode = if forked_from_message_id.is_some() || branch_id != MAIN_BRANCH {
+    // Profile/agent switch on main branch (LI 2026-12-30):
+    // a fresh ACP session for a conversation that already has
+    // history (e.g. Qwen LLM rounds, then Copilot) must seed
+    // that history, or the new agent sees only "continue".
+    let has_history = fetch_one(
+        &st.pool,
+        "SELECT COUNT(*) AS n FROM messages WHERE conversation_id=?",
+        &[json!(conversation_id)],
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|r| r["n"].as_i64())
+    .unwrap_or(0)
+        > 0;
+    let seed_mode = if forked_from_message_id.is_some() || branch_id != MAIN_BRANCH || has_history {
         json!("pending")
     } else {
         Value::Null
