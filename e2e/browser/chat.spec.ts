@@ -60,8 +60,11 @@ async function login(page: import("@playwright/test").Page, path = "/") {
 async function openDialog(page: import("@playwright/test").Page, name: string) {
   const dlg = page.getByRole("dialog", { name, exact: true });
   if (await dlg.isVisible().catch(() => false)) return dlg;
-  await page.locator('[data-slot="cards-menu-toggle"]').click();
-  await page.getByRole("menuitemcheckbox", { name, exact: true }).click();
+  const item = page.getByRole("menuitemcheckbox", { name, exact: true });
+  if (!(await item.isVisible().catch(() => false))) {
+    await page.locator('[data-slot="cards-menu-toggle"]').click();
+  }
+  await item.click();
   await expect(dlg).toBeVisible();
   return dlg;
 }
@@ -1397,6 +1400,8 @@ test("header: layout/bottom toggles + cards menu sections (no ribbon)", async ({
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   const wf = await openDialog(page, "Workflow");
   await expect(wf).toBeVisible();
+  await page.screenshot({
+    path: "../../your_files/raxor-cards-menu-layout-2026-12-30.png" });
   await page.keyboard.press("Escape");
   await expect(wf).toBeHidden();
 });

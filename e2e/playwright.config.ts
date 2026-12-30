@@ -9,7 +9,15 @@ export default defineConfig({
   testDir: "./browser",
   timeout: 60_000,
   workers: 1,
-  use: { baseURL: "http://127.0.0.1:5173" },
+  use: {
+    baseURL: "http://127.0.0.1:5173",
+    // Sandboxes where the Playwright CDN is blocked can point
+    // at a system/puppeteer Chrome instead of downloading.
+    ...(process.env.RAXOR_CHROMIUM_PATH
+      ? { launchOptions: {
+          executablePath: process.env.RAXOR_CHROMIUM_PATH } }
+      : {}),
+  },
   webServer: {
     command: "./node_modules/.bin/vite",
     cwd: "../apps/raxor-ui",
