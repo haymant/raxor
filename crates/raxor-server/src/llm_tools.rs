@@ -7140,6 +7140,21 @@ async fn execute_tool(
                     "{name} is executed by the tool loop, not execute_tool"
                 ));
             }
+            // Serverless: bash runs in Vercel Sandbox, no
+            // local workspace root required.
+            if name == "bash" && crate::vercel_sandbox::enabled() {
+                let command = args["command"].as_str().unwrap_or("");
+                let conv =
+                    std::env::var("RAXOR_SANDBOX_NAME").unwrap_or_else(|_| "serverless".into());
+                return match crate::vercel_sandbox::bash(&conv, command).await {
+                    Ok(out) => ToolOutcome::ok(format!(
+                        "{}{}",
+                        out["stdout"].as_str().unwrap_or(""),
+                        out["stderr"].as_str().unwrap_or("")
+                    )),
+                    Err(e) => ToolOutcome::err(format!("vercel sandbox bash failed: {e}")),
+                };
+            }
             let Some(root) = &prepared.root else {
                 return ToolOutcome::err("builtin tools require a bound workspace/worktree".into());
             };

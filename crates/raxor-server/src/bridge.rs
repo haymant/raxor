@@ -5097,7 +5097,21 @@ async fn run_llm_profile_ag_ui(
                 workflow: None,
             },
             deadline: tokio::time::Instant::now().into_std()
-                + std::time::Duration::from_secs(tools_cfg.execution_deadline_secs),
+                + std::time::Duration::from_secs(
+                    // Serverless bounded slice: function duration
+                    // caps each invocation; continuation resumes
+                    // from persisted history/events (docs/SERVERLESS.md).
+                    if st.cfg.serverless {
+                        tools_cfg.execution_deadline_secs.min(
+                            std::env::var("RAXOR_RUN_SLICE_SECS")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(240),
+                        )
+                    } else {
+                        tools_cfg.execution_deadline_secs
+                    },
+                ),
             deadline_label: format!(
                 "execution deadline ({}s, execution_deadline_secs)",
                 tools_cfg.execution_deadline_secs
@@ -8693,4 +8707,84 @@ mod auto_profile_tests {
         ];
         assert_eq!(route_profile(&ps, "planning", 1).as_deref(), Some("a"));
     }
+}
+
+/// Serverless continuation: POST /internal/continue
+/// {conversation_id, profile_id, slice} with header
+/// x-raxor-continue-secret = RAXOR_CONTINUE_SECRET.
+/// Bounded slices: max 20 continuations per conversation
+/// chain, counted in run_signals. Resumes from persisted
+/// history/events — the Workflow-SDK-step equivalent.
+pub async fn internal_continue(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let secret = std::env::var("RAXOR_CONTINUE_SECRET").unwrap_or_default();
+    let given = headers
+        .get("x-raxor-continue-secret")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if secret.is_empty() || given != secret {
+        return Err(bad("continue secret required"));
+    }
+    let conversation_id = body["conversation_id"].as_str().unwrap_or("").to_string();
+    let profile_id = body["profile_id"].as_str().unwrap_or("auto").to_string();
+    let count = fetch_one(
+        &st.pool,
+        "SELECT COUNT(*) AS n FROM run_signals \
+         WHERE conversation_id=? AND kind='continue'",
+        &[json!(conversation_id.clone())],
+    )
+    .await
+    .ok()
+    .flatten()
+    .and_then(|r| r["n"].as_i64())
+    .unwrap_or(0);
+    if count >= 20 {
+        return Ok(Json(json!({"accepted": false,
+            "reason": "continuation slice cap (20) reached"}))
+        .into_response());
+    }
+    let _ = execute(
+        &st.pool,
+        "INSERT INTO run_signals (id, conversation_id, kind, \
+         payload_json, created_at) VALUES (?,?,?,?,?)",
+        &[
+            json!(new_id()),
+            json!(conversation_id.clone()),
+            json!("continue"),
+            json!(json!({"slice": count + 1}).to_string()),
+            json!(now_rfc3339()),
+        ],
+    )
+    .await;
+    let run_id = spawn_parallel_run(&st, &conversation_id, &profile_id, "continue").await?;
+    Ok(Json(json!({"accepted": true, "run_id": run_id,
+        "slice": count + 1}))
+    .into_response())
+}
+
+/// Fire-and-forget self-invoke continuation after a slice
+/// timeout in serverless mode. No-op without public URL/secret.
+pub fn maybe_self_continue(conversation_id: String, profile_id: String) {
+    let Ok(base) = std::env::var("RAXOR_PUBLIC_URL") else {
+        return;
+    };
+    let Ok(secret) = std::env::var("RAXOR_CONTINUE_SECRET") else {
+        return;
+    };
+    tokio::spawn(async move {
+        let _ = reqwest::Client::new()
+            .post(format!("{}/internal/continue", base.trim_end_matches('/')))
+            .header("x-raxor-continue-secret", secret)
+            .header("content-type", "application/json")
+            .body(
+                json!({"conversation_id": conversation_id,
+                "profile_id": profile_id})
+                .to_string(),
+            )
+            .send()
+            .await;
+    });
 }

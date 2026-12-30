@@ -66,6 +66,11 @@ pub async fn auth_middleware(State(st): State<AppState>, mut req: Request, next:
     if path.starts_with("/api/v1/frontend-mcp/") {
         return next.run(req).await;
     }
+    // Serverless continuation authenticates with its own
+    // secret inside the handler.
+    if path == "/internal/continue" {
+        return next.run(req).await;
+    }
     if path == "/api/v1/health" || path == "/health" {
         return next.run(req).await;
     }

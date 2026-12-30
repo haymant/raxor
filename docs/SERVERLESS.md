@@ -80,6 +80,13 @@ sandbox backend enabled.
 
 1. Done: serverless flag/gates, Vercel Rust entrypoint compiles,
    RSI knowledge split, UI static deploy config.
-2. Bounded-slice continuation + DB steer/cancel signals.
-3. Vercel Sandbox REST tool backend.
-4. Live deploy verification (owner secrets: Vercel + Supabase).
+2. Done (code): bounded slice cap `RAXOR_RUN_SLICE_SECS`
+   (default 240), `/internal/continue` secret endpoint,
+   20-slice cap in run_signals, self-invoke helper, DB
+   steer/cancel signals.
+3. Done (code): Vercel Sandbox REST bash backend
+   (`vercel_sandbox.rs`, env-gated), wired into bash tool.
+4. Live deploy verification (owner secrets: Vercel + Supabase):
+   connect Vercel, set DATABASE_URL/RAXOR_SERVERLESS=1/
+   RAXOR_ADMIN_API_KEY/RAXOR_CONTINUE_SECRET/RAXOR_PUBLIC_URL,
+   deploy, migrations run on startup, Playwright UI connect.

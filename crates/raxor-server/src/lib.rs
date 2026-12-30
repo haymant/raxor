@@ -25,6 +25,7 @@ pub mod services;
 pub mod slash_workflow;
 pub mod telemetry;
 pub mod token_lake;
+pub mod vercel_sandbox;
 pub mod workflows;
 
 use axum::http::{header, HeaderValue, Method};
@@ -190,6 +191,7 @@ pub fn router(state: AppState) -> Router {
     let cors = cors_layer(state.cfg.public_origin.as_deref());
     Router::new()
         .route("/ag-ui", post(bridge::ag_ui))
+        .route("/internal/continue", post(bridge::internal_continue))
         // C2 frontend-tools MCP bridge: subprocess endpoints are
         // token-authenticated in-handler (auth middleware exempts
         // them); browser polling/result use normal API auth.
