@@ -347,6 +347,7 @@ describe("effective window ring", () => {
 
 import {
   encodeNoticeLabels, encodePartKinds, encodeReasoningLines,
+  encodeToolAnchors,
   humanToolLabel, isAutoGrantedApprovalPart, isStatusNoticePart,
   segmentSummaryLabel, summarizeSegmentIndices,
   summarizeToolGroupIndices, toolGroupAttention, toolGroupPath,
@@ -468,5 +469,21 @@ describe("reasoning segment fold (LI 2026-12-29)", () => {
       text: "Round one.\n\nAll APIs confirmed. Writing files." }];
     expect(JSON.parse(encodeReasoningLines(broken)))
       .toEqual(["Writing files."]);
+  });
+});
+
+describe("folded group anchors (mount-on-open)", () => {
+  it("encodes tool anchors aligned with part indices", () => {
+    const parts = [
+      { type: "reasoning", text: "hmm" },
+      { type: "tool-call", toolCallId: "tc1" },
+      { type: "text", text: "done" },
+      { type: "tool-call", toolCallId: "tc2" },
+    ];
+    expect(JSON.parse(encodeToolAnchors(parts, "m9")))
+      .toEqual(["", "tool:m9:tc1", "", "tool:m9:tc2"]);
+    // Cached by parts identity: same result, no rescan needed.
+    expect(encodeToolAnchors(parts, "m9"))
+      .toBe(encodeToolAnchors(parts, "m9"));
   });
 });

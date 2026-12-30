@@ -97,3 +97,26 @@ describe("server-paginated history (client merge/convert)", () => {
       [{ content: [{ type: "text", text: "abcd" }] }], "xy")).toBe(6);
   });
 });
+
+describe("summary-first history rows", () => {
+  it("elapsed + branch mode ride the row (server JOIN), no runs fetch", () => {
+    const { messages } = convertHistoryRows([
+      row(2, {
+        run_id: "run1",
+        run_started_at: "2026-12-29T00:00:00Z",
+        run_completed_at: "2026-12-29T00:01:30Z",
+        run_branch_session_mode: "fork",
+        content_json: { text: "" },
+        parts_json: [
+          { type: "tool-call", toolCallId: "t1", toolName: "bash",
+            args: { kind: "execute", input: { command: "ls" } },
+            status: { type: "complete" }, _rx_stub: true },
+          { type: "text", text: "done" },
+        ],
+      }),
+    ], new Map(), new Map());
+    expect(messages[0].metadata.custom.elapsedMs).toBe(90_000);
+    expect(messages[0].metadata.custom.branchSessionMode).toBe("fork");
+    expect(messages[0].content[0].result).toBeUndefined();
+  });
+});

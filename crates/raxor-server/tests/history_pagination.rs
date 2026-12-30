@@ -311,3 +311,144 @@ async fn steer_without_inbox_queues_instead_of_failing() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn summary_parts_stub_heavy_bodies_full_parts_on_expand() {
+    let (app, token, _state) = setup().await;
+    let (s, conv) = call(
+        &app,
+        "POST",
+        "/api/v1/conversations",
+        &token,
+        Some(json!({"title": "summary parts"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{conv}");
+    let cid = conv["id"].as_str().unwrap().to_string();
+    let big_result = "x".repeat(5000);
+    let big_reasoning = "thinking ".repeat(500);
+    let (s, v) = call(
+        &app,
+        "POST",
+        "/api/v1/messages",
+        &token,
+        Some(json!({
+            "id": "heavy1",
+            "conversation_id": cid,
+            "role": "assistant",
+            "sequence": 1,
+            "content_json": {"text": "visible answer"},
+            "parts_json": [
+                {"type": "reasoning", "text": big_reasoning},
+                {"type": "tool-call", "toolCallId": "tc1",
+                 "toolName": "bash",
+                 "args": {"kind": "execute", "title": "Run grep",
+                          "input": {"command": "grep -rn x src",
+                                    "blob": big_result}},
+                 "argsText": big_result,
+                 "result": big_result,
+                 "status": {"type": "complete"}},
+                {"type": "text", "text": "visible answer"},
+            ],
+            "branch_id": "main",
+            "created_at": "2026-12-29T00:00:00Z",
+        })),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+
+    // Summary page: visible text + tool chip/status kept, heavy
+    // bodies stubbed, duplicate content text dropped.
+    let (s, page) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/conversations/{cid}/messages?limit=30&parts=summary"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let row = &page["items"][0];
+    assert_eq!(row["parts_summary"], true);
+    assert_eq!(row["content_json"]["text"], "");
+    let parts = row["parts_json"].as_array().unwrap();
+    assert!(parts[0]["text"].as_str().unwrap().chars().count() <= 240);
+    assert_eq!(parts[0]["_rx_stub"], true);
+    assert_eq!(parts[1]["_rx_stub"], true);
+    assert!(parts[1].get("result").is_none());
+    assert!(parts[1].get("argsText").is_none());
+    assert_eq!(parts[1]["args"]["input"]["command"], "grep -rn x src");
+    assert!(parts[1]["args"]["input"].get("blob").is_none());
+    assert_eq!(parts[2]["text"], "visible answer");
+    assert!(page.to_string().len() < 3000, "summary page stays small");
+
+    // Full parts on expand; wrong conversation/message 404.
+    let (s, full) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/conversations/{cid}/messages/heavy1/parts"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{full}");
+    assert_eq!(
+        full["parts_json"][1]["result"].as_str().unwrap().len(),
+        5000
+    );
+    let (s, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/conversations/{cid}/messages/nope/parts"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/conversations/{cid}/messages?parts=bogus"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Byte budget: many heavy full-parts rows, page keeps the
+    // newest within budget (min 6) and reports has_more.
+    for i in 2..=20i64 {
+        let (s, v) = call(
+            &app,
+            "POST",
+            "/api/v1/messages",
+            &token,
+            Some(json!({
+                "id": format!("heavy{i}"),
+                "conversation_id": cid,
+                "role": "assistant",
+                "sequence": i,
+                "content_json": {"text": "a"},
+                "parts_json": [{"type": "text", "text": "y".repeat(20000)}],
+                "branch_id": "main",
+                "created_at": format!("2026-12-29T00:{i:02}:00Z"),
+            })),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let (s, page) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/conversations/{cid}/messages?limit=30&max_bytes=65536"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{page}");
+    let items = page["items"].as_array().unwrap();
+    assert!(items.len() >= 6 && items.len() < 20, "{}", items.len());
+    assert_eq!(items.last().unwrap()["id"], "heavy20");
+    assert_eq!(page["page"]["has_more"], true);
+    assert!(page["page"]["next_before"].is_string());
+}

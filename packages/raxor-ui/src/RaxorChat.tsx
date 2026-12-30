@@ -42,6 +42,7 @@ import {
   acpShapeSummary, daySeparatorLabel, formatElapsed, formatMessageTime, sameDay,
   RunsPanel, SessionStatusStrip, SubagentList, UsageTotalsPanel,
   encodeNoticeLabels, encodePartKinds, encodeReasoningLines,
+  encodeToolAnchors,
   isAutoGrantedApprovalPart, segmentSummaryLabel,
   summarizeSegmentIndices, summarizeToolGroupIndices,
   toolGroupAttention,
@@ -252,8 +253,9 @@ const MessageCtx = React.createContext<{
  *  in the chat. Auto-opens only on error/approval attention.
  *  Children mount on first open (markdown cost); a segment
  *  with no reasoning renders its tool group directly. */
-function SegmentGroup({ streaming, attention, summary, children }: {
+function SegmentGroup({ streaming, attention, summary, anchors, children }: {
   streaming: boolean; attention: boolean; summary: string;
+  anchors?: string[];
   children: React.ReactNode;
 }) {
   const [open, setOpen] = useState(attention);
@@ -269,6 +271,7 @@ function SegmentGroup({ streaming, attention, summary, children }: {
   return (
     <details className="rx-reasoning-group rx-segment-group"
       data-slot="segment-group" open={open}
+      data-rx-group-anchors={anchors?.length ? anchors.join(" ") : undefined}
       onToggle={(e) => {
         const next = (e.currentTarget as HTMLDetailsElement).open;
         setOpen(next);
@@ -282,6 +285,74 @@ function SegmentGroup({ streaming, attention, summary, children }: {
     </details>
   );
 }
+// Message index lookup cached per messages-array identity:
+// selectors run per mounted message per store update, and a
+// findIndex each made reload hydration O(messages^2).
+const messageIndexCache = new WeakMap<object, Map<string, number>>();
+function messageIndex(messages: readonly any[], id: string): number {
+  let byId = messageIndexCache.get(messages as object);
+  if (!byId) {
+    byId = new Map(messages.map((m: any, i: number) => [m?.id, i]));
+    messageIndexCache.set(messages as object, byId);
+  }
+  return byId.get(id) ?? -1;
+}
+
+// Summary-first history: full parts for a persisted message,
+// fetched once on first expand and shared by its steps.
+const fullPartsCache = new Map<string, Promise<any[] | null>>();
+function fetchFullParts(
+  agent: RaxorHttpAgent, conversationId: string, messageId: string,
+): Promise<any[] | null> {
+  const key = `${conversationId}:${messageId}`;
+  let pending = fullPartsCache.get(key);
+  if (!pending) {
+    pending = agent.rest(
+      `/conversations/${encodeURIComponent(conversationId)}`
+      + `/messages/${encodeURIComponent(messageId)}/parts`)
+      .then(async (res: Response) => {
+        if (!res.ok) return null;
+        const body = await res.json().catch(() => null);
+        const parts = body?.parts_json ?? body?.parts;
+        return Array.isArray(parts) ? parts : null;
+      })
+      .catch(() => null);
+    fullPartsCache.set(key, pending);
+  }
+  return pending;
+}
+
+/** Compaction note; summary body may be summary-stubbed in
+ *  history and fetched on first open. */
+function CompactionNote({ data, fetchFullPart }: {
+  data: any;
+  fetchFullPart: () => Promise<any | null>;
+}) {
+  const [summary, setSummary] = useState<string | null>(
+    data?.summary ?? null);
+  const stubbed = !data?.summary && data?._rx_stub;
+  return (
+    <div className="rx-approval-note" role="note"
+      data-slot="compaction-note">
+      {data?.detail ?? "Context compacted"}
+      {summary || stubbed ? (
+        <details data-slot="compaction-summary"
+          onToggle={(e) => {
+            if ((e.currentTarget as HTMLDetailsElement).open
+                && !summary) {
+              void fetchFullPart().then((part: any) => {
+                if (part?.data?.summary) setSummary(part.data.summary);
+              }).catch(() => { /* note stands */ });
+            }
+          }}>
+          <summary>Structured summary</summary>
+          <pre>{summary ?? "Loading…"}</pre>
+        </details>
+      ) : null}
+    </div>
+  );
+}
+
 function MessageView() {
   const { agent, conversationId, standaloneTools } = React.useContext(MessageCtx)!;
   const aui = useAui();
@@ -296,7 +367,7 @@ function MessageView() {
   // C1: branch identity + visible-path parent + plain user text.
   const branchKey = useAuiState((st: any) => {
     const msgs = st.thread?.messages ?? [];
-    const idx = msgs.findIndex((m: any) => m.id === st.message?.id);
+    const idx = messageIndex(msgs, st.message?.id);
     const mine = idx >= 0 ? msgs[idx] : st.message;
     const parentId = idx > 0 ? msgs[idx - 1].id : "";
     const custom = mine?.metadata?.custom ?? {};
@@ -319,6 +390,26 @@ function MessageView() {
     encodeNoticeLabels(st.message?.parts));
   const reasoningLinesKey = useAuiState((st: any) =>
     encodeReasoningLines(st.message?.parts));
+  const toolAnchorsKey = useAuiState((st: any) =>
+    encodeToolAnchors(st.message?.parts, st.message?.id));
+  const anchorsFor = (indices: readonly number[]): string[] => {
+    try {
+      const all: string[] = JSON.parse(toolAnchorsKey);
+      return indices.map((i) => all[i]).filter(Boolean);
+    } catch { return []; }
+  };
+  // Expand-time full part for summary-stubbed history parts,
+  // matched by toolCallId (tool) or part index (reasoning/data).
+  const fetchFullPartFor = (
+    match: (p: any) => boolean, index?: number,
+  ) => async () => {
+    if (!messageId) return null;
+    const parts = await fetchFullParts(agent, conversationId, messageId);
+    if (!parts) return null;
+    if (index !== undefined && parts[index] && match(parts[index]))
+      return parts[index];
+    return parts.find(match) ?? null;
+  };
   // Transient raxor.prefill heartbeat (local-model KV prefill):
   // CUSTOM events fold into live data parts; show only the latest,
   // only while streaming and before any text/tool output follows.
@@ -330,8 +421,7 @@ function MessageView() {
   // three-dot indicator + prefill row kept moving after cancel).
   const messageStatus = useAuiState((st: any) => {
     const msgs = st.thread?.messages ?? [];
-    const mine = msgs.find((m: any) => m.id === st.message?.id)
-      ?? st.message;
+    const mine = msgs[messageIndex(msgs, st.message?.id)] ?? st.message;
     const status = mine?.status ?? st.message?.status ?? {};
     return `${status.type ?? ""}|${status.reason ?? ""}`;
   });
@@ -341,8 +431,7 @@ function MessageView() {
   const turnIncomplete = statusType === "incomplete";
   const visiblePrefillKey = useAuiState((st: any) => {
     const msgs = st.thread?.messages ?? [];
-    const mine = msgs.find((m: any) => m.id === st.message?.id)
-      ?? st.message;
+    const mine = msgs[messageIndex(msgs, st.message?.id)] ?? st.message;
     const status = mine?.status ?? {};
     const cancelled = status.type === "incomplete"
       && (status.reason === "cancelled" || status.reason === "canceled");
@@ -384,7 +473,7 @@ function MessageView() {
   // from run timing (history) or stream timing (live, set once).
   const metaKey = useAuiState((st: any) => {
     const msgs = st.thread?.messages ?? [];
-    const idx = msgs.findIndex((m: any) => m.id === st.message?.id);
+    const idx = messageIndex(msgs, st.message?.id);
     const mine = idx >= 0 ? msgs[idx] : st.message;
     const prev = idx > 0 ? msgs[idx - 1] : null;
     const at = (m: any) => m?.metadata?.custom?.raxorCreatedAt
@@ -527,6 +616,7 @@ function MessageView() {
                   return (
                     <SegmentGroup streaming={isRunning && isLast}
                       attention={toolGroupAttention(part.counts, part.status)}
+                      anchors={anchorsFor(part.indices)}
                       summary={segmentSummaryLabel(seg,
                         isRunning && isLast)}>
                       {children}
@@ -570,6 +660,7 @@ function MessageView() {
                       autoGranted={summary.autoGranted}
                       notices={summary.notices}
                       latestNotice={summary.latestNotice}
+                      anchors={anchorsFor(part.indices)}
                       task={part.type === "group-task"}>
                       {children}
                     </ToolCallGroup>
@@ -586,7 +677,10 @@ function MessageView() {
                   return (
                     <div data-rx-anchor={messageId
                       ? `part:${messageId}:reasoning:${part.index ?? ""}` : undefined}>
-                      <ReasoningText {...part} />
+                      <ReasoningText {...part}
+                        fetchFullPart={fetchFullPartFor(
+                          (p: any) => p?.type === "reasoning",
+                          part.index)} />
                     </div>
                   );
                 case "tool-call":
@@ -613,6 +707,9 @@ function MessageView() {
                   }
                   return (
                     <ToolTimelineStep {...part}
+                      fetchFullPart={fetchFullPartFor((p: any) =>
+                        p?.type === "tool-call"
+                        && p.toolCallId === part.toolCallId, part.index)}
                       anchor={messageId && part.toolCallId
                         ? `tool:${messageId}:${part.toolCallId}` : undefined} />
                   );
@@ -646,16 +743,10 @@ function MessageView() {
                   if (String(part.name ?? "").startsWith("raxor.approval."))
                     return <ApprovalNote name={part.name} data={part.data} />;
                   if (part.name === "raxor.compaction")
-                    return <div className="rx-approval-note" role="note"
-                      data-slot="compaction-note">
-                      {part.data?.detail ?? "Context compacted"}
-                      {part.data?.summary ? (
-                        <details data-slot="compaction-summary">
-                          <summary>Structured summary</summary>
-                          <pre>{part.data.summary}</pre>
-                        </details>
-                      ) : null}
-                    </div>;
+                    return <CompactionNote data={part.data}
+                      fetchFullPart={fetchFullPartFor((p: any) =>
+                        p?.type === "data"
+                        && p.name === "raxor.compaction", part.index)} />;
                   // Transient prefill heartbeat parts never render
                   // inline (they would stack); the latest one is
                   // shown once below the parts while streaming.
@@ -1260,7 +1351,7 @@ function LoadEarlierBar({ agent, conversationId, storeRef, page, setPage }: {
       do {
         const res = await agent.rest(
           `/conversations/${encodeURIComponent(conversationId)}/messages`
-          + `?limit=${HISTORY_PAGE_SIZE}`
+          + `?limit=${HISTORY_PAGE_SIZE}&parts=summary`
           + `&before=${encodeURIComponent(cursor ?? "")}`);
         if (!res.ok) throw new Error(`history page failed (${res.status})`);
         const body = await res.json();
@@ -1672,10 +1763,11 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           const cid = encodeURIComponent(ctx.conversationId);
           const safe = (path: string) =>
             agent.rest(path).catch(() => null);
-          const [pageRes, convRes, runsRes] = await Promise.all([
-            safe(`/conversations/${cid}/messages?limit=${HISTORY_PAGE_SIZE}`),
+          // Summary-first page; run timing rides the rows
+          // (server JOIN) — no /runs list before first paint.
+          const [pageRes, convRes] = await Promise.all([
+            safe(`/conversations/${cid}/messages?limit=${HISTORY_PAGE_SIZE}&parts=summary`),
             safe(`/conversations/${cid}`),
-            safe(`/runs?conversation_id=${cid}`),
           ]);
           let activeHeadId: string | null = null;
           if (convRes?.ok) {
@@ -1705,7 +1797,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                 pages++) {
               const older = await safe(
                 `/conversations/${cid}/messages`
-                + `?limit=${HISTORY_PAGE_SIZE}`
+                + `?limit=${HISTORY_PAGE_SIZE}&parts=summary`
                 + `&before=${encodeURIComponent(cursor)}`);
               if (!older?.ok) break;
               const olderBody = await older.json();
@@ -1738,22 +1830,29 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           let resumeRunId = "";
           try {
             const stored = agent.activeRun();
+            // Probes in parallel: serial round trips here used
+            // to sit between history fetch and first paint.
+            const [storedRes, runningRes, waitingRes] =
+              await Promise.all([
+                stored?.runId
+                  ? safe(`/runs/${stored.runId}`) : null,
+                safe(`/runs?conversation_id=${cid}&status=running`),
+                safe(`/runs?conversation_id=${cid}&status=waiting_approval`),
+              ]);
             let run: any = null;
-            if (stored?.runId) {
-              const r = await agent.rest(`/runs/${stored.runId}`);
-              if (r.ok) run = await r.json();
+            if (storedRes?.ok) {
+              const candidate = await storedRes.json().catch(() => null);
+              if (candidate
+                  && ["running", "waiting_approval"]
+                    .includes(candidate.status))
+                run = candidate;
             }
-            if (!run || !["running", "waiting_approval"].includes(run.status)) {
-              run = null;
-              for (const status of ["running", "waiting_approval"]) {
-                const r = await agent.rest(
-                  `/runs?conversation_id=${cid}&status=${status}`);
-                if (r.ok) {
-                  const found = items(await r.json());
-                  if (found.length) { run = found[0]; break; }
-                }
-              }
-            }
+            if (!run && runningRes?.ok)
+              run = items(await runningRes.json().catch(() => null))[0]
+                ?? null;
+            if (!run && waitingRes?.ok)
+              run = items(await waitingRes.json().catch(() => null))[0]
+                ?? null;
             if (run?.status === "waiting_approval") {
               // Only reattach a park whose gate is still pending; a
               // decided gate's continuation already persisted.
@@ -1779,23 +1878,10 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             ? allRows.filter((r: any) =>
                 !(r.role === "assistant" && r.run_id === resumeRunId))
             : allRows;
-          // B9: run timing for per-message elapsed. C1: run branch
-          // session mode for the edited-message chip.
+          // B9/C1: run timing + branch mode ride the page rows
+          // (server JOIN in convertHistoryRows); maps stay empty.
           const runTiming = new Map<string, number>();
           const runBranchMode = new Map<string, string>();
-          if (runsRes?.ok) {
-            for (const run of items(await runsRes.json().catch(() => null))) {
-              const start = Date.parse(run.started_at ?? run.created_at ?? "");
-              const end = Date.parse(run.completed_at ?? "");
-              if (run.id && Number.isFinite(start) && Number.isFinite(end)
-                  && end >= start) {
-                runTiming.set(run.id, end - start);
-              }
-              if (run.id && run.branch_session_mode) {
-                runBranchMode.set(run.id, run.branch_session_mode);
-              }
-            }
-          }
           historyStoreRef.current = {
             rows, cursor, hasMore, total,
             runTiming, runBranchMode, activeHeadId, loading: false,

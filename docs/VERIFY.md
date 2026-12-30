@@ -1470,3 +1470,34 @@ accumulating as a paragraph above the tool group live /
 interleaved rows after reload. Final answer stays visible
 below the segment; live and reload summaries identical
 ("Thought · 7 steps · 6 tool calls · …" on the Qwen4 run).
+
+## Summary-first history + lazy group mount (2026-12-29)
+
+Reloading a long chat was still slow after pagination: the
+latest-30 page shipped every folded tool result/reasoning body
+in full, tool-only groups mounted all step rows behind closed
+drawers, first paint awaited the whole /runs list, and
+reattach probes ran serially.
+
+- Server: `GET /conversations/{id}/messages?parts=summary`
+  stubs heavy bodies (tool result/argsText, long reasoning,
+  compaction summary, duplicate content text) keeping visible
+  text, titles/chips/status and the latest reasoning snippet;
+  full parts fetch on expand via
+  `GET /conversations/{id}/messages/{message_id}/parts`.
+  Page also has a byte budget (`max_bytes`, default 1 MiB,
+  minimum 6 rows) and run timing/branch mode ride the rows
+  (LEFT JOIN). JSON responses gzip (SSE excluded).
+- Client: history loads summary pages; tool/reasoning/
+  compaction detail fetches full parts on first open; folded
+  tool groups mount children on first open and advertise
+  `data-rx-group-anchors` so Petri anchor scroll opens the
+  drawer and retries; reattach probes run in parallel;
+  selector encoders/index lookups are cached by identity.
+- VM synthetic (1,200 messages, 66 MB parts): latest-30 page
+  1.67 MB full before -> 189 KB summary (gzip on the wire);
+  one message's full parts 111 KB on expand only.
+- L3/L7 (owner Mac): restart server + UI, reload the long
+  chat — composer responsive, folded groups closed; expand a
+  tool group/step and a Thought segment — detail loads;
+  Petri anchor into a folded tool opens its drawer.

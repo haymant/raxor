@@ -34,6 +34,7 @@ use axum::{
 };
 use config::Config;
 use std::sync::Arc;
+use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// CORS allowlist (Wave A4): `RAXOR_SERVER_PUBLIC_ORIGIN` is a
@@ -574,6 +575,10 @@ pub fn router(state: AppState) -> Router {
             get(routes::conversation_messages),
         )
         .route(
+            "/api/v1/conversations/{id}/messages/{message_id}/parts",
+            get(routes::conversation_message_parts),
+        )
+        .route(
             "/api/v1/conversations/{id}/acp-session",
             post(bridge::acp_session_state),
         )
@@ -686,6 +691,9 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             auth::auth_middleware,
         ))
+        // Gzip JSON history/list payloads (long-chat reload);
+        // tower-http's default predicate skips SSE streams.
+        .layer(CompressionLayer::new().gzip(true))
         .layer(cors)
         .with_state(state)
 }

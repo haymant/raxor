@@ -523,6 +523,141 @@ pub async fn list_entity(
     Ok(Json(json!({ "items": rows })).into_response())
 }
 
+/// Summary-first history parts (LI 2026-12-29: reloading a long
+/// chat was still slow — the latest page shipped every folded
+/// tool result / reasoning body in full, then the browser parsed
+/// and partly mounted it behind a closed drawer). In
+/// `parts=summary` mode the page keeps only what the folded
+/// surface renders: visible text, group counts (part types),
+/// tool titles/chips/status, the latest reasoning snippet and
+/// small data notes. Heavy bodies are stubbed (`_rx_stub`) and
+/// fetched on expand from
+/// GET /conversations/{id}/messages/{message_id}/parts.
+fn summarize_part(part: &Value) -> Value {
+    let Some(obj) = part.as_object() else {
+        return part.clone();
+    };
+    let mut out = obj.clone();
+    match obj.get("type").and_then(Value::as_str) {
+        Some("reasoning") => {
+            if let Some(text) = obj.get("text").and_then(Value::as_str) {
+                if text.chars().count() > 240 {
+                    let snippet: String = text.chars().skip(text.chars().count() - 240).collect();
+                    out.insert("text".into(), json!(snippet));
+                    out.insert("_rx_stub".into(), json!(true));
+                    out.insert("_rx_full_chars".into(), json!(text.chars().count()));
+                }
+            }
+        }
+        Some("tool-call") => {
+            let had_result = out.remove("result").is_some();
+            let had_args_text = out.remove("argsText").is_some();
+            if let Some(args) = obj.get("args").and_then(Value::as_object) {
+                let mut slim = serde_json::Map::new();
+                for k in ["kind", "title", "status"] {
+                    if let Some(v) = args.get(k) {
+                        slim.insert(k.into(), v.clone());
+                    }
+                }
+                if let Some(input) = args.get("input").and_then(Value::as_object) {
+                    let mut slim_input = serde_json::Map::new();
+                    for k in ["command", "path", "query", "url", "file"] {
+                        if let Some(v) = input.get(k).and_then(Value::as_str) {
+                            slim_input
+                                .insert(k.into(), json!(v.chars().take(200).collect::<String>()));
+                        }
+                    }
+                    if !slim_input.is_empty() {
+                        slim.insert("input".into(), Value::Object(slim_input));
+                    }
+                }
+                if let Some(loc) = args
+                    .get("locations")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                    .and_then(|l| l.get("path"))
+                    .and_then(Value::as_str)
+                {
+                    slim.insert(
+                        "locations".into(),
+                        json!([{ "path": loc.chars().take(200).collect::<String>() }]),
+                    );
+                }
+                out.insert("args".into(), Value::Object(slim));
+            } else {
+                out.remove("args");
+            }
+            if had_result || had_args_text {
+                out.insert("_rx_stub".into(), json!(true));
+            }
+        }
+        Some("data") => {
+            let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+            if name == "raxor.compaction" {
+                if let Some(data) = out.get_mut("data").and_then(Value::as_object_mut) {
+                    if data.remove("summary").is_some() {
+                        data.insert("_rx_stub".into(), json!(true));
+                    }
+                }
+            } else if !matches!(
+                name,
+                "raxor.generative" | "raxor.artifact" | "raxor.sources"
+            ) && part.to_string().len() > 8192
+            {
+                out.insert("data".into(), json!({ "_rx_stub": true }));
+            }
+        }
+        _ => {}
+    }
+    Value::Object(out)
+}
+
+fn summarize_history_row(row: &mut Value) {
+    let Some(obj) = row.as_object_mut() else {
+        return;
+    };
+    // row_to_json expands *_json columns into values.
+    let parts = match obj.get("parts_json") {
+        Some(Value::Array(parts)) => Some(parts.clone()),
+        Some(Value::String(raw)) => serde_json::from_str::<Vec<Value>>(raw).ok(),
+        _ => None,
+    };
+    if let Some(parts) = parts {
+        if !parts.is_empty() {
+            // Visible text rides in parts; content_json.text is a
+            // duplicate copy the summary surface never reads.
+            obj.insert("content_json".into(), json!({ "text": "" }));
+        }
+        obj.insert(
+            "parts_json".into(),
+            Value::Array(parts.iter().map(summarize_part).collect()),
+        );
+        obj.insert("parts_summary".into(), json!(true));
+    }
+}
+
+/// GET /api/v1/conversations/{id}/messages/{message_id}/parts
+///
+/// Full persisted parts for one message — the expand-time fetch
+/// behind summary-first history. 404 when the message is not in
+/// the conversation (live runtime ids simply miss).
+pub async fn conversation_message_parts(
+    State(st): State<AppState>,
+    Path((id, message_id)): Path<(String, String)>,
+) -> ApiResult {
+    let row = fetch_one(
+        &st.pool,
+        "SELECT id, conversation_id, role, content_json, parts_json \
+         FROM messages WHERE conversation_id = ? AND id = ?",
+        &[json!(id), json!(message_id)],
+    )
+    .await?;
+    match row {
+        Some(row) => Ok(Json(row).into_response()),
+        None => Err(not_found("message")),
+    }
+}
+
 /// GET /api/v1/conversations/{id}/messages?limit=30&before=<cursor>
 ///
 /// Server-paginated chat history (LI 2026-12-28: lazy loading is
@@ -559,6 +694,23 @@ pub async fn conversation_messages(
             .clamp(1, 200),
         None => 30,
     };
+    // parts=summary: folded-surface stubs, full bodies on expand
+    // (see summarize_part). Default stays full for API callers.
+    let summary_parts = match q.get("parts").map(String::as_str) {
+        None | Some("full") => false,
+        Some("summary") => true,
+        Some(_) => return Err(bad("parts must be summary or full")),
+    };
+    // Byte budget on top of the message-count limit: one huge
+    // assistant turn must not blow the page. Newest rows win;
+    // at least 6 rows always ship so the chat never opens empty.
+    let max_bytes: usize = match q.get("max_bytes") {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| bad("max_bytes must be an integer"))?
+            .clamp(65_536, 8 * 1024 * 1024),
+        None => 1024 * 1024,
+    };
     // Cursor: (sequence, created_at, id) strictly-older tuple.
     let cursor: Option<(i64, String, String)> = if let Some(raw) = q.get("before") {
         let mut parts = raw.splitn(3, '|');
@@ -589,14 +741,22 @@ pub async fn conversation_messages(
         .as_ref()
         .and_then(|r| r["n"].as_i64())
         .unwrap_or(0);
+    // Run timing/branch mode ride the page (LEFT JOIN) so the
+    // chat never fetches the whole /runs list before first paint
+    // just to render elapsed-time chips.
+    let select = "SELECT m.*, r.started_at AS run_started_at, \
+        r.completed_at AS run_completed_at, \
+        r.branch_session_mode AS run_branch_session_mode \
+        FROM messages m LEFT JOIN runs r ON r.id = m.run_id";
     let (sql, binds): (String, Vec<Value>) = match &cursor {
         Some((seq, created, mid)) => (
-            "SELECT * FROM messages WHERE conversation_id = ? AND (\
-               sequence < ? \
-               OR (sequence = ? AND created_at < ?) \
-               OR (sequence = ? AND created_at = ? AND id < ?)) \
-             ORDER BY sequence DESC, created_at DESC, id DESC LIMIT ?"
-                .to_string(),
+            format!(
+                "{select} WHERE m.conversation_id = ? AND (\
+                   m.sequence < ? \
+                   OR (m.sequence = ? AND m.created_at < ?) \
+                   OR (m.sequence = ? AND m.created_at = ? AND m.id < ?)) \
+                 ORDER BY m.sequence DESC, m.created_at DESC, m.id DESC LIMIT ?"
+            ),
             vec![
                 json!(id.clone()),
                 json!(seq),
@@ -609,16 +769,40 @@ pub async fn conversation_messages(
             ],
         ),
         None => (
-            "SELECT * FROM messages WHERE conversation_id = ? \
-             ORDER BY sequence DESC, created_at DESC, id DESC LIMIT ?"
-                .to_string(),
+            format!(
+                "{select} WHERE m.conversation_id = ? \
+                 ORDER BY m.sequence DESC, m.created_at DESC, m.id DESC LIMIT ?"
+            ),
             vec![json!(id.clone()), json!(limit + 1)],
         ),
     };
     let mut rows = fetch_all(&st.pool, &sql, &binds).await?;
-    let has_more = rows.len() as i64 > limit;
+    let mut has_more = rows.len() as i64 > limit;
     if has_more {
         rows.truncate(limit as usize);
+    }
+    if summary_parts {
+        for row in &mut rows {
+            summarize_history_row(row);
+        }
+    }
+    // Byte budget: rows are newest-first here; keep from the
+    // newest until the budget fills (minimum 6), drop the older
+    // tail of the page and report has_more so scroll-up walks it.
+    {
+        let mut used = 0usize;
+        let mut keep = rows.len();
+        for (i, row) in rows.iter().enumerate() {
+            used += row.to_string().len();
+            if i >= 6 && used > max_bytes {
+                keep = i;
+                break;
+            }
+        }
+        if keep < rows.len() {
+            rows.truncate(keep);
+            has_more = true;
+        }
     }
     let next_before = if has_more {
         rows.last().map(|r| {

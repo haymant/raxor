@@ -52,6 +52,13 @@ export function mergeHistoryRows(
     || String(a.id).localeCompare(String(b.id)));
 }
 
+function rowElapsedMs(r: any): number | null {
+  const start = Date.parse(r.run_started_at ?? "");
+  const end = Date.parse(r.run_completed_at ?? "");
+  return Number.isFinite(start) && Number.isFinite(end) && end >= start
+    ? end - start : null;
+}
+
 /** Persisted rows -> assistant-ui messages. Durable parts
  *  (reasoning/tool/approval) restore the full rendered message;
  *  pre-parts rows fall back to text. Legacy acp.* spec-sheet
@@ -91,12 +98,15 @@ export function convertHistoryRows(
           raxorCreatedAt: r.created_at ?? null,
           runId: r.run_id ?? null,
           sequence: r.sequence ?? null,
-          elapsedMs: r.run_id ? runTiming.get(r.run_id) ?? null : null,
+          // Run timing/branch mode ride the history page rows
+          // (server LEFT JOIN); maps remain as a fallback.
+          elapsedMs: (r.run_id ? runTiming.get(r.run_id) : undefined)
+            ?? rowElapsedMs(r),
           branchId: r.branch_id ?? null,
           parentMessageId: r.parent_message_id ?? null,
           editedFromMessageId: r.edited_from_message_id ?? null,
-          branchSessionMode: r.run_id
-            ? runBranchMode.get(r.run_id) ?? null : null,
+          branchSessionMode: r.run_branch_session_mode
+            ?? (r.run_id ? runBranchMode.get(r.run_id) ?? null : null),
         } },
         content: parts?.length ? parts : [{ type: "text", text }],
       };

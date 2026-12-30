@@ -322,13 +322,46 @@ export function toolGroupPath<T extends string>(
  *  group can report counts from its indices: GroupedParts counts
  *  every index, notes included, which would double the
  *  displayed call count. */
+// Selector encoders run on every store update for every mounted
+// message; settled messages keep a stable parts array, so cache
+// by identity instead of rescanning parts/reasoning text.
+const encodeCache = new WeakMap<object, Map<string, string>>();
+function cachedEncode(
+  parts: readonly any[] | undefined, key: string, compute: () => string,
+): string {
+  if (!parts) return compute();
+  let byKey = encodeCache.get(parts);
+  if (!byKey) {
+    byKey = new Map();
+    encodeCache.set(parts, byKey);
+  }
+  const hit = byKey.get(key);
+  if (hit !== undefined) return hit;
+  const value = compute();
+  byKey.set(key, value);
+  return value;
+}
+
 export function encodePartKinds(parts: readonly any[] | undefined): string {
-  return (parts ?? []).map((part) =>
+  return cachedEncode(parts, "kinds", () => (parts ?? []).map((part) =>
     part?.type === "tool-call" ? "T"
       : part?.type === "reasoning" ? "R"
       : isAutoGrantedApprovalPart(part) ? "A"
       : isStatusNoticePart(part) ? "N"
-      : isPrefillHeartbeatPart(part) ? "P" : ".").join("");
+      : isPrefillHeartbeatPart(part) ? "P" : ".").join(""));
+}
+
+/** Tool anchors aligned with part indices ("" elsewhere), so a
+ *  folded group can advertise which anchors it contains without
+ *  mounting its children (Petri anchor scroll opens it first). */
+export function encodeToolAnchors(
+  parts: readonly any[] | undefined, messageId?: string,
+): string {
+  return cachedEncode(parts, `anchors:${messageId ?? ""}`, () =>
+    JSON.stringify((parts ?? []).map((part) =>
+      part?.type === "tool-call" && part.toolCallId
+        ? `tool:${messageId ? `${messageId}:` : ""}${part.toolCallId}`
+        : "")));
 }
 
 /** Notice labels aligned with part indices ("" elsewhere), so a
@@ -336,8 +369,9 @@ export function encodePartKinds(parts: readonly any[] | undefined): string {
 export function encodeNoticeLabels(
   parts: readonly any[] | undefined,
 ): string {
-  return JSON.stringify((parts ?? []).map((part) =>
-    isStatusNoticePart(part) ? statusNoticeLabel(part) : ""));
+  return cachedEncode(parts, "notices", () =>
+    JSON.stringify((parts ?? []).map((part) =>
+      isStatusNoticePart(part) ? statusNoticeLabel(part) : "")));
 }
 
 /** Latest non-empty reasoning line per part index ("" elsewhere),
@@ -347,7 +381,8 @@ export function encodeNoticeLabels(
 export function encodeReasoningLines(
   parts: readonly any[] | undefined,
 ): string {
-  return JSON.stringify((parts ?? []).map((part) => {
+  return cachedEncode(parts, "reasoning", () =>
+    JSON.stringify((parts ?? []).map((part) => {
     if (part?.type !== "reasoning") return "";
     // Runtime merges consecutive thought chunks into one part
     // (new runs carry paragraph breaks; legacy parts may have
@@ -357,7 +392,7 @@ export function encodeReasoningLines(
       .split(/\n+|(?<=[.!?]["'”’)\]]?)\s*(?=[A-Z])/)
       .map((l: string) => l.trim()).filter(Boolean);
     return (lines[lines.length - 1] ?? "").slice(0, 160);
-  }));
+    })));
 }
 
 export function summarizeSegmentIndices(
@@ -421,12 +456,13 @@ export function summarizeToolGroupIndices(
 /** ToolGroup / TaskGroup drawer (assistant-ui elements, LI
  *  2026-12-29): consecutive calls fold into one collapsible group,
  *  closed by default, auto-opening only on error / approval.
- *  Children stay mounted inside <details> so Petri anchor
- *  scroll/highlight still finds steps (ancestors auto-open);
- *  per-step detail bodies remain lazy. Expanded body scrolls
- *  internally so 20+ steps never push the composer off-screen. */
+ *  Children mount on first open (LI 2026-12-29 reload: hundreds
+ *  of mounted step rows behind closed drawers); the drawer
+ *  advertises its tool anchors so Petri anchor scroll opens it
+ *  and retries. Expanded body scrolls internally so 20+ steps
+ *  never push the composer off-screen. */
 export function ToolCallGroup({ count, counts, status, task,
-  autoGranted = 0, notices = 0, latestNotice = "", children }: {
+  autoGranted = 0, notices = 0, latestNotice = "", anchors, children }: {
   count: number; counts?: any; status?: any; task?: boolean;
   /** Auto-granted approval notes folded into this group. */
   autoGranted?: number;
@@ -434,13 +470,19 @@ export function ToolCallGroup({ count, counts, status, task,
   notices?: number;
   /** Latest folded notice, visible in the group summary. */
   latestNotice?: string;
+  /** Tool anchors inside this group, for anchor-scroll open. */
+  anchors?: string[];
   children: React.ReactNode;
 }) {
   const attention = toolGroupAttention(counts, status);
   const [open, setOpen] = useState(attention);
+  const [mounted, setMounted] = useState(attention);
   const prevAttention = useRef(attention);
   useEffect(() => {
-    if (attention && !prevAttention.current) setOpen(true);
+    if (attention && !prevAttention.current) {
+      setOpen(true);
+      setMounted(true);
+    }
     prevAttention.current = attention;
   }, [attention]);
   // 1-3 calls stay visible compact rows (workflow runs show their
@@ -477,9 +519,14 @@ export function ToolCallGroup({ count, counts, status, task,
       data-count={count} data-auto-granted={autoGranted || undefined}
       data-notices={notices || undefined}
       data-slot-notices={noticesOnly ? "status-group" : undefined}
+      data-rx-group-anchors={anchors?.length ? anchors.join(" ") : undefined}
       data-status={running ? "running" : failed ? "failed" : "complete"}
       open={open}
-      onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
+      onToggle={(e) => {
+        const next = (e.currentTarget as HTMLDetailsElement).open;
+        setOpen(next);
+        if (next) setMounted(true);
+      }}>
       <summary className="rx-tool-group-summary"
         aria-label={`${count} ${noun}${running ? ", running" : ""}${failed ? `, ${failed} failed` : ""}${action ? `, ${action} need approval` : ""}${autoGranted ? `, ${autoGranted} auto-granted by policy` : ""}`}>
         {running
@@ -507,9 +554,11 @@ export function ToolCallGroup({ count, counts, status, task,
         ) : null}
         <ChevronDown className="rx-tool-chevron" size={14} aria-hidden />
       </summary>
+      {mounted ? (
       <div className="rx-tool-group-body">
         <div className="rx-tool-timeline" aria-label="Tool timeline">{children}</div>
       </div>
+      ) : null}
     </details>
     {!noticesOnly && latestNotice ? (
       <div className="rx-approval-note rx-latest-notice" role="note"
@@ -568,9 +617,29 @@ export function ToolTimelineStep(props: any) {
     }
     prevAttention.current = attention;
   }, [attention]);
+  // Summary-first history: a settled step may arrive stubbed
+  // (no result/argsText). Fetch the full part on first open;
+  // live steps (no persisted row) simply miss and render as-is.
+  const [fullPart, setFullPart] = useState<any>(null);
+  const [fullState, setFullState] = useState<"idle" | "loading" | "done">("idle");
+  const needsFull = props.result === undefined && status === "complete"
+    && typeof props.fetchFullPart === "function";
+  useEffect(() => {
+    if (!detailMounted || !needsFull || fullState !== "idle") return;
+    setFullState("loading");
+    let live = true;
+    props.fetchFullPart()
+      .then((part: any) => { if (live) setFullPart(part ?? null); })
+      .catch(() => { if (live) setFullPart(null); })
+      .finally(() => { if (live) setFullState("done"); });
+    return () => { live = false; };
+  }, [detailMounted, needsFull, fullState]); // eslint-disable-line
+  const result = fullPart?.result ?? props.result;
+  const fullArgs = fullPart?.args ?? args;
   const request = detailMounted
-    ? (args?.input !== undefined
-      ? JSON.stringify(args.input, null, 2) : props.argsText)
+    ? (fullArgs?.input !== undefined
+      ? JSON.stringify(fullArgs.input, null, 2)
+      : fullPart?.argsText ?? props.argsText)
     : undefined;
   return (
     <details className="rx-tool-step" data-status={status} data-slot="tool-timeline-step"
@@ -599,13 +668,16 @@ export function ToolTimelineStep(props: any) {
       </summary>
       {detailMounted ? (
       <div className="rx-tool-detail">
+        {fullState === "loading"
+          ? <div className="muted" role="status">Loading detail…</div>
+          : null}
         {request ? (looksLikeDiff(request)
           ? <DiffView text={request} />
           : <CodeBlock code={request}
               language={guessCodeLanguage(request)} />) : null}
-        {props.result !== undefined ? (() => {
-          const text = typeof props.result === "string" ? props.result
-            : JSON.stringify(props.result, null, 2);
+        {result !== undefined ? (() => {
+          const text = typeof result === "string" ? result
+            : JSON.stringify(result, null, 2);
           if (!text) return null;
           if (failed) {
             // Human-readable error first; raw payload collapsed.
@@ -649,9 +721,25 @@ export function ToolTimelineStep(props: any) {
 }
 
 export function ReasoningText(props: any) {
+  // Summary-first history stubs long reasoning to a snippet;
+  // this only mounts inside an opened segment, so fetch the
+  // full text then (live reasoning misses and keeps its text).
+  const [fullText, setFullText] = useState<string | null>(null);
+  useEffect(() => {
+    if (typeof props.fetchFullPart !== "function") return;
+    let live = true;
+    props.fetchFullPart()
+      .then((part: any) => {
+        if (live && typeof part?.text === "string"
+            && part.text.length > String(props.text ?? "").length)
+          setFullText(part.text);
+      })
+      .catch(() => { /* snippet stands */ });
+    return () => { live = false; };
+  }, []); // eslint-disable-line
   return (
     <div className="rx-reasoning-text" data-slot="reasoning-text">
-      <ReasoningMarkdown text={String(props.text ?? "")} />
+      <ReasoningMarkdown text={fullText ?? String(props.text ?? "")} />
     </div>
   );
 }

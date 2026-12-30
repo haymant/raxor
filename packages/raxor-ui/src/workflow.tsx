@@ -90,6 +90,7 @@ export function anchorsForDetail(d?: NetDetail | null): string[] {
  *  so dialog/queue copies never win. */
 export function scrollToHistoryAnchors(
   anchors: string[], from?: Element | null, retried = false,
+  groupRetried = false,
 ): number {
   if (typeof document === "undefined" || !anchors.length) return 0;
   const root = from?.closest(".rx-root") ?? document;
@@ -141,6 +142,27 @@ export function scrollToHistoryAnchors(
   found.sort((a, b) => a.compareDocumentPosition(b)
     & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
   if (!found.length) {
+    // Folded groups mount children on first open and advertise
+    // their tool anchors; open the containing drawer(s), let
+    // React mount, then retry before assuming unloaded history.
+    if (!groupRetried && typeof window !== "undefined") {
+      const groups = missingTools
+        .map((a) => viewport.querySelector<HTMLElement>(
+          `[data-rx-group-anchors~="${CSS.escape(a)}"]`))
+        .filter((el): el is HTMLElement => !!el);
+      if (groups.length) {
+        for (const g of groups) {
+          let anc: HTMLElement | null = g;
+          while (anc) {
+            if (anc instanceof HTMLDetailsElement) anc.open = true;
+            anc = anc.parentElement;
+          }
+        }
+        window.setTimeout(
+          () => scrollToHistoryAnchors(anchors, from, retried, true), 120);
+        return 0;
+      }
+    }
     // Server-paginated history: the anchor may sit in an unloaded
     // older page. Ask the chat to load every remaining page
     // (LoadEarlierBar), then retry once. Explicit user click, so
