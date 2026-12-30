@@ -3154,9 +3154,13 @@ test("auto: fake fails, corrections escalate to qwen", async ({ page }) => {
       llm_preset: "generic", llm_base_url: qwenUrl,
       llm_model: process.env.RAXOR_QWEN_MODEL
         ?? "unsloth/Qwen4-35B-A3B-GGUF",
+      // Direct devtunnel URL needs secret+header env refs;
+      // a localhost proxy URL already injects both.
       llm_api_key_secret_ref: process.env.RAXOR_QWEN_URL
+        && !process.env.RAXOR_QWEN_URL.includes("127.0.0.1")
         ? "env:QWEN_SECRET" : null,
       llm_headers_json: process.env.RAXOR_QWEN_URL
+        && !process.env.RAXOR_QWEN_URL.includes("127.0.0.1")
         ? { "X-Tunnel-Authorization": "env:DEVTUNNEL_TOKEN" } : null,
       strength: 3, auto_role: "coder",
       approval_policy_id: "default",
@@ -3177,7 +3181,7 @@ test("auto: fake fails, corrections escalate to qwen", async ({ page }) => {
     .toContainText(/fake|echo/i, { timeout: 20_000 });
   await send("That's wrong. What is the full name of USA?");
   await page.waitForTimeout(3000);
-  await send("Still wrong, try again: full name of USA?");
+  await send("Still wrong, try again. Answer directly with only the full name of USA, do not echo.");
   await expect(page.getByText(/United States of America/).first())
     .toBeVisible({ timeout: 30_000 });
   const monitor = await openDialog(page, "Monitor");
