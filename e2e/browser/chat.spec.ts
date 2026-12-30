@@ -99,8 +99,11 @@ test("chat UI streams agent text and tool call", async ({ page }) => {
   // Reasoning is a quiet collapsible.
   await expect(page.locator("details.rx-reasoning-group")).toHaveCount(1);
   // Action bar + scroll-to-bottom affordances exist.
-  await expect(page.getByRole("button", { name: "Copy message" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "Regenerate response" })).toBeVisible();
+  // Two assistant segments each carry an action bar.
+  await expect(page.getByRole("button", { name: "Copy message" })
+    .last()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Regenerate response" })
+    .last()).toBeVisible();
   await expect(page.locator(".rx-scroll-bottom")).toBeAttached();
   await expect(page.getByRole("button", { name: "Attach file" })).toBeVisible();
 });
