@@ -89,6 +89,7 @@ pub fn cors_layer(public_origin: Option<&str>) -> CorsLayer {
             Method::GET,
             Method::POST,
             Method::PATCH,
+            Method::PUT,
             Method::DELETE,
             Method::OPTIONS,
         ])
@@ -677,6 +678,14 @@ pub fn router(state: AppState) -> Router {
             get(routes::workspace_git_status),
         )
         .route("/api/v1/workspaces/{id}/tree", get(routes::workspace_tree))
+        .route(
+            "/api/v1/workspaces/{id}/file",
+            get(routes::workspace_file_read).put(routes::workspace_file_write),
+        )
+        .route(
+            "/api/v1/workspaces/{id}/file/raw",
+            get(routes::workspace_file_raw),
+        )
         .route(
             "/api/v1/workspaces/{id}/git-detail",
             get(routes::workspace_git_detail),

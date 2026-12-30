@@ -3480,3 +3480,130 @@ mod tests {
         assert_eq!(entries[0]["size"], 5);
     }
 }
+
+/// Editor card file read/write (LI 2026-12-30): workspace
+/// containment, 2 MiB cap, binary rejection, hash conflict
+/// detection on save (expected_hash from read).
+fn workspace_file_path(ws: &Value, rel: &str) -> Result<std::path::PathBuf, ApiError> {
+    let root = canonicalize_existing(ws["root_path"].as_str().unwrap_or(""))
+        .map_err(|e| bad(e.to_string()))?;
+    raxor_core::resolve_within(&root, rel).map_err(|e| bad(e.to_string()))
+}
+
+pub async fn workspace_file_read(
+    State(st): State<AppState>,
+    Path(ws_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let ws = fetch_one(
+        &st.pool,
+        "SELECT * FROM workspaces WHERE id=?",
+        &[json!(ws_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("workspace"))?;
+    let rel = q.get("path").cloned().unwrap_or_default();
+    let path = workspace_file_path(&ws, &rel)?;
+    let meta = std::fs::metadata(&path).map_err(|e| bad(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(bad("not a file"));
+    }
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err(bad("file too large to edit (2 MiB cap)"));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| bad(e.to_string()))?;
+    if bytes.contains(&0) {
+        return Err(bad("binary file cannot be edited"));
+    }
+    let content = String::from_utf8(bytes).map_err(|_| bad("file is not valid UTF-8"))?;
+    Ok(Json(json!({
+        "path": rel,
+        "content": content,
+        "hash": raxor_core::hash_token(&content),
+        "size": meta.len(),
+    }))
+    .into_response())
+}
+
+#[derive(serde::Deserialize)]
+pub struct WorkspaceFileWrite {
+    pub path: String,
+    pub content: String,
+    pub expected_hash: Option<String>,
+}
+
+pub async fn workspace_file_write(
+    State(st): State<AppState>,
+    Path(ws_id): Path<String>,
+    Json(body): Json<WorkspaceFileWrite>,
+) -> ApiResult {
+    if body.content.len() > 2 * 1024 * 1024 {
+        return Err(bad("content too large (2 MiB cap)"));
+    }
+    let ws = fetch_one(
+        &st.pool,
+        "SELECT * FROM workspaces WHERE id=?",
+        &[json!(ws_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("workspace"))?;
+    let path = workspace_file_path(&ws, &body.path)?;
+    if let Some(expected) = &body.expected_hash {
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        if raxor_core::hash_token(&current) != *expected {
+            return Err(err(
+                axum::http::StatusCode::CONFLICT,
+                "file changed on disk since it was opened",
+            ));
+        }
+    }
+    std::fs::write(&path, &body.content).map_err(|e| bad(e.to_string()))?;
+    Ok(Json(json!({
+        "path": body.path,
+        "hash": raxor_core::hash_token(&body.content),
+        "size": body.content.len(),
+    }))
+    .into_response())
+}
+
+/// Raw workspace file for editor preview card (image/pdf/
+/// audio/video/binary), containment + 25 MiB cap.
+pub async fn workspace_file_raw(
+    State(st): State<AppState>,
+    Path(ws_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let ws = fetch_one(
+        &st.pool,
+        "SELECT * FROM workspaces WHERE id=?",
+        &[json!(ws_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("workspace"))?;
+    let rel = q.get("path").cloned().unwrap_or_default();
+    let path = workspace_file_path(&ws, &rel)?;
+    let meta = std::fs::metadata(&path).map_err(|e| bad(e.to_string()))?;
+    if !meta.is_file() || meta.len() > 25 * 1024 * 1024 {
+        return Err(bad("not a previewable file (25 MiB cap)"));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| bad(e.to_string()))?;
+    let ext = rel.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    };
+    Ok(([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response())
+}

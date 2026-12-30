@@ -3255,3 +3255,63 @@ test("concise mode hides thinking/tools, keeps prompts+answers", async ({ page }
   await page.getByRole("menuitemcheckbox", { name: "Detailed mode" }).click();
   await expect(page.locator(".rx-root.rx-concise")).toHaveCount(0);
 });
+
+// Editor card (LI 2026-12-30): explorer click opens editor
+// with highlighting/outline; non-editable gets preview.
+test("editor: open, edit, save workspace file", async ({ page }) => {
+  const { mkdtempSync, writeFileSync, readFileSync } =
+    await import("node:fs");
+  const dir = mkdtempSync(join(tmpdir(), "raxor-editor-"));
+  writeFileSync(join(dir, "main.rs"),
+    "pub fn hello() -> i32 {\n    42\n}\n");
+  writeFileSync(join(dir, "logo.png"),
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const headers = { authorization: `Bearer ${token}`,
+    "content-type": "application/json" };
+  const wsRes = await fetch(`${BASE}/api/v1/workspaces`, {
+    method: "POST", headers,
+    body: JSON.stringify({ name: "editor-ws", root_path: dir }) });
+  expect(wsRes.ok).toBeTruthy();
+  const ws = await wsRes.json();
+  // API proof: read/write/hash conflict.
+  const read = await (await fetch(
+    `${BASE}/api/v1/workspaces/${ws.id}/file?path=main.rs`,
+    { headers })).json();
+  expect(read.content).toContain("pub fn hello");
+  const conflict = await fetch(
+    `${BASE}/api/v1/workspaces/${ws.id}/file`, {
+      method: "PUT", headers,
+      body: JSON.stringify({ path: "main.rs", content: "x",
+        expected_hash: "stale" }) });
+  expect(conflict.status).toBe(409);
+
+  await login(page);
+  // Bind workspace via Workspace card select if present, else
+  // localStorage selection + reload.
+  await page.evaluate((id) => {
+    const conv = localStorage.getItem("raxor-conversation") ?? "";
+    localStorage.setItem(`raxor-selection:${conv}`,
+      JSON.stringify({ profileId: "default", workspaceId: id }));
+  }, ws.id);
+  await page.reload();
+  await expect(page.getByPlaceholder(/Send a message/)).toBeVisible(
+    { timeout: 20_000 });
+  const explorer = await openDialog(page, "Explorer");
+  await explorer.getByRole("button", { name: /main\.rs/ }).click();
+  const editor = page.getByRole("dialog", { name: "Editor", exact: true });
+  await expect(editor.locator('[data-slot="editor-card"]')).toBeVisible();
+  await expect(editor.getByLabel(/Edit main\.rs/))
+    .toHaveValue(/pub fn hello/);
+  await expect(editor.getByText("rust").first()).toBeVisible();
+  await editor.getByLabel(/Edit main\.rs/)
+    .fill("pub fn hello() -> i32 {\n    43\n}\n");
+  await editor.getByLabel(/Edit main\.rs/).press("Control+s");
+  await expect(editor.getByText("Saved")).toBeVisible();
+  expect(readFileSync(join(dir, "main.rs"), "utf8")).toContain("43");
+  // Preview fallback for png.
+  await explorer.getByRole("button", { name: /logo\.png/ }).click();
+  await expect(editor.locator('[data-slot="file-preview"] img'))
+    .toBeVisible();
+  await page.screenshot({
+    path: "../../your_files/raxor-editor-2026-12-30.png" });
+});

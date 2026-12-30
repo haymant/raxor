@@ -2301,3 +2301,12 @@ button.rx-tree-row:hover { background:var(--rx-bg); }
 .rx-concise .rx-plan-list,
 .rx-concise .rx-agent-status,
 .rx-concise .rx-session-activity { display: none !important; }
+.rx-editor-head { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.rx-editor-body { display:flex; gap:0; border:1px solid var(--rx-border); border-radius:12px; overflow:auto; max-height:60vh; }
+.rx-editor-gutter { margin:0; padding:10px 8px; text-align:right; color:var(--rx-muted); font:12px/1.5 ui-monospace,monospace; user-select:none; }
+.rx-editor-stack { position:relative; flex:1; min-width:0; }
+.rx-editor-highlight { position:absolute; inset:0; pointer-events:none; overflow:hidden; }
+.rx-editor-highlight .rx-code-block { margin:0; padding:10px; font:12px/1.5 ui-monospace,monospace; white-space:pre; }
+.rx-editor-input { position:relative; width:100%; min-height:320px; padding:10px; border:0; background:transparent; color:transparent; caret-color:var(--rx-text); font:12px/1.5 ui-monospace,monospace; white-space:pre; resize:vertical; }
+.rx-editor-input::selection { background:color-mix(in srgb, var(--rx-accent, #888) 35%, transparent); }
+.rx-editor-outline-item { display:block; width:100%; text-align:left; background:none; border:0; padding:3px 6px; cursor:pointer; color:var(--rx-text); font-size:12px; }

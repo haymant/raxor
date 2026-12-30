@@ -68,6 +68,7 @@ import {
 } from "./dialogs.js";
 import { MarkdownCodeHighlighter } from "./highlight.js";
 import { ExplorerCard, SourceControlCard } from "./explorer.js";
+import { EditorCard } from "./editor.js";
 import { TooltipHost } from "./tooltip.js";
 import { AssistantMarkdown } from "./math.js";
 import { EffectsLeasesPanel, RunInspector } from "./ops.js";
@@ -2521,6 +2522,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     ?? "default");
   const [threads, setThreads] = useState<ThreadInfo[]>([]);
   const [workspaces, setWorkspaces] = useState<WorkspaceInfo[]>([]);
+  const [editorPath, setEditorPath] = useState<string>("");
   const [workspaceId, setWorkspaceId] = useState(() =>
     loadSelection(localStorage.getItem("raxor-conversation") ?? "")
       .workspaceId ?? "");
@@ -3412,6 +3414,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "workspace", title: "Workspace", icon: <FolderGit2 size={15} />, w: 380, h: 420 },
     { id: "explorer", title: "Explorer", icon: <FolderGit2 size={15} />, w: 340, h: 560 },
     { id: "sourcecontrol", title: "Source Control", icon: <GitBranch size={15} />, w: 360, h: 560 },
+    { id: "editor", title: "Editor", icon: <PenLine size={15} />, w: 640, h: 600 },
     { id: "agent", title: "Agent", icon: <Bot size={15} />, w: 440, h: 640 },
     { id: "grants", title: "Capability grants", icon: <ShieldCheck size={15} />, w: 400, h: 360 },
     { id: "runs", title: "Runs", icon: <History size={15} />, w: 380, h: 360 },
@@ -3816,7 +3819,14 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       ? <MarketplacePanel rest={rest} />
       : notConnected,
     explorer: status === "connected"
-      ? <ExplorerCard rest={rest} workspaceId={workspaceId} />
+      ? <ExplorerCard rest={rest} workspaceId={workspaceId}
+          onOpenFile={(path) => {
+            setEditorPath(path); openDialog("editor");
+          }} />
+      : notConnected,
+    editor: status === "connected"
+      ? <EditorCard rest={rest} workspaceId={workspaceId}
+          path={editorPath} />
       : notConnected,
     sourcecontrol: status === "connected"
       ? <SourceControlCard rest={rest} workspaceId={workspaceId} />
@@ -4101,6 +4111,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             ].filter(Boolean) as any },
             { label: "Workspace", actions: [
               dialogAction("explorer"), dialogAction("sourcecontrol"),
+              dialogAction("editor"),
             ].filter(Boolean) as any },
             { label: "Workflow", actions: [
               dialogAction("workflow"), dialogAction("workflows"),

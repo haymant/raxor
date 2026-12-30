@@ -22,13 +22,14 @@ function fmtSize(n: number | null): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function TreeNode({ rest, workspaceId, item, depth }: {
+function TreeNode({ rest, workspaceId, item, depth, onOpenFile }: {
   rest: Rest; workspaceId: string; item: TreeItem; depth: number;
+  onOpenFile?: (path: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const [children, setChildren] = useState<TreeItem[] | null>(null);
   const toggle = () => {
-    if (item.kind !== "dir") return;
+    if (item.kind !== "dir") { onOpenFile?.(item.path); return; }
     setOpen((o) => !o);
     if (!children) {
       void (async () => {
@@ -64,7 +65,7 @@ function TreeNode({ rest, workspaceId, item, depth }: {
       </button>
       {open && children ? children.map((c) => (
         <TreeNode key={c.path} rest={rest} workspaceId={workspaceId}
-          item={c} depth={depth + 1} />
+          item={c} depth={depth + 1} onOpenFile={onOpenFile} />
       )) : null}
       {open && !children
         ? <p className="hint" style={{ paddingLeft: 22 + depth * 14 }}>
@@ -73,8 +74,9 @@ function TreeNode({ rest, workspaceId, item, depth }: {
   );
 }
 
-export function ExplorerCard({ rest, workspaceId }: {
+export function ExplorerCard({ rest, workspaceId, onOpenFile }: {
   rest: Rest; workspaceId: string;
+  onOpenFile?: (path: string) => void;
 }) {
   const [items, setItems] = useState<TreeItem[] | null>(null);
   const [filter, setFilter] = useState("");
@@ -109,7 +111,7 @@ export function ExplorerCard({ rest, workspaceId }: {
         : shown.length === 0 ? <p className="hint">No files.</p>
         : shown.map((i) => (
           <TreeNode key={i.path} rest={rest} workspaceId={workspaceId}
-            item={i} depth={0} />
+            item={i} depth={0} onOpenFile={onOpenFile} />
         ))}
     </div>
   );
