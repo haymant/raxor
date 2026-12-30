@@ -37,6 +37,7 @@ fn cfg_for(dir: &Path) -> Config {
         admission_allow_unknown: false,
         local_model_margin_bytes: 1536 * 1024 * 1024,
         sandbox: Default::default(),
+        serverless: false,
     }
 }
 

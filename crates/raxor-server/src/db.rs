@@ -130,6 +130,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0031_llm_headers",
         include_str!("../../../migrations/sqlite/0031_llm_headers.sql"),
     ),
+    (
+        "0032_rsi_knowledge",
+        include_str!("../../../migrations/sqlite/0032_rsi_knowledge.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -255,6 +259,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0031_llm_headers",
         include_str!("../../../migrations/postgres/0031_llm_headers.sql"),
+    ),
+    (
+        "0032_rsi_knowledge",
+        include_str!("../../../migrations/postgres/0032_rsi_knowledge.sql"),
     ),
 ];
 

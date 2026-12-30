@@ -123,3 +123,18 @@ summary suitable for context compaction or escalation handoff.
   projection (currently prompt-boundary only for ACP).
 - v3: lesson promotion pipeline with A/B outcome evaluation,
   heuristic registry, workflow generation from distilled episodes.
+
+## Knowledge form (decided 2026-12-30)
+
+Split by decay rate. Definitions (lesson text, trigger,
+discriminating test, provenance) are git-versioned
+(`examples/rsi-knowledge/`, `RAXOR_RSI_KNOWLEDGE_DIR`) —
+shareable and identical local vs serverless. Utility state
+(fired/held-out/helped/not-helped/archived, model scope) is
+DB-only (`rsi_knowledge_utility`, migration 0032
+SQLite+Postgres) — measured per deployment. Coordinator
+consumption uses deterministic 1-in-5 holdout so utility is
+measured, Beta-posterior score, model-scope decay (halve
+evidence), archive when proven unhelpful (never delete).
+Harness knowledge that survives model generations with high
+utility earns promotion to skill/doc; the rest archives.

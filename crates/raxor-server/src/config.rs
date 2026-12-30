@@ -39,13 +39,25 @@ pub struct Config {
     /// current behaviour; `auto`/explicit backends fail closed
     /// when unavailable.
     pub sandbox: crate::sandbox::SandboxPolicy,
+    /// Serverless parity (docs/SERVERLESS.md): Postgres-backed,
+    /// no durable local filesystem assumptions, PORT bind.
+    pub serverless: bool,
 }
 
 impl Config {
     pub fn from_env() -> Self {
+        let serverless_env = std::env::var("RAXOR_SERVERLESS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
         let lake_dir = std::env::var("RAXOR_LAKE_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from(".raxor-lake"));
+            .unwrap_or_else(|_| {
+                if serverless_env {
+                    PathBuf::from("/tmp/raxor-lake")
+                } else {
+                    PathBuf::from(".raxor-lake")
+                }
+            });
         let database_url = std::env::var("DATABASE_URL")
             .unwrap_or_else(|_| format!("sqlite://{}/raxor.db", lake_dir.display()));
         Self {
@@ -58,7 +70,11 @@ impl Config {
                 .ok()
                 .filter(|s| !s.is_empty()),
             public_origin: std::env::var("RAXOR_SERVER_PUBLIC_ORIGIN").ok(),
-            bind: std::env::var("RAXOR_BIND").unwrap_or_else(|_| "127.0.0.1:8787".into()),
+            bind: std::env::var("RAXOR_BIND").unwrap_or_else(|_| {
+                std::env::var("PORT")
+                    .map(|p| format!("0.0.0.0:{p}"))
+                    .unwrap_or_else(|_| "127.0.0.1:8787".into())
+            }),
             fake_agent_bin: std::env::var("RAXOR_FAKE_AGENT_BIN")
                 .unwrap_or_else(|_| "raxor-fake-agent".into()),
             acp_tunnel_token: std::env::var("ACP_TUNNEL_TOKEN")
@@ -96,6 +112,9 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(raxor_execution::local_model::DEFAULT_FIT_MARGIN_BYTES),
             sandbox: crate::sandbox::SandboxPolicy::from_env(),
+            serverless: std::env::var("RAXOR_SERVERLESS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
         }
     }
     /// ACP requires absolute cwd; never hand an agent a relative path.

@@ -301,3 +301,88 @@ mod tests {
         assert!(analyze(&events).is_stalled());
     }
 }
+
+/// Knowledge utility/decay (docs/RSI-COORDINATOR.md): harness
+/// knowledge compensates for a model generation and decays.
+/// Definitions live in git (shareable); utility state lives in
+/// DB (per-deployment measurement). Archive, never delete.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KnowledgeEntry {
+    pub id: String,
+    pub kind: String,
+    pub trigger: String,
+    pub statement: String,
+    pub test: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Utility {
+    pub fired: u32,
+    pub held_out: u32,
+    pub helped: u32,
+    pub not_helped: u32,
+    pub archived: bool,
+}
+
+impl Utility {
+    /// Beta posterior mean with decayed prior: starts 0.5,
+    /// evidence moves it; model-scope change resets toward 0.5
+    /// by halving counts (caller applies on scope change).
+    pub fn score(&self) -> f64 {
+        (1.0 + self.helped as f64) / (2.0 + self.helped as f64 + self.not_helped as f64)
+    }
+    pub fn samples(&self) -> u32 {
+        self.helped + self.not_helped
+    }
+    /// Archive when proven unhelpful or never fires.
+    pub fn should_archive(&self, episodes_since_fire: u32) -> bool {
+        (self.samples() >= 8 && self.score() < 0.35) || episodes_since_fire >= 200
+    }
+    pub fn decay_for_new_model(&mut self) {
+        self.helped /= 2;
+        self.not_helped /= 2;
+    }
+}
+
+/// Deterministic holdout: ~1 in 5 matching episodes withholds
+/// the lesson so utility is measured, not assumed. Hash of
+/// (entry, episode) — reproducible across deployments.
+pub fn holdout(entry_id: &str, episode_id: &str) -> bool {
+    let h = signature_hash(&format!("{entry_id}:{episode_id}"));
+    u64::from_str_radix(&h[..8], 16)
+        .unwrap_or(0)
+        .is_multiple_of(5)
+}
+
+/// Parse a knowledge definition (simple key = "value" TOML
+/// subset; definitions are git-versioned text).
+pub fn parse_knowledge(toml: &str, statement: &str) -> Option<KnowledgeEntry> {
+    let get = |key: &str| -> Option<String> {
+        toml.lines().find_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            if k.trim() == key {
+                Some(v.trim().trim_matches('"').to_string())
+            } else {
+                None
+            }
+        })
+    };
+    Some(KnowledgeEntry {
+        id: get("id")?,
+        kind: get("kind").unwrap_or_else(|| "lesson".into()),
+        trigger: get("trigger")?,
+        statement: statement.trim().to_string(),
+        test: get("test").unwrap_or_default(),
+    })
+}
+
+pub fn matching<'a>(
+    entries: &'a [KnowledgeEntry],
+    signature_or_text: &str,
+) -> Vec<&'a KnowledgeEntry> {
+    let hay = signature_or_text.to_ascii_lowercase();
+    entries
+        .iter()
+        .filter(|e| hay.contains(&e.trigger.to_ascii_lowercase()))
+        .collect()
+}

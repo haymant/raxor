@@ -108,6 +108,137 @@ pub async fn distill_lesson(st: &AppState, conversation_id: &str, analysis: &Ana
     .await;
 }
 
+/// Knowledge definitions: git-versioned text (shareable),
+/// embedded seed + optional RAXOR_RSI_KNOWLEDGE_DIR checkout.
+/// Utility state is DB-only (per-deployment measurement).
+pub fn knowledge_entries() -> Vec<raxor_workflow::rsi::KnowledgeEntry> {
+    let mut entries = Vec::new();
+    if let Some(e) = raxor_workflow::rsi::parse_knowledge(
+        include_str!("../../../examples/rsi-knowledge/api-prop-mismatch/knowledge.toml"),
+        include_str!("../../../examples/rsi-knowledge/api-prop-mismatch/KNOWLEDGE.md"),
+    ) {
+        entries.push(e);
+    }
+    if let Ok(dir) = std::env::var("RAXOR_RSI_KNOWLEDGE_DIR") {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if let (Ok(toml), Ok(md)) = (
+                    std::fs::read_to_string(p.join("knowledge.toml")),
+                    std::fs::read_to_string(p.join("KNOWLEDGE.md")),
+                ) {
+                    if let Some(e) = raxor_workflow::rsi::parse_knowledge(&toml, &md) {
+                        if !entries.iter().any(|x| x.id == e.id) {
+                            entries.push(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// Record a firing/holdout and return whether to inject.
+/// Archived entries never inject. Holdout ~1/5 for utility
+/// measurement (deterministic per episode).
+pub async fn knowledge_gate(
+    st: &AppState,
+    entry_id: &str,
+    episode_id: &str,
+    model_scope: &str,
+) -> bool {
+    let now = raxor_core::now_rfc3339();
+    let row = crate::db::fetch_one(
+        &st.pool,
+        "SELECT archived, model_scope, helped, not_helped \
+         FROM rsi_knowledge_utility WHERE entry_id=?",
+        &[json!(entry_id)],
+    )
+    .await
+    .ok()
+    .flatten();
+    if let Some(r) = &row {
+        if r["archived"].as_i64().unwrap_or(0) != 0 {
+            return false;
+        }
+        // Model-scope change decays evidence toward neutral.
+        if r["model_scope"].as_str().unwrap_or("") != model_scope && !model_scope.is_empty() {
+            let _ = crate::db::execute(
+                &st.pool,
+                "UPDATE rsi_knowledge_utility SET model_scope=?, \
+                 helped=helped/2, not_helped=not_helped/2, \
+                 updated_at=? WHERE entry_id=?",
+                &[json!(model_scope), json!(now), json!(entry_id)],
+            )
+            .await;
+        }
+    }
+    let held = raxor_workflow::rsi::holdout(entry_id, episode_id);
+    let _ = crate::db::execute(
+        &st.pool,
+        "INSERT INTO rsi_knowledge_utility \
+         (entry_id, model_scope, fired, held_out, updated_at) \
+         VALUES (?,?,?,?,?) ON CONFLICT(entry_id) DO UPDATE SET \
+         fired=fired+?, held_out=held_out+?, last_fired_at=?, \
+         updated_at=?",
+        &[
+            json!(entry_id),
+            json!(model_scope),
+            json!(if held { 0 } else { 1 }),
+            json!(if held { 1 } else { 0 }),
+            json!(now),
+            json!(if held { 0 } else { 1 }),
+            json!(if held { 1 } else { 0 }),
+            json!(now),
+            json!(now),
+        ],
+    )
+    .await;
+    !held
+}
+
+/// Record outcome and archive if proven unhelpful.
+pub async fn knowledge_outcome(st: &AppState, entry_id: &str, helped: bool) {
+    let now = raxor_core::now_rfc3339();
+    let _ = crate::db::execute(
+        &st.pool,
+        "UPDATE rsi_knowledge_utility SET \
+         helped=helped+?, not_helped=not_helped+?, updated_at=? \
+         WHERE entry_id=?",
+        &[
+            json!(if helped { 1 } else { 0 }),
+            json!(if helped { 0 } else { 1 }),
+            json!(now),
+            json!(entry_id),
+        ],
+    )
+    .await;
+    if let Ok(Some(r)) = crate::db::fetch_one(
+        &st.pool,
+        "SELECT helped, not_helped FROM rsi_knowledge_utility \
+         WHERE entry_id=?",
+        &[json!(entry_id)],
+    )
+    .await
+    {
+        let u = raxor_workflow::rsi::Utility {
+            helped: r["helped"].as_i64().unwrap_or(0) as u32,
+            not_helped: r["not_helped"].as_i64().unwrap_or(0) as u32,
+            ..Default::default()
+        };
+        if u.should_archive(0) {
+            let _ = crate::db::execute(
+                &st.pool,
+                "UPDATE rsi_knowledge_utility SET archived=1, \
+                 updated_at=? WHERE entry_id=?",
+                &[json!(now), json!(entry_id)],
+            )
+            .await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

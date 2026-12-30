@@ -120,6 +120,7 @@ async fn setup_admission(memory_bytes: Option<u64>) -> (axum::Router, String, Ap
         admission_allow_unknown: false,
         local_model_margin_bytes: 1536 * 1024 * 1024,
         sandbox: Default::default(),
+        serverless: false,
     };
     let state = build_state(cfg).await.unwrap();
     let token = std::fs::read_to_string(dir.join("lake/bootstrap-api-key.txt"))

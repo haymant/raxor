@@ -27,6 +27,7 @@ async fn setup() -> (axum::Router, String, std::path::PathBuf) {
         admission_allow_unknown: false,
         local_model_margin_bytes: 1536 * 1024 * 1024,
         sandbox: Default::default(),
+        serverless: false,
     };
     let state = build_state(cfg).await.unwrap();
     let token = std::fs::read_to_string(dir.join("lake/bootstrap-api-key.txt"))
@@ -383,6 +384,7 @@ async fn postgres_migrations_when_configured() {
         admission_allow_unknown: false,
         local_model_margin_bytes: 1536 * 1024 * 1024,
         sandbox: Default::default(),
+        serverless: false,
     };
     let state = build_state(cfg).await.unwrap();
     let rows = raxor_server::db::fetch_all(&state.pool, "SELECT * FROM agents", &[])

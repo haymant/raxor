@@ -1,0 +1,4 @@
+id = "api-prop-mismatch"
+kind = "lesson"
+trigger = "invalid element"
+test = "Read the library API signature at the call site; check prop types before interop/cache theories."

@@ -4924,6 +4924,31 @@ async fn run_llm_profile_ag_ui(
                 format!("[raxor RSI coordinator] Prior work in                     this conversation is stalled. {} Do not repeat                     clustered actions or the refuted hypothesis.                     State a new hypothesis and a discriminating                     test first.", analysis.ledger)}));
         }
     }
+    // RSI knowledge consumption: git definitions, DB utility,
+    // deterministic holdout. Matching trigger in prompt or
+    // recent history injects lesson + discriminating test.
+    {
+        let hay = format!(
+            "{} {}",
+            prompt.text,
+            messages
+                .iter()
+                .filter_map(|m| m["content"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        for entry in crate::rsi::knowledge_entries() {
+            if raxor_workflow::rsi::matching(std::slice::from_ref(&entry), &hay).is_empty() {
+                continue;
+            }
+            let scope = profile["id"].as_str().unwrap_or("");
+            if crate::rsi::knowledge_gate(&st, &entry.id, &conversation_id, scope).await {
+                messages.push(json!({"role": "system", "content":
+                    format!("[raxor RSI knowledge: {}] {}                         Discriminating test: {}",
+                        entry.id, entry.statement, entry.test)}));
+            }
+        }
+    }
     messages.push(json!({"role": "user", "content": prompt.text}));
 
     let now = now_rfc3339();
