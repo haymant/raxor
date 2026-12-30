@@ -480,7 +480,7 @@ async fn seed(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
             let parts: Vec<&str> = entry.trim().split(':').collect();
             if parts.len() >= 3 {
                 let scopes: Vec<&str> = parts[2].split('+').collect();
-                exec_ignore(pool, "INSERT INTO api_keys (id,name,token_hash,scopes_json,expires_at,created_at) VALUES (?,?,?,?,?,?)",
+                exec_ignore(pool, "INSERT INTO api_keys (id,name,token_hash,scopes_json,expires_at,created_at) VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET token_hash=EXCLUDED.token_hash, scopes_json=EXCLUDED.scopes_json, expires_at=EXCLUDED.expires_at",
                     &[parts[0].into(), "env-bootstrap".into(), parts[1].into(),
                       serde_json::to_string(&scopes)?.into(),
                       parts.get(3).map(|s| Value::String(s.to_string())).unwrap_or(Value::Null),
@@ -501,7 +501,7 @@ async fn seed(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
         );
         sqlx::query(&translate(
             pool,
-            "INSERT INTO api_keys (id,name,token_hash,scopes_json,created_at) VALUES (?,?,?,?,?)",
+            "INSERT INTO api_keys (id,name,token_hash,scopes_json,created_at) VALUES (?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
         ))
         .bind("bootstrap")
         .bind("bootstrap")
