@@ -5769,13 +5769,34 @@ pub async fn ag_ui(
         .as_str()
         .unwrap_or("default")
         .to_string();
-    let profile = fetch_one(
-        &st.pool,
-        "SELECT * FROM profiles WHERE id=? ORDER BY revision DESC LIMIT 1",
-        &[json!(profile_id.clone())],
-    )
-    .await?
-    .ok_or_else(|| not_found("profile"))?;
+    let profile = if profile_id == "auto" {
+        let prompt_text = extract_prompt(&input, &json!({}))
+            .map(|p| p.text)
+            .unwrap_or_default();
+        match resolve_auto_profile(&st, &conversation_id, &prompt_text)
+            .await
+        {
+            Some((profile, reason)) => {
+                tracing::info!(conversation_id, reason,
+                    profile_id = profile["id"].as_str().unwrap_or(""),
+                    "auto profile routed");
+                profile
+            }
+            None => fetch_one(
+                &st.pool,
+                "SELECT * FROM profiles WHERE id='default'                  ORDER BY revision DESC LIMIT 1",
+                &[],
+            ).await?.ok_or_else(|| not_found("profile"))?,
+        }
+    } else {
+        fetch_one(
+            &st.pool,
+            "SELECT * FROM profiles WHERE id=? ORDER BY revision DESC LIMIT 1",
+            &[json!(profile_id.clone())],
+        )
+        .await?
+        .ok_or_else(|| not_found("profile"))?
+    };
     // RSI R1 `/r` slash workflows: intercept before profile
     // dispatch, from any profile type. Resume continuations
     // returned above; frontend tool-result continuations (trailing
@@ -6932,6 +6953,163 @@ pub async fn dispatch_conversation(
         }))
         .into_response()),
     }
+}
+
+/// Auto profile routing (LI 2026-12-30, docs/AUTO-PROFILE.md):
+/// planning -> strongest planner, coding -> weakest adequate
+/// coder (local first), repeated failures escalate strength.
+pub fn profile_strength(p: &Value) -> i64 {
+    if let Some(s) = p["strength"].as_i64() {
+        return s.clamp(1, 5);
+    }
+    match p["executor_kind"].as_str() {
+        Some("llm") => match p["llm_preset"].as_str() {
+            Some("omlx" | "mlx-lm" | "ollama" | "lm-studio") => 2,
+            _ => 4,
+        },
+        Some("workflow") => 1,
+        _ => 4, // ACP agents (opencode/copilot/...)
+    }
+}
+
+pub fn profile_roles(p: &Value) -> Vec<&'static str> {
+    match p["auto_role"].as_str() {
+        Some("planner") => vec!["planner"],
+        Some("coder") => vec!["coder"],
+        Some("reviewer") => vec!["reviewer", "planner"],
+        Some("any") => vec!["planner", "coder", "reviewer"],
+        _ => {
+            if p["executor_kind"].as_str() == Some("llm") && profile_strength(p) <= 2 {
+                vec!["coder"]
+            } else if p["executor_kind"].as_str() == Some("workflow") {
+                vec![]
+            } else {
+                vec!["planner", "coder", "reviewer"]
+            }
+        }
+    }
+}
+
+pub fn classify_phase(text: &str) -> &'static str {
+    let t = text.to_ascii_lowercase();
+    let planning = [
+        "plan",
+        "design",
+        "architect",
+        "review",
+        "strategy",
+        "approach",
+        "trade-off",
+        "tradeoff",
+        "investigate",
+        "root cause",
+        "why does",
+        "should we",
+        "proposal",
+    ];
+    if planning.iter().any(|c| t.contains(c)) {
+        "planning"
+    } else {
+        "coding"
+    }
+}
+
+/// Pure router: (profiles, phase, min_strength) -> chosen id.
+pub fn route_profile(profiles: &[Value], phase: &str, min_strength: i64) -> Option<String> {
+    let candidates: Vec<&Value> = profiles
+        .iter()
+        .filter(|p| p["executor_kind"].as_str() != Some("workflow"))
+        .filter(|p| profile_strength(p) >= min_strength)
+        .collect();
+    let pool: Vec<&Value> = if candidates.is_empty() {
+        profiles
+            .iter()
+            .filter(|p| p["executor_kind"].as_str() != Some("workflow"))
+            .collect()
+    } else {
+        candidates
+    };
+    if pool.is_empty() {
+        return profiles
+            .first()
+            .and_then(|p| p["id"].as_str().map(str::to_string));
+    }
+    let chosen = if phase == "planning" {
+        pool.iter()
+            .filter(|p| profile_roles(p).contains(&"planner"))
+            .max_by_key(|p| profile_strength(p))
+            .or_else(|| pool.iter().max_by_key(|p| profile_strength(p)))
+    } else {
+        // Weakest adequate coder; local LLM first on ties.
+        pool.iter()
+            .filter(|p| profile_roles(p).contains(&"coder"))
+            .min_by_key(|p| {
+                (
+                    profile_strength(p),
+                    if p["executor_kind"].as_str() == Some("llm") {
+                        0
+                    } else {
+                        1
+                    },
+                )
+            })
+            .or_else(|| pool.iter().min_by_key(|p| profile_strength(p)))
+    };
+    chosen.and_then(|p| p["id"].as_str().map(str::to_string))
+}
+
+async fn resolve_auto_profile(
+    st: &AppState,
+    conversation_id: &str,
+    prompt_text: &str,
+) -> Option<(Value, String)> {
+    let profiles = fetch_all(
+        &st.pool,
+        "SELECT * FROM profiles WHERE revision = \
+         (SELECT MAX(revision) FROM profiles p2 WHERE p2.id = profiles.id)",
+        &[],
+    )
+    .await
+    .ok()?;
+    // Escalation: >=2 of last 3 runs failed.
+    let recent = fetch_all(
+        &st.pool,
+        "SELECT status, profile_id FROM runs WHERE conversation_id=? \
+         ORDER BY created_at DESC LIMIT 3",
+        &[json!(conversation_id)],
+    )
+    .await
+    .unwrap_or_default();
+    let failures = recent
+        .iter()
+        .filter(|r| r["status"].as_str() == Some("failed"))
+        .count();
+    let mut min_strength = 1;
+    let mut reason = String::new();
+    if failures >= 2 {
+        if let Some(last_failed) = recent
+            .iter()
+            .find(|r| r["status"].as_str() == Some("failed"))
+        {
+            let pid = last_failed["profile_id"].as_str().unwrap_or("");
+            if let Some(p) = profiles.iter().find(|p| p["id"].as_str() == Some(pid)) {
+                min_strength = profile_strength(p) + 1;
+                reason = format!(
+                    "escalated after {failures} recent failures \
+                     (min strength {min_strength})"
+                );
+            }
+        }
+    }
+    let phase = classify_phase(prompt_text);
+    if reason.is_empty() {
+        reason = format!("auto: {phase} task");
+    }
+    let chosen_id = route_profile(&profiles, phase, min_strength)?;
+    let profile = profiles
+        .into_iter()
+        .find(|p| p["id"].as_str() == Some(chosen_id.as_str()))?;
+    Some((profile, reason))
 }
 
 pub async fn steer_conversation(
@@ -8232,5 +8410,50 @@ mod tests {
             {"role": "tool", "toolCallId": "tc-f1", "content": "{}"},
             {"role": "user", "content": "next question"}]});
         assert!(super::extract_frontend_tool_results(&normal).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod auto_profile_tests {
+    use super::*;
+
+    fn profiles() -> Vec<Value> {
+        vec![
+            json!({"id": "qwen", "executor_kind": "llm",
+                   "llm_preset": "omlx", "llm_model": "qwen4"}),
+            json!({"id": "copilot", "executor_kind": "acp",
+                   "agent_id": "copilot"}),
+            json!({"id": "wf", "executor_kind": "workflow"}),
+        ]
+    }
+
+    #[test]
+    fn planning_goes_strong_coding_goes_local() {
+        let ps = profiles();
+        assert_eq!(classify_phase("plan the migration"), "planning");
+        assert_eq!(classify_phase("fix the parser bug"), "coding");
+        assert_eq!(
+            route_profile(&ps, "planning", 1).as_deref(),
+            Some("copilot")
+        );
+        assert_eq!(route_profile(&ps, "coding", 1).as_deref(), Some("qwen"));
+    }
+
+    #[test]
+    fn escalation_min_strength_skips_local() {
+        let ps = profiles();
+        // Qwen strength 2 failed repeatedly -> min 3 -> copilot.
+        assert_eq!(route_profile(&ps, "coding", 3).as_deref(), Some("copilot"));
+    }
+
+    #[test]
+    fn explicit_metadata_overrides_inference() {
+        let ps = vec![
+            json!({"id": "a", "executor_kind": "llm",
+                   "llm_preset": "omlx", "strength": 5,
+                   "auto_role": "planner"}),
+            json!({"id": "b", "executor_kind": "acp"}),
+        ];
+        assert_eq!(route_profile(&ps, "planning", 1).as_deref(), Some("a"));
     }
 }

@@ -1287,8 +1287,9 @@ export function GrantsPanel({ rest, bare = false }: { rest: RestFn; bare?: boole
 }
 
 export function RunsPanel({ rest, conversationId, bare = false,
-  renderInspector }: {
+  renderInspector, profiles }: {
   rest: RestFn; conversationId: string; bare?: boolean;
+  profiles?: { id: string; name?: string; icon?: string | null }[];
   /** D1/D2 run inspector (trace + replay), supplied by host. */
   renderInspector?: (run: any) => React.ReactNode;
 }) {
@@ -1307,6 +1308,15 @@ export function RunsPanel({ rest, conversationId, bare = false,
           <div className="rx-panel-row">
             <span className="muted">{String(r.created_at ?? "").slice(5, 16).replace("T", " ")}</span>
             <span className={`rx-status-chip rx-status-${r.status}`}>{r.status}</span>
+            {(() => {
+              const prof = profiles?.find((p) => p.id === r.profile_id);
+              return (
+                <span className="rx-task-profile" data-slot="task-profile"
+                  title={`Profile: ${prof?.name ?? r.profile_id ?? "?"}`}>
+                  {prof?.icon ?? "🤖"} {prof?.name ?? r.profile_id ?? ""}
+                </span>
+              );
+            })()}
             {renderInspector ? (
               <button type="button" className="ghost-btn"
                 aria-label={`Inspect run ${String(r.id).slice(0, 8)}`}

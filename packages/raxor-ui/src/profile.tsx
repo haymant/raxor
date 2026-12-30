@@ -176,6 +176,9 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
   const [workflowTemplateRevisionId, setWorkflowTemplateRevisionId] =
     useState("");
   const [llm, setLlm] = useState<LlmDraft>(EMPTY_LLM_DRAFT);
+  const [icon, setIcon] = useState("");
+  const [autoRole, setAutoRole] = useState("");
+  const [strength, setStrength] = useState("");
   const [templates, setTemplates] = useState<any[]>([]);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -206,6 +209,8 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
       setWorkflowRevisionPolicy(exec.workflowRevisionPolicy);
       setWorkflowTemplateRevisionId(exec.workflowTemplateRevisionId);
       setLlm(exec.llm);
+      setIcon(p.icon ?? ""); setAutoRole(p.auto_role ?? "");
+      setStrength(p.strength != null ? String(p.strength) : "");
       setPolicyId(p.approval_policy_id ?? "default");
     }
     // Archived templates are hidden from pickers (a profile already
@@ -253,6 +258,9 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
           workflowRevisionPolicy, workflowTemplateRevisionId, llm,
         }),
         approval_policy_id: policyId,
+        icon: icon.trim() || null,
+        auto_role: autoRole || null,
+        strength: strength ? Number(strength) : null,
       }),
     });
     if (!r.ok) { await fail(r, "Save profile"); return; }
@@ -323,6 +331,28 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
         <span>Profile name</span>
         <input value={name} onChange={(e) => setName(e.target.value)}
           aria-label="Profile name" />
+      </label>
+      <label className="field">
+        <span>Icon (shown per task, e.g. 🐳)</span>
+        <input value={icon} onChange={(e) => setIcon(e.target.value)}
+          aria-label="Profile icon" maxLength={8} />
+      </label>
+      <label className="field">
+        <span>Auto role</span>
+        <select value={autoRole} aria-label="Auto role"
+          onChange={(e) => setAutoRole(e.target.value)}>
+          <option value="">Auto (infer)</option>
+          <option value="planner">Planner</option>
+          <option value="coder">Coder</option>
+          <option value="reviewer">Reviewer</option>
+          <option value="any">Any</option>
+        </select>
+      </label>
+      <label className="field">
+        <span>Strength 1-5 (blank = infer)</span>
+        <input value={strength} inputMode="numeric"
+          onChange={(e) => setStrength(e.target.value)}
+          aria-label="Profile strength" />
       </label>
       <label className="field">
         <span>Description</span>

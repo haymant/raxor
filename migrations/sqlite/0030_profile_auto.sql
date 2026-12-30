@@ -1,0 +1,3 @@
+ALTER TABLE profiles ADD COLUMN icon TEXT;
+ALTER TABLE profiles ADD COLUMN auto_role TEXT;
+ALTER TABLE profiles ADD COLUMN strength INTEGER;

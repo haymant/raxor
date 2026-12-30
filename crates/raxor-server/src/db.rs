@@ -122,6 +122,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0029_message_history_page",
         include_str!("../../../migrations/sqlite/0029_message_history_page.sql"),
     ),
+    (
+        "0030_profile_auto",
+        include_str!("../../../migrations/sqlite/0030_profile_auto.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -239,6 +243,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0029_message_history_page",
         include_str!("../../../migrations/postgres/0029_message_history_page.sql"),
+    ),
+    (
+        "0030_profile_auto",
+        include_str!("../../../migrations/postgres/0030_profile_auto.sql"),
     ),
 ];
 

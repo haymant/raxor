@@ -1429,6 +1429,17 @@ test("header: layout/bottom toggles + cards menu sections (no ribbon)", async ({
   // one (endpoint evidence is API-level, see VERIFY.md).
   await page.screenshot({
     path: "../../your_files/raxor-explorer-scm-2026-12-30.png" });
+  // Auto profile pill + Monitor card.
+  const pill = page.locator('[data-slot="profile-pill"] select');
+  await expect(pill).toBeVisible();
+  await expect(pill.locator('option[value="auto"]')).toBeAttached();
+  await pill.selectOption("auto");
+  await expect(page.locator('[data-slot="auto-pill"]')).toBeVisible();
+  const monitor = await openDialog(page, "Monitor");
+  await expect(monitor.locator('[data-slot="monitor-card"]'))
+    .toBeVisible();
+  await page.screenshot({
+    path: "../../your_files/raxor-auto-monitor-2026-12-30.png" });
 });
 
 test("ribbon tooltip is a portal, fully visible, not clipped by ribbon overflow", async ({ page }) => {

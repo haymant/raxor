@@ -171,6 +171,8 @@ interface Profile {
   llm_preset?: string | null; llm_base_url?: string | null;
   llm_model?: string | null; llm_api_key_secret_ref?: string | null;
   llm_temperature?: number | null; llm_max_tokens?: number | null;
+  icon?: string | null; auto_role?: string | null;
+  strength?: number | null;
   llm_tools_json?: any;
 }
 interface AgentInfo { id: string; name?: string; transport?: string }
@@ -922,6 +924,7 @@ interface ChatContext {
   onAcpSeed: (state: any) => void;
   onSessionInfo: (title: string) => void;
   onNewConversation: () => void;
+  onSelectProfile?: (id: string) => void;
   onTheme: (t: Theme) => void;
   /** Bumped when the workflow dialog publishes/renames/archives a
    *  template, so the `/r` slash menu refetches instead of showing
@@ -2358,7 +2361,26 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
             {/* ACP Mode/Model/Effort pills are meaningless for
                 workflow/LLM profiles (no ACP session): hidden, not
                 N/A; LLM shows its profile model pill instead. */}
-            {ctx.workflowComposer ? (
+            <span className="rx-select-wrap" data-slot="profile-pill"
+              title="Profile for next task — Auto routes per task (planning/coding/escalation)">
+              <span className="rx-select-label">Profile</span>
+              <select className="rx-mode-select" aria-label="Profile"
+                value={ctx.profileId}
+                onChange={(e) => ctx.onSelectProfile?.(e.target.value)}>
+                <option value="auto">✨ Auto</option>
+                {ctx.profiles.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.icon ? `${p.icon} ` : ""}{p.name ?? p.id}
+                  </option>
+                ))}
+              </select>
+            </span>
+            {ctx.profileId === "auto" ? (
+              <span className="rx-workflow-pill" data-slot="auto-pill"
+                title="Auto: planning -> strongest planner, coding -> local coder, repeated failures escalate">
+                Auto routing
+              </span>
+            ) : ctx.workflowComposer ? (
               <span className="rx-workflow-pill" data-slot="workflow-pill">
                 <FilePlay size={13} aria-hidden /> Workflow
               </span>
@@ -3383,6 +3405,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "agent", title: "Agent", icon: <Bot size={15} />, w: 440, h: 640 },
     { id: "grants", title: "Capability grants", icon: <ShieldCheck size={15} />, w: 400, h: 360 },
     { id: "runs", title: "Runs", icon: <History size={15} />, w: 380, h: 360 },
+    { id: "monitor", title: "Monitor", icon: <Activity size={15} />, w: 400, h: 520 },
     { id: "workflow", title: "Workflow", icon: <WorkflowIcon size={15} />, w: 780, h: 600 },
     ...(workflowsEnabled
       ? [{ id: "workflows" as RaxorDialogId, title: "Run workflow",
@@ -3726,10 +3749,27 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       ? <GrantsPanel rest={rest} bare /> : notConnected,
     runs: status === "connected"
       ? <RunsPanel rest={rest} conversationId={conversationId} bare
+          profiles={profiles}
           renderInspector={(run) => (
             <RunInspector rest={rest} run={run}
               conversationId={conversationId} />
           )} />
+      : notConnected,
+    monitor: status === "connected"
+      ? <div className="rx-dialog-content" data-slot="monitor-card">
+          <p className="hint">
+            Ongoing and recent tasks in this conversation, with the
+            profile assigned to each. Auto mode routes per task:
+            planning to the strongest planner, coding to the local
+            coder, repeated failures escalate.
+          </p>
+          <RunsPanel rest={rest} conversationId={conversationId} bare
+            profiles={profiles}
+            renderInspector={(run) => (
+              <RunInspector rest={rest} run={run}
+                conversationId={conversationId} />
+            )} />
+        </div>
       : notConnected,
     workflow: status === "connected"
       ? <WorkflowPanel rest={rest} conversationId={conversationId} bare
@@ -4062,8 +4102,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
               dialogAction("handlers"),
             ].filter(Boolean) as any },
             { label: "Agents", actions: [
-              dialogAction("grants"), dialogAction("approvals"),
-              dialogAction("activity"),
+              dialogAction("monitor"), dialogAction("grants"),
+              dialogAction("approvals"), dialogAction("activity"),
             ].filter(Boolean) as any },
             { label: "Ops", actions: [
               dialogAction("runs"), dialogAction("ops"),
@@ -4220,7 +4260,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
                 return next;
                 });
               },
-              onNewConversation: newConversation, onTheme: setTheme,
+              onNewConversation: newConversation,
+              onSelectProfile: (id) => void selectProfile(id), onTheme: setTheme,
               templatesVersion,
               liveAcp,
               onLiveAcp: (next: any) =>
