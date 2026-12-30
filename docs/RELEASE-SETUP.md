@@ -145,3 +145,17 @@ on Vercel. `vercel.yml` skips cleanly while secrets are unset.
    and deploys `apps/raxor-ui/dist` with `vercel deploy --prod`.
 5. Verify: deployed UI loads, connects to the server, chat streams;
    confirm no server code is in the deployment.
+
+## E6 — Android APK (CI)
+
+`.github/workflows/android.yml` (pattern studied from
+fina-builder's android workflow, adapted to pnpm/workspace):
+dispatch with no tag for a workflow artifact, dispatch with
+`tag=vX.Y.Z` (optionally `publish=true`) to attach split-per-ABI
+APKs to that release, or push a `v*` tag. The Android build
+drops the `raxor-server` sidecar (`externalBin` override; no
+host shell on Android) — the APK is a thin client that connects
+to a remote `raxor-server`. APKs are signed with a disposable
+CI key: preview/sideload only, not Play/production signing.
+Production signing needs a persistent keystore in repo secrets
+and a signing step change.

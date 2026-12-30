@@ -1,0 +1,155 @@
+# Android APK build (pattern studied from fina-builder
+# .github/workflows/android.yml, adapted to RAXOR pnpm +
+# workspace layout; LI 2026-12-30).
+#
+#   gh workflow run android.yml                  # artifact only
+#   gh workflow run android.yml -f tag=v0.2.0    # attach to release
+#   gh workflow run android.yml -f tag=v0.2.0 -f publish=true
+# Tag pushes (v*) also build and attach to that release.
+#
+# Notes carried over from the study:
+# - android-actions/setup-android@v4 (v3 installs retired
+#   `tools` package and dies in sdkmanager).
+# - Sidecar engines are host binaries with no shell on
+#   Android: externalBin is dropped for this build and the
+#   app runs as a thin client to a remote raxor-server.
+# - APKs are signed with a disposable CI key (preview only,
+#   not Play/production signing).
+
+name: android
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach APKs to (empty = artifact only)'
+        required: false
+        type: string
+      publish:
+        description: 'Also publish the release if it is still a draft'
+        type: boolean
+        default: false
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  android:
+    name: Android APKs
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      TAG: ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Set up the Android SDK
+        uses: android-actions/setup-android@v4
+      - name: Install the Android platform + NDK
+        run: |
+          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.13846066"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.13846066" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/29.0.13846066" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+          key: android
+      - run: pnpm install --frozen-lockfile
+      - name: Initialize the generated Android project
+        working-directory: apps/raxor-desktop
+        run: pnpm exec tauri android init --ci
+      - name: Stamp the release version into tauri.conf.json
+        if: env.TAG != ''
+        shell: bash
+        run: |
+          version="${TAG#v}"
+          python3 - "$version" <<'PY'
+          import json, pathlib, sys
+          p = pathlib.Path("apps/raxor-desktop/src-tauri/tauri.conf.json")
+          cfg = json.loads(p.read_text())
+          cfg["version"] = sys.argv[1]
+          p.write_text(json.dumps(cfg, indent=2) + "\n")
+          PY
+      - name: Build the release APKs (no desktop sidecar)
+        working-directory: apps/raxor-desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          config='{"bundle":{"externalBin":[]},"build":{"beforeBuildCommand":"pnpm --filter @raxor/ui-app build"}}'
+          pnpm exec tauri android build --apk --split-per-abi --config "$config"
+      - name: Sign the APKs (disposable CI key)
+        shell: bash
+        run: |
+          set -euo pipefail
+          keystore="$RUNNER_TEMP/raxor-android.jks"
+          password="$(openssl rand -hex 16)"
+          keytool -genkeypair -noprompt -v \
+            -keystore "$keystore" -storetype JKS \
+            -storepass "$password" -keypass "$password" \
+            -alias raxor-android -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=RAXOR Preview"
+          apksigner="$ANDROID_HOME/build-tools/36.0.0/apksigner"
+          version="${TAG#v}"
+          version="${version:-0.1.0}"
+          mkdir -p dist/android
+          mapfile -d '' apks < <(find apps/raxor-desktop/src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -print0)
+          if ((${#apks[@]} == 0)); then
+            echo "No release APKs were produced" >&2
+            exit 1
+          fi
+          for apk in "${apks[@]}"; do
+            abi="$(basename "$(dirname "$(dirname "$apk")")")"
+            case "$abi" in
+              arm64-v8a) abi=arm64 ;;
+              armeabi-v7a) abi=arm ;;
+              x86) abi=x86 ;;
+              x86_64) abi=x86_64 ;;
+            esac
+            output="dist/android/raxor_${version}_${abi}.apk"
+            cp "$apk" "$output"
+            "$apksigner" sign --ks "$keystore" --ks-key-alias raxor-android \
+              --ks-pass "pass:$password" --key-pass "pass:$password" "$output"
+            "$apksigner" verify --verbose "$output"
+            ls -lh "$output"
+          done
+      - name: Upload APKs as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: raxor-android-apks
+          path: dist/android/*.apk
+      - name: Attach the APKs to the release
+        if: env.TAG != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/android/*.apk --clobber
+      - name: Publish the release (optional)
+        if: ${{ github.event.inputs.publish == 'true' && env.TAG != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$TAG" --draft=false --latest
