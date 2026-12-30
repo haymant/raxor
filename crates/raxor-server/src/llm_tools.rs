@@ -7424,6 +7424,7 @@ mod tests {
             api_key_secret_ref: None,
             temperature: None,
             max_tokens: None,
+            headers: vec![],
         };
         let cancel = AtomicBool::new(false);
         let mut messages = vec![
@@ -7631,6 +7632,7 @@ mod tests {
             api_key_secret_ref: None,
             temperature: None,
             max_tokens: None,
+            headers: vec![],
         };
         let cancel = AtomicBool::new(false);
         let history = |pairs: usize, chars: usize| {

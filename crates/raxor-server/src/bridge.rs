@@ -6134,7 +6134,7 @@ pub async fn ag_ui(
     execute(&st.pool,
         "INSERT INTO runs (id,conversation_id,acp_session_id,profile_id,profile_revision,workspace_id,worktree_id,status,parent_message_id,branch_id,edited_from_message_id,branch_session_mode,created_at,started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         &[json!(run_id), json!(conversation_id), json!(session_record_id),
-          json!(profile_id), profile["revision"].clone(),
+          profile["id"].clone(), profile["revision"].clone(),
           conv["primary_workspace_id"].clone(), conv["primary_worktree_id"].clone(),
           json!("running"),
           branch.prompt_parent_message_id.clone().map(|v| json!(v)).unwrap_or(Value::Null),
@@ -7098,6 +7098,48 @@ async fn resolve_auto_profile(
                     "escalated after {failures} recent failures \
                      (min strength {min_strength})"
                 );
+            }
+        }
+    }
+    // Wrong-answer struggle (LI 2026-12-30): a run can succeed
+    // with a wrong answer (fake profile). Repeated correction
+    // cues in recent user messages count as failures too.
+    if min_strength == 1 {
+        let recent_user = fetch_all(
+            &st.pool,
+            "SELECT content_json FROM messages              WHERE conversation_id=? AND role='user'              ORDER BY sequence DESC LIMIT 4",
+            &[json!(conversation_id)],
+        ).await.unwrap_or_default();
+        let cues = [
+            "wrong",
+            "incorrect",
+            "not correct",
+            "try again",
+            "still wrong",
+            "that's not",
+            "thats not",
+            "no,",
+            "fail",
+        ];
+        let corrections = recent_user
+            .iter()
+            .filter(|m| {
+                let text = m["content_json"].to_string().to_ascii_lowercase();
+                cues.iter().any(|c| text.contains(c))
+            })
+            .count();
+        let current_is_correction = {
+            let t = prompt_text.to_ascii_lowercase();
+            cues.iter().any(|c| t.contains(c))
+        };
+        if corrections + usize::from(current_is_correction) >= 2 {
+            if let Some(last) = recent.first() {
+                let pid = last["profile_id"].as_str().unwrap_or("");
+                if let Some(p) = profiles.iter().find(|p| p["id"].as_str() == Some(pid)) {
+                    min_strength = profile_strength(p) + 1;
+                    reason = format!(
+                        "escalated after repeated corrections                          (min strength {min_strength})");
+                }
             }
         }
     }

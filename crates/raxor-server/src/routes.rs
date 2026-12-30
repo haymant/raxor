@@ -145,6 +145,7 @@ pub fn entity(name: &str) -> Option<Entity> {
                 "llm_temperature",
                 "llm_max_tokens",
                 "llm_tools_json",
+                "llm_headers_json",
                 "approval_policy_id",
                 "icon",
                 "auto_role",

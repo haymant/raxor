@@ -3117,3 +3117,73 @@ test("style alignment: dialog aligns to assistant-ui chat", async ({ page }) => 
   await page.screenshot(
     { path: "../../your_files/raxor-chat-style-revert-2026-12-28.png" });
 });
+
+// Auto escalation (LI 2026-12-30): fake profile (strength 1)
+// cannot answer; repeated corrections escalate to the Qwen
+// profile. Qwen endpoint is a local mock unless
+// RAXOR_QWEN_URL/RAXOR_QWEN_MODEL env point at the real
+// devtunnel (secrets via server env QWEN_SECRET/DEVTUNNEL_TOKEN).
+test("auto: fake fails, corrections escalate to qwen", async ({ page }) => {
+  const { createServer } = await import("node:http");
+  const mock = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const chunk = (content: string, finish?: string) =>
+        `data: ${JSON.stringify({ choices: [{ delta: { content },
+          finish_reason: finish ?? null }] })}\n\n`;
+      res.end(chunk("The full name of USA is the United States of America.")
+        + chunk("", "stop") + "data: [DONE]\n\n");
+    });
+  });
+  await new Promise<void>((r) => mock.listen(0, "127.0.0.1", r));
+  const mockPort = (mock.address() as any).port;
+  const headers = { authorization: `Bearer ${token}`,
+    "content-type": "application/json" };
+  const qwenUrl = process.env.RAXOR_QWEN_URL
+    ?? `http://127.0.0.1:${mockPort}/v1`;
+  // Fake = weakest coder; Qwen = stronger coder.
+  await fetch(`${BASE}/api/v1/profiles/default`, {
+    method: "PATCH", headers,
+    body: JSON.stringify({ strength: 1, auto_role: "coder" }) });
+  const created = await fetch(`${BASE}/api/v1/profiles`, {
+    method: "POST", headers,
+    body: JSON.stringify({
+      id: "qwen", name: "Qwen4 (devtunnel)", executor_kind: "llm",
+      llm_preset: "generic", llm_base_url: qwenUrl,
+      llm_model: process.env.RAXOR_QWEN_MODEL
+        ?? "unsloth/Qwen4-35B-A3B-GGUF",
+      llm_api_key_secret_ref: process.env.RAXOR_QWEN_URL
+        ? "env:QWEN_SECRET" : null,
+      llm_headers_json: process.env.RAXOR_QWEN_URL
+        ? { "X-Tunnel-Authorization": "env:DEVTUNNEL_TOKEN" } : null,
+      strength: 3, auto_role: "coder",
+      approval_policy_id: "default",
+    }) });
+  expect(created.ok).toBeTruthy();
+
+  await login(page);
+  const pill = page.locator('[data-slot="profile-pill"] select');
+  await pill.selectOption("auto");
+  const send = async (text: string) => {
+    const input = page.getByPlaceholder(/Send a message|Queue|Steer/);
+    await input.fill(text);
+    await input.press("Enter");
+  };
+  await send("What is the full name of USA?");
+  // Fake profile answers deterministically; it cannot know.
+  await expect(page.locator(".rx-thread, main").first())
+    .toContainText(/fake|echo/i, { timeout: 20_000 });
+  await send("That's wrong. What is the full name of USA?");
+  await page.waitForTimeout(3000);
+  await send("Still wrong, try again: full name of USA?");
+  await expect(page.getByText(/United States of America/).first())
+    .toBeVisible({ timeout: 30_000 });
+  const monitor = await openDialog(page, "Monitor");
+  await expect(monitor.locator('[data-slot="task-profile"]')
+    .filter({ hasText: "qwen" }).first()).toBeVisible();
+  await page.screenshot({
+    path: "../../your_files/raxor-auto-escalation-2026-12-30.png" });
+  mock.close();
+});

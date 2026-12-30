@@ -199,6 +199,11 @@ pub struct LlmConfig {
     pub api_key_secret_ref: Option<String>,
     pub temperature: Option<f64>,
     pub max_tokens: Option<i64>,
+    /// Extra request headers (e.g. devtunnel
+    /// X-Tunnel-Authorization). Values in llm_headers_json may
+    /// be literals or env:NAME secret refs, resolved here;
+    /// secrets never stored on the profile.
+    pub headers: Vec<(String, String)>,
 }
 
 impl LlmConfig {
@@ -233,6 +238,7 @@ impl LlmConfig {
             model,
             api_key_secret_ref: text("llm_api_key_secret_ref"),
             temperature: profile["llm_temperature"].as_f64(),
+            headers: parse_headers(&profile["llm_headers_json"])?,
         })
     }
 
@@ -251,6 +257,31 @@ impl LlmConfig {
 /// tool loop applies local robustness defaults for these presets.
 pub fn is_local_preset(preset: Option<&str>) -> bool {
     matches!(preset, Some("omlx" | "mlx-lm" | "ollama" | "lm-studio"))
+}
+
+fn parse_headers(raw: &Value) -> Result<Vec<(String, String)>, String> {
+    let obj = match raw {
+        Value::Null => return Ok(vec![]),
+        Value::Object(o) => o.clone(),
+        Value::String(s) if s.trim().is_empty() => return Ok(vec![]),
+        Value::String(s) => serde_json::from_str::<serde_json::Map<String, Value>>(s)
+            .map_err(|e| format!("llm_headers_json invalid: {e}"))?,
+        _ => return Err("llm_headers_json must be a JSON object".into()),
+    };
+    let mut out = vec![];
+    for (name, value) in obj {
+        let Some(v) = value.as_str() else {
+            return Err(format!("llm header {name} must be a string"));
+        };
+        let resolved = if let Some(env_name) = v.strip_prefix("env:") {
+            std::env::var(env_name)
+                .map_err(|_| format!("llm header {name} env var {env_name} is not set"))?
+        } else {
+            v.to_string()
+        };
+        out.push((name, resolved));
+    }
+    Ok(out)
 }
 
 fn http_client(timeout: Option<Duration>) -> Result<reqwest::Client, String> {
@@ -655,6 +686,9 @@ async fn stream_chat_inner(
         .body(body.to_string());
     if let Some(key) = api_key {
         request = request.bearer_auth(key);
+    }
+    for (name, value) in &cfg.headers {
+        request = request.header(name.as_str(), value.as_str());
     }
     let resp = request
         .send()
