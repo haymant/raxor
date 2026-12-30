@@ -3895,7 +3895,26 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   const renderDockPanel = (side: DockSide) => {
     if (!panelVisible(side)) return null;
     const ids = dockedIds(side);
-    if (!ids.length) return null;
+    if (!ids.length) {
+      // Visible-but-empty panel must still render, or the
+      // layout/bottom toggles read as broken (LI 2026-12-30).
+      const emptySize = clampPanelSize(side,
+        dockLayout.panelSizes[side], containerBounds, 0);
+      return (
+        <aside className={`rx-dock-panel rx-dock-panel-${side} rx-dock-panel-empty`}
+          data-slot={`dock-panel-${side}`}
+          aria-label={`${side} dock panel (empty)`}
+          style={side === "bottom"
+            ? { height: Math.min(emptySize, 140) }
+            : { width: emptySize }}>
+          <p className="hint rx-dock-empty-hint">
+            {side[0].toUpperCase() + side.slice(1)} panel — no cards
+            docked here yet. Open one from the “…” cards menu, or
+            drag a card here.
+          </p>
+        </aside>
+      );
+    }
     const size = clampPanelSize(side, dockLayout.panelSizes[side],
       containerBounds,
       side === "bottom" ? 0

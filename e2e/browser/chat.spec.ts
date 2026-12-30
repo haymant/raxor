@@ -1391,6 +1391,16 @@ test("header: layout/bottom toggles + cards menu sections (no ribbon)", async ({
   await expect(page.locator('[data-slot="ribbon"]')).toHaveCount(0);
   await expect(page.locator('[data-slot="layout-toggle"]')).toBeVisible();
   await expect(page.locator('[data-slot="bottom-panel-toggle"]')).toBeVisible();
+  // Bottom toggle works even with no bottom cards open: empty
+  // panel renders, toggling hides it (LI 2026-12-30).
+  await page.setViewportSize({ width: 1280, height: 860 });
+  const bottomPanel = page.locator('[data-slot="dock-panel-bottom"]');
+  await expect(bottomPanel).toBeVisible();
+  await page.locator('[data-slot="bottom-panel-toggle"]').click();
+  await expect(bottomPanel).toHaveCount(0);
+  await page.locator('[data-slot="bottom-panel-toggle"]').click();
+  await expect(bottomPanel).toBeVisible();
+  await page.setViewportSize({ width: 360, height: 740 });
   await page.locator('[data-slot="cards-menu-toggle"]').click();
   for (const section of ["Chat", "Workflow", "Agents", "Ops", "Library", "View", "Session"]) {
     await expect(page.locator(".rx-cards-menu-heading", { hasText: section }))
