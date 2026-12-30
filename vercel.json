@@ -3,10 +3,22 @@
   "outputDirectory": "apps/raxor-ui/dist",
   "framework": null,
   "functions": {
-    "crates/raxor-server/api/main.rs": { "maxDuration": 300 }
+    "api/main.rs": {
+      "maxDuration": 300
+    }
   },
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/crates/raxor-server/api/main.rs" },
-    { "source": "/ag-ui", "destination": "/crates/raxor-server/api/main.rs" }
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/main.rs"
+    },
+    {
+      "source": "/ag-ui",
+      "destination": "/api/main.rs"
+    },
+    {
+      "source": "/internal/(.*)",
+      "destination": "/api/main.rs"
+    }
   ]
 }

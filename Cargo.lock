@@ -2038,6 +2038,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "raxor-vercel"
+version = "0.1.0"
+dependencies = [
+ "raxor-server",
+ "tokio",
+ "tower",
+ "vercel_runtime",
+]
+
+[[package]]
 name = "raxor-workflow"
 version = "0.1.0"
 dependencies = [

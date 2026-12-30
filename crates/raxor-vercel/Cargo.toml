@@ -1,0 +1,16 @@
+[package]
+name = "raxor-vercel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "main"
+path = "../../api/main.rs"
+
+[dependencies]
+raxor-server = { version = "0.1.0", path = "../raxor-server" }
+tokio.workspace = true
+tower = "0.5"
+vercel_runtime = { version = "2", features = ["axum"] }
