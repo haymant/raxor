@@ -1244,6 +1244,32 @@ function SteerChipWatcher({ chips, onResolve }: {
   return null;
 }
 
+/** Overflow ("...") menu for toolbar items hidden by the
+ *  responsive container queries (LI 2026-12-30): nothing
+ *  hidden is unreachable — context ring, dictation and the
+ *  model pill live here when the composer is narrow. */
+function ComposerOverflow({ children }: { children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <span className="rx-composer-overflow">
+      <button type="button" className="rx-icon-btn"
+        aria-haspopup="menu" aria-expanded={open}
+        aria-label="More composer controls"
+        data-slot="composer-overflow"
+        title="More controls (hidden when composer is narrow)"
+        onClick={() => setOpen((v) => !v)}>
+        <Ellipsis size={16} aria-hidden />
+      </button>
+      {open ? (
+        <span className="rx-composer-overflow-menu" role="menu"
+          aria-label="More composer controls">
+          {children}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
 export type DispatchMode = "queue" | "steer" | "parallel" | "auto";
 export interface ParallelChip {
   runId: string; text: string; status: string; note?: string;
@@ -2349,6 +2375,34 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               className="rx-icon-btn" aria-label="Stop dictation" title="Stop dictation">
               <Square size={14} />
             </ComposerPrimitive.StopDictation>
+            <ComposerOverflow>
+              <span className="rx-overflow-row">
+                <span className="rx-overflow-label">Context</span>
+                <ContextRing
+                  limit={contextWindow && contextWindow.source !== "default"
+                    ? contextWindow.tokens : undefined}
+                  conversationId={ctx.conversationId} />
+              </span>
+              <span className="rx-overflow-row">
+                <span className="rx-overflow-label">Dictate</span>
+                <ComposerPrimitive.Dictate
+                  className="rx-icon-btn" aria-label="Dictate (overflow)"
+                  title="Dictate (browser speech recognition)">
+                  <Mic size={16} />
+                </ComposerPrimitive.Dictate>
+                <ComposerPrimitive.StopDictation
+                  className="rx-icon-btn" aria-label="Stop dictation (overflow)"
+                  title="Stop dictation">
+                  <Square size={14} />
+                </ComposerPrimitive.StopDictation>
+              </span>
+              {selectedIsLlm && selectedProfile ? (
+                <span className="rx-overflow-row">
+                  <span className="rx-overflow-label">Model</span>
+                  <span>{selectedProfile.llm_model ?? "N/A"} ({llmPresetLabel(selectedProfile.llm_preset)})</span>
+                </span>
+              ) : null}
+            </ComposerOverflow>
             <ThreadPrimitive.If running={false}>
               <ComposerPrimitive.Send className="rx-send" aria-label="Send" title="Send"><ArrowUp size={16} /></ComposerPrimitive.Send>
             </ThreadPrimitive.If>

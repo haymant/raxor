@@ -2213,3 +2213,16 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-dispatch-menu-item:disabled { opacity: .4; cursor: not-allowed; }
 .rx-dispatch-menu-label { font-size: 13px; font-weight: 600; }
 .rx-dispatch-menu-desc { font-size: 11px; color: var(--rx-muted); }
+.rx-composer-overflow { display: none; position: relative; flex: none; }
+@container (max-width: 720px) {
+  .rx-composer-overflow { display: inline-block; }
+}
+.rx-composer-overflow-menu {
+  position: absolute; bottom: calc(100% + 6px); right: 0; z-index: 40;
+  display: flex; flex-direction: column; gap: 6px; min-width: 220px;
+  padding: 10px 12px; border-radius: 12px;
+  border: 1px solid var(--rx-border); background: var(--rx-surface);
+  box-shadow: 0 8px 28px rgba(0,0,0,.18); font-size: 12px;
+}
+.rx-overflow-row { display: flex; align-items: center; gap: 8px; }
+.rx-overflow-label { color: var(--rx-muted); min-width: 52px; }
