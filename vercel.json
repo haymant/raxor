@@ -1,5 +1,12 @@
 {
   "buildCommand": "npx -y pnpm@12.30.1 install --frozen-lockfile && npx -y pnpm@12.30.1 --filter @raxor.ai/react build && npx -y pnpm@12.30.1 --filter @raxor.ai/ui build && npx -y pnpm@12.30.1 --filter @raxor/ui-app build",
   "outputDirectory": "apps/raxor-ui/dist",
-  "framework": null
+  "framework": null,
+  "functions": {
+    "crates/raxor-server/api/main.rs": { "maxDuration": 300 }
+  },
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/crates/raxor-server/api/main.rs" },
+    { "source": "/ag-ui", "destination": "/crates/raxor-server/api/main.rs" }
+  ]
 }

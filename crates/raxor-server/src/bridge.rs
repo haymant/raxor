@@ -7365,6 +7365,25 @@ pub async fn steer_conversation(
         .await
         .ok()
         .flatten();
+        // Serverless: run may live on another instance with no
+        // shared inbox. Persist steer as DB signal; the loop
+        // drains run_signals at turn boundaries.
+        if let Some(active_row) = &active {
+            let id = new_id();
+            let _ = execute(
+                &st.pool,
+                "INSERT INTO run_signals                  (id, conversation_id, run_id, kind, payload_json, created_at)                  VALUES (?,?,?,?,?,?)",
+                &[json!(id), json!(conversation_id.clone()),
+                  active_row["id"].clone(), json!("steer"),
+                  json!(json!({"text": text}).to_string()),
+                  json!(now_rfc3339())],
+            ).await;
+            return Ok(Json(json!({
+                "accepted": true, "mode": "steer", "id": id,
+                "applies": "via DB signal at next turn boundary",
+            }))
+            .into_response());
+        }
         let reason = if active.is_some() {
             "the active run has no steer channel (ACP, plain \
              completion, autonomous loop, or it started before a \

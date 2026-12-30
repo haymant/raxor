@@ -1,49 +1,85 @@
-# Serverless parity — Vercel UI + Postgres server
+# Serverless parity — Rust on Vercel (open-agents pattern, no Next.js)
 
-Goal: RAXOR UI on Vercel, workflow engine server backed by
-Postgres (Supabase), no behavioural divergence from local
-beyond measured data (RSI utility, history).
+Owner directive 2026-12-30: refer to vercel-labs/open-agents for
+how Vercel builds coding agents serverlessly, but RAXOR is Rust.
+No Next.js. Minimal change from the existing architecture.
 
-## Shape
+## What open-agents actually does (legacy cf865e94, studied)
 
-- **UI**: static SPA on Vercel (`vercel.json`, `.github/workflows/vercel.yml`).
-  `VITE_RAXOR_SERVER` bakes the server URL; user can override in
-  the connection dialog. Server must allow the Vercel origin via
-  `RAXOR_SERVER_PUBLIC_ORIGIN=https://<project>.vercel.app`.
-- **Server**: `raxor-server` container (`Dockerfile`) on any
-  container/serverless host that allows long-lived SSE
-  (Fly.io, Railway, Cloud Run, Render). Vercel Functions are not
-  used for the server: ACP/LLM runs are long-lived streaming
-  processes, which function timeouts break. This preserves the
-  ADR (static UI on Vercel, server elsewhere) while giving
-  serverless *parity*: same binary, same schema, same behaviour.
-- **Database**: Postgres via `DATABASE_URL` (Supabase pooled
-  connection string). Migrations `migrations/postgres/*` run on
-  startup, same numbering as SQLite. `RAXOR_SERVERLESS=1`:
-  lake dir defaults to `/tmp/raxor-lake` (ephemeral scratch
-  only), bind uses `PORT`. Durable state must be in Postgres;
-  artifacts/workspace files remain host-local features and are
-  not part of serverless parity v1.
+Three layers, three lifecycles:
+1. Web app: auth, sessions, chat UI, streaming.
+2. Agent workflow: durable execution (Vercel Workflow SDK,
+   `"use workflow"` / `"use step"`, event-logged steps, survives
+   crashes/redeploys, sleep without compute).
+3. Sandbox VM: filesystem/shell/git/dev servers, snapshot
+   hibernate/resume. **Agent runs outside the sandbox** and
+   touches it only through tools. State in Postgres (Drizzle).
 
-## Required secrets (owner setup)
+## RAXOR mapping — minimal change
 
-Vercel (UI deploy, GitHub Actions secrets):
-`VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`;
-repo variable `VITE_RAXOR_SERVER=https://<server-host>`.
+RAXOR already has the equivalents; parity is wiring, not rewrite:
 
-Server host env:
-`DATABASE_URL=postgresql://...` (Supabase, secret),
-`RAXOR_SERVERLESS=1`, `RAXOR_ADMIN_API_KEY=<secret>`,
-`RAXOR_SERVER_PUBLIC_ORIGIN=https://<project>.vercel.app`,
-optional `RAXOR_REMOTE_ACP_URL`, LLM provider keys via profile
-`env:` secret refs.
+| open-agents | RAXOR existing | Gap |
+|---|---|---|
+| Web app | React UI `@raxor.ai/ui`, AG-UI SSE | deploy static UI (done) |
+| Durable workflow | Petri workflow + runs/workflow_events in DB, reattach replay, orphan reconciliation | bounded-slice continuation (below) |
+| Agent loop | direct-LLM loop + ACP client in `raxor-server` (Rust/Axum) | run it as Vercel Rust function |
+| Sandbox VM | sandbox policy/executor (local), workspace tools | Vercel Sandbox REST backend |
+| Postgres | SQLx Postgres migrations, same numbering as SQLite | Supabase `DATABASE_URL` |
 
-Never commit these; Secure Vault / host secret store only.
+### Transport: same Axum router, Vercel Rust runtime
+`crates/raxor-server/src/bin/vercel.rs` (feature `vercel`,
+`vercel_runtime` Axum `VercelLayer`, SSE streaming preserved)
+serves the identical `router(state)` as local TCP `main.rs`.
+`crates/raxor-server/api/main.rs` is the Vercel function entry.
+Fluid compute streaming + in-function concurrency fit AG-UI SSE.
 
-## RSI knowledge parity
+### Durable execution without Workflow SDK
+Petri runs already checkpoint to `workflow_events` and reattach
+by replay. Serverless slice rule: each invocation advances a
+run by a bounded slice (time/turn budget), checkpoints
+messages/events/run status to Postgres, and if unfinished
+self-invokes continuation (`POST /internal/continue`, secret
+header) or is resumed by the client's reattach. Cold start
+must not reconcile other instances' runs — gated by
+`RAXOR_SERVERLESS=1` in `build_state` (also skips local
+handler-repo init; registries materialize from git pins to DB).
 
-Definitions are git-versioned (`examples/rsi-knowledge/`,
-`RAXOR_RSI_KNOWLEDGE_DIR` checkout) — identical everywhere.
-Utility/decay/archive state is DB (`rsi_knowledge_utility`,
-migration 0032, SQLite+Postgres) — measured per deployment.
-See `docs/RSI-COORDINATOR.md`.
+### Sandbox: agent outside, tools inside
+Add a Vercel Sandbox REST backend behind the existing sandbox
+executor trait: create/connect named sandbox per conversation
+(name stored in DB), `runCommand` for bash, file APIs for
+read/write/edit. Local workspace tools remain local-mode only.
+
+### ACP serverless
+Local stdio ACP agents cannot run in a function. Serverless
+profiles are: direct-LLM (any OpenAI-compatible endpoint) and
+remote ACP (`RAXOR_REMOTE_ACP_URL`, tunnel/websocket). Manual
+local profiles stay local; Auto routing must treat profile
+availability as deployment-scoped.
+
+### State rules
+Durable state only in Postgres. In-process maps (steer inbox,
+cancel flags, ACP handles, caches) are best-effort per instance;
+cross-instance signals (steer/cancel/approval) move to DB rows
+polled at turn boundaries. RSI knowledge: definitions in git,
+utility in DB (docs/RSI-COORDINATOR.md) — identical behaviour
+local vs Vercel except measured data.
+
+## Deploy
+
+UI + function in one Vercel project (`vercel.json`):
+static UI build, `api/main.rs` Rust function (maxDuration 300).
+Env (host secrets, never committed): `DATABASE_URL`
+(Supabase pooled Postgres), `RAXOR_SERVERLESS=1`,
+`RAXOR_ADMIN_API_KEY`, `RAXOR_SERVER_PUBLIC_ORIGIN`,
+LLM keys via profile `env:` refs, Vercel Sandbox token if
+sandbox backend enabled.
+
+## Phases
+
+1. Done: serverless flag/gates, Vercel Rust entrypoint compiles,
+   RSI knowledge split, UI static deploy config.
+2. Bounded-slice continuation + DB steer/cancel signals.
+3. Vercel Sandbox REST tool backend.
+4. Live deploy verification (owner secrets: Vercel + Supabase).

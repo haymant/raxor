@@ -5940,6 +5940,43 @@ pub async fn run_loop(
         // `messages`): inject any steering messages before the
         // next provider request. A running tool is never aborted.
         drain_steer!(turn);
+        // Serverless DB signals (steer/cancel from another
+        // instance): drain at turn boundary.
+        {
+            let signals = crate::db::fetch_all(
+                &ctx.st.pool,
+                "SELECT id, kind, payload_json FROM run_signals                  WHERE conversation_id=? AND consumed_at IS NULL                  ORDER BY created_at LIMIT 20",
+                &[json!(ctx.gate.conversation_id.clone())],
+            ).await.unwrap_or_default();
+            for sig in signals {
+                let _ = crate::db::execute(
+                    &ctx.st.pool,
+                    "UPDATE run_signals SET consumed_at=? WHERE id=?",
+                    &[json!(raxor_core::now_rfc3339()), sig["id"].clone()],
+                )
+                .await;
+                match sig["kind"].as_str() {
+                    Some("steer") => {
+                        if let Some(text) = sig["payload_json"]["text"].as_str() {
+                            messages.push(json!({"role": "user",
+                                "content": format!(
+                                    "[steering message] {text}")}));
+                            let _ = events
+                                .send(LoopEvent::SteerApplied {
+                                    id: sig["id"].as_str().unwrap_or("").to_string(),
+                                    text: text.to_string(),
+                                    turn,
+                                })
+                                .await;
+                        }
+                    }
+                    Some("cancel") => {
+                        ctx.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+        }
         if ctx.tools_cfg.local_mode {
             digest_old_tool_call_args(&mut messages);
         }

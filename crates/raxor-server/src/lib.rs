@@ -164,17 +164,24 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         services: services::new_registry(),
         llm_steer: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
-    // RSI R6: children are not adopted across server restarts.
-    services::reconcile_on_startup(&state).await;
-    // Chat runs orphaned by the restart settle as failed with a
-    // terminal event, instead of reattach live-tailing forever.
-    bridge::reconcile_orphaned_chat_runs(&state).await;
-    // Local handler registry (lake/handlers-repo): init/seed on
-    // first start, register from existing HEAD afterwards.
-    // Idempotent; failures surface as repo status, not startup
-    // failure.
-    if let Err(e) = handler_registry::ensure_local_registry(&state).await {
-        tracing::warn!("local handler registry init failed: {e}");
+    if state.cfg.serverless {
+        // Serverless (docs/SERVERLESS.md): many instances share
+        // Postgres; cold start must NOT reconcile other
+        // instances' live runs/services, and there is no durable
+        // local handler repo. Durable state is Postgres only;
+        // registries materialize from git pins into DB.
+        tracing::info!("serverless mode: skipping local reconcile/registry");
+    } else {
+        // RSI R6: children are not adopted across server restarts.
+        services::reconcile_on_startup(&state).await;
+        // Chat runs orphaned by the restart settle as failed with a
+        // terminal event, instead of reattach live-tailing forever.
+        bridge::reconcile_orphaned_chat_runs(&state).await;
+        // Local handler registry (lake/handlers-repo): init/seed on
+        // first start, register from existing HEAD afterwards.
+        if let Err(e) = handler_registry::ensure_local_registry(&state).await {
+            tracing::warn!("local handler registry init failed: {e}");
+        }
     }
     Ok(state)
 }

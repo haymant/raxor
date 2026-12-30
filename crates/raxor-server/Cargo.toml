@@ -31,6 +31,17 @@ tokio-tungstenite.workspace=true
 futures-util.workspace=true
 reqwest.workspace=true
 
+vercel_runtime = { version = "2", features = ["axum"], optional = true }
+tower = { version = "0.5", optional = true }
+
+[features]
+vercel = ["dep:vercel_runtime", "dep:tower"]
+
+[[bin]]
+name = "raxor-vercel"
+path = "src/bin/vercel.rs"
+required-features = ["vercel"]
+
 [dev-dependencies]
 tower.workspace=true
 tokio.workspace=true
