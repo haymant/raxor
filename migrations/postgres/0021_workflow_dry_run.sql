@@ -5,8 +5,8 @@
 -- record carrying the pinned input capture, the sandbox snapshot
 -- description, the baseline manifest the post-run diff is computed
 -- against, and the assembled result. Live runs keep mode='live'.
-ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'live';
-ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS IF NOT EXISTS proposal_id TEXT;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'live';
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS proposal_id TEXT;
 
 CREATE TABLE IF NOT EXISTS workflow_dry_runs (
   id TEXT PRIMARY KEY, owner_id TEXT NOT NULL,
