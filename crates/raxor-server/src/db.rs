@@ -396,6 +396,14 @@ pub async fn migrate(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
     // Version-gated: 0003+ use ALTER TABLE, which is not idempotent in
     // SQLite, so applied migrations must not re-run. (0001/0002 are
     // IF NOT EXISTS and were recorded on every previous startup.)
+    // Serverless: concurrent cold starts must not race
+    // migrations. Postgres advisory lock serializes them;
+    // idempotent DDL (IF NOT EXISTS) covers partial applies.
+    if cfg.is_postgres() {
+        let _ = sqlx::query("SELECT pg_advisory_lock(727272)")
+            .execute(pool)
+            .await;
+    }
     let applied: std::collections::HashSet<String> =
         sqlx::query_scalar::<_, String>("SELECT version FROM schema_migrations")
             .fetch_all(pool)
@@ -416,6 +424,11 @@ pub async fn migrate(pool: &Db, cfg: &Config) -> anyhow::Result<()> {
             .ok();
     }
     seed(pool, cfg).await?;
+    if cfg.is_postgres() {
+        let _ = sqlx::query("SELECT pg_advisory_unlock(727272)")
+            .execute(pool)
+            .await;
+    }
     Ok(())
 }
 

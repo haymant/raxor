@@ -3,4 +3,4 @@
 -- tools, stdio MCP servers (secret refs only, never values),
 -- iteration/context budgets. NULL = defaults (tools on when a
 -- workspace/worktree is bound, all builtins, no MCP servers).
-ALTER TABLE profiles ADD COLUMN llm_tools_json TEXT;
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS llm_tools_json TEXT;

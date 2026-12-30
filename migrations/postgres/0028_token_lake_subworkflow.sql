@@ -41,6 +41,6 @@ DROP TRIGGER IF EXISTS lake_tokens_no_delete ON lake_tokens;
 CREATE TRIGGER lake_tokens_no_delete
   BEFORE DELETE ON lake_tokens
   FOR EACH ROW EXECUTE FUNCTION lake_tokens_append_only();
-ALTER TABLE workflow_runs ADD COLUMN parent_run_id TEXT;
-ALTER TABLE workflow_runs ADD COLUMN parent_transition_execution_id TEXT;
-ALTER TABLE workflow_runs ADD COLUMN subworkflow_depth INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS parent_run_id TEXT;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS parent_transition_execution_id TEXT;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS subworkflow_depth INTEGER NOT NULL DEFAULT 0;

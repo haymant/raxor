@@ -8,14 +8,14 @@
 -- evidence incl. held-out variants and lands as a revision of
 -- the target, never a new template), pattern (from a mined
 -- candidate; opt-in, never auto-published).
-ALTER TABLE workflow_proposals ADD COLUMN proposal_kind TEXT
+ALTER TABLE workflow_proposals ADD COLUMN IF NOT EXISTS proposal_kind TEXT
   NOT NULL DEFAULT 'new_template';
-ALTER TABLE workflow_proposals ADD COLUMN target_template_id TEXT
+ALTER TABLE workflow_proposals ADD COLUMN IF NOT EXISTS target_template_id TEXT
   REFERENCES workflow_templates(id);
-ALTER TABLE workflow_proposals ADD COLUMN target_revision_id TEXT
+ALTER TABLE workflow_proposals ADD COLUMN IF NOT EXISTS target_revision_id TEXT
   REFERENCES workflow_template_revisions(id);
-ALTER TABLE workflow_proposals ADD COLUMN diff_json TEXT;
-ALTER TABLE workflow_proposals ADD COLUMN pattern_candidate_id TEXT;
+ALTER TABLE workflow_proposals ADD COLUMN IF NOT EXISTS diff_json TEXT;
+ALTER TABLE workflow_proposals ADD COLUMN IF NOT EXISTS pattern_candidate_id TEXT;
 
 -- Mined recurring tool/handler sequences. A candidate is a
 -- suggestion with stats; converting it to a proposal is an

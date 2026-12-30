@@ -5,43 +5,43 @@
 -- Resource samples are telemetry, not workflow events: raw rows
 -- capped at 300 per task, then one-minute rollup buckets
 -- (resource_rollups), compacted hourly/final per §11.2.
-ALTER TABLE transition_executions ADD COLUMN queued_at TEXT;
-ALTER TABLE transition_executions ADD COLUMN queue_wait_ms INTEGER;
-ALTER TABLE transition_executions ADD COLUMN execution_elapsed_ms INTEGER;
-ALTER TABLE transition_executions ADD COLUMN active_execution_ms INTEGER;
-ALTER TABLE transition_executions ADD COLUMN approval_wait_ms INTEGER;
-ALTER TABLE transition_executions ADD COLUMN retry_delay_ms INTEGER;
-ALTER TABLE transition_executions ADD COLUMN total_elapsed_ms INTEGER;
-ALTER TABLE transition_executions ADD COLUMN process_epoch TEXT;
-ALTER TABLE transition_executions ADD COLUMN monotonic_start_nanos TEXT;
-ALTER TABLE transition_executions ADD COLUMN monotonic_end_nanos TEXT;
-ALTER TABLE transition_executions ADD COLUMN timing_provenance TEXT;
-ALTER TABLE transition_executions ADD COLUMN timing_quality TEXT;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS queued_at TEXT;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS queue_wait_ms INTEGER;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS execution_elapsed_ms INTEGER;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS active_execution_ms INTEGER;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS approval_wait_ms INTEGER;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS retry_delay_ms INTEGER;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS total_elapsed_ms INTEGER;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS process_epoch TEXT;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS monotonic_start_nanos TEXT;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS monotonic_end_nanos TEXT;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS timing_provenance TEXT;
+ALTER TABLE transition_executions ADD COLUMN IF NOT EXISTS timing_quality TEXT;
 
-ALTER TABLE tasks ADD COLUMN queued_at TEXT;
-ALTER TABLE tasks ADD COLUMN queue_wait_ms INTEGER;
-ALTER TABLE tasks ADD COLUMN execution_elapsed_ms INTEGER;
-ALTER TABLE tasks ADD COLUMN active_execution_ms INTEGER;
-ALTER TABLE tasks ADD COLUMN approval_wait_ms INTEGER;
-ALTER TABLE tasks ADD COLUMN retry_delay_ms INTEGER;
-ALTER TABLE tasks ADD COLUMN total_elapsed_ms INTEGER;
-ALTER TABLE tasks ADD COLUMN process_epoch TEXT;
-ALTER TABLE tasks ADD COLUMN monotonic_start_nanos TEXT;
-ALTER TABLE tasks ADD COLUMN monotonic_end_nanos TEXT;
-ALTER TABLE tasks ADD COLUMN timing_provenance TEXT;
-ALTER TABLE tasks ADD COLUMN timing_quality TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued_at TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queue_wait_ms INTEGER;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS execution_elapsed_ms INTEGER;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active_execution_ms INTEGER;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS approval_wait_ms INTEGER;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS retry_delay_ms INTEGER;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS total_elapsed_ms INTEGER;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS process_epoch TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS monotonic_start_nanos TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS monotonic_end_nanos TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS timing_provenance TEXT;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS timing_quality TEXT;
 
-ALTER TABLE workflow_runs ADD COLUMN queue_wait_ms INTEGER;
-ALTER TABLE workflow_runs ADD COLUMN execution_elapsed_ms INTEGER;
-ALTER TABLE workflow_runs ADD COLUMN approval_wait_ms INTEGER;
-ALTER TABLE workflow_runs ADD COLUMN retry_delay_ms INTEGER;
-ALTER TABLE workflow_runs ADD COLUMN total_elapsed_ms INTEGER;
-ALTER TABLE workflow_runs ADD COLUMN process_epoch TEXT;
-ALTER TABLE workflow_runs ADD COLUMN monotonic_start_nanos TEXT;
-ALTER TABLE workflow_runs ADD COLUMN monotonic_started_nanos TEXT;
-ALTER TABLE workflow_runs ADD COLUMN monotonic_end_nanos TEXT;
-ALTER TABLE workflow_runs ADD COLUMN timing_provenance TEXT;
-ALTER TABLE workflow_runs ADD COLUMN timing_quality TEXT;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS queue_wait_ms INTEGER;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS execution_elapsed_ms INTEGER;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS approval_wait_ms INTEGER;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS retry_delay_ms INTEGER;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS total_elapsed_ms INTEGER;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS process_epoch TEXT;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS monotonic_start_nanos TEXT;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS monotonic_started_nanos TEXT;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS monotonic_end_nanos TEXT;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS timing_provenance TEXT;
+ALTER TABLE workflow_runs ADD COLUMN IF NOT EXISTS timing_quality TEXT;
 
 CREATE TABLE IF NOT EXISTS resource_samples (
   id TEXT PRIMARY KEY,

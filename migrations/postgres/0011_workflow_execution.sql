@@ -69,34 +69,34 @@ CREATE TABLE IF NOT EXISTS workflow_expansion_overlays (
 
 -- Provider runs link back to their workflow task/run (Pilot); never
 -- overload parent_run_id with a task id (WORKFLOW-ADR §5.1).
-ALTER TABLE runs ADD COLUMN task_id TEXT;
-ALTER TABLE runs ADD COLUMN workflow_run_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS task_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS workflow_run_id TEXT;
 
 -- Executable rows key off workflow_run_id; projection columns become
 -- nullable (Postgres can drop NOT NULL in place, no rebuild needed).
 ALTER TABLE workflow_tokens ALTER COLUMN workflow_revision_id DROP NOT NULL;
-ALTER TABLE workflow_tokens ADD COLUMN workflow_run_id TEXT
+ALTER TABLE workflow_tokens ADD COLUMN IF NOT EXISTS workflow_run_id TEXT
   REFERENCES workflow_runs(id);
-ALTER TABLE workflow_tokens ADD COLUMN parent_token_key TEXT;
-ALTER TABLE workflow_tokens ADD COLUMN place_key TEXT;
-ALTER TABLE workflow_tokens ADD COLUMN payload_json TEXT;
+ALTER TABLE workflow_tokens ADD COLUMN IF NOT EXISTS parent_token_key TEXT;
+ALTER TABLE workflow_tokens ADD COLUMN IF NOT EXISTS place_key TEXT;
+ALTER TABLE workflow_tokens ADD COLUMN IF NOT EXISTS payload_json TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_tokens_workflow_run_key
   ON workflow_tokens(workflow_run_id, token_key);
 CREATE INDEX IF NOT EXISTS idx_tokens_workflow_run
   ON workflow_tokens(workflow_run_id, place_key, state);
 
 ALTER TABLE workflow_events ALTER COLUMN run_id DROP NOT NULL;
-ALTER TABLE workflow_events ADD COLUMN workflow_run_id TEXT
+ALTER TABLE workflow_events ADD COLUMN IF NOT EXISTS workflow_run_id TEXT
   REFERENCES workflow_runs(id);
-ALTER TABLE workflow_events ADD COLUMN schema_version TEXT;
-ALTER TABLE workflow_events ADD COLUMN actor_id TEXT;
-ALTER TABLE workflow_events ADD COLUMN correlation_id TEXT;
-ALTER TABLE workflow_events ADD COLUMN causation_id TEXT;
-ALTER TABLE workflow_events ADD COLUMN conversation_id TEXT;
-ALTER TABLE workflow_events ADD COLUMN transition_execution_id TEXT;
-ALTER TABLE workflow_events ADD COLUMN task_id TEXT;
-ALTER TABLE workflow_events ADD COLUMN process_epoch TEXT;
-ALTER TABLE workflow_events ADD COLUMN monotonic_nanos TEXT;
+ALTER TABLE workflow_events ADD COLUMN IF NOT EXISTS schema_version TEXT;
+ALTER TABLE workflow_events ADD COLUMN IF NOT EXISTS actor_id TEXT;
+ALTER TABLE workflow_events ADD COLUMN IF NOT EXISTS correlation_id TEXT;
+ALTER TABLE workflow_events ADD COLUMN IF NOT EXISTS causation_id TEXT;
+ALTER TABLE workflow_events ADD COLUMN IF NOT EXISTS conversation_id TEXT;
+ALTER TABLE workflow_events ADD COLUMN IF NOT EXISTS transition_execution_id TEXT;
+ALTER TABLE workflow_events ADD COLUMN IF NOT EXISTS task_id TEXT;
+ALTER TABLE workflow_events ADD COLUMN IF NOT EXISTS process_epoch TEXT;
+ALTER TABLE workflow_events ADD COLUMN IF NOT EXISTS monotonic_nanos TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_events_workflow_run_seq
   ON workflow_events(workflow_run_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_events_workflow_run

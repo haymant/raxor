@@ -8,18 +8,18 @@
 -- the active branch/head so BranchPicker selection survives reload.
 -- Legacy rows keep NULLs; code treats NULL branch as 'main' and
 -- derives legacy parents from sequence order.
-ALTER TABLE messages ADD COLUMN parent_message_id TEXT;
-ALTER TABLE messages ADD COLUMN branch_id TEXT;
-ALTER TABLE messages ADD COLUMN edited_from_message_id TEXT;
-ALTER TABLE runs ADD COLUMN parent_message_id TEXT;
-ALTER TABLE runs ADD COLUMN branch_id TEXT;
-ALTER TABLE runs ADD COLUMN edited_from_message_id TEXT;
-ALTER TABLE runs ADD COLUMN branch_session_mode TEXT;
-ALTER TABLE conversations ADD COLUMN active_branch_id TEXT;
-ALTER TABLE conversations ADD COLUMN active_head_message_id TEXT;
-ALTER TABLE acp_sessions ADD COLUMN branch_id TEXT;
-ALTER TABLE acp_sessions ADD COLUMN forked_from_message_id TEXT;
-ALTER TABLE acp_sessions ADD COLUMN seed_mode TEXT;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS parent_message_id TEXT;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS branch_id TEXT;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_from_message_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS parent_message_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS branch_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS edited_from_message_id TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS branch_session_mode TEXT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS active_branch_id TEXT;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS active_head_message_id TEXT;
+ALTER TABLE acp_sessions ADD COLUMN IF NOT EXISTS branch_id TEXT;
+ALTER TABLE acp_sessions ADD COLUMN IF NOT EXISTS forked_from_message_id TEXT;
+ALTER TABLE acp_sessions ADD COLUMN IF NOT EXISTS seed_mode TEXT;
 CREATE INDEX IF NOT EXISTS idx_messages_branch
   ON messages(conversation_id, branch_id, sequence);
 CREATE INDEX IF NOT EXISTS idx_messages_parent

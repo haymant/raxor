@@ -6,5 +6,5 @@
 -- state ({plan, acp:{title/usage/commands/mode/config/notice/...}}) so
 -- ThreadList title, ContextDisplay, plan and selectors survive reload
 -- and server restart.
-ALTER TABLE messages ADD COLUMN parts_json TEXT;
-ALTER TABLE acp_sessions ADD COLUMN state_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS parts_json TEXT;
+ALTER TABLE acp_sessions ADD COLUMN IF NOT EXISTS state_json TEXT NOT NULL DEFAULT '{}';

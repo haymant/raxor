@@ -4,6 +4,6 @@
 -- workflow_template_id required, agent_id may be ''). The revision
 -- policy pins an exact template revision or follows the latest
 -- published one at launch.
-ALTER TABLE profiles ADD COLUMN executor_kind TEXT NOT NULL DEFAULT 'acp';
-ALTER TABLE profiles ADD COLUMN workflow_revision_policy TEXT NOT NULL DEFAULT 'latest';
-ALTER TABLE profiles ADD COLUMN workflow_template_revision_id TEXT;
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS executor_kind TEXT NOT NULL DEFAULT 'acp';
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS workflow_revision_policy TEXT NOT NULL DEFAULT 'latest';
+ALTER TABLE profiles ADD COLUMN IF NOT EXISTS workflow_template_revision_id TEXT;

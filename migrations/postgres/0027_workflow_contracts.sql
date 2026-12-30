@@ -6,6 +6,6 @@
 -- hash, dsl_source the DSL text when authored/published via DSL
 -- (provenance, not identity). Existing revisions default to no
 -- contracts. Postgres file is identical (parity by construction).
-ALTER TABLE workflow_template_revisions ADD COLUMN contracts_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE workflow_template_revisions ADD COLUMN contracts_hash TEXT;
-ALTER TABLE workflow_template_revisions ADD COLUMN dsl_source TEXT;
+ALTER TABLE workflow_template_revisions ADD COLUMN IF NOT EXISTS contracts_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE workflow_template_revisions ADD COLUMN IF NOT EXISTS contracts_hash TEXT;
+ALTER TABLE workflow_template_revisions ADD COLUMN IF NOT EXISTS dsl_source TEXT;
