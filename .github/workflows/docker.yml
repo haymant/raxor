@@ -51,9 +51,27 @@ jobs:
           done
           docker run -d --name raxor --network raxor-smoke \
             -e DATABASE_URL=postgres://raxor:raxor@pg:5432/raxor \
+            -e RAXOR_API_KEYS=bootstrap:4617d16d5b826cb316db488f601b187132e916fb5fb6d0a0aedd76335ef2706c:read+run+approve+admin \
             -p 8787:8787 ghcr.io/${{ github.repository }}:sha-$(echo ${{ github.sha }} | cut -c1-7)
           for i in $(seq 1 30); do
             curl -fsS http://127.0.0.1:8787/api/v1/health && break; sleep 2
           done
           curl -fsS http://127.0.0.1:8787/api/v1/health || { docker logs raxor; exit 1; }
           curl -fsS http://127.0.0.1:8787/ | grep -qi raxor
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Playwright UI connect to dockerized ACP service
+        run: |
+          pnpm install --frozen-lockfile --filter @raxor/e2e...
+          pnpm --filter @raxor/e2e exec playwright install --with-deps chromium
+          cd e2e && RAXOR_TEST_KEY=rx_docker_smoke_key \
+            SCREENSHOT=docker-ui-connect.png node docker-connect.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: docker-ui-connect-evidence
+          path: e2e/docker-ui-connect.png
+          if-no-files-found: ignore
