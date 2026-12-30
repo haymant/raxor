@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check, Maximize2, Minimize2, Minus, PanelBottom, PanelLeft,
-  PanelRight, PictureInPicture2, Plus, X,
+  PanelRight, PictureInPicture2, Plus, X, GripVertical,
+  ChevronDown, ChevronRight,
 } from "lucide-react";
 
 /** Popup card dialogs (LI 2026-12-24): no left sidebar — each former
@@ -51,6 +52,16 @@ export interface DockLayout {
 }
 
 export const DOCK_MIN_CONTAINER_WIDTH = 1024;
+/** Cards dock by default (LI 2026-12-30); popup is opt-in via
+ *  the placement menu. Sections mirror the cards menu. */
+export const DEFAULT_PLACEMENTS: Record<RaxorDialogId, DialogPlacement> = {
+  connection: "right", conversations: "left", workspace: "left",
+  agent: "right", grants: "right", runs: "right", workflow: "right",
+  workflows: "right", handlers: "bottom", improve: "bottom",
+  packages: "bottom", services: "bottom", marketplace: "bottom",
+  artifacts: "right", activity: "right", approvals: "right",
+  ops: "bottom", prompts: "left",
+};
 export const DEFAULT_DOCK_LAYOUT: DockLayout = {
   placements: {},
   panelSizes: { left: 340, right: 380, bottom: 280 },
@@ -224,7 +235,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
   onClose, onFocus, titleBarControls, titleTooltip, bounds,
   windowControls = "auto", placement = "popup", dockPlacement,
   dockAvailable = true, sectionWeight = 1, onPlacementChange,
-  children }: {
+  onCardDrop, children }: {
   id: RaxorDialogId;
   title: string;
   icon?: React.ReactNode;
@@ -255,6 +266,8 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
   /** Flex weight of this section within its dock panel. */
   sectionWeight?: number;
   onPlacementChange?: (id: RaxorDialogId, p: DialogPlacement) => void;
+  /** Drag-to-reorder across panels (LI 2026-12-30). */
+  onCardDrop?: (draggedId: RaxorDialogId, targetId: RaxorDialogId) => void;
   children: React.ReactNode;
 }) {
   const docked = placement !== "popup";
@@ -514,6 +527,16 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
           height: minimised ? undefined : geometry.h, zIndex,
         }}
       onPointerDown={() => onFocus(id)}
+      onDragOver={docked && onCardDrop ? (e) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+      } : undefined}
+      onDrop={docked && onCardDrop ? (e) => {
+        e.preventDefault();
+        const dragged = e.dataTransfer.getData(
+          "application/x-raxor-card") as RaxorDialogId;
+        if (dragged && dragged !== id) onCardDrop(dragged, id);
+      } : undefined}
     >
       <div className="rx-popup-titlebar" onPointerDown={startDrag}
         onDoubleClick={(e) => {
@@ -528,6 +551,28 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
           ? "Double-click to restore"
           : "Drag to move · double-click to maximise"}>
         {controlsStyle === "mac" ? windowControlsEl : null}
+        {docked ? (
+          <span className="rx-card-drag-handle" data-no-drag
+            draggable role="button" tabIndex={0}
+            aria-label={`Drag ${title} to reorder or move panel`}
+            title="Drag to reorder / move to another panel"
+            data-slot="card-drag-handle"
+            onDragStart={(e) => {
+              e.dataTransfer.setData("application/x-raxor-card", id);
+              e.dataTransfer.effectAllowed = "move";
+            }}>
+            <GripVertical size={14} aria-hidden />
+          </span>
+        ) : null}
+        <button type="button" className="rx-icon-btn rx-popup-control"
+          data-no-drag data-slot="card-fold-toggle"
+          aria-label={minimised ? `Expand ${title}` : `Fold ${title}`}
+          aria-expanded={!minimised}
+          title={minimised ? "Expand" : "Fold"}
+          onClick={() => { onFocus(id); setMinimised((m) => !m); }}>
+          {minimised ? <ChevronRight size={14} aria-hidden />
+            : <ChevronDown size={14} aria-hidden />}
+        </button>
         {icon}
         <span className="rx-popup-title"
           title={titleTooltip ? `${title} — ${titleTooltip}` : title}>

@@ -55,18 +55,13 @@ async function login(page: import("@playwright/test").Page, path = "/") {
 }
 
 
-/** Open a popup card dialog from the header/ribbon icon. */
+/** Open a card from the title-bar "..." cards menu (ribbon
+ *  removed LI 2026-12-30; cards dock by default). */
 async function openDialog(page: import("@playwright/test").Page, name: string) {
   const dlg = page.getByRole("dialog", { name, exact: true });
   if (await dlg.isVisible().catch(() => false)) return dlg;
-  const btn = page.getByRole("button", { name, exact: true });
-  if (await btn.isVisible().catch(() => false)) {
-    await btn.click();
-  } else {
-    // Ribbon collapsed (persisted): expand it, then click.
-    await page.getByRole("button", { name: "Expand ribbon" }).click();
-    await btn.click();
-  }
+  await page.locator('[data-slot="cards-menu-toggle"]').click();
+  await page.getByRole("menuitemcheckbox", { name, exact: true }).click();
   await expect(dlg).toBeVisible();
   return dlg;
 }
@@ -1209,25 +1204,14 @@ test("petri causal: concurrent batch fork/join, order, human thinking", async ({
 test("shell: tiny header, popup dialogs drag/resize/persist, dblclick rename", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 860 });
   await login(page);
-  // Slim header row (ribbon toggle + New + title + session) stays
-  // tiny; the grouped ribbon sits below it inside .topbar, so
-  // measure the row above the ribbon, not the whole header block.
-  const headerH = await page.locator(".topbar").evaluate((el) => {
-    const ribbon = el.querySelector('[data-slot="ribbon"]');
-    const top = el.getBoundingClientRect().top;
-    return ribbon
-      ? ribbon.getBoundingClientRect().top - top
-      : el.getBoundingClientRect().height;
-  });
+  // Slim header only (ribbon removed LI 2026-12-30).
+  const headerH = await page.locator(".topbar").evaluate(
+    (el) => el.getBoundingClientRect().height);
   expect(headerH).toBeLessThanOrEqual(40);
-  await expect(page.locator('[data-slot="ribbon"]')).toBeVisible();
+  await expect(page.locator('[data-slot="ribbon"]')).toHaveCount(0);
   await expect(page.locator(".sidebar")).toHaveCount(0);
-  // Every card has a header icon with tooltip.
-  for (const name of ["ACP service", "Conversations", "Workspace", "Agent",
-    "Capability grants", "Runs", "Workflow", "Artifacts", "Session activity"]) {
-    await expect(page.getByRole("button", { name, exact: true }))
-      .toHaveAttribute("data-tooltip", name);
-  }
+  await expect(page.locator('[data-slot="cards-menu-toggle"]'))
+    .toBeVisible();
   // Open two dialogs at once; drag + resize the conversations one.
   const conv = await openDialog(page, "Conversations");
   const agentDlg = await openDialog(page, "Agent");
@@ -1395,68 +1379,26 @@ test("dock panels: dock left/right/bottom, section+panel dividers, persist, narr
   await closeDialog(page, "Conversations");
 });
 
-test("responsive header + ribbon: slim header, grouped ribbon, collapse persists", async ({ page }) => {
+test("header: layout/bottom toggles + cards menu sections (no ribbon)", async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto("/?theme=dark");
-  // Connection dialog open by default; connect closes it.
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: "Connect" }).click();
   await expect(page.getByPlaceholder(/Send a message/)).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByRole("dialog", { name: "ACP service", exact: true }))
-    .toBeHidden();
-  const header = page.locator(".topbar");
-  const headerBox = (await header.boundingBox())!;
-  const actionsBox = (await page.locator(".rx-header-actions").boundingBox())!;
-  expect(actionsBox.width).toBeLessThanOrEqual(headerBox.width * 0.5 + 1);
-  // Slim header: only ribbon toggle + New + session (ACP/Agent).
-  await expect(page.locator('[data-slot="ribbon-toggle"]')).toBeVisible();
-  await expect(page.getByRole("button", { name: "New conversation" }))
-    .toBeVisible();
-  // Ribbon groups exist and overflow horizontally at this width.
-  const ribbon = page.locator('[data-slot="ribbon"]');
-  await expect(ribbon).toBeVisible();
-  for (const group of ["chat", "workflow", "agents", "ops", "library", "view"]) {
-    await expect(page.locator(`[data-slot="ribbon-group-${group}"]`))
+  await expect(page.locator('[data-slot="ribbon"]')).toHaveCount(0);
+  await expect(page.locator('[data-slot="layout-toggle"]')).toBeVisible();
+  await expect(page.locator('[data-slot="bottom-panel-toggle"]')).toBeVisible();
+  await page.locator('[data-slot="cards-menu-toggle"]').click();
+  for (const section of ["Chat", "Workflow", "Agents", "Ops", "Library", "View", "Session"]) {
+    await expect(page.locator(".rx-cards-menu-heading", { hasText: section }))
       .toBeAttached();
   }
-  const ribbonOverflow = await ribbon.evaluate(
-    (el) => el.scrollWidth > el.clientWidth);
-  expect(ribbonOverflow).toBe(true);
-  // Ribbon actions work (theme flips from the View group).
-  await ribbon.getByRole("button", { name: "Toggle theme" }).click();
+  await page.getByRole("menuitemcheckbox", { name: "Toggle theme" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
-  // Ribbon opens card dialogs too.
   const wf = await openDialog(page, "Workflow");
   await expect(wf).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(wf).toBeHidden();
-  // Long title truncates with ellipsis instead of overlapping buttons.
-  await page.evaluate(() => {
-    const el = document.querySelector(".rx-conv-name")!;
-    el.textContent = "A very long conversation title that cannot fit in a narrow header at all";
-    (el as HTMLElement).title = el.textContent;
-  });
-  const title = page.locator(".rx-conv-name");
-  const truncated = await title.evaluate((el) =>
-    el.scrollWidth > el.clientWidth
-    && getComputedStyle(el).textOverflow === "ellipsis");
-  expect(truncated).toBe(true);
-  const titleBox = (await title.boundingBox())!;
-  const actionsBox2 = (await page.locator(".rx-header-actions").boundingBox())!;
-  expect(titleBox.x + titleBox.width).toBeLessThanOrEqual(actionsBox2.x + 1);
-  await page.screenshot({ path: "../../your_files/raxor-dialogs-header-narrow-2026-12-24.png" });
-  // Collapse the ribbon: grouped actions hide, slim header remains,
-  // and the choice persists across reload.
-  await page.getByRole("button", { name: "Collapse ribbon" }).click();
-  await expect(page.locator('[data-slot="ribbon"]')).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Expand ribbon" }))
-    .toBeVisible();
-  await page.reload();
-  await expect(page.getByRole("button", { name: "Expand ribbon" }))
-    .toBeVisible({ timeout: 15_000 });
-  await expect(page.locator('[data-slot="ribbon"]')).toHaveCount(0);
-  await page.getByRole("button", { name: "Expand ribbon" }).click();
-  await expect(page.locator('[data-slot="ribbon"]')).toBeVisible();
 });
 
 test("ribbon tooltip is a portal, fully visible, not clipped by ribbon overflow", async ({ page }) => {

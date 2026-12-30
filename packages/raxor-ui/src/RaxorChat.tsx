@@ -29,7 +29,7 @@ import {
   Activity, Archive, Ban, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
   ChevronRight, Compass, Copy, Download, Ellipsis, FolderGit2, History, ListPlus, ChevronDown,
   BookMarked, BrainCircuit, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Package, Paperclip, PlugZap, Plus, RefreshCw,
-  PanelTopClose, PanelTopOpen, PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
+  Columns2, Columns3, PanelBottom, PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
   Server, Store, Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
@@ -58,7 +58,7 @@ import {
   type WorkflowViewState,
 } from "./workflow.js";
 import {
-  DockDivider, PopupDialog, clampGeometry, clampPanelSize,
+  DEFAULT_PLACEMENTS, DockDivider, PopupDialog, clampGeometry, clampPanelSize,
   dialogGeometryKey, effectivePlacement, isDockingAvailable,
   loadDialogGeometry, loadDockLayout, resizeSectionWeights,
   saveDialogGeometry, saveDockLayout,
@@ -2637,19 +2637,34 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   // otherwise revert the name on the next state update).
   const titleOverrides = useRef<Record<string, string>>({});
   const headerRef = useRef<HTMLElement | null>(null);
-  // Excel-like ribbon (LI 2026-12-25): grouped action blocks below
-  // a slim header; open state persists across sessions.
-  const [ribbonOpen, setRibbonOpen] = useState<boolean>(() => {
-    try { return localStorage.getItem("raxor-ribbon-open") !== "0"; }
-    catch { return true; }
-  });
-  const toggleRibbon = useCallback(() => {
-    setRibbonOpen((open) => {
-      try { localStorage.setItem("raxor-ribbon-open", open ? "0" : "1"); }
-      catch { /* private mode */ }
-      return !open;
+  // Layout modes (LI 2026-12-30, ribbon removed): chat only /
+  // chat+right / left+chat+right, plus independent bottom panel.
+  const [layoutMode, setLayoutMode] = useState<"chat" | "right" | "all">(
+    () => {
+      try {
+        const v = localStorage.getItem("raxor-layout-mode");
+        return v === "chat" || v === "right" ? v : "all";
+      } catch { return "all"; }
+    });
+  const cycleLayout = useCallback(() => {
+    setLayoutMode((m) => {
+      const next = m === "all" ? "chat" : m === "chat" ? "right" : "all";
+      try { localStorage.setItem("raxor-layout-mode", next); } catch { /* noop */ }
+      return next;
     });
   }, []);
+  const [bottomOpen, setBottomOpen] = useState<boolean>(() => {
+    try { return localStorage.getItem("raxor-bottom-open") !== "0"; }
+    catch { return true; }
+  });
+  const toggleBottom = useCallback(() => {
+    setBottomOpen((o) => {
+      try { localStorage.setItem("raxor-bottom-open", o ? "0" : "1"); }
+      catch { /* noop */ }
+      return !o;
+    });
+  }, []);
+  const [cardsMenuOpen, setCardsMenuOpen] = useState(false);
   // Esc closes the topmost popup dialog (rename editing cancels first).
   useEffect(() => {
     if (!openDialogs.length) return;
@@ -3788,7 +3803,30 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   // Dock panels: wide containers dock, narrow fall back to popup.
   const dockAvailable = isDockingAvailable(containerBounds);
   const desiredPlacement = (id: RaxorDialogId): DialogPlacement =>
-    dockLayout.placements[id] ?? "popup";
+    dockLayout.placements[id] ?? DEFAULT_PLACEMENTS[id] ?? "right";
+  const panelVisible = (side: DockSide): boolean =>
+    side === "bottom" ? bottomOpen
+    : side === "left" ? layoutMode === "all"
+    : layoutMode !== "chat";
+  const onCardDrop = useCallback(
+    (dragged: RaxorDialogId, target: RaxorDialogId) => {
+      updateDockLayout((prev) => {
+        const targetSide = (["left", "right", "bottom"] as DockSide[])
+          .find((side) => (prev.order[side] ?? []).includes(target))
+          ?? DEFAULT_PLACEMENTS[target];
+        if (!targetSide || targetSide === "popup") return prev;
+        const order: DockLayout["order"] = {};
+        for (const side of ["left", "right", "bottom"] as DockSide[]) {
+          order[side] = (prev.order[side] ?? []).filter((d) => d !== dragged);
+        }
+        const list = [...(order[targetSide] ?? [])];
+        const at = list.indexOf(target);
+        list.splice(at < 0 ? list.length : at, 0, dragged);
+        order[targetSide] = list;
+        return { ...prev, order,
+          placements: { ...prev.placements, [dragged]: targetSide } };
+      });
+    }, [updateDockLayout]);
   const dockedIds = (side: DockSide): RaxorDialogId[] => {
     if (!dockAvailable) return [];
     const ordered = (dockLayout.order[side] ?? []).filter(
@@ -3816,6 +3854,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         dockAvailable={dockAvailable}
         sectionWeight={dockLayout.sectionWeights[id] ?? 1}
         onPlacementChange={changePlacement}
+        onCardDrop={onCardDrop}
         titleTooltip={id === "workflow" ? workflowMeta : undefined}
         windowControls={windowControls}
         titleBarControls={id === "workflow" && status === "connected"
@@ -3827,7 +3866,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     );
   };
   const panelDivider = (side: DockSide) => {
-    if (!dockedIds(side).length) return null;
+    if (!panelVisible(side) || !dockedIds(side).length) return null;
     const sign = side === "left" ? 1 : -1;
     return (
       <DockDivider
@@ -3854,6 +3893,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     );
   };
   const renderDockPanel = (side: DockSide) => {
+    if (!panelVisible(side)) return null;
     const ids = dockedIds(side);
     if (!ids.length) return null;
     const size = clampPanelSize(side, dockLayout.panelSizes[side],
@@ -4020,13 +4060,25 @@ export function RaxorChat(props: RaxorChatProps = {}) {
           );
           return (<>
             <button className="rx-icon-btn rx-header-btn"
-              aria-label={ribbonOpen ? "Collapse ribbon" : "Expand ribbon"}
-              title={ribbonOpen ? "Collapse ribbon" : "Expand ribbon"}
-              data-tooltip={ribbonOpen ? "Collapse ribbon" : "Expand ribbon"}
-              aria-expanded={ribbonOpen} aria-pressed={ribbonOpen}
-              data-slot="ribbon-toggle" onClick={toggleRibbon}>
-              {ribbonOpen ? <PanelTopClose size={15} />
-                : <PanelTopOpen size={15} />}
+              aria-label={`Layout: ${layoutMode === "chat"
+                ? "chat only" : layoutMode === "right"
+                ? "chat + right panel" : "left + chat + right"} — click to cycle`}
+              title={`Layout: ${layoutMode === "chat"
+                ? "chat only" : layoutMode === "right"
+                ? "chat + right panel" : "left + chat + right"} (click to cycle)`}
+              data-tooltip="Layout"
+              data-slot="layout-toggle" onClick={cycleLayout}>
+              {layoutMode === "chat" ? <Square size={15} />
+                : layoutMode === "right" ? <Columns2 size={15} />
+                : <Columns3 size={15} />}
+            </button>
+            <button className="rx-icon-btn rx-header-btn"
+              aria-label={bottomOpen ? "Hide bottom panel" : "Show bottom panel"}
+              title={bottomOpen ? "Hide bottom panel" : "Show bottom panel"}
+              data-tooltip="Bottom panel"
+              aria-pressed={bottomOpen}
+              data-slot="bottom-panel-toggle" onClick={toggleBottom}>
+              <PanelBottom size={15} />
             </button>
             <button className="rx-icon-btn rx-header-btn"
               aria-label="New conversation" title="New conversation"
@@ -4058,46 +4110,53 @@ export function RaxorChat(props: RaxorChatProps = {}) {
               <span className="rx-header-actions">
                 {sessionActions.map(headerBtn)}
               </span>
-            </div>
-            {ribbonOpen ? (
-              <div className="rx-ribbon" role="toolbar"
-                aria-label="Ribbon" data-slot="ribbon">
-                {groups.filter((g) => g.actions.length).map((group) => (
-                  <div key={group.label} className="rx-ribbon-group"
-                    role="group" aria-label={`${group.label} group`}
-                    data-slot={`ribbon-group-${group.label.toLowerCase()}`}>
-                    <div className="rx-ribbon-group-actions">
-                      {group.actions.map((a) => (
-                        <button key={a.id} className="rx-ribbon-btn"
-                          aria-label={a.label} title={a.label}
-                          data-tooltip={a.label}
-                          aria-expanded={a.expanded}
-                          aria-pressed={a.expanded}
+              <span className="rx-cards-menu-wrap">
+                <button className="rx-icon-btn rx-header-btn"
+                  aria-label="Cards" title="Cards — show/hide panels"
+                  data-tooltip="Cards" aria-haspopup="menu"
+                  aria-expanded={cardsMenuOpen}
+                  data-slot="cards-menu-toggle"
+                  onClick={() => setCardsMenuOpen((o) => !o)}>
+                  <Ellipsis size={16} />
+                </button>
+                {cardsMenuOpen ? (
+                  <span className="rx-cards-menu" role="menu"
+                    aria-label="Cards">
+                    {groups.filter((g) => g.actions.length)
+                      .map((group) => (
+                        <span key={group.label}
+                          className="rx-cards-menu-section">
+                          <span className="rx-cards-menu-heading">
+                            {group.label}</span>
+                          {group.actions.map((a) => (
+                            <button key={a.id} type="button"
+                              role="menuitemcheckbox"
+                              aria-checked={a.expanded === true}
+                              className="rx-cards-menu-item"
+                              onClick={a.run}>
+                              {a.icon}<span>{a.label}</span>
+                              {a.expanded ? <span aria-hidden>✓</span> : null}
+                            </button>
+                          ))}
+                        </span>
+                      ))}
+                    <span className="rx-cards-menu-section">
+                      <span className="rx-cards-menu-heading">Session</span>
+                      {sessionActions.map((a) => (
+                        <button key={a.id} type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={a.expanded === true}
+                          className="rx-cards-menu-item"
                           onClick={a.run}>
-                          {a.icon}
-                          <span className="rx-ribbon-btn-label">
-                            {({
-                              "Run workflow": "Run",
-                              "Convert to workflow": "Convert",
-                              "Capability grants": "Grants",
-                              "Approvals queue": "Approvals",
-                              "Session activity": "Activity",
-                              "Effects & leases": "Effects",
-                              "Prompt library": "Prompts",
-                              "Improve workflows": "Improve",
-                              "Toggle theme": "Theme",
-                            } as Record<string, string>)[a.label] ?? a.label}
-                          </span>
+                          {a.icon}<span>{a.label}</span>
+                          {a.expanded ? <span aria-hidden>✓</span> : null}
                         </button>
                       ))}
-                    </div>
-                    <div className="rx-ribbon-group-label" aria-hidden>
-                      {group.label}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : null}
+                    </span>
+                  </span>
+                ) : null}
+              </span>
+            </div>
           </>);
         })()}
       </header>
