@@ -4755,6 +4755,7 @@ async fn run_llm_profile_ag_ui(
     conv: Value,
     profile: Value,
     input: Value,
+    parallel: bool,
 ) -> ApiResult {
     let cfg = crate::llm::LlmConfig::from_profile(&profile)
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
@@ -4879,7 +4880,12 @@ async fn run_llm_profile_ag_ui(
     // spawn) and snapshot — the UI shows the run as running from
     // RUN_STARTED, so steer must be accepted from that moment,
     // including continue/resume runs (each is a fresh run here).
-    let steer_inbox = crate::llm_tools::register_steer(&st, &conversation_id, &run_id);
+    // Parallel runs must not steal the main run's steer inbox.
+    let steer_inbox = if parallel {
+        crate::llm_tools::new_steer_inbox()
+    } else {
+        crate::llm_tools::register_steer(&st, &conversation_id, &run_id)
+    };
     tokio::spawn(async move {
         emitter
             .emit(json!({"type":"RUN_STARTED","threadId":thread_id.clone(),"runId":run_id}))
@@ -5864,6 +5870,7 @@ pub async fn ag_ui(
             conv,
             profile,
             input,
+            false,
         )
         .await;
     }
@@ -6702,6 +6709,231 @@ async fn backfill_tool_results(
 /// the one now selected. The endpoint answers 202 mode=queue
 /// with the reason and the client auto-queues the message as the
 /// next prompt, labelled — never a dead-end error chip.
+/// Heuristic coordinator for Auto mode fallback (model classify
+/// first when a direct-LLM profile is available). Explicit
+/// Queue/Steer/Parallel never guess; Auto is opt-in and the
+/// user takes responsibility for a wrong guess (LI 2026-12-30).
+pub fn classify_dispatch(text: &str) -> (&'static str, &'static str) {
+    let t = text.trim().to_ascii_lowercase();
+    let steer_cues = [
+        "instead",
+        "wait",
+        "stop",
+        "actually",
+        "also fix",
+        "change ",
+        "don't",
+        "do not",
+        "rather",
+        "correction",
+        "i meant",
+    ];
+    if steer_cues.iter().any(|c| t.starts_with(c) || t.contains(c)) {
+        return ("steer", "reads as a correction to the current task");
+    }
+    let queue_cues = [
+        "then ",
+        "after that",
+        "afterwards",
+        "next,",
+        "once done",
+        "when finished",
+        "follow up",
+        "follow-up",
+    ];
+    if queue_cues.iter().any(|c| t.starts_with(c) || t.contains(c)) {
+        return ("queue", "reads as dependent on the current result");
+    }
+    ("parallel", "reads as an independent task")
+}
+
+async fn spawn_parallel_run(
+    st: &AppState,
+    conversation_id: &str,
+    profile_id: &str,
+    text: &str,
+) -> Result<String, ApiError> {
+    let conv = fetch_one(
+        &st.pool,
+        "SELECT * FROM conversations WHERE id=?",
+        &[json!(conversation_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("conversation"))?;
+    let profile = fetch_one(
+        &st.pool,
+        "SELECT * FROM profiles WHERE id=? ORDER BY revision DESC LIMIT 1",
+        &[json!(profile_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("profile"))?;
+    if profile["executor_kind"].as_str() != Some("llm") {
+        return Err(bad("parallel mode requires a direct-LLM profile in v1 \
+             (ACP session is single-prompt)"));
+    }
+    let run_id = new_id();
+    let input = json!({
+        "threadId": conversation_id,
+        "runId": run_id,
+        "messages": [{
+            "id": new_id(), "role": "user",
+            "content": format!(
+                "[Parallel task — independent of the main run] {text}"),
+        }],
+        "forwardedProps": { "conversationId": conversation_id },
+    });
+    // run_llm_profile_ag_ui spawns the loop and returns the SSE
+    // response; dropping it is safe (emitter persists every
+    // event, send to a dropped receiver errors immediately).
+    let _response = run_llm_profile_ag_ui(
+        st.clone(),
+        None,
+        conversation_id.to_string(),
+        run_id.clone(),
+        conversation_id.to_string(),
+        conv,
+        profile,
+        input,
+        true,
+    )
+    .await?;
+    Ok(run_id)
+}
+
+/// Parallel mode: independent background prompt in the same
+/// conversation, concurrent with the main run. Result persists
+/// as labelled messages; client card polls run status.
+pub async fn parallel_conversation(
+    State(st): State<AppState>,
+    Path(conversation_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let text = body["text"].as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return Err(bad("parallel text is required"));
+    }
+    let profile_id = body["profile_id"].as_str().unwrap_or("default");
+    let run_id = spawn_parallel_run(&st, &conversation_id, profile_id, &text).await?;
+    Ok(Json(json!({
+        "accepted": true, "mode": "parallel", "run_id": run_id,
+        "applies": "started now, concurrent with the main run",
+    }))
+    .into_response())
+}
+
+/// Auto mode: coordinator classifies steer/queue/parallel
+/// (profile model first, heuristic fallback), then executes
+/// steer/parallel server-side; queue returns to the client
+/// runtime queue. Opt-in: a wrong guess is the user's risk,
+/// stated in the UI.
+pub async fn dispatch_conversation(
+    State(st): State<AppState>,
+    Path(conversation_id): Path<String>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let text = body["text"].as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return Err(bad("dispatch text is required"));
+    }
+    let profile_id = body["profile_id"].as_str().unwrap_or("default").to_string();
+    let (mut mode, mut reason) = classify_dispatch(&text);
+    let mut source = "heuristic";
+    // Model classify when a direct-LLM profile is available.
+    if let Ok(Some(profile)) = fetch_one(
+        &st.pool,
+        "SELECT * FROM profiles WHERE id=? ORDER BY revision DESC LIMIT 1",
+        &[json!(profile_id.clone())],
+    )
+    .await
+    {
+        if profile["executor_kind"].as_str() == Some("llm") {
+            if let Ok(cfg) = crate::llm::LlmConfig::from_profile(&profile) {
+                let messages = vec![
+                    json!({"role": "system", "content":
+                        "Classify a user message sent while an agent task is \
+                         running. Reply with exactly one word: steer (correction \
+                         to current task), queue (dependent follow-up, after \
+                         current task), or parallel (independent task, start now)."}),
+                    json!({"role": "user", "content": text.clone()}),
+                ];
+                if let Ok((mut rx, _handle)) = crate::llm::stream_chat(&cfg, messages) {
+                    let mut out = String::new();
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+                    while tokio::time::Instant::now() < deadline {
+                        match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
+                            .await
+                        {
+                            Ok(Some(crate::llm::LlmStreamEvent::Delta(d))) => {
+                                out.push_str(&d);
+                                if out.len() > 40 {
+                                    break;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    let word = out.trim().to_ascii_lowercase();
+                    for candidate in ["steer", "queue", "parallel"] {
+                        if word.contains(candidate) {
+                            mode = candidate;
+                            reason = "coordinator model classification";
+                            source = "model";
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match mode {
+        "parallel" => {
+            let run_id = spawn_parallel_run(&st, &conversation_id, &profile_id, &text).await?;
+            Ok(Json(json!({
+                "accepted": true, "mode": "parallel", "run_id": run_id,
+                "reason": reason, "source": source,
+            }))
+            .into_response())
+        }
+        "steer" => {
+            let entry = st
+                .llm_steer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&conversation_id)
+                .cloned();
+            match entry {
+                Some((run_id, inbox)) => {
+                    let id = new_id();
+                    let pending = crate::llm_tools::steer_push(
+                        &inbox,
+                        crate::llm_tools::SteerMessage {
+                            id: id.clone(),
+                            text,
+                        },
+                    );
+                    Ok(Json(json!({
+                        "accepted": true, "mode": "steer", "id": id,
+                        "run_id": run_id, "pending": pending,
+                        "reason": reason, "source": source,
+                    }))
+                    .into_response())
+                }
+                None => Ok(Json(json!({
+                    "accepted": false, "mode": "queue",
+                    "reason": "no steer channel for the active run",
+                    "source": source,
+                }))
+                .into_response()),
+            }
+        }
+        _ => Ok(Json(json!({
+            "accepted": false, "mode": "queue",
+            "reason": reason, "source": source,
+        }))
+        .into_response()),
+    }
+}
+
 pub async fn steer_conversation(
     State(st): State<AppState>,
     Path(conversation_id): Path<String>,
@@ -6778,6 +7010,17 @@ pub async fn steer_conversation(
                     call is not aborted)",
     }))
     .into_response())
+}
+
+pub async fn get_run(State(st): State<AppState>, Path(run_id): Path<String>) -> ApiResult {
+    let run = fetch_one(
+        &st.pool,
+        "SELECT * FROM runs WHERE id = ?",
+        &[json!(run_id)],
+    )
+    .await?
+    .ok_or_else(|| not_found("run"))?;
+    Ok(Json(run).into_response())
 }
 
 pub async fn cancel_run(State(st): State<AppState>, Path(run_id): Path<String>) -> ApiResult {

@@ -1561,3 +1561,17 @@ supports HTTP Range (206); GET /artifacts/{id}/entries
 lists zip central directory (never extracts). Inline
 player still loads a blob (auth headers); Range endpoint
 serves API clients/seeking once a signed-URL route exists.
+
+## Mid-run dispatch modes (2026-12-30)
+
+Composer while running: Queue (default) / Steer / Parallel
+/ Auto segmented selector, persisted. Parallel spawns an
+independent background direct-LLM run in the same
+conversation (own run row/context snapshot, does not steal
+the main run's steer inbox), result persists as labelled
+messages, card polls status with cancel + view-result.
+Auto coordinator classifies via profile model (15s cap,
+heuristic fallback) and executes steer/parallel or returns
+queue to the client; opt-in, wrong guess is the user's
+risk, chip labels the decision + source. ACP/workflow:
+steer/parallel disabled (single-prompt session).

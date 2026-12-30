@@ -1205,86 +1205,6 @@ export interface SteerChip {
  *  409), the message auto-queues as the next prompt with a
  *  labelled chip, never a dead-end failure. Old servers answering
  *  409 get the same fallback. */
-function SteerButton({ agent, conversationId, onChip, onClear }: {
-  agent: RaxorHttpAgent;
-  conversationId: string;
-  onChip: (chip: SteerChip) => void;
-  onClear: () => void;
-}) {
-  const aui = useAui();
-  const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
-  const composerText = useAuiState((st: any) =>
-    String(st.composer?.text ?? st.thread?.composer?.text ?? ""));
-  const wasRunning = useRef(false);
-  useEffect(() => {
-    if (wasRunning.current && !isRunning) onClear();
-    wasRunning.current = isRunning;
-  }, [isRunning, onClear]);
-  if (!isRunning) return null;
-  const text = composerText.trim();
-  return (
-    <button type="button" className="rx-send rx-send-queue rx-send-steer"
-      data-slot="steer-button"
-      aria-label="Steer message"
-      title="Steer (injects at the next turn boundary; running tool is not aborted)"
-      disabled={!text}
-      onClick={() => {
-        if (!text) return;
-        try { (aui as any).thread.composer().setText(""); } catch { /* noop */ }
-        const chipId = `steer-${Date.now()}`;
-        onChip({ id: chipId, text, status: "pending" });
-        void (async () => {
-          const queueInstead = (reason: string) => {
-            // Runtime queue: appends while running are buffered
-            // and auto-sent in order when the run settles
-            // (QueueDrainOnSettle covers cancel too).
-            try {
-              (aui as any).thread.append({
-                role: "user",
-                content: [{ type: "text", text }],
-              });
-              onChip({ id: chipId, text, status: "queued",
-                detail: `steer unavailable (${reason}) — queued, `
-                  + "sends when the current run finishes" });
-            } catch {
-              try { (aui as any).thread.composer().setText(text); }
-              catch { /* noop */ }
-              onChip({ id: chipId, text, status: "error",
-                detail: "could not steer or queue — text restored "
-                  + "to the composer" });
-            }
-          };
-          try {
-            const res = await agent.rest(
-              `/conversations/${encodeURIComponent(conversationId)}/steer`,
-              { method: "POST", body: JSON.stringify({ text }) });
-            const body = await res.json().catch(() => ({}));
-            if (res.ok && body?.mode !== "queue") return;
-            if (res.status === 202 || res.status === 409
-                || body?.mode === "queue") {
-              queueInstead(body?.reason
-                ?? "no steer channel for the active run");
-              return;
-            }
-            queueInstead(body?.error?.message
-              ?? (typeof body?.error === "string" ? body.error : null)
-              ?? `steer refused (${res.status})`);
-          } catch {
-            // Network failure: restore the text rather than
-            // queueing blind (the run state is unknown).
-            try { (aui as any).thread.composer().setText(text); }
-            catch { /* noop */ }
-            onChip({ id: chipId, text, status: "error",
-              detail: "steer request failed — text restored to "
-                + "the composer" });
-          }
-        })();
-      }}>
-      <Compass size={15} /><span>Steer</span>
-    </button>
-  );
-}
-
 /** Steer chip lifecycle: a pending chip clears when the server
  *  applies the steer at a turn boundary (raxor.steer data part
  *  in the stream, rendered as the in-body note — that note is
@@ -1322,6 +1242,191 @@ function SteerChipWatcher({ chips, onResolve }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [notesKey]);
   return null;
+}
+
+export type DispatchMode = "queue" | "steer" | "parallel" | "auto";
+export interface ParallelChip {
+  runId: string; text: string; status: string; note?: string;
+}
+
+/** Mid-run dispatch modes (LI 2026-12-30, Muse behaviour with
+ *  explicit intent): Queue (default, next prompt), Steer
+ *  (inject at turn boundary), Parallel (independent background
+ *  run now), Auto (coordinator classifies — opt-in, a wrong
+ *  guess is the user's risk, labelled on the chip). */
+function DispatchControls({ agent, conversationId, profileId, isLlm,
+  onChip, onParallel }: {
+  agent: RaxorHttpAgent;
+  conversationId: string;
+  profileId?: string;
+  isLlm: boolean;
+  onChip: (chip: SteerChip) => void;
+  onParallel: (chip: ParallelChip) => void;
+}) {
+  const aui = useAui();
+  const composerText = useAuiState((st: any) =>
+    String(st.composer?.text ?? st.thread?.composer?.text ?? ""));
+  const [mode, setMode] = useState<DispatchMode>(() => {
+    try {
+      const saved = localStorage.getItem("raxor-dispatch-mode");
+      return saved === "steer" || saved === "parallel" || saved === "auto"
+        ? saved : "queue";
+    } catch { return "queue"; }
+  });
+  const choose = (m: DispatchMode) => {
+    setMode(m);
+    try { localStorage.setItem("raxor-dispatch-mode", m); } catch { /* noop */ }
+  };
+  const text = composerText.trim();
+  const clear = () => {
+    try { (aui as any).thread.composer().setText(""); } catch { /* noop */ }
+  };
+  const queueIt = () => {
+    try {
+      (aui as any).thread.append({
+        role: "user", content: [{ type: "text", text }],
+      });
+    } catch { /* noop */ }
+  };
+  const send = () => {
+    if (!text) return;
+    clear();
+    const chipId = `steer-${Date.now()}`;
+    void (async () => {
+      try {
+        if (mode === "queue") { queueIt(); return; }
+        if (mode === "steer") {
+          onChip({ id: chipId, text, status: "pending" });
+          const res = await agent.rest(
+            `/conversations/${encodeURIComponent(conversationId)}/steer`,
+            { method: "POST", body: JSON.stringify({ text }) });
+          const body = await res.json().catch(() => ({}));
+          if (!(res.ok && body?.mode !== "queue")) {
+            queueIt();
+            onChip({ id: chipId, text, status: "queued",
+              detail: "steer unavailable — queued, sends when the current run finishes" });
+          }
+          return;
+        }
+        if (mode === "parallel") {
+          const res = await agent.rest(
+            `/conversations/${encodeURIComponent(conversationId)}/parallel`,
+            { method: "POST",
+              body: JSON.stringify({ text, profile_id: profileId }) });
+          const body = await res.json().catch(() => ({}));
+          if (res.ok && body?.run_id) {
+            onParallel({ runId: body.run_id, text, status: "running" });
+          } else {
+            onChip({ id: chipId, text, status: "error",
+              detail: body?.error ?? `parallel failed (${res.status}) — text not sent` });
+          }
+          return;
+        }
+        // Auto: coordinator decides; chip shows the guess.
+        const res = await agent.rest(
+          `/conversations/${encodeURIComponent(conversationId)}/dispatch`,
+          { method: "POST",
+            body: JSON.stringify({ text, profile_id: profileId }) });
+        const body = await res.json().catch(() => ({}));
+        if (body?.mode === "parallel" && body?.run_id) {
+          onParallel({ runId: body.run_id, text, status: "running",
+            note: `auto → parallel (${body.source ?? "coordinator"})` });
+        } else if (body?.mode === "steer" && body?.accepted) {
+          onChip({ id: chipId, text, status: "pending" });
+        } else {
+          queueIt();
+          onChip({ id: chipId, text, status: "queued",
+            detail: `auto → queue (${body?.reason ?? "coordinator"})` });
+        }
+      } catch {
+        onChip({ id: chipId, text, status: "error",
+          detail: "dispatch failed — text not sent" });
+      }
+    })();
+  };
+  const modes: { id: DispatchMode; label: string; title: string }[] = [
+    { id: "queue", label: "Queue", title: "Queue: sends when the current run finishes (default)" },
+    { id: "steer", label: "Steer", title: "Steer: inject into the running loop at the next turn boundary" },
+    { id: "parallel", label: "Parallel", title: "Parallel: independent background run now, concurrent with the main run (direct-LLM)" },
+    { id: "auto", label: "Auto", title: "Auto: coordinator guesses queue/steer/parallel — a wrong guess is your risk" },
+  ];
+  return (
+    <>
+      <span className="rx-dispatch-modes" role="group"
+        aria-label="Mid-run dispatch mode" data-slot="dispatch-modes">
+        {modes.map((m) => (
+          <button key={m.id} type="button" className="rx-dispatch-mode"
+            aria-pressed={mode === m.id} title={m.title}
+            disabled={(m.id === "steer" || m.id === "parallel") && !isLlm}
+            onClick={() => choose(m.id)}>{m.label}</button>
+        ))}
+      </span>
+      <button type="button" className="rx-send rx-send-queue"
+        data-slot="dispatch-send" disabled={!text}
+        aria-label={`Send (${mode})`}
+        title={modes.find((m) => m.id === mode)?.title}
+        onClick={send}>
+        <ListPlus size={15} /><span>{mode[0].toUpperCase() + mode.slice(1)}</span>
+      </button>
+    </>
+  );
+}
+
+/** Parallel run cards: poll status, cancel, reload to view the
+ *  persisted result messages when done. */
+function ParallelChips({ agent, chips, setChips }: {
+  agent: RaxorHttpAgent;
+  chips: ParallelChip[];
+  setChips: React.Dispatch<React.SetStateAction<ParallelChip[]>>;
+}) {
+  useEffect(() => {
+    if (!chips.some((c) => c.status === "running")) return;
+    const t = setInterval(() => {
+      void (async () => {
+        for (const chip of chips.filter((c) => c.status === "running")) {
+          try {
+            const r = await agent.rest(`/runs/${chip.runId}`);
+            if (!r.ok) continue;
+            const run = await r.json();
+            if (run?.status && run.status !== "running") {
+              setChips((prev) => prev.map((c) =>
+                c.runId === chip.runId ? { ...c, status: run.status } : c));
+            }
+          } catch { /* poll again */ }
+        }
+      })();
+    }, 3000);
+    return () => clearInterval(t);
+  }, [agent, chips, setChips]);
+  if (!chips.length) return null;
+  return (
+    <div className="rx-queued" aria-label="Parallel runs">
+      {chips.map((chip) => (
+        <span key={chip.runId} className="rx-queued-chip"
+          data-slot="parallel-chip" data-status={chip.status}>
+          <span className="rx-queued-label">Parallel · {chip.status}</span>
+          <span className="rx-queued-text" dir="auto">{chip.text}</span>
+          {chip.note ? <span className="muted">{chip.note}</span> : null}
+          {chip.status === "running" ? (
+            <button type="button" className="ghost-btn"
+              aria-label="Cancel parallel run"
+              onClick={() => void agent.rest(
+                `/runs/${chip.runId}/cancel`,
+                { method: "POST", body: "{}" })}>Cancel</button>
+          ) : (
+            <>
+              <button type="button" className="ghost-btn"
+                onClick={() => window.location.reload()}>View result</button>
+              <button type="button" className="ghost-btn"
+                aria-label="Dismiss parallel card"
+                onClick={() => setChips((prev) =>
+                  prev.filter((c) => c.runId !== chip.runId))}>Dismiss</button>
+            </>
+          )}
+        </span>
+      ))}
+    </div>
+  );
 }
 
 /** ACP/workflow while running: no steer channel, queue only. */
@@ -1506,6 +1611,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   useEffect(() => { setWorkflowParamsOpen(null); }, [ctx.profileId]);
   const composerRef = useRef<((text: string) => void) | null>(null);
   const [steerChips, setSteerChips] = useState<SteerChip[]>([]);
+  const [parallelChips, setParallelChips] = useState<ParallelChip[]>([]);
   const upsertSteerChip = useCallback((chip: SteerChip) => {
     setSteerChips((prev) => {
       const i = prev.findIndex((c) => c.id === chip.id);
@@ -1515,7 +1621,6 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
       return next;
     });
   }, []);
-  const clearSteerChips = useCallback(() => setSteerChips([]), []);
   const resolveSteerChips = useCallback((
     notes: { text: string; applied: boolean; detail?: string }[],
   ) => {
@@ -2073,6 +2178,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               ))}
             </div>
           ) : null}
+          <ParallelChips agent={agent} chips={parallelChips}
+            setChips={setParallelChips} />
           {!selectedIsLlm ? <SteerUnavailableNote /> : null}
           <div className="rx-queued" aria-label="Queued messages">
             <ComposerPrimitive.Queue>
@@ -2215,15 +2322,12 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                 Stop stays available beside it. Visible "Queue" label
                 (icon+text pill), not tooltip-only — LI 2026-12-25. */}
             <ThreadPrimitive.If running>
-              {selectedIsLlm ? (
-                <SteerButton agent={agent}
-                  conversationId={ctx.conversationId}
-                  onChip={upsertSteerChip} onClear={clearSteerChips} />
-              ) : null}
-              <ComposerPrimitive.Send className="rx-send rx-send-queue" aria-label="Queue message"
-                title="Queue (sends when the current run finishes)">
-                <ListPlus size={15} /><span>Queue</span>
-              </ComposerPrimitive.Send>
+              <DispatchControls agent={agent}
+                conversationId={ctx.conversationId}
+                profileId={ctx.profileId} isLlm={selectedIsLlm}
+                onChip={upsertSteerChip}
+                onParallel={(chip) =>
+                  setParallelChips((prev) => [...prev, chip])} />
               <ComposerPrimitive.Cancel className="rx-stop" aria-label="Stop" title="Stop"><Square size={14} /></ComposerPrimitive.Cancel>
             </ThreadPrimitive.If>
           </div>

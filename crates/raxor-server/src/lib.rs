@@ -568,10 +568,19 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/profiles/{id}/revisions",
             get(routes::profile_revisions),
         )
+        .route("/api/v1/runs/{id}", get(bridge::get_run))
         .route("/api/v1/runs/{id}/cancel", post(bridge::cancel_run))
         .route(
             "/api/v1/conversations/{id}/steer",
             post(bridge::steer_conversation),
+        )
+        .route(
+            "/api/v1/conversations/{id}/parallel",
+            post(bridge::parallel_conversation),
+        )
+        .route(
+            "/api/v1/conversations/{id}/dispatch",
+            post(bridge::dispatch_conversation),
         )
         .route(
             "/api/v1/conversations/{id}/messages",

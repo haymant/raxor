@@ -2151,3 +2151,7 @@ button.rx-option-row:hover:not(:disabled) { border-color:var(--rx-accent); }
 .rx-artifact-text { max-height:320px; overflow:auto; white-space:pre-wrap; font-size:12px; }
 .rx-artifact-entries { max-height:240px; overflow:auto; margin:0; padding-left:18px; font-size:12px; }
 .rx-artifact-filter { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px; }
+.rx-dispatch-modes { display:inline-flex; border:1px solid var(--rx-border); border-radius:999px; overflow:hidden; }
+.rx-dispatch-mode { padding:4px 10px; font-size:12px; background:transparent; border:0; cursor:pointer; color:var(--rx-muted); }
+.rx-dispatch-mode[aria-pressed="true"] { background:var(--rx-accent); color:#fff; }
+.rx-dispatch-mode:disabled { opacity:.4; cursor:not-allowed; }
