@@ -59,6 +59,17 @@ export function McpAppPanel({ rest }: { rest: RestFn }) {
   const [tools, setTools] = useState<any[]>([]);
   const [error, setError] = useState("");
   const [nonce, setNonce] = useState(0);
+  const [regOpen, setRegOpen] = useState(false);
+  const [form, setForm] = useState({ id: "", name: "", command: "", args: "" });
+  const [discoverPath, setDiscoverPath] = useState("");
+  const [notice, setNotice] = useState("");
+  const activeApps = apps.filter((a) => (a.status ?? "active") === "active");
+  const regCall = async (path: string, init?: any) => {
+    const r = await rest(path, init);
+    const b = await r.json().catch(() => null);
+    if (!r.ok) throw new Error(b?.error ?? `${path} ${r.status}`);
+    await loadApps(); return b;
+  };
   const frameRef = useRef<HTMLIFrameElement>(null);
   const appRef = useRef("");
   appRef.current = appId;
@@ -71,7 +82,10 @@ export function McpAppPanel({ rest }: { rest: RestFn }) {
       const b = await r.json().catch(() => null);
       if (!r.ok) throw new Error(b?.error ?? `mcp-apps ${r.status}`);
       setApps(b.items ?? []);
-      if (b.items?.length && !appRef.current) setAppId(b.items[0].id);
+      const act = (b.items ?? []).filter((a: any) =>
+        (a.status ?? "active") === "active");
+      if (act.length && !act.some((a: any) => a.id === appRef.current))
+        setAppId(act[0].id);
     } catch (e: any) { setError(String(e?.message ?? e)); }
   }, [rest]);
   useEffect(() => { void loadApps(); }, [loadApps]);
@@ -140,17 +154,103 @@ export function McpAppPanel({ rest }: { rest: RestFn }) {
       <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
         <select aria-label="MCP app" data-slot="mcp-app-selector"
           value={appId} onChange={(e) => setAppId(e.target.value)}>
-          {apps.map((a) => (
+          {activeApps.map((a) => (
             <option key={a.id} value={a.id}>{a.name}</option>))}
         </select>
         <button type="button" onClick={() => setNonce((n) => n + 1)}>
           Reload</button>
         <span className="hint">{tools.length} tools</span>
       </div>
-      {!apps.length && !error ? (
-        <p className="hint">No MCP apps configured. Set
-          RAXOR_MCP_APPS_JSON on the server (docs/MCP-APPS-HOST.md).</p>
+      {!activeApps.length && !error ? (
+        <p className="hint">No active MCP apps. Register or discover
+          one below, then confirm it (docs/MCP-APPS-HOST.md).</p>
       ) : null}
+      <div className="rx-field-surface" data-slot="mcp-registry">
+        <button type="button" className="rx-registry-head"
+          aria-expanded={regOpen} onClick={() => setRegOpen((o) => !o)}>
+          <span className="rx-mono-label">Registry</span>
+          <span style={{ flex: 1 }}>MCP tools / apps</span>
+          <span className="rx-mono-label">{apps.length}</span>
+          <span aria-hidden>{regOpen ? "▾" : "▸"}</span>
+        </button>
+        {regOpen ? (<div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {apps.map((a) => (
+            <div key={a.id} className="rx-registry-row"
+              data-slot={`mcp-registry-${a.id}`}>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <strong style={{ flex: 1 }}>{a.name}</strong>
+                <span className="rx-var-chip">{a.status ?? "active"}</span>
+                <span className="rx-mono-label">{a.source ?? "env"}</span>
+              </div>
+              <span className="hint" style={{ wordBreak: "break-all" }}>
+                {a.command} {(a.args ?? []).join(" ")}
+                {a.commit ? ` · ${String(a.commit).slice(0, 8)}` : ""}
+                {a.source_hash ? ` · #${String(a.source_hash).slice(0, 8)}` : ""}
+              </span>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                {a.status === "pending_review" ? (
+                  <button type="button" className="ghost-btn"
+                    aria-label={`Confirm MCP app ${a.id}`}
+                    onClick={() => void regCall(
+                      `/mcp-apps/${a.id}/confirm`, { method: "POST" })
+                      .then(() => setNotice(`${a.id} active`))
+                      .catch((e) => setError(String(e.message ?? e)))}>
+                    Confirm &amp; activate</button>) : null}
+                {a.source !== "env" && a.status === "active" ? (
+                  <button type="button" className="ghost-btn"
+                    aria-label={`Disable MCP app ${a.id}`}
+                    onClick={() => void regCall(`/mcp-apps/${a.id}`,
+                      { method: "PATCH", body: JSON.stringify({ status: "disabled" }) })
+                      .catch((e) => setError(String(e.message ?? e)))}>
+                    Disable</button>) : null}
+                {a.source !== "env" && a.status === "disabled" ? (
+                  <button type="button" className="ghost-btn"
+                    aria-label={`Enable MCP app ${a.id}`}
+                    onClick={() => void regCall(`/mcp-apps/${a.id}`,
+                      { method: "PATCH", body: JSON.stringify({ status: "active" }) })
+                      .catch((e) => setError(String(e.message ?? e)))}>
+                    Enable</button>) : null}
+                {a.source !== "env" ? (
+                  <button type="button" className="ghost-btn"
+                    aria-label={`Delete MCP app ${a.id}`}
+                    onClick={() => void regCall(`/mcp-apps/${a.id}`,
+                      { method: "DELETE" })
+                      .catch((e) => setError(String(e.message ?? e)))}>
+                    Delete</button>) : null}
+              </div>
+            </div>))}
+          <div className="rx-mono-label">Discover from git repo</div>
+          <div style={{ display: "flex", gap: 6 }}>
+            <input aria-label="Discover repo path" placeholder="/path/to/repo"
+              value={discoverPath} style={{ flex: 1 }}
+              onChange={(e) => setDiscoverPath(e.target.value)} />
+            <button type="button" className="ghost-btn"
+              onClick={() => void regCall("/mcp-apps/discover",
+                { method: "POST", body: JSON.stringify({ path: discoverPath }) })
+                .then((b) => setNotice(
+                  `Discovered ${b.items?.length ?? 0} pending app(s)`))
+                .catch((e) => setError(String(e.message ?? e)))}>
+              Discover</button>
+          </div>
+          <div className="rx-mono-label">Register manually</div>
+          {(["id", "name", "command", "args"] as const).map((k) => (
+            <input key={k} aria-label={`MCP app ${k}`} placeholder={k}
+              value={form[k]}
+              onChange={(e) => setForm({ ...form, [k]: e.target.value })} />))}
+          <button type="button" className="ghost-btn"
+            onClick={() => void regCall("/mcp-apps", { method: "POST",
+              body: JSON.stringify({ id: form.id, name: form.name || form.id,
+                command: form.command,
+                args: form.args.split(/\s+/).filter(Boolean) }) })
+              .then(() => setNotice(`${form.id} pending_review — confirm to activate`))
+              .catch((e) => setError(String(e.message ?? e)))}>
+            Register (pending review)</button>
+          <p className="hint">Operator commands run with server
+            privileges. Discovery/manual registration parks
+            pending_review; confirm pins commit/hash and activates.</p>
+          {notice ? <p className="hint" role="status">{notice}</p> : null}
+        </div>) : null}
+      </div>
       {error ? <p className="hint" role="alert"
         data-slot="mcp-app-error">MCP app unavailable: {error}</p> : null}
       {html ? (

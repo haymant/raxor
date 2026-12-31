@@ -86,3 +86,28 @@ Secure Vault, never in the iframe.
 - Not proven: owner Mac, Tauri shell, multi-app concurrency,
   entrypoints/view-state (draft spec), remote HTTP MCP apps,
   auth hardening beyond local operator config.
+
+## Registry CRUD + git discovery
+
+Persisted in `$RAXOR_LAKE_DIR/mcp-apps.json` (env
+`RAXOR_MCP_APPS_JSON` apps stay active/read-only and merge in).
+Manual `POST /api/v1/mcp-apps` and discovery both park
+`pending_review`; `POST /{id}/confirm` activates (operator command
+= server privileges, confirm is the trust gate). `PATCH /{id}`
+edit/disable/enable (command edit re-parks pending), `DELETE /{id}`.
+Only `active` apps serve UI/tools.
+
+Discovery `POST /api/v1/mcp-apps/discover {path}` (local git repo)
+scans `apps/<id>/app.toml`, `app/app.toml`, `mcp-apps.toml`:
+
+```toml
+id = "nip"
+name = "NIP Data"
+command = "{repo}/app/target/debug/raxor-nip-app"
+args = ["--stdio", "--fixture"]
+[env]
+UNSLOTH_BASE_URL = "http://127.0.0.1:9"
+```
+
+`{repo}` expands to the repo path; discovery pins git HEAD commit +
+sha256 of app.toml (`source_hash`), like the handler registry.

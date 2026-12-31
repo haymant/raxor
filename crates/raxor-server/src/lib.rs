@@ -217,7 +217,16 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/frontend-tool-calls/{id}/result",
             post(frontend_mcp::post_call_result),
         )
-        .route("/api/v1/mcp-apps", get(mcp_apps::list_apps))
+        .route(
+            "/api/v1/mcp-apps",
+            get(mcp_apps::list_apps).post(mcp_apps::create_app),
+        )
+        .route("/api/v1/mcp-apps/discover", post(mcp_apps::discover_apps))
+        .route(
+            "/api/v1/mcp-apps/{id}",
+            axum::routing::patch(mcp_apps::update_app).delete(mcp_apps::delete_app),
+        )
+        .route("/api/v1/mcp-apps/{id}/confirm", post(mcp_apps::confirm_app))
         .route("/api/v1/mcp-apps/{id}/ui", get(mcp_apps::app_ui))
         .route(
             "/api/v1/mcp-apps/{id}/tools/call",

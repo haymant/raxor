@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { BookMarked, Pencil, Plus, Trash2 } from "lucide-react";
+import { BookMarked, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import type { RestFn } from "./elements.js";
 import { SectionTitle } from "./info.js";
 
@@ -35,6 +35,7 @@ export function SavedPromptsPanel({ rest, onInsert, onChanged }: {
   const [body, setBody] = useState("");
   const [editingId, setEditingId] = useState("");
   const [error, setError] = useState("");
+  const [selectedId, setSelectedId] = useState("");
   const [notice, setNotice] = useState("");
 
   const load = useCallback(async (q: string) => {
@@ -83,33 +84,41 @@ export function SavedPromptsPanel({ rest, onInsert, onChanged }: {
     <div className="rx-dialog-content" aria-label="Prompt library">
       <SectionTitle title={<><BookMarked size={13} aria-hidden /> Saved prompts</>}
         info="Private to your API key (no sharing). Insert from here or via ⌘K." />
-      <label className="field">
-        <span>Search prompts</span>
+      <div className="rx-mono-label">Prompt library · {prompts.length}</div>
+      <div className="rx-field-surface rx-prompt-search">
+        <BookMarked size={14} aria-hidden />
+        <Search size={14} aria-hidden />
         <input value={query} onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search title or body…" aria-label="Search prompts" />
-      </label>
-      <div className="rx-prompt-list" data-slot="saved-prompts">
+          placeholder="Search prompts…" aria-label="Search prompts"
+          role="combobox" aria-expanded="true" aria-controls="rx-prompt-listbox"
+          onKeyDown={(e) => {
+            const idx = prompts.findIndex((p) => p.id === selectedId);
+            if (e.key === "ArrowDown") { e.preventDefault();
+              setSelectedId(prompts[Math.min(idx + 1, prompts.length - 1)]?.id ?? ""); }
+            if (e.key === "ArrowUp") { e.preventDefault();
+              setSelectedId(prompts[Math.max(idx - 1, 0)]?.id ?? ""); }
+            if (e.key === "Enter") { const p = prompts[idx] ?? prompts[0];
+              if (p) onInsert(p); }
+          }} />
+        <span className="rx-mono-label">{prompts.length}</span>
+      </div>
+      <div className="rx-prompt-listbox" id="rx-prompt-listbox" role="listbox"
+        aria-label="Saved prompts" data-slot="saved-prompts">
         {prompts.map((p) => (
-          <div key={p.id} className="rx-panel-row rx-prompt-row">
-            <span className="rx-prompt-text">
+          <button key={p.id} type="button" role="option"
+            aria-selected={p.id === selectedId}
+            className="rx-prompt-option"
+            aria-label={`Select prompt ${p.title}`}
+            onClick={() => setSelectedId(p.id)}
+            onDoubleClick={() => onInsert(p)}>
+            <BookMarked size={13} aria-hidden />
+            <span style={{ flex: 1, minWidth: 0, overflow: "hidden",
+              textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               <strong>{p.title}</strong>
-              <span className="muted"> · {p.body.slice(0, 80)}
-                {p.body.length > 80 ? "…" : ""}</span>
+              <span className="muted"> · {p.body.slice(0, 60)}</span>
             </span>
-            <span className="rx-prompt-actions">
-              <button type="button" className="ghost-btn"
-                aria-label={`Insert prompt ${p.title}`}
-                onClick={() => onInsert(p)}>Insert</button>
-              <button type="button" className="ghost-btn"
-                aria-label={`Edit prompt ${p.title}`}
-                onClick={() => {
-                  setEditingId(p.id); setTitle(p.title); setBody(p.body);
-                }}><Pencil size={13} /></button>
-              <button type="button" className="ghost-btn"
-                aria-label={`Delete prompt ${p.title}`}
-                onClick={() => void remove(p)}><Trash2 size={13} /></button>
-            </span>
-          </div>
+            <span className="rx-mono-label">{p.body.length} ch</span>
+          </button>
         ))}
         {!prompts.length ? (
           <p className="hint">{query.trim()
@@ -117,6 +126,30 @@ export function SavedPromptsPanel({ rest, onInsert, onChanged }: {
             : "No saved prompts yet — save one below."}</p>
         ) : null}
       </div>
+      {(() => { const p = prompts.find((x) => x.id === selectedId) ?? prompts[0];
+        if (!p) return null;
+        const vars = [...new Set([...p.body.matchAll(/\{\{?(\w+)\}?\}/g)]
+          .map((m) => m[1]))];
+        return (
+          <div className="rx-field-surface" data-slot="prompt-preview">
+            <div className="rx-mono-label">Preview · {p.title}</div>
+            <p style={{ whiteSpace: "pre-wrap", margin: "6px 0" }}>{p.body}</p>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap",
+              alignItems: "center" }}>
+              {vars.map((v) => <span key={v} className="rx-var-chip">{`{${v}}`}</span>)}
+              <span style={{ flex: 1 }} />
+              <button type="button" className="ghost-btn"
+                aria-label={`Insert prompt ${p.title}`}
+                onClick={() => onInsert(p)}>Insert ⏎</button>
+              <button type="button" className="ghost-btn"
+                aria-label={`Edit prompt ${p.title}`}
+                onClick={() => { setEditingId(p.id); setTitle(p.title); setBody(p.body); }}>
+                <Pencil size={13} /></button>
+              <button type="button" className="ghost-btn"
+                aria-label={`Delete prompt ${p.title}`}
+                onClick={() => void remove(p)}><Trash2 size={13} /></button>
+            </div>
+          </div>); })()}
       <label className="field">
         <span>{editingId ? "Edit title" : "New prompt title"}</span>
         <input value={title} onChange={(e) => setTitle(e.target.value)}

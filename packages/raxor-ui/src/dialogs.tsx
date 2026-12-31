@@ -575,8 +575,11 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
           {minimised ? <ChevronRight size={14} aria-hidden />
             : <ChevronDown size={14} aria-hidden />}
         </button>
-        {icon}
-        <span className="rx-popup-title"
+        {icon ? <span className="rx-card-icon" aria-hidden>{icon}</span> : null}
+        <span className="rx-card-heading">
+          <span className="rx-card-mono">{placement === "popup" ? "Card" : `Docked · ${placement}`}</span>
+        </span>
+        <span className="rx-popup-title" data-slot="card-title"
           title={titleTooltip ? `${title} — ${titleTooltip}` : title}>
           {title}
         </span>
