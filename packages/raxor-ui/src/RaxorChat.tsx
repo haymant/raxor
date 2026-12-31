@@ -2705,6 +2705,31 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     });
   }, []);
   const [cardsMenuOpen, setCardsMenuOpen] = useState(false);
+  // Toggling/opening a docked card whose panel is hidden must
+  // reveal the panel (else the toggle appears broken).
+  const prevOpenDialogs = useRef<RaxorDialogId[]>([]);
+  useEffect(() => {
+    const prev = prevOpenDialogs.current;
+    prevOpenDialogs.current = openDialogs;
+    for (const id of openDialogs) {
+      if (prev.includes(id)) continue;
+      const side = dockLayoutRef.current.placements[id]
+        ?? DEFAULT_PLACEMENTS[id] ?? "right";
+      if (side === "bottom") {
+        setBottomOpen(true);
+        try { localStorage.setItem("raxor-bottom-open", "1"); } catch { /* noop */ }
+      } else if (side === "left") {
+        setLayoutMode("all");
+        try { localStorage.setItem("raxor-layout-mode", "all"); } catch { /* noop */ }
+      } else if (side === "right") {
+        setLayoutMode((m) => {
+          const next = m === "chat" ? "right" : m;
+          try { localStorage.setItem("raxor-layout-mode", next); } catch { /* noop */ }
+          return next;
+        });
+      }
+    }
+  }, [openDialogs]);
   // Esc closes the topmost popup dialog (rename editing cancels first).
   useEffect(() => {
     if (!openDialogs.length) return;

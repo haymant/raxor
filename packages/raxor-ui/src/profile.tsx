@@ -246,6 +246,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
       { id: created.id ?? id, name: httpAgentName.trim(),
         transport: "remote-http" }]);
     setAgentId(created.id ?? id);
+    setExecutorKind("acp");
     setNotice(`HTTP ACP agent added: ${httpAgentUrl.trim()}`);
   }
 
@@ -432,6 +433,23 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
           <option value="llm">Direct LLM (OpenAI-compatible provider)</option>
         </select>
       </label>
+      <div className="field" data-slot="http-acp-agent-form">
+        <span>Add HTTP ACP agent (e.g. RAXOR ACP proxy endpoint)</span>
+        <input value={httpAgentName} aria-label="HTTP ACP agent name"
+          placeholder="Name, e.g. Copilot via ngrok"
+          onChange={(e) => setHttpAgentName(e.target.value)} />
+        <input value={httpAgentUrl} aria-label="HTTP ACP agent URL"
+          placeholder="https://<assigned>.ngrok-free.app/acp/v1/copilot"
+          onChange={(e) => setHttpAgentUrl(e.target.value)} />
+        <input value={httpAgentKeyEnv} aria-label="HTTP ACP agent key env"
+          placeholder="API key env var name on server, e.g. RAXOR_PROXY_KEY (optional)"
+          onChange={(e) => setHttpAgentKeyEnv(e.target.value)} />
+        <button type="button" className="btn"
+          onClick={() => void addHttpAgent()}>
+          Add HTTP ACP agent
+        </button>
+      </div>
+
       {executorKind === "workflow" ? (
         <>
           <label className="field">
@@ -517,22 +535,6 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
       )}
       {executorKind === "acp" ? (
       <>
-      <div className="field" data-slot="http-acp-agent-form">
-        <span>Add HTTP ACP agent (e.g. RAXOR ACP proxy endpoint)</span>
-        <input value={httpAgentName} aria-label="HTTP ACP agent name"
-          placeholder="Name, e.g. Copilot via ngrok"
-          onChange={(e) => setHttpAgentName(e.target.value)} />
-        <input value={httpAgentUrl} aria-label="HTTP ACP agent URL"
-          placeholder="https://<assigned>.ngrok-free.app/acp/v1/copilot"
-          onChange={(e) => setHttpAgentUrl(e.target.value)} />
-        <input value={httpAgentKeyEnv} aria-label="HTTP ACP agent key env"
-          placeholder="API key env var name on server, e.g. RAXOR_PROXY_KEY (optional)"
-          onChange={(e) => setHttpAgentKeyEnv(e.target.value)} />
-        <button type="button" className="btn"
-          onClick={() => void addHttpAgent()}>
-          Add HTTP ACP agent
-        </button>
-      </div>
       <label className="field">
         <span>Model id (blank = agent default)</span>
         <input value={modelId} onChange={(e) => setModelId(e.target.value)}
