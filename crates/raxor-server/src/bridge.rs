@@ -1162,6 +1162,24 @@ pub async fn ensure_session_with_cwd(
     // cwd still matches: a workspace rebind supersedes the record in
     // resolve_session_record, and resuming into the wrong cwd would
     // resurrect the old workspace session.
+    // Remote ACP: cwd must exist on the AGENT host, not this
+    // server. env_refs_json {"cwd":"/path/on/agent/host"}
+    // overrides; default "/" (exists everywhere) instead of
+    // this server's workspace path, which the remote agent
+    // rejects ("Directory does not exist") or hangs on.
+    let agent_cwd = if transport.starts_with("remote") {
+        let env_refs: Value = agent["env_refs_json"]
+            .as_str()
+            .and_then(|t| serde_json::from_str(t).ok())
+            .unwrap_or_else(|| agent["env_refs_json"].clone());
+        env_refs["cwd"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .unwrap_or("/")
+            .to_string()
+    } else {
+        cwd.clone()
+    };
     let prior_session_id = sess["acp_session_id"]
         .as_str()
         .filter(|p| !p.is_empty())
@@ -1197,7 +1215,7 @@ pub async fn ensure_session_with_cwd(
                 match handle
                     .request(
                         method,
-                        json!({"sessionId": prior, "cwd": cwd, "mcpServers": mcp_servers}),
+                        json!({"sessionId": prior, "cwd": agent_cwd, "mcpServers": mcp_servers}),
                     )
                     .await
                 {
@@ -1229,7 +1247,7 @@ pub async fn ensure_session_with_cwd(
             let new_sess = handle
                 .request(
                     "session/new",
-                    json!({"cwd": cwd, "mcpServers": mcp_servers}),
+                    json!({"cwd": agent_cwd, "mcpServers": mcp_servers}),
                 )
                 .await?;
             let id = new_sess["sessionId"].as_str().unwrap_or("").to_string();

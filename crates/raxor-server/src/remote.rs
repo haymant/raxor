@@ -73,78 +73,100 @@ async fn connect_ws(url: &str, tunnel_token: Option<&str>) -> anyhow::Result<Arc
 }
 
 async fn connect_http(url: &str, tunnel_token: Option<&str>) -> anyhow::Result<Arc<AcpHandle>> {
-    let client = reqwest::Client::builder().build()?;
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()?;
     let (tx, mut rx) = mpsc::channel::<String>(256);
     let handle = AcpHandle::new(tx);
     let url = url.to_string();
     let token = tunnel_token.map(|t| t.to_string());
     let reader = handle.clone();
+    // RAXOR ACP proxy sessions: initialize returns
+    // result._meta.raxorProxySessionId; later requests carry
+    // it as x-raxor-acp-session, agent->client responses go
+    // to {url}/respond. Each message POSTs concurrently:
+    // session/prompt streams SSE while permission/fs
+    // responses must flow back mid-stream — a sequential
+    // writer deadlocks (prompt waits for /respond, /respond
+    // waits for prompt stream to end).
+    let proxy_session: Arc<tokio::sync::Mutex<Option<String>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
     tokio::spawn(async move {
-        // RAXOR ACP proxy sessions: initialize returns
-        // result._meta.raxorProxySessionId; later requests
-        // must carry it as x-raxor-acp-session, and
-        // agent->client responses go to {url}/respond.
-        let mut proxy_session: Option<String> = None;
         while let Some(line) = rx.recv().await {
-            let parsed: Option<serde_json::Value> = serde_json::from_str(&line).ok();
-            let is_response = parsed
-                .as_ref()
-                .map(|v| v.get("method").is_none() && v.get("id").is_some())
-                .unwrap_or(false);
-            let post_url = if is_response && proxy_session.is_some() {
-                format!("{}/respond", url.trim_end_matches('/'))
-            } else {
-                url.clone()
-            };
-            let mut req = client
-                .post(&post_url)
-                .header("content-type", "application/json")
-                .header("accept", "text/event-stream, application/json")
-                .body(line);
-            if let Some(t) = &token {
-                req = req
-                    .header("authorization", format!("Bearer {t}"))
-                    .header("x-tunnel-authorization", format!("tunnel {t}"));
-            }
-            if let Some(sid) = &proxy_session {
-                req = req.header("x-raxor-acp-session", sid.clone());
-            }
-            match req.send().await {
-                Ok(mut resp) => {
-                    let mut buf = String::new();
-                    while let Ok(Some(chunk)) = resp.chunk().await {
-                        buf.push_str(&String::from_utf8_lossy(&chunk));
-                        while let Some(idx) = buf.find('\n') {
-                            let l: String = buf.drain(..=idx).collect();
-                            let l = l.trim().trim_start_matches("data:").trim();
-                            if !l.is_empty() {
-                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(l) {
-                                    if let Some(sid) =
-                                        v["result"]["_meta"]["raxorProxySessionId"].as_str()
-                                    {
-                                        proxy_session = Some(sid.to_string());
-                                    }
+            let client = client.clone();
+            let url = url.clone();
+            let token = token.clone();
+            let reader = reader.clone();
+            let proxy_session = proxy_session.clone();
+            tokio::spawn(async move {
+                let parsed: Option<serde_json::Value> = serde_json::from_str(&line).ok();
+                let is_response = parsed
+                    .as_ref()
+                    .map(|v| v.get("method").is_none() && v.get("id").is_some())
+                    .unwrap_or(false);
+                let sid = proxy_session.lock().await.clone();
+                let post_url = if is_response && sid.is_some() {
+                    format!("{}/respond", url.trim_end_matches('/'))
+                } else {
+                    url.clone()
+                };
+                let mut req = client
+                    .post(&post_url)
+                    .header("content-type", "application/json")
+                    .header("accept", "text/event-stream, application/json")
+                    .header("ngrok-skip-browser-warning", "1")
+                    .body(line);
+                if let Some(t) = &token {
+                    req = req
+                        .header("authorization", format!("Bearer {t}"))
+                        .header("x-tunnel-authorization", format!("tunnel {t}"));
+                }
+                if let Some(sid) = &sid {
+                    req = req.header("x-raxor-acp-session", sid.clone());
+                }
+                match req.send().await {
+                    Ok(mut resp) => {
+                        let status = resp.status();
+                        let mut buf = String::new();
+                        let mut saw_any = false;
+                        while let Ok(Some(chunk)) = resp.chunk().await {
+                            buf.push_str(&String::from_utf8_lossy(&chunk));
+                            while let Some(idx) = buf.find('\n') {
+                                let l: String = buf.drain(..=idx).collect();
+                                let l = l.trim().trim_start_matches("data:").trim();
+                                if !l.is_empty() {
+                                    saw_any = true;
+                                    capture_proxy_session(&proxy_session, l).await;
+                                    reader.ingest(l).await;
                                 }
-                                reader.ingest(l).await;
                             }
                         }
-                    }
-                    let rest = buf.trim().trim_start_matches("data:").trim();
-                    if !rest.is_empty() {
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest) {
-                            if let Some(sid) = v["result"]["_meta"]["raxorProxySessionId"].as_str()
-                            {
-                                proxy_session = Some(sid.to_string());
-                            }
+                        let rest = buf.trim().trim_start_matches("data:").trim();
+                        if !rest.is_empty() {
+                            saw_any = true;
+                            capture_proxy_session(&proxy_session, rest).await;
+                            reader.ingest(rest).await;
                         }
-                        reader.ingest(rest).await;
+                        if !status.is_success() || !saw_any {
+                            tracing::warn!(
+                                "remote-http ACP POST {post_url} -> {status}, body seen: {saw_any}"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("remote-http ACP request failed: {e}");
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("remote-http ACP request failed: {e}");
-                }
-            }
+            });
         }
     });
     Ok(handle)
+}
+
+async fn capture_proxy_session(slot: &Arc<tokio::sync::Mutex<Option<String>>>, line: &str) {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+        if let Some(sid) = v["result"]["_meta"]["raxorProxySessionId"].as_str() {
+            *slot.lock().await = Some(sid.to_string());
+        }
+    }
 }

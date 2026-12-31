@@ -140,3 +140,13 @@ prompt streamed, RUN_FINISHED success).
 > filesystem needs no remote HTTP ACP: use a local stdio
 > ACP profile. Otherwise the agent works on its own copy
 > and Explorer/editor will not see its changes.
+
+Remote cwd: session/new cwd must exist on the agent host.
+env_refs_json {"cwd":"/path/on/agent/host"} overrides;
+default "/" for remote transports (this server's workspace
+path made Copilot fail "Directory does not exist").
+Remote-HTTP client POSTs concurrently per message so
+/respond flows mid-prompt-stream (sequential writer
+deadlocked on permission requests). Verified e2e
+2026-12-31: RAXOR profile -> ngrok -> home RAXOR proxy ->
+Copilot CLI prompt RUN_FINISHED.

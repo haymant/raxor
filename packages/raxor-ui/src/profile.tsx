@@ -215,6 +215,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
   const [httpAgentName, setHttpAgentName] = useState("");
   const [httpAgentUrl, setHttpAgentUrl] = useState("");
   const [httpAgentKeyEnv, setHttpAgentKeyEnv] = useState("");
+  const [httpAgentCwd, setHttpAgentCwd] = useState("");
   const [localAgents, setLocalAgents] = useState<any[]>([]);
   const allAgents = [...agents, ...localAgents.filter(
     (a) => !agents.some((x) => x.id === a.id))];
@@ -232,9 +233,11 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
       body: JSON.stringify({
         id, name: httpAgentName.trim(), transport: "remote-http",
         endpoint_ref: httpAgentUrl.trim(),
-        env_refs_json: httpAgentKeyEnv.trim()
-          ? JSON.stringify({ api_key: `env:${httpAgentKeyEnv.trim()}` })
-          : "{}",
+        env_refs_json: JSON.stringify({
+          ...(httpAgentKeyEnv.trim()
+            ? { api_key: `env:${httpAgentKeyEnv.trim()}` } : {}),
+          ...(httpAgentCwd.trim() ? { cwd: httpAgentCwd.trim() } : {}),
+        }),
         enabled: 1,
       }),
     }).catch(() => null);
@@ -448,6 +451,9 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
         <input value={httpAgentKeyEnv} aria-label="HTTP ACP agent key env"
           placeholder="API key env var name on server, e.g. RAXOR_PROXY_KEY (optional)"
           onChange={(e) => setHttpAgentKeyEnv(e.target.value)} />
+        <input value={httpAgentCwd} aria-label="HTTP ACP agent remote cwd"
+          placeholder="Workspace path on agent host, e.g. /Users/you/git/project (default /)"
+          onChange={(e) => setHttpAgentCwd(e.target.value)} />
         <button type="button" className="btn"
           onClick={() => void addHttpAgent()}>
           Add HTTP ACP agent
