@@ -26,6 +26,28 @@ async fn main() -> anyhow::Result<()> {
             .copied()
             .filter(|p| args.iter().any(|a| a == &format!("--{p}")))
             .collect();
+        // --port N / --port=N: customise exposed port
+        // (overrides RAXOR_BIND/PORT; binds 0.0.0.0 so PaaS/
+        // tunnel/LAN clients can reach it).
+        for (i, a) in args.iter().enumerate() {
+            let port = a
+                .strip_prefix("--port=")
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    if a == "--port" {
+                        args.get(i + 1).cloned()
+                    } else {
+                        None
+                    }
+                });
+            if let Some(port) = port {
+                if port.parse::<u16>().is_ok() {
+                    std::env::set_var("RAXOR_BIND", format!("0.0.0.0:{port}"));
+                } else {
+                    eprintln!("ignoring invalid --port value: {port}");
+                }
+            }
+        }
         if args.iter().any(|a| a == "--proxy") || !selected.is_empty() {
             std::env::set_var("RAXOR_ACP_PROXY", "1");
             if !selected.is_empty() {

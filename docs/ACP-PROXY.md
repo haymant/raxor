@@ -10,7 +10,7 @@ apps with RAXOR API-key auth in front.
 ## Enable
 
 ```bash
-raxor-server --proxy                          # all presets + registered agents
+raxor-server --proxy --port 8787              # all presets + registered agents, custom port
 raxor-server --proxy --copilot --opencode     # only these presets
 # env equivalent: RAXOR_ACP_PROXY=1 RAXOR_PROXY_AGENTS=copilot,opencode
 ```
