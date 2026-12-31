@@ -16,7 +16,8 @@ export function withCsp(html: string): string {
 }
 export const THEME_VARS = ["--rx-bg","--rx-surface","--rx-text",
   "--rx-muted","--rx-border","--rx-accent","--rx-on-accent",
-  "--rx-danger"] as const;
+  "--rx-danger","--rx-header-bg","--rx-panel-bg",
+  "--rx-border-soft","--rx-card-border"] as const;
 export type McpTheme = "dark" | "light";
 export function currentTheme(): McpTheme {
   const t = document.documentElement.dataset.theme;
