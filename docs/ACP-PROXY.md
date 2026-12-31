@@ -117,3 +117,18 @@ curl -X POST .../acp/v1/copilot/respond \
   session/new → prompt SSE → end_turn). Copilot/OpenCode
   use the identical transport; their permission/fs requests
   surface on the stream for the client to answer.
+
+## Consuming HTTP ACP endpoints as profiles
+
+RAXOR is also an HTTP ACP client: Agent dialog -> ACP
+profile -> Add HTTP ACP agent (name, endpoint URL such as
+`https://<assigned>.ngrok-free.app/acp/v1/copilot`,
+optional key env var name). Stored as agent
+`transport=remote-http`, `endpoint_ref=<url>`,
+`env_refs_json={"api_key":"env:NAME"}`; key resolved from
+server env, never stored. The client captures
+`raxorProxySessionId` from initialize, sends
+`x-raxor-acp-session` afterwards, and routes
+agent->client responses to `{url}/respond`. Verified
+RAXOR->RAXOR (proxy fake agent consumed as profile,
+prompt streamed, RUN_FINISHED success).

@@ -1094,12 +1094,32 @@ pub async fn ensure_session_with_cwd(
             spawn_stdio(&command, &args, &cwd).await?
         }
         "remote-ws" | "remote-http" => {
-            let url = st
-                .cfg
-                .remote_acp_url
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("RAXOR_REMOTE_ACP_URL not configured"))?;
-            crate::remote::connect(&url, st.cfg.acp_tunnel_token.as_deref()).await?
+            // Per-agent HTTP ACP endpoint (e.g. another RAXOR's
+            // ACP proxy: https://host/acp/v1/copilot) wins over
+            // the global RAXOR_REMOTE_ACP_URL fallback.
+            let url = agent["endpoint_ref"]
+                .as_str()
+                .filter(|u| !u.is_empty())
+                .map(|u| u.to_string())
+                .or_else(|| st.cfg.remote_acp_url.clone())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "remote ACP agent has no endpoint_ref and RAXOR_REMOTE_ACP_URL not configured"
+                    )
+                })?;
+            // Key: env_refs_json {"api_key":"env:NAME"} resolved
+            // from server env; never stored. Falls back to
+            // ACP_TUNNEL_TOKEN.
+            let env_refs: Value = agent["env_refs_json"]
+                .as_str()
+                .and_then(|t| serde_json::from_str(t).ok())
+                .unwrap_or_else(|| agent["env_refs_json"].clone());
+            let key = env_refs["api_key"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("env:"))
+                .and_then(|name| std::env::var(name).ok())
+                .or_else(|| st.cfg.acp_tunnel_token.clone());
+            crate::remote::connect(&url, key.as_deref()).await?
         }
         other => anyhow::bail!("unknown ACP transport {other}"),
     };

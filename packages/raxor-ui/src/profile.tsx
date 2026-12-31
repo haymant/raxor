@@ -211,6 +211,43 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
   const [serverInfo, setServerInfo] = useState<any>(null);
   const [apiKeys, setApiKeys] = useState<any[] | null>(null);
   const [apiKeysForbidden, setApiKeysForbidden] = useState(false);
+  const [httpAgentName, setHttpAgentName] = useState("");
+  const [httpAgentUrl, setHttpAgentUrl] = useState("");
+  const [httpAgentKeyEnv, setHttpAgentKeyEnv] = useState("");
+  const [localAgents, setLocalAgents] = useState<any[]>([]);
+  const allAgents = [...agents, ...localAgents.filter(
+    (a) => !agents.some((x) => x.id === a.id))];
+
+  async function addHttpAgent() {
+    setError(""); setNotice("");
+    const id = httpAgentName.trim().toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    if (!id || !/^https?:\/\//.test(httpAgentUrl.trim())) {
+      setError("HTTP ACP agent needs a name and http(s) URL");
+      return;
+    }
+    const r = await rest("/agents", {
+      method: "POST",
+      body: JSON.stringify({
+        id, name: httpAgentName.trim(), transport: "remote-http",
+        endpoint_ref: httpAgentUrl.trim(),
+        env_refs_json: httpAgentKeyEnv.trim()
+          ? JSON.stringify({ api_key: `env:${httpAgentKeyEnv.trim()}` })
+          : null,
+        enabled: 1,
+      }),
+    }).catch(() => null);
+    if (!r?.ok) {
+      setError(`Add HTTP ACP agent failed (${r?.status ?? "network"})`);
+      return;
+    }
+    const created = await r.json().catch(() => ({ id }));
+    setLocalAgents((prev) => [...prev,
+      { id: created.id ?? id, name: httpAgentName.trim(),
+        transport: "remote-http" }]);
+    setAgentId(created.id ?? id);
+    setNotice(`HTTP ACP agent added: ${httpAgentUrl.trim()}`);
+  }
 
   const load = useCallback(async () => {
     void rest("/server-info").then(async (r) => {
@@ -468,20 +505,40 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
           <span>Agent</span>
           <select value={agentId} onChange={(e) => setAgentId(e.target.value)}
             aria-label="Profile agent">
-            {agents.map((a) => (
-              <option key={a.id} value={a.id}>{a.name ?? a.id}</option>
+            {allAgents.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name ?? a.id}{a.transport ? ` · ${a.transport}` : ""}
+              </option>
             ))}
-            {agentId && !agents.some((a) => a.id === agentId)
+            {agentId && !allAgents.some((a) => a.id === agentId)
               ? <option value={agentId}>{agentId}</option> : null}
           </select>
         </label>
       )}
       {executorKind === "acp" ? (
+      <>
+      <div className="field" data-slot="http-acp-agent-form">
+        <span>Add HTTP ACP agent (e.g. RAXOR ACP proxy endpoint)</span>
+        <input value={httpAgentName} aria-label="HTTP ACP agent name"
+          placeholder="Name, e.g. Copilot via ngrok"
+          onChange={(e) => setHttpAgentName(e.target.value)} />
+        <input value={httpAgentUrl} aria-label="HTTP ACP agent URL"
+          placeholder="https://<assigned>.ngrok-free.app/acp/v1/copilot"
+          onChange={(e) => setHttpAgentUrl(e.target.value)} />
+        <input value={httpAgentKeyEnv} aria-label="HTTP ACP agent key env"
+          placeholder="API key env var name on server, e.g. RAXOR_PROXY_KEY (optional)"
+          onChange={(e) => setHttpAgentKeyEnv(e.target.value)} />
+        <button type="button" className="btn"
+          onClick={() => void addHttpAgent()}>
+          Add HTTP ACP agent
+        </button>
+      </div>
       <label className="field">
         <span>Model id (blank = agent default)</span>
         <input value={modelId} onChange={(e) => setModelId(e.target.value)}
           aria-label="Profile model" placeholder="(agent default)" />
       </label>
+      </>
       ) : null}
       <label className="field">
         <span>Instructions</span>

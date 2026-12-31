@@ -80,9 +80,24 @@ async fn connect_http(url: &str, tunnel_token: Option<&str>) -> anyhow::Result<A
     let token = tunnel_token.map(|t| t.to_string());
     let reader = handle.clone();
     tokio::spawn(async move {
+        // RAXOR ACP proxy sessions: initialize returns
+        // result._meta.raxorProxySessionId; later requests
+        // must carry it as x-raxor-acp-session, and
+        // agent->client responses go to {url}/respond.
+        let mut proxy_session: Option<String> = None;
         while let Some(line) = rx.recv().await {
+            let parsed: Option<serde_json::Value> = serde_json::from_str(&line).ok();
+            let is_response = parsed
+                .as_ref()
+                .map(|v| v.get("method").is_none() && v.get("id").is_some())
+                .unwrap_or(false);
+            let post_url = if is_response && proxy_session.is_some() {
+                format!("{}/respond", url.trim_end_matches('/'))
+            } else {
+                url.clone()
+            };
             let mut req = client
-                .post(&url)
+                .post(&post_url)
                 .header("content-type", "application/json")
                 .header("accept", "text/event-stream, application/json")
                 .body(line);
@@ -90,6 +105,9 @@ async fn connect_http(url: &str, tunnel_token: Option<&str>) -> anyhow::Result<A
                 req = req
                     .header("authorization", format!("Bearer {t}"))
                     .header("x-tunnel-authorization", format!("tunnel {t}"));
+            }
+            if let Some(sid) = &proxy_session {
+                req = req.header("x-raxor-acp-session", sid.clone());
             }
             match req.send().await {
                 Ok(mut resp) => {
@@ -100,12 +118,25 @@ async fn connect_http(url: &str, tunnel_token: Option<&str>) -> anyhow::Result<A
                             let l: String = buf.drain(..=idx).collect();
                             let l = l.trim().trim_start_matches("data:").trim();
                             if !l.is_empty() {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(l) {
+                                    if let Some(sid) =
+                                        v["result"]["_meta"]["raxorProxySessionId"].as_str()
+                                    {
+                                        proxy_session = Some(sid.to_string());
+                                    }
+                                }
                                 reader.ingest(l).await;
                             }
                         }
                     }
                     let rest = buf.trim().trim_start_matches("data:").trim();
                     if !rest.is_empty() {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(rest) {
+                            if let Some(sid) = v["result"]["_meta"]["raxorProxySessionId"].as_str()
+                            {
+                                proxy_session = Some(sid.to_string());
+                            }
+                        }
                         reader.ingest(rest).await;
                     }
                 }
