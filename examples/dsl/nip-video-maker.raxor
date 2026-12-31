@@ -8,14 +8,14 @@ workflow nip_video_maker {
   param as_of: string = "2026-12-31";
   seq {
     step preflight = handler ai.raxor.nip.preflight() ensures exists(output.ok) effects [local_idempotent, fs.read];
-    step gather = handler ai.raxor.nip.gather_sources(as_of = params.as_of) ensures exists(output.sources) effects [pure];
+    step gather = handler ai.raxor.nip.gather_sources(as_of = params.as_of) ensures exists(output.sources) effects [external_non_idempotent, network, fs.read];
     step fetch = handler ai.raxor.nip.fetch_transcript() ensures exists(output.status) effects [external_non_idempotent, network, fs.write];
     step asr = handler ai.raxor.nip.asr() ensures exists(output.status) effects [local_idempotent, network, fs.write, gpu];
     step extract = handler ai.raxor.nip.extract_claims() ensures exists(output.claims) effects [pure];
-    step review = agent_task(profile_id = "default", instruction = "Verify claims against evidence spans; raise tier only with justification") requires exists(tokens.after_extract.claims) ensures output.tier == "tier2_llm" effects [external_non_idempotent];
+    step review = handler ai.raxor.nip.review_claims() requires exists(tokens.after_extract.claims) ensures exists(output.tier) effects [pure];
     step resolve = handler ai.raxor.nip.resolve_entities() ensures exists(output.entities) effects [pure];
     step thesis = handler ai.raxor.nip.thesis_gate() ensures exists(output.status) effects [pure];
-    step script = agent_task(profile_id = "default", instruction = "Write narration from reviewed cited claims only, preset tone/style") ensures exists(output.script_lines) effects [external_non_idempotent];
+    step script = handler ai.raxor.nip.make_script() ensures exists(output.script_lines) effects [pure];
     parallel {
       step beats = handler ai.raxor.nip.make_beats() effects [pure];
       step cover = handler ai.raxor.nip.make_cover() effects [local_idempotent, fs.write];
