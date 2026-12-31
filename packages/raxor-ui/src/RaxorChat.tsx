@@ -69,6 +69,7 @@ import {
 import { MarkdownCodeHighlighter } from "./highlight.js";
 import { ExplorerCard, SourceControlCard } from "./explorer.js";
 import { EditorCard } from "./editor.js";
+import { McpAppPanel } from "./mcpApp.js";
 import { TooltipHost } from "./tooltip.js";
 import { AssistantMarkdown } from "./math.js";
 import { EffectsLeasesPanel, RunInspector } from "./ops.js";
@@ -3492,6 +3493,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "artifacts", title: "Artifacts", icon: <Paperclip size={15} />, w: 400, h: 380 },
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
     { id: "ops", title: "Effects & leases", icon: <Wrench size={15} />, w: 460, h: 520 },
+    { id: "mcpapp", title: "MCP App", icon: <Blocks size={15} />, w: 720, h: 640 },
     { id: "prompts", title: "Prompt library", icon: <BookMarked size={15} />, w: 440, h: 560 },
     { id: "approvals", title: "Approvals queue",
       icon: (<span className="rx-badge-wrap"><Inbox size={15} />
@@ -3903,6 +3905,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     ) : notConnected,
     ops: status === "connected"
       ? <EffectsLeasesPanel rest={rest} /> : notConnected,
+    mcpapp: status === "connected"
+      ? <McpAppPanel rest={rest} /> : notConnected,
     prompts: status === "connected" ? (
       <SavedPromptsPanel rest={rest}
         onInsert={(p) => { insertSavedPrompt(p); closeDialog("prompts"); }}
@@ -4190,6 +4194,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
               dialogAction("improve"), dialogAction("packages"),
               dialogAction("marketplace"), dialogAction("services"),
               dialogAction("prompts"), dialogAction("artifacts"),
+              dialogAction("mcpapp"),
             ].filter(Boolean) as any },
             { label: "View", actions: [{
               id: "theme", label: "Toggle theme",

@@ -14,6 +14,7 @@ pub mod handler_registry;
 pub mod llm;
 pub mod llm_tools;
 pub mod marketplace;
+pub mod mcp_apps;
 pub mod openapi;
 pub mod packages;
 pub mod r3;
@@ -215,6 +216,12 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/frontend-tool-calls/{id}/result",
             post(frontend_mcp::post_call_result),
+        )
+        .route("/api/v1/mcp-apps", get(mcp_apps::list_apps))
+        .route("/api/v1/mcp-apps/{id}/ui", get(mcp_apps::app_ui))
+        .route(
+            "/api/v1/mcp-apps/{id}/tools/call",
+            post(mcp_apps::app_tool_call),
         )
         .route("/api/v1/health", get(routes::health))
         .route("/api/v1/server-info", get(routes::server_info))
