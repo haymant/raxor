@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// adapters via npx.
 pub const PRESETS: &[(&str, &str, &[&str])] = &[
     // Free-quota CLIs first: OpenCode free models, Copilot
-    // Free, Qwen Code / Kimi / Kilo / Cline free tiers,
+    // Free, Kimi / Kilo / Cline free tiers (Qwen = BYOK/local),
     // Goose + Vibe via free provider tiers.
     ("opencode", "opencode", &["acp"]),
     ("copilot", "copilot", &["--acp", "--stdio"]),

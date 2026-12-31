@@ -22,7 +22,7 @@ ACP stdio automatically — never start ACP yourself):
 |---|---|---|
 | `--opencode` | OpenCode | `opencode acp` |
 | `--copilot` | GitHub Copilot CLI | `copilot --acp --stdio` |
-| `--qwen` | Qwen Code (free quota) | `qwen --acp` |
+| `--qwen` | Qwen Code (BYOK/local; free OAuth ended 2026-04) | `qwen --acp` |
 | `--kimi` | Kimi Code CLI (free tier) | `kimi acp` |
 | `--kilo` | Kilo Code CLI (free models) | `npx -y @kilocode/cli acp` |
 | `--cline` | Cline CLI (free models) | `cline --acp` |
