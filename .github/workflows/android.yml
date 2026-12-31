@@ -103,7 +103,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          config='{"bundle":{"externalBin":[]},"build":{"beforeBuildCommand":"pnpm --filter @raxor/ui-app build"}}'
+          config='{"bundle":{"externalBin":[]},"build":{"beforeBuildCommand":"pnpm --dir ../.. --filter @raxor.ai/react build && pnpm --dir ../.. --filter @raxor.ai/ui build && pnpm --dir ../.. --filter @raxor/ui-app build"}}'
           VITE_RAXOR_SERVER="${{ github.event.inputs.server_url }}" pnpm exec tauri android build --apk --split-per-abi --config "$config"
       - name: Sign the APKs (disposable CI key)
         shell: bash
