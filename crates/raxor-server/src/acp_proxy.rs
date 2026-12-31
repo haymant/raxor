@@ -157,8 +157,11 @@ pub async fn acp_proxy(
     State(st): State<AppState>,
     Path(agent_id): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<Value>,
+    body: axum::body::Bytes,
 ) -> Response {
+    // Parse manually: curl -d defaults to form content-type;
+    // don't reject JSON bodies over a missing header.
+    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if !proxy_enabled() {
         return (
             StatusCode::NOT_FOUND,
@@ -275,8 +278,9 @@ pub async fn acp_proxy(
 pub async fn acp_proxy_respond(
     Path(_agent_id): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<Value>,
+    body: axum::body::Bytes,
 ) -> Response {
+    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let Some(sid) = session_id_from(&headers, &req) else {
         return (
             StatusCode::BAD_REQUEST,
