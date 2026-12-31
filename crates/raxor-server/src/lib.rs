@@ -1,5 +1,6 @@
 //! raxor-server: authoritative backend + ACP client + AG-UI bridge.
 pub mod acp_executor;
+pub mod acp_proxy;
 pub mod auth;
 pub mod autonomous;
 pub mod bridge;
@@ -191,6 +192,16 @@ pub fn router(state: AppState) -> Router {
     let cors = cors_layer(state.cfg.public_origin.as_deref());
     Router::new()
         .route("/ag-ui", post(bridge::ag_ui))
+        // ACP proxy mode: other apps reach registered ACP
+        // agents over HTTP JSON-RPC + SSE (docs/ACP-PROXY.md).
+        .route(
+            "/acp/v1/{agent_id}",
+            post(acp_proxy::acp_proxy).delete(acp_proxy::acp_proxy_close),
+        )
+        .route(
+            "/acp/v1/{agent_id}/respond",
+            post(acp_proxy::acp_proxy_respond),
+        )
         .route("/internal/continue", post(bridge::internal_continue))
         // C2 frontend-tools MCP bridge: subprocess endpoints are
         // token-authenticated in-handler (auth middleware exempts

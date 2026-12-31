@@ -1,0 +1,90 @@
+# ACP proxy mode
+
+RAXOR as an ACP gateway: OpenCode/Copilot only speak ACP
+over stdio, so other apps cannot reach them over HTTP.
+RAXOR already spawns those agents and speaks ndJSON
+JSON-RPC to them; the proxy is a thin HTTP transport over
+that handle, exposing every registered ACP agent to other
+apps with RAXOR API-key auth in front.
+
+## Endpoints
+
+All requests need `Authorization: Bearer <raxor-api-key>`
+(`run` scope). `{agent_id}` is a registered agent id
+(`fake`, `copilot`, `opencode`, or your own).
+
+### Initialize (spawns the agent)
+
+```bash
+curl -X POST https://raxor.example.com/acp/v1/copilot \
+  -H "Authorization: Bearer $RAXOR_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize",
+       "params":{"protocolVersion":1,"clientCapabilities":{},
+                 "clientInfo":{"name":"my-app","version":"1"}}}'
+# -> {"jsonrpc":"2.0","id":1,"result":{...agent capabilities...,
+#     "_meta":{"raxorProxySessionId":"<id>"}}}
+```
+
+Keep `raxorProxySessionId`; send it as header
+`x-raxor-acp-session: <id>` on every later request (or
+`params._meta.raxorProxySessionId`).
+
+### Session + prompt (SSE stream)
+
+```bash
+# session/new (plain JSON-RPC request/response)
+curl -X POST .../acp/v1/copilot -H "x-raxor-acp-session: $SID" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"session/new",
+       "params":{"cwd":"/abs/workspace","mcpServers":[]}}'
+
+# session/prompt -> text/event-stream of JSON-RPC messages:
+# session/update notifications, agent->client requests
+# (session/request_permission, fs/*, terminal/*), then the
+# final response {"id":3,"result":{"stopReason":"end_turn"}}
+curl -N -X POST .../acp/v1/copilot -H "x-raxor-acp-session: $SID" \
+  -d '{"jsonrpc":"2.0","id":3,"method":"session/prompt",
+       "params":{"sessionId":"<acp-session-id>",
+                 "prompt":[{"type":"text","text":"hello"}]}}'
+```
+
+### Answer agent→client requests
+
+When the stream carries a request with an `id`
+(permission, fs, terminal), answer it:
+
+```bash
+curl -X POST .../acp/v1/copilot/respond \
+  -H "x-raxor-acp-session: $SID" \
+  -d '{"id":<request-id>,"result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}'
+# or {"id":<request-id>,"error":{"code":-32601,"message":"..."}}
+```
+
+### Cancel / close
+
+- `session/cancel` as a notification (no `id`) → `202`.
+- `DELETE /acp/v1/{agent_id}` with the session header
+  drops the proxy session; agent stdin closes.
+- Any other ACP method (`session/load`, `session/resume`,
+  `session/set_mode`, `session/set_config_option`,
+  `authenticate`, …) forwards as plain request/response.
+
+## Semantics / limits (v1)
+
+- One agent process per proxy session, spawned at
+  `initialize` with cwd = RAXOR lake dir; `session/new`
+  `cwd` is the agent session cwd as usual.
+- Proxy sessions are in-process only: no persistence as
+  RAXOR conversations, no survival across server restart
+  (`proxy session not found` → re-`initialize`). The
+  proxied app owns its session state; RAXOR owns process
+  lifecycle, auth, transport.
+- Multi-agent = multiple endpoints/sessions:
+  `/acp/v1/copilot`, `/acp/v1/opencode`, … concurrently.
+- Expose publicly only behind your API key + TLS (PaaS
+  domain or Cloudflare Tunnel + Access). Anyone with the
+  key can drive the agent with its full tool access.
+- Verified with the fake ACP agent (initialize →
+  session/new → prompt SSE → end_turn). Copilot/OpenCode
+  use the identical transport; their permission/fs requests
+  surface on the stream for the client to answer.
