@@ -132,3 +132,11 @@ server env, never stored. The client captures
 agent->client responses to `{url}/respond`. Verified
 RAXOR->RAXOR (proxy fake agent consumed as profile,
 prompt streamed, RUN_FINISHED success).
+
+> Workspace caveat: the ACP agent edits files where it
+> runs. Remote HTTP ACP depends on the RAXOR server and
+> the ACP services sharing the same workspace, typically
+> a shared storage volume both mount. Same host + same
+> filesystem needs no remote HTTP ACP: use a local stdio
+> ACP profile. Otherwise the agent works on its own copy
+> and Explorer/editor will not see its changes.
