@@ -13,6 +13,26 @@ async fn main() -> anyhow::Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    // ACP proxy mode flags: --proxy enables the gateway;
+    // --opencode/--copilot/--gemini/--qwen/--claude/--codex
+    // select preset CLIs to proxy (none = all presets whose
+    // CLI is on PATH). RAXOR spawns their ACP stdio itself;
+    // users only install + log in to the CLI.
+    {
+        let args: Vec<String> = std::env::args().collect();
+        let presets = ["opencode", "copilot", "gemini", "qwen", "claude", "codex"];
+        let selected: Vec<&str> = presets
+            .iter()
+            .copied()
+            .filter(|p| args.iter().any(|a| a == &format!("--{p}")))
+            .collect();
+        if args.iter().any(|a| a == "--proxy") || !selected.is_empty() {
+            std::env::set_var("RAXOR_ACP_PROXY", "1");
+            if !selected.is_empty() {
+                std::env::set_var("RAXOR_PROXY_AGENTS", selected.join(","));
+            }
+        }
+    }
     let cfg = Config::from_env();
     match std::env::args().nth(1).as_deref() {
         Some("migrate") => {

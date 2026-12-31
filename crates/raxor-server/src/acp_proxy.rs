@@ -44,6 +44,41 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Preset ACP CLIs: (agent_id, command, args). RAXOR spawns
+/// the ACP stdio process itself; the user only installs the
+/// CLI and logs in once. claude/codex use the Zed ACP
+/// adapters via npx.
+pub const PRESETS: &[(&str, &str, &[&str])] = &[
+    ("opencode", "opencode", &["acp"]),
+    ("copilot", "copilot", &["--acp", "--stdio"]),
+    ("gemini", "gemini", &["--acp"]),
+    ("qwen", "qwen", &["--acp"]),
+    ("claude", "npx", &["-y", "@zed-industries/claude-code-acp"]),
+    ("codex", "npx", &["-y", "@zed-industries/codex-acp"]),
+];
+
+pub fn proxy_enabled() -> bool {
+    matches!(
+        std::env::var("RAXOR_ACP_PROXY").as_deref(),
+        Ok("1") | Ok("true")
+    )
+}
+
+/// Selected preset ids; empty env = all presets.
+pub fn proxy_agents() -> Vec<String> {
+    std::env::var("RAXOR_PROXY_AGENTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn agent_allowed(agent_id: &str) -> bool {
+    let selected = proxy_agents();
+    selected.is_empty() || selected.iter().any(|a| a == agent_id)
+}
+
 fn sessions() -> &'static Mutex<HashMap<String, Arc<AcpHandle>>> {
     static SESSIONS: OnceLock<Mutex<HashMap<String, Arc<AcpHandle>>>> = OnceLock::new();
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -70,6 +105,21 @@ fn lookup(id: &str) -> Option<Arc<AcpHandle>> {
 }
 
 async fn spawn_for_agent(st: &AppState, agent_id: &str) -> anyhow::Result<Arc<AcpHandle>> {
+    if !agent_allowed(agent_id) {
+        anyhow::bail!(
+            "agent {agent_id} not selected for proxy (RAXOR_PROXY_AGENTS / --{agent_id} flag)"
+        );
+    }
+    // Preset CLI: spawn directly, no DB row needed.
+    if let Some((_, command, args)) = PRESETS.iter().find(|(id, _, _)| *id == agent_id) {
+        let cwd = crate::config::Config::absolutize(&st.cfg.lake_dir)
+            .to_string_lossy()
+            .to_string();
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        return spawn_stdio(command, &args, &cwd).await.map_err(|e| {
+            anyhow::anyhow!("{e} — install the {agent_id} CLI and log in once; RAXOR starts its ACP automatically")
+        });
+    }
     let row = fetch_one(
         &st.pool,
         "SELECT command, args_json, enabled FROM agents WHERE id = ?",
@@ -97,6 +147,13 @@ pub async fn acp_proxy(
     headers: HeaderMap,
     Json(req): Json<Value>,
 ) -> Response {
+    if !proxy_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "ACP proxy mode disabled; start raxor-server with --proxy (optionally --opencode/--copilot/--gemini/--qwen/--claude/--codex)"})),
+        )
+            .into_response();
+    }
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req["method"].as_str().unwrap_or_default().to_string();
     let mut params = req.get("params").cloned().unwrap_or_else(|| json!({}));

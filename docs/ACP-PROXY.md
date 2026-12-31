@@ -7,6 +7,28 @@ JSON-RPC to them; the proxy is a thin HTTP transport over
 that handle, exposing every registered ACP agent to other
 apps with RAXOR API-key auth in front.
 
+## Enable
+
+```bash
+raxor-server --proxy                          # all presets + registered agents
+raxor-server --proxy --copilot --opencode     # only these presets
+# env equivalent: RAXOR_ACP_PROXY=1 RAXOR_PROXY_AGENTS=copilot,opencode
+```
+
+Preset CLIs (install + log in once; RAXOR starts their
+ACP stdio automatically — never start ACP yourself):
+
+| Flag | CLI | RAXOR spawns |
+|---|---|---|
+| `--opencode` | OpenCode | `opencode acp` |
+| `--copilot` | GitHub Copilot CLI | `copilot --acp --stdio` |
+| `--gemini` | Gemini CLI | `gemini --acp` |
+| `--qwen` | Qwen Code | `qwen --acp` |
+| `--claude` | Claude Code (Zed adapter) | `npx -y @zed-industries/claude-code-acp` |
+| `--codex` | Codex (Zed adapter) | `npx -y @zed-industries/codex-acp` |
+
+Without `--proxy`, `/acp/v1/*` returns 404.
+
 ## Endpoints
 
 All requests need `Authorization: Bearer <raxor-api-key>`
