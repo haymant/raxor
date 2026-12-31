@@ -3951,6 +3951,19 @@ async fn execute_handler(
                                 .iter()
                                 .find(|h| h.pin.as_ref() == transition.handler_pin.as_ref())
                             {
+                                // Registered script handler: observed class
+                                // is its declared spec, not the conservative
+                                // unknown-handler default.
+                                observed[0] = match h.spec.effect_class {
+                                    raxor_workflow::template::EffectClass::Pure => "pure",
+                                    raxor_workflow::template::EffectClass::LocalIdempotent => {
+                                        "local_idempotent"
+                                    }
+                                    raxor_workflow::template::EffectClass::ExternalNonIdempotent => {
+                                        "external_non_idempotent"
+                                    }
+                                }
+                                .to_string();
                                 if h.network {
                                     observed.push("network".into());
                                 }
