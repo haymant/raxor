@@ -2379,6 +2379,14 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
                     {profileIcon(p)} {p.name ?? p.id}
                   </option>
                 ))}
+                {(ctx.agents ?? [])
+                  .filter((a: any) => !ctx.profiles.some(
+                    (p) => p.agent_id === a.id))
+                  .map((a: any) => (
+                    <option key={`agent:${a.id}`} value={`agent:${a.id}`}>
+                      {a.name ?? a.id} · {a.transport ?? "stdio"} (new profile)
+                    </option>
+                  ))}
               </select>
             </span>
             {ctx.profileId === "auto" ? (
@@ -3782,6 +3790,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       <ProfilePolicyPanel rest={rest} profileId={profileId} agents={agents}
         profiles={profiles}
         onSelectProfile={(id) => void selectProfile(id)}
+        onAgentAdded={(agent) => setAgents((as) =>
+          as.some((a) => a.id === agent.id) ? as : [...as, agent])}
         onProfileSaved={(saved) => setProfiles((ps) =>
           ps.some((p) => p.id === saved.id)
             ? ps.map((p) => p.id === saved.id ? { ...p, ...saved } : p)

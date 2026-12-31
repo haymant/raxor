@@ -176,7 +176,7 @@ export function executorSaveFields(input: {
 }
 
 export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
-  onSelectProfile, onProfileSaved }: {
+  onSelectProfile, onProfileSaved, onAgentAdded }: {
   rest: RestFn;
   profileId: string;
   agents: { id: string; name?: string; transport?: string }[];
@@ -184,6 +184,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
   profiles?: any[];
   onSelectProfile?: (profileId: string) => void;
   onProfileSaved?: (profile: any) => void;
+  onAgentAdded?: (agent: any) => void;
 }) {
   const [profile, setProfile] = useState<any>(null);
   const [policies, setPolicies] = useState<any[]>([]);
@@ -233,7 +234,7 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
         endpoint_ref: httpAgentUrl.trim(),
         env_refs_json: httpAgentKeyEnv.trim()
           ? JSON.stringify({ api_key: `env:${httpAgentKeyEnv.trim()}` })
-          : null,
+          : "{}",
         enabled: 1,
       }),
     }).catch(() => null);
@@ -247,7 +248,10 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
         transport: "remote-http" }]);
     setAgentId(created.id ?? id);
     setExecutorKind("acp");
-    setNotice(`HTTP ACP agent added: ${httpAgentUrl.trim()}`);
+    onAgentAdded?.({ id: created.id ?? id,
+      name: httpAgentName.trim(), transport: "remote-http",
+      endpoint_ref: httpAgentUrl.trim() });
+    setNotice(`HTTP ACP agent added: ${httpAgentUrl.trim()} — save profile to use it, or pick it in the composer Profile pill`);
   }
 
   const load = useCallback(async () => {
