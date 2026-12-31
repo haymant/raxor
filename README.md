@@ -10,6 +10,7 @@ Coding agents: read `AGENTS.md` first. Evidence-based RSI
 (coordinator, stall detection, learning from episodes) is central
 architecture — see `docs/RSI-COORDINATOR.md`.
 To verify features by hand with the fake agent, see `docs/VERIFY.md`.
+**Setup (zero-effort local → Docker/PaaS/Vercel → Android): `docs/SETUP.md`.**
 
 ## Quick start (local)
 
