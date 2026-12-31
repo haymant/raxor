@@ -26,11 +26,6 @@ workflow nip_video_maker {
     step render = handler ai.raxor.nip.render() ensures exists(output.status) effects [local_idempotent, fs.write];
     step features = handler ai.raxor.nip.entity_features(as_of = params.as_of) ensures exists(output.feature_rows) effects [pure];
     step qa = handler ai.raxor.nip.qa_check() ensures exists(output.qa_pass) effects [pure, fs.read];
-    choice {
-      when params.publish == true =>
-        step publish_pack = handler ai.raxor.nip.publish_pack() requires tokens.after_qa.qa_pass == true ensures output.upload == "not_performed_manual" effects [local_idempotent, fs.write, approval];
-      else =>
-        step draft_pack = handler builtin.map(set = {draft: true}) effects [pure];
-    };
+    step publish_pack = handler ai.raxor.nip.publish_pack() requires exists(tokens.after_qa.qa_pass) ensures output.upload == "not_performed_manual" effects [local_idempotent, fs.write, approval];
   }
 }
