@@ -272,3 +272,110 @@ mod tests {
         assert!(!analysis.is_stalled());
     }
 }
+
+/// Quota/limit cooldowns (coordinator): when a profile's
+/// agent/provider returns a quota or rate-limit error, Auto
+/// routing excludes it until the cooldown expires and
+/// switches to another ACP/LLM profile. In-process state:
+/// quota windows are provider-side, restart re-learns on
+/// next error.
+fn quota_cooldowns(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, String)>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, String)>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn is_quota_error(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    [
+        "quota",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "429",
+        "too many requests",
+        "usage limit",
+        "limit reached",
+        "limit exceeded",
+        "credits exhausted",
+        "insufficient credits",
+        "billing",
+        "weekly limit",
+        "daily limit",
+        "monthly limit",
+        "ai credits",
+        "premium requests",
+    ]
+    .iter()
+    .any(|c| t.contains(c))
+}
+
+fn cooldown_secs(text: &str) -> u64 {
+    let t = text.to_ascii_lowercase();
+    if t.contains("weekly") || t.contains("week") {
+        7 * 24 * 3600
+    } else if t.contains("daily") || t.contains("per day") || t.contains("tomorrow") {
+        24 * 3600
+    } else if t.contains("monthly") || t.contains("month") {
+        30 * 24 * 3600
+    } else {
+        3600
+    }
+}
+
+pub fn record_quota_cooldown(profile_id: &str, error: &str) -> u64 {
+    let secs = cooldown_secs(error);
+    quota_cooldowns().lock().unwrap().insert(
+        profile_id.to_string(),
+        (
+            std::time::Instant::now() + std::time::Duration::from_secs(secs),
+            error.chars().take(200).collect(),
+        ),
+    );
+    secs
+}
+
+pub fn cooled_profiles() -> Vec<String> {
+    let now = std::time::Instant::now();
+    let mut map = quota_cooldowns().lock().unwrap();
+    map.retain(|_, (until, _)| *until > now);
+    map.keys().cloned().collect()
+}
+
+/// If `error` is a quota/limit error for the run's profile,
+/// record its cooldown and return a user-facing notice.
+pub async fn quota_notice_for_run(st: &AppState, run_id: &str, error: &str) -> Option<String> {
+    if !is_quota_error(error) {
+        return None;
+    }
+    let row = crate::db::fetch_one(
+        &st.pool,
+        "SELECT profile_id FROM runs WHERE id=?",
+        &[json!(run_id)],
+    )
+    .await
+    .ok()??;
+    let profile_id = row["profile_id"].as_str()?.to_string();
+    let secs = record_quota_cooldown(&profile_id, error);
+    Some(format!(
+        "Quota/limit error on profile {profile_id}: coordinator cooled it down for {}h. \
+         In Auto mode the next prompt/Continue switches to another profile automatically.",
+        secs / 3600
+    ))
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+    #[test]
+    fn quota_detection_and_cooldown() {
+        assert!(is_quota_error("429 Too Many Requests: rate limit"));
+        assert!(is_quota_error("Weekly usage limit reached"));
+        assert!(is_quota_error("AI credits exhausted"));
+        assert!(!is_quota_error("file not found"));
+        record_quota_cooldown("copilot-test", "weekly limit reached");
+        assert!(cooled_profiles().contains(&"copilot-test".to_string()));
+    }
+}

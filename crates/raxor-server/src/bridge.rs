@@ -3766,8 +3766,14 @@ async fn drive_prompt(
                 &[json!(now_rfc3339()), json!(run_id)],
             )
             .await;
+            let mut message = humanize_acp_error(&e.to_string());
+            if let Some(notice) =
+                crate::rsi::quota_notice_for_run(&st, &run_id, &e.to_string()).await
+            {
+                message = format!("{message}\n{notice}");
+            }
             emitter
-                .emit(json!({"type":"RUN_ERROR","message":humanize_acp_error(&e.to_string()),"code":"acp_error"}))
+                .emit(json!({"type":"RUN_ERROR","message":message,"code":"acp_error"}))
                 .await;
         }
         None => {
@@ -5651,6 +5657,12 @@ async fn finish_llm_run(
         .await;
     match error {
         Some((message, code)) => {
+            let mut message = message;
+            if let Some(notice) =
+                crate::rsi::quota_notice_for_run(st, run_id, &message.clone()).await
+            {
+                message = format!("{message}\n{notice}");
+            }
             emitter
                 .emit(json!({"type":"RUN_ERROR","message":message,"code":code}))
                 .await;
@@ -7357,7 +7369,23 @@ async fn resolve_auto_profile(
     if reason.is_empty() {
         reason = format!("auto: {phase} task");
     }
-    let chosen_id = route_profile(&profiles, phase, min_strength)?;
+    // Quota cooldowns: exclude profiles whose agent/provider
+    // returned quota/limit errors; switch to another ACP/LLM.
+    let cooled = crate::rsi::cooled_profiles();
+    let available: Vec<Value> = profiles
+        .iter()
+        .filter(|p| !cooled.contains(&p["id"].as_str().unwrap_or("").to_string()))
+        .cloned()
+        .collect();
+    let pool = if available.is_empty() {
+        &profiles
+    } else {
+        if !cooled.is_empty() {
+            reason = format!("{reason}; quota-cooled excluded: {}", cooled.join(", "));
+        }
+        &available
+    };
+    let chosen_id = route_profile(pool, phase, min_strength)?;
     let profile = profiles
         .into_iter()
         .find(|p| p["id"].as_str() == Some(chosen_id.as_str()))?;

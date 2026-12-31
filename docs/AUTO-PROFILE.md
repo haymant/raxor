@@ -40,3 +40,22 @@ Model-based classification (heuristic cues first, like Auto
 dispatch), cost budgets, per-profile rate limits, automatic
 retry of the failed task itself (escalation applies to the
 next prompt / Continue).
+
+## Quota/limit auto-switch (2026-12-31)
+
+When an ACP or direct-LLM profile returns a quota/limit
+error (429, rate limit, weekly/daily/monthly limit, AI
+credits exhausted, billing, …), the RSI coordinator
+records a cooldown for that profile (1h default, 24h
+daily, 7d weekly, 30d monthly, parsed from the error
+text) and Auto routing excludes cooled profiles,
+switching to another ACP/LLM profile on the next
+prompt/Continue. The RUN_ERROR carries a notice naming
+the cooled profile and duration; routing reason logs
+`quota-cooled excluded: …`. If every profile is cooled,
+Auto falls back to the full pool. Manual profile
+selection is never overridden. Cooldowns are in-process
+(provider-side windows; restart re-learns on next error).
+Same-run transparent retry is not done: the failed run
+settles with its partial progress, Continue resumes on
+the switched profile with seeded history.
