@@ -228,6 +228,10 @@ export function ProfilePolicyPanel({ rest, profileId, agents, profiles,
       setError("HTTP ACP agent needs a name and http(s) URL");
       return;
     }
+    if (!/\/acp\/v1\/[^/]+\/?$/.test(httpAgentUrl.trim())) {
+      setError("URL must be the full ACP endpoint, e.g. https://<host>/acp/v1/copilot — host root alone will time out");
+      return;
+    }
     const r = await rest("/agents", {
       method: "POST",
       body: JSON.stringify({

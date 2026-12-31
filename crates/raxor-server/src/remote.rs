@@ -100,6 +100,7 @@ async fn connect_http(url: &str, tunnel_token: Option<&str>) -> anyhow::Result<A
             let proxy_session = proxy_session.clone();
             tokio::spawn(async move {
                 let parsed: Option<serde_json::Value> = serde_json::from_str(&line).ok();
+                let request_id = parsed.as_ref().and_then(|v| v.get("id").cloned());
                 let is_response = parsed
                     .as_ref()
                     .map(|v| v.get("method").is_none() && v.get("id").is_some())
@@ -151,6 +152,17 @@ async fn connect_http(url: &str, tunnel_token: Option<&str>) -> anyhow::Result<A
                             tracing::warn!(
                                 "remote-http ACP POST {post_url} -> {status}, body seen: {saw_any}"
                             );
+                            // Surface as JSON-RPC error instead of
+                            // hanging until timeout (e.g. endpoint
+                            // missing /acp/v1/<agent> path, 401).
+                            if let Some(id) = request_id {
+                                let err = serde_json::json!({
+                                    "jsonrpc": "2.0", "id": id,
+                                    "error": {"code": -32000, "message":
+                                        format!("remote ACP endpoint {post_url} returned {status}; check URL ends /acp/v1/<agent> and API key env is set")}
+                                });
+                                reader.ingest(&err.to_string()).await;
+                            }
                         }
                     }
                     Err(e) => {
