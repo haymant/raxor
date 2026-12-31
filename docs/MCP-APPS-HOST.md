@@ -60,6 +60,18 @@ Secure Vault, never in the iframe.
 - Bridge: parent verifies `event.source` is the iframe, method
   `tools/call`, confirm-if-mutating, POSTs REST, replies
   `{jsonrpc,id,result:{structuredContent,content}}` or error.
+## Theme bridge (dark/light consistent UX)
+
+- Host theme = `documentElement[data-theme]` (`--rx-*` tokens,
+  styles.css). Initial iframe paint: host injects `data-theme` on
+  app `<html>` + `--rx-*` var snapshot + `color-scheme` into srcdoc.
+- Live toggle: host MutationObserver posts
+  `{type:"raxor:theme",theme:"dark"|"light",vars:{"--rx-bg":…}}`
+  to iframe; app applies without reload. Vars are sanitised
+  (`--rx-*` names, no markup) both sides.
+- App contract: use `var(--rx-bg)` etc with own fallbacks,
+  `:root[data-theme="dark"]` overrides, `prefers-color-scheme`
+  fallback standalone. Reference: raxor-nip-app dashboard.
 - Text fallback: if no UI resource / app down, banner + tool list
   names; chat/tool use unaffected.
 

@@ -14,6 +14,40 @@ export function withCsp(html: string): string {
     ? html.replace("<head>", `<head>${meta}`)
     : meta + html;
 }
+export const THEME_VARS = ["--rx-bg","--rx-surface","--rx-text",
+  "--rx-muted","--rx-border","--rx-accent","--rx-on-accent",
+  "--rx-danger"] as const;
+export type McpTheme = "dark" | "light";
+export function currentTheme(): McpTheme {
+  const t = document.documentElement.dataset.theme;
+  if (t === "dark" || t === "light") return t;
+  return matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark" : "light";
+}
+export function themeVars(): Record<string,string> {
+  const cs = getComputedStyle(document.documentElement);
+  const vars: Record<string,string> = {};
+  for (const v of THEME_VARS) {
+    const val = cs.getPropertyValue(v).trim();
+    if (val) vars[v] = val;
+  }
+  return vars;
+}
+/** Initial theme injection: data-theme on <html> + --rx-* snapshot
+ *  so first paint matches host; live toggles via postMessage
+ *  {type:"raxor:theme",theme,vars} (no iframe reload). */
+export function withTheme(html: string, theme: McpTheme,
+    vars: Record<string,string>): string {
+  const css = Object.entries(vars)
+    .filter(([k,v]) => /^--rx-[a-z-]+$/.test(k) && !/[<>{}]/.test(v))
+    .map(([k,v]) => `${k}:${v}`).join(";");
+  const style = `<style>:root{${css};color-scheme:${theme}}</style>`;
+  let out = html.replace(/<html([^>]*)>/i,
+    (_m, attrs) => `<html${attrs.replace(/\sdata-theme="[^"]*"/,"")} data-theme="${theme}">`);
+  if (!out.includes("data-theme=")) out = style + out;
+  return out.includes("<head>")
+    ? out.replace("<head>", `<head>${style}`) : style + out;
+}
 export function isMutatingName(name: string): boolean {
   return !/^(list_|get_|status|search_|read_)/.test(name);
 }
@@ -50,7 +84,7 @@ export function McpAppPanel({ rest }: { rest: RestFn }) {
       const b = await r.json().catch(() => null);
       if (!r.ok) throw new Error(b?.error ?? `ui ${r.status}`);
       setTools(b.tools ?? []);
-      setHtml(withCsp(b.html ?? ""));
+      setHtml(withTheme(withCsp(b.html ?? ""), currentTheme(), themeVars()));
     } catch (e: any) { setError(String(e?.message ?? e)); }
   }, [rest, appId, nonce]);
   useEffect(() => { void loadUi(); }, [loadUi]);
@@ -89,6 +123,18 @@ export function McpAppPanel({ rest }: { rest: RestFn }) {
     return () => window.removeEventListener("message", onMsg);
   }, [rest]);
 
+  const sendTheme = useCallback(() => {
+    frameRef.current?.contentWindow?.postMessage(
+      { type: "raxor:theme", theme: currentTheme(),
+        vars: themeVars() }, "*");
+  }, []);
+  useEffect(() => {
+    const obs = new MutationObserver(sendTheme);
+    obs.observe(document.documentElement,
+      { attributes: true, attributeFilter: ["data-theme"] });
+    return () => obs.disconnect();
+  }, [sendTheme]);
+
   return (
     <div className="rx-dialog-content" aria-label="MCP App">
       <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -109,7 +155,7 @@ export function McpAppPanel({ rest }: { rest: RestFn }) {
         data-slot="mcp-app-error">MCP app unavailable: {error}</p> : null}
       {html ? (
         <iframe ref={frameRef} title="MCP App" data-slot="mcp-app-frame"
-          sandbox="allow-scripts" srcDoc={html}
+          sandbox="allow-scripts" srcDoc={html} onLoad={sendTheme}
           style={{ width: "100%", height: 520, border: 0 }} />
       ) : null}
     </div>

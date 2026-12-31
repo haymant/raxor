@@ -28,7 +28,7 @@ test.afterAll(() => proc?.kill());
 test("MCP app iframe dashboard + bridge verify", async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 900 });
   page.on("dialog", (d) => d.accept()); // mutating-tool approval confirm
-  await page.goto("/");
+  await page.goto("/?theme=light");
   await page.getByLabel("API key").fill(token);
   await page.getByRole("button", { name: /Connect/ }).first().click();
   await expect(page.getByText(/Connected/)).toBeVisible({ timeout: 15000 });
@@ -40,6 +40,23 @@ test("MCP app iframe dashboard + bridge verify", async ({ page }) => {
   await expect(frame.getByTestId("tab-claims")).toContainText("Claims (2)");
   await expect(frame.getByTestId("status-banner"))
     .toContainText("Unsloth endpoint down");
+  // Theme: light initial injection, then live toggle to dark.
+  const frameEl = page.locator('[data-slot="mcp-app-frame"]');
+  const bg = async () => frame.locator("body").evaluate(
+    (el) => getComputedStyle(el).backgroundColor);
+  const themeAttr = async () => frame.locator("html").evaluate(
+    (el) => el.getAttribute("data-theme"));
+  await expect.poll(themeAttr).toBe("light");
+  const lightBg = await bg();
+  await page.screenshot({ path: join(root,
+    "../your_files/raxor-mcp-app-light-2027-01-01.png") });
+  await page.locator('[data-slot="cards-menu-toggle"]').click();
+  await page.getByRole("menuitemcheckbox", { name: /Toggle theme/ }).click();
+  await expect.poll(themeAttr, { timeout: 5000 }).toBe("dark");
+  const darkBg = await bg();
+  expect(darkBg).not.toBe(lightBg);
+  await page.screenshot({ path: join(root,
+    "../your_files/raxor-mcp-app-dark-2027-01-01.png") });
   await frame.getByTestId("verify-claim-1").click();
   await expect(frame.getByTestId("rows"))
     .toContainText("human_verified", { timeout: 10000 });
