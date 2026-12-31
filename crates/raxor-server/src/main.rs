@@ -14,13 +14,27 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     // ACP proxy mode flags: --proxy enables the gateway;
-    // --opencode/--copilot/--gemini/--qwen/--claude/--codex
+    // --opencode/--copilot/--qwen/--kimi/--kilo/--cline/--goose/--vibe/--antigravity/--amp/--cursor/--claude/--codex
     // select preset CLIs to proxy (none = all presets whose
     // CLI is on PATH). RAXOR spawns their ACP stdio itself;
     // users only install + log in to the CLI.
     {
         let args: Vec<String> = std::env::args().collect();
-        let presets = ["opencode", "copilot", "gemini", "qwen", "claude", "codex"];
+        let presets = [
+            "opencode",
+            "copilot",
+            "qwen",
+            "kimi",
+            "kilo",
+            "cline",
+            "goose",
+            "vibe",
+            "antigravity",
+            "amp",
+            "cursor",
+            "claude",
+            "codex",
+        ];
         let selected: Vec<&str> = presets
             .iter()
             .copied()

@@ -22,8 +22,15 @@ ACP stdio automatically — never start ACP yourself):
 |---|---|---|
 | `--opencode` | OpenCode | `opencode acp` |
 | `--copilot` | GitHub Copilot CLI | `copilot --acp --stdio` |
-| `--gemini` | Gemini CLI | `gemini --acp` |
-| `--qwen` | Qwen Code | `qwen --acp` |
+| `--qwen` | Qwen Code (free quota) | `qwen --acp` |
+| `--kimi` | Kimi Code CLI (free tier) | `kimi acp` |
+| `--kilo` | Kilo Code CLI (free models) | `npx -y @kilocode/cli acp` |
+| `--cline` | Cline CLI (free models) | `cline --acp` |
+| `--goose` | Goose (BYO/free provider) | `goose acp` |
+| `--vibe` | Mistral Vibe (free tier) | `vibe-acp` |
+| `--antigravity` | Google Antigravity CLI (free weekly) | `agy acp` |
+| `--amp` | Sourcegraph Amp ($10/day free) | `amp acp` |
+| `--cursor` | Cursor CLI (free weekly) | `cursor-agent acp` |
 | `--claude` | Claude Code (Zed adapter) | `npx -y @zed-industries/claude-code-acp` |
 | `--codex` | Codex (Zed adapter) | `npx -y @zed-industries/codex-acp` |
 

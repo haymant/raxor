@@ -49,10 +49,22 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// CLI and logs in once. claude/codex use the Zed ACP
 /// adapters via npx.
 pub const PRESETS: &[(&str, &str, &[&str])] = &[
+    // Free-quota CLIs first: OpenCode free models, Copilot
+    // Free, Qwen Code / Kimi / Kilo / Cline free tiers,
+    // Goose + Vibe via free provider tiers.
     ("opencode", "opencode", &["acp"]),
     ("copilot", "copilot", &["--acp", "--stdio"]),
-    ("gemini", "gemini", &["--acp"]),
     ("qwen", "qwen", &["--acp"]),
+    ("kimi", "kimi", &["acp"]),
+    ("kilo", "npx", &["-y", "@kilocode/cli", "acp"]),
+    ("cline", "cline", &["--acp"]),
+    ("goose", "goose", &["acp"]),
+    ("vibe", "vibe-acp", &[]),
+    // Famous free-quota CLIs: Antigravity (replaced Gemini
+    // CLI free tier), Amp ($10/day free), Cursor (weekly).
+    ("antigravity", "agy", &["acp"]),
+    ("amp", "amp", &["acp"]),
+    ("cursor", "cursor-agent", &["acp"]),
     ("claude", "npx", &["-y", "@zed-industries/claude-code-acp"]),
     ("codex", "npx", &["-y", "@zed-industries/codex-acp"]),
 ];
@@ -150,7 +162,7 @@ pub async fn acp_proxy(
     if !proxy_enabled() {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({"error": "ACP proxy mode disabled; start raxor-server with --proxy (optionally --opencode/--copilot/--gemini/--qwen/--claude/--codex)"})),
+            Json(json!({"error": "ACP proxy mode disabled; start raxor-server with --proxy (optionally --opencode/--copilot/--qwen/--kimi/--kilo/--cline/--goose/--vibe/--antigravity/--amp/--cursor/--claude/--codex)"})),
         )
             .into_response();
     }
