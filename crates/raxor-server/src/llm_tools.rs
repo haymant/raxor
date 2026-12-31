@@ -7289,7 +7289,7 @@ mod tests {
     fn tools_config_defaults_and_validation() {
         let cfg = parse_tools_config(None).unwrap();
         assert!(cfg.enabled);
-        assert_eq!(cfg.builtin.len(), 9);
+        assert_eq!(cfg.builtin.len(), 10);
         assert_eq!(cfg.max_turns, 60);
         assert_eq!(cfg.execution_deadline_secs, 1800);
         assert_eq!(cfg.per_turn_timeout_secs, 600);

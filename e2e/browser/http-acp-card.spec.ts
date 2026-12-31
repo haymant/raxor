@@ -37,5 +37,5 @@ test("http acp form visible + hidden panel auto-reveals", async ({ page }) => {
   await page.getByRole("button", { name: "Add HTTP ACP agent" }).click();
   await expect(page.locator('[data-slot="profile-pill"] option[value="agent:copilotremote"]'))
     .toHaveCount(1, { timeout: 10000 });
-  await page.screenshot({ path: "/home/hatch/workspace/your_files/raxor-http-acp-form-2026-12-31.png" });
+  await page.screenshot({ path: "test-results/http-acp-form.png" });
 });

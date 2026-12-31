@@ -2713,6 +2713,23 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     });
   }, []);
   const [cardsMenuOpen, setCardsMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!cardsMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement).closest(".rx-cards-menu-wrap")) {
+        setCardsMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCardsMenuOpen(false);
+    };
+    addEventListener("mousedown", onDown);
+    addEventListener("keydown", onKey);
+    return () => {
+      removeEventListener("mousedown", onDown);
+      removeEventListener("keydown", onKey);
+    };
+  }, [cardsMenuOpen]);
   // Toggling/opening a docked card whose panel is hidden must
   // reveal the panel (else the toggle appears broken).
   const prevOpenDialogs = useRef<RaxorDialogId[]>([]);
@@ -4194,7 +4211,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             <button key={a.id} className="rx-icon-btn rx-header-btn"
               aria-label={a.label} title={a.label} data-tooltip={a.label}
               aria-expanded={a.expanded} aria-pressed={a.expanded}
-              onClick={a.run}>{a.icon}</button>
+              onClick={() => { a.run(); setCardsMenuOpen(false); }}>{a.icon}</button>
           );
           return (<>
             <button className="rx-icon-btn rx-header-btn"
@@ -4271,7 +4288,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
                               role="menuitemcheckbox"
                               aria-checked={a.expanded === true}
                               className="rx-cards-menu-item"
-                              onClick={a.run}>
+                              onClick={() => { a.run(); setCardsMenuOpen(false); }}>
                               {a.icon}<span>{a.label}</span>
                               {a.expanded ? <span aria-hidden>✓</span> : null}
                             </button>
@@ -4285,7 +4302,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
                           role="menuitemcheckbox"
                           aria-checked={a.expanded === true}
                           className="rx-cards-menu-item"
-                          onClick={a.run}>
+                          onClick={() => { a.run(); setCardsMenuOpen(false); }}>
                           {a.icon}<span>{a.label}</span>
                           {a.expanded ? <span aria-hidden>✓</span> : null}
                         </button>
