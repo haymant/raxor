@@ -12,6 +12,7 @@ pub mod dsl_api;
 pub mod frontend_mcp;
 pub mod handler_registry;
 pub mod llm;
+pub mod llm_proxy;
 pub mod llm_tools;
 pub mod marketplace;
 pub mod mcp_apps;
@@ -191,7 +192,30 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
 
 pub fn router(state: AppState) -> Router {
     let cors = cors_layer(state.cfg.public_origin.as_deref());
+    // OpenAI-compatible LLM proxy routes (same --proxy
+    // gateway): local model server under /v1/* so one tunnel
+    // serves ACP agents + local models (docs/ACP-PROXY.md).
+    // Separate router so the raised body limit (audio/image
+    // uploads) applies only here; the handler additionally
+    // enforces RAXOR_LLM_PROXY_MAX_BODY_BYTES.
+    let llm_proxy_routes = Router::new()
+        .route("/v1/models", get(llm_proxy::models))
+        .route("/v1/chat/completions", post(llm_proxy::chat_completions))
+        .route("/v1/embeddings", post(llm_proxy::embeddings))
+        .route("/v1/audio/speech", post(llm_proxy::audio_speech))
+        .route(
+            "/v1/audio/transcriptions",
+            post(llm_proxy::audio_transcriptions),
+        )
+        .route(
+            "/v1/images/generations",
+            post(llm_proxy::images_generations),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            llm_proxy::MAX_BODY_BYTES,
+        ));
     Router::new()
+        .merge(llm_proxy_routes)
         .route("/ag-ui", post(bridge::ag_ui))
         // ACP proxy mode: other apps reach registered ACP
         // agents over HTTP JSON-RPC + SSE (docs/ACP-PROXY.md).
@@ -776,7 +800,12 @@ async fn ui_fallback(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let path = uri.path();
-    if path.starts_with("/api/") || path == "/ag-ui" || path.starts_with("/internal/") {
+    if path.starts_with("/api/")
+        || path == "/ag-ui"
+        || path.starts_with("/internal/")
+        || path.starts_with("/v1/")
+        || path.starts_with("/acp/")
+    {
         return (
             axum::http::StatusCode::NOT_FOUND,
             axum::Json(serde_json::json!({"error": "not found"})),

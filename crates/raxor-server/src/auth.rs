@@ -21,7 +21,12 @@ pub struct AuthIdentity {
 }
 
 fn required_scope(method: &Method, path: &str) -> &'static str {
-    if path.starts_with("/api/v1/api-keys") {
+    if path.starts_with("/v1/") || path.starts_with("/acp/v1/") {
+        // Proxy gateway (ACP + OpenAI-compatible LLM): every
+        // route, including GET /v1/models, needs run scope —
+        // a read-only key must not drive agents/models.
+        "run"
+    } else if path.starts_with("/api/v1/api-keys") {
         "admin"
     } else if *method != Method::GET && path.starts_with("/api/v1/services") {
         // RSI R6: creating/starting a long-running listening
@@ -166,4 +171,19 @@ pub async fn auth_middleware(State(st): State<AppState>, mut req: Request, next:
 
 fn unauthorized(msg: &str) -> Response {
     (StatusCode::UNAUTHORIZED, Json(json!({"error": msg}))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_routes_require_run_scope() {
+        // LLM proxy + ACP proxy: read-only keys must not drive
+        // models/agents, including GET /v1/models.
+        assert_eq!(required_scope(&Method::GET, "/v1/models"), "run");
+        assert_eq!(required_scope(&Method::POST, "/v1/chat/completions"), "run");
+        assert_eq!(required_scope(&Method::POST, "/acp/v1/copilot"), "run");
+        assert_eq!(required_scope(&Method::GET, "/api/v1/profiles"), "read");
+    }
 }

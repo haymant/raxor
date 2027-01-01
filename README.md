@@ -35,4 +35,14 @@ If a Mode/Model pill says "not exposed", Session activity →
 "ACP shape diagnostics" shows the sanitized mode/config shape the
 agent actually sent.
 
+## Proxy gateway (ACP + local models, one tunnel)
+
+`raxor-server --proxy --copilot --opencode --port 8787` exposes
+ACP agents at `/acp/v1/<agent>` and a local OpenAI-compatible
+model server (default Unsloth `http://127.0.0.1:8888`, override
+`--llm-url URL`, extra servers `--llm name=url`) at `/v1/*`
+(chat/embeddings/audio/images/models), behind the RAXOR API
+key (`run` scope). One ngrok tunnel then serves both to a
+remote RAXOR. See `docs/ACP-PROXY.md`.
+
 License: MIT OR Apache-2.0.

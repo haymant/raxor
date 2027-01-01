@@ -1,4 +1,4 @@
-# ACP proxy mode
+# ACP + LLM proxy mode
 
 RAXOR as an ACP gateway: OpenCode/Copilot only speak ACP
 over stdio, so other apps cannot reach them over HTTP.
@@ -7,12 +7,30 @@ JSON-RPC to them; the proxy is a thin HTTP transport over
 that handle, exposing every registered ACP agent to other
 apps with RAXOR API-key auth in front.
 
+The same `--proxy` gateway also exposes the operator's
+local OpenAI-compatible model server (Unsloth, Ollama,
+LM Studio, …) under `/v1/*` (see "OpenAI-compatible LLM
+proxy" below), so **one tunnel** (e.g. ngrok) serves both
+ACP agents and local models to a remote RAXOR:
+
+```
+https://<assigned>.ngrok-free.app/acp/v1/copilot   ACP
+https://<assigned>.ngrok-free.app/acp/v1/opencode  ACP
+https://<assigned>.ngrok-free.app/v1/chat/completions
+https://<assigned>.ngrok-free.app/v1/models
+https://<assigned>.ngrok-free.app/v1/audio/speech
+```
+
 ## Enable
 
 ```bash
 raxor-server --proxy --port 8787              # all presets + registered agents, custom port
 raxor-server --proxy --copilot --opencode     # only these presets
 # env equivalent: RAXOR_ACP_PROXY=1 RAXOR_PROXY_AGENTS=copilot,opencode
+# LLM proxy upstream (default http://127.0.0.1:8888 in proxy mode):
+raxor-server --proxy --copilot --llm-url http://127.0.0.1:8888 --port 8787
+raxor-server --proxy --llm ollama=http://127.0.0.1:11434 --llm-url http://127.0.0.1:8888
+# env equivalents: RAXOR_LLM_PROXY_URL, RAXOR_LLM_PROXY_ROUTES (name=url per line)
 ```
 
 Preset CLIs (install + log in once; RAXOR starts their
@@ -34,7 +52,8 @@ ACP stdio automatically — never start ACP yourself):
 | `--claude` | Claude Code (Zed adapter) | `npx -y @zed-industries/claude-code-acp` |
 | `--codex` | Codex (Zed adapter) | `npx -y @zed-industries/codex-acp` |
 
-Without `--proxy`, `/acp/v1/*` returns 404.
+Without `--proxy`, `/acp/v1/*` and `/v1/*` return 404.
+(A preset flag or an `--llm*` flag also enables proxy mode.)
 
 ## Endpoints
 
@@ -150,3 +169,71 @@ Remote-HTTP client POSTs concurrently per message so
 deadlocked on permission requests). Verified e2e
 2026-12-31: RAXOR profile -> ngrok -> home RAXOR proxy ->
 Copilot CLI prompt RUN_FINISHED.
+
+## OpenAI-compatible LLM proxy (`/v1/*`)
+
+Passthrough to a local OpenAI-compatible server, same
+`Authorization: Bearer <raxor-api-key>` auth (`run` scope
+for every route, including `GET /v1/models`):
+
+| Route | Notes |
+|---|---|
+| `GET /v1/models` | aggregated across upstreams; named-route ids prefixed `name/` |
+| `POST /v1/chat/completions` | JSON and SSE streaming (`stream: true`) chunked through |
+| `POST /v1/embeddings` | JSON |
+| `POST /v1/audio/speech` | binary audio response preserved |
+| `POST /v1/audio/transcriptions` | multipart upload forwarded as-is |
+| `POST /v1/images/generations` | JSON (incl. `b64_json`) |
+
+Upstreams:
+
+- `--llm-url URL` / `RAXOR_LLM_PROXY_URL`: default
+  upstream. In `--proxy` mode with nothing configured it
+  defaults to `http://127.0.0.1:8888` (Unsloth). The URL
+  may be the server root or its `/v1` base.
+- `--llm name=url` (repeatable) /
+  `RAXOR_LLM_PROXY_ROUTES` (`name=url` per line): named
+  upstreams routed by model prefix — `"model":
+  "ollama/llama3"` goes to the `ollama` upstream as
+  `llama3` (also for the multipart `model` field).
+  Unprefixed models, including slashy ids like
+  `unsloth/Qwen4-35B-A3B-GGUF`, go to the default upstream
+  unchanged. Named routes alone (no `--llm-url`) means no
+  implicit default: unprefixed models are a 400.
+- Upstream key: `RAXOR_LLM_PROXY_KEY` (default) /
+  `RAXOR_LLM_PROXY_KEY_<NAME>` (named, upper-snake) in the
+  server environment. The caller's RAXOR key is **never**
+  forwarded upstream and upstream keys are never logged;
+  credentials embedded in an upstream URL are rejected.
+
+Semantics / limits:
+
+- Status and end-to-end headers preserved; hop-by-hop
+  headers stripped; redirects not followed (3xx passes
+  through). Request headers forwarded are an allowlist
+  (content-type, accept, idempotency-key, openai-beta,
+  x-request-id) — cookies/host/RAXOR auth never leak.
+- Request body cap 64 MiB (`RAXOR_LLM_PROXY_MAX_BODY_BYTES`
+  may lower it) → `413`. Connect timeout 10s
+  (`RAXOR_LLM_PROXY_CONNECT_TIMEOUT_SECS`); response-header
+  and stream-idle timeout 300s
+  (`RAXOR_LLM_PROXY_READ_TIMEOUT_SECS`), no total cap on a
+  stream that keeps producing.
+- Upstream down/timeout is an honest `502` OpenAI-style
+  JSON error (`error.code: llm_proxy_upstream_down`),
+  never a fake success. `GET /v1/models` with some
+  upstreams down returns the partial list plus an
+  `x-raxor-llm-proxy-errors` count header; all down is 502.
+- Consuming from a remote RAXOR: direct-LLM profile base
+  URL `https://<assigned>.ngrok-free.app/v1` with the
+  RAXOR key as its API-key env ref; media handlers point
+  `UNSLOTH_BASE_URL` at the tunnel root. Same key gates
+  ACP + models — anyone with it can drive both.
+
+Verified (VM, stub upstream): models aggregation, chat
+non-stream + SSE, embeddings, speech binary,
+transcription multipart, images, named-route prefix
+strip, auth 401, proxy-off 404, body-cap 413, upstream
+down 502; plus live server + direct-LLM profile through
+the proxy. Real Unsloth on the owner Mac and ngrok SSE
+are owner-side evidence, not claimed here.

@@ -62,7 +62,12 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        if args.iter().any(|a| a == "--proxy") || !selected.is_empty() {
+        // --llm-url URL / --llm name=url: OpenAI-compatible
+        // LLM proxy upstreams on the same gateway (one tunnel
+        // for ACP agents + local models). Like a preset flag,
+        // an --llm flag also enables proxy mode.
+        let llm_flags = raxor_server::llm_proxy::apply_llm_cli_args(&args);
+        if args.iter().any(|a| a == "--proxy") || !selected.is_empty() || llm_flags {
             std::env::set_var("RAXOR_ACP_PROXY", "1");
             if !selected.is_empty() {
                 std::env::set_var("RAXOR_PROXY_AGENTS", selected.join(","));
