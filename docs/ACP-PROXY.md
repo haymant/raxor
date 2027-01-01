@@ -244,6 +244,26 @@ Upstreams:
   forwarded upstream and upstream keys are never logged;
   credentials embedded in an upstream URL are rejected.
 
+
+Cloud LLM upstreams (e.g. Muse / Meta Model API): there is
+no Muse model API endpoint or key inside a Muse VM, so
+RAXOR cannot proxy Muse Spark/Wonder from the VM itself —
+agent extraction/review in the VM is file-based subagent
+work, not an OpenAI-compatible upstream. With a Meta
+Model API key (dev.meta.ai, stored via Secure Vault /
+server env, never chat), any OpenAI-compatible endpoint
+works through the generic named route, no code change:
+
+```bash
+export META_API_KEY=...   # from Secure Vault / env only
+raxor-server --proxy --llm muse=https://<meta-api-endpoint> --llm-key muse=env:META_API_KEY
+# caller: {"model": "muse/<model-id>", ...} with RAXOR key only
+```
+
+Verify the endpoint is OpenAI-compatible (`/v1/models`,
+`/v1/chat/completions`) before relying on it; do not
+point this at a non-API web surface.
+
 Model-switch guard (default on): Unsloth-style servers
 load a model on request, so a request naming a different
 model may evict/interrupt work still running on the
