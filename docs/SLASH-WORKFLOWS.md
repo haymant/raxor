@@ -169,3 +169,62 @@ omitted. The composer placeholder also advertises
   `packages/raxor-ui`
 - Browser e2e (menu, autocomplete insert, run steps+output,
   unknown-param error): `e2e/browser/workflow-slash.spec.ts`
+
+## Parameter defaults + prompt inference (nip-video-maker)
+
+Workflows declaring the well-known media parameters (`topics`,
+`sectors`, `period`, `period_days`, `source_types`,
+`length_minutes`, `length_min_minutes`, `length_max_minutes`,
+`audience`, `tone`, `publish`, `topic_filter`) get natural-language
+inference from the free-text prompt, with strict precedence
+**explicit (parenthesised) > inferred (prompt) > declared default**.
+Inference is deterministic in the server (`resolve_params` in
+`slash_workflow.rs`); the composer shows the same resolved-params
+preview before send (`slashParamsPreview` in `slashWorkflow.ts`),
+and the run's parameters carry `param_sources` provenance when the
+template declares `resolved_params`/`param_sources` (handlers may
+add a validated LLM fallback downstream for still-default fields —
+labelled, never silent; server inference is `deterministic_only`).
+
+`nip-video-maker` (template name; DSL `examples/dsl/nip-video-maker.raxor`,
+workflow `nip_video_maker`) defaults:
+
+| Param | Default | Options / notes |
+|---|---|---|
+| `topics` | `["investment"]` | inferred e.g. `AI advance`, `equity trading` |
+| `sectors` | `[]` | inferred e.g. `technology`, `equities` |
+| `period` / `period_days` | `1 week` / 7 | `1 day`, `2 days`, `1 week`, `1 month` (other N days/weeks/months ok) |
+| `source_types` | `["podcast"]` | `youtube`, `news`, `podcast` |
+| `length_minutes` | 7 | target; range `length_min_minutes` 5 – `length_max_minutes` 10 |
+| `audience` | `youtube-wechat` | `youtube`, `wechat`, `general`, `investors`, `beginners` |
+| `tone` | `cairn/professional` | `cairn`, `professional`, `measured`, `columnist`, `warm`, `casual`, `formal` |
+| `publish` | `false` | `publish it` / `draft only` inferred |
+| `preset` | `youtube-wechat` | |
+| `topic_filter` | `false` | derived `true` when topics explicit/inferred |
+
+Run it from the chat composer (template must be installed/published
+under the name `nip-video-maker`):
+
+```
+/r[nip-video-maker] AI advance past 2 days YouTube and news, 7 minutes
+/r[nip-video-maker] equity trading past 1 week podcast
+/r[nip-video-maker](period_days=30, source_types=["podcast"]) AI advance
+```
+
+The composer preview shows e.g. `topics=["AI advance"] (inferred),
+period="2 days" (inferred), source_types=["youtube","news"]
+(inferred), length_minutes=7 (inferred), audience="youtube-wechat"
+(default), publish=false (default)`.
+
+CLI preview without a server (bundled example schema for
+`nip-video-maker`; `--dsl` for any workflow file):
+
+```bash
+raxor workflow params resolve "/r[nip-video-maker] AI advance past 2 days YouTube and news, 7 minutes"
+raxor workflow params resolve --dsl examples/dsl/nip-video-maker.raxor "/r[nip-video-maker] equity trading past 1 week podcast"
+```
+
+API: launch via the normal workflow-run endpoint with the resolved
+`params` object from the CLI output (or just `{"prompt": "..."}` plus
+explicit overrides — the workflow's `resolve_params` handler applies
+the same defaults/inference in-workflow).

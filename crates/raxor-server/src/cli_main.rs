@@ -39,6 +39,23 @@ pub async fn run() -> anyhow::Result<()> {
             std::process::exit(crate::handoff::run_cli(&args, &lake_dir));
         }
     }
+    // `raxor workflow params resolve [--dsl path] "/r[name] prompt"`:
+    // resolved-params preview (explicit > inferred > default), no
+    // server/DB needed. Before tracing so JSON stays clean.
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().map(String::as_str) == Some("workflow") {
+            if args.get(1).map(String::as_str) == Some("params")
+                && args.get(2).map(String::as_str) == Some("resolve")
+            {
+                std::process::exit(crate::slash_workflow::run_params_resolve_cli(&args[3..]));
+            }
+            eprintln!(
+                "Usage: raxor workflow params resolve [--dsl <workflow.raxor>] \"/r[workflow] prompt\""
+            );
+            std::process::exit(2);
+        }
+    }
     if std::env::args().any(|a| a == "--help" || a == "-h") {
         println!(
             "raxor [--proxy] [--opencode] [--copilot] ... [--port N]\n\
@@ -46,6 +63,7 @@ pub async fn run() -> anyhow::Result<()> {
              \x20           [--mcp URL] [--workflows URL] [--dry-run] [--confirm]\n\
              raxor registry list|add|sync|confirm|disable|remove|resolve ...\n\
              raxor handoff create|list|export|import|reject ...  (docs/HITL-HANDOFF.md)\n\
+             raxor workflow params resolve [--dsl file] \"/r[nip-video-maker] ...\"\n\
              \n\
              One command serves UI (embedded when built) + API + proxy:\n\
              \x20 raxor --proxy --port 8787   then open http://127.0.0.1:8787\n\

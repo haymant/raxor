@@ -1,19 +1,39 @@
-// /r[nip-video-maker](preset="finance-daily", publish=false) create a commentary video
+// /r[nip-video-maker] AI advance past 2 days YouTube and news, 7 minutes
+// /r[nip-video-maker] equity trading past 1 week podcast
+// Defaults (explicit params > prompt inference > defaults):
+//   topics=["investment"] sectors=[] period="1 week" (7d; 1 day|2 days|1 week|1 month)
+//   source_types=["podcast"] (youtube|news|podcast) length 7min (range 5-10)
+//   audience="youtube-wechat" tone="cairn/professional" publish=false
 workflow nip_video_maker {
-  param preset: string = "finance-daily";
-  param topic: string required "episode topic";
-  param tone: string = "measured";
-  param style: string = "plain";
+  param prompt: string = "" "natural-language request; inferred params come from here";
+  param preset: string = "youtube-wechat";
+  param topics: array = ["investment"] "topics/sectors of interest";
+  param sectors: array = [];
+  param topic: string = "investment" "legacy singular topic (derived from topics)";
+  param period: string = "1 week" "1 day | 2 days | 1 week | 1 month";
+  param period_days: integer = 7;
+  param source_types: array = ["podcast"] "youtube | news | podcast";
+  param length_minutes: number = 7 "target length, range 5-10 by default";
+  param length_min_minutes: number = 5;
+  param length_max_minutes: number = 10;
+  param audience: string = "youtube-wechat";
+  param tone: string = "cairn/professional";
+  param style: string = "professional";
   param publish: boolean = false;
-  param as_of: string = "2026-12-31";
+  param topic_filter: boolean = false;
+  param llm_fallback: boolean = false "validated LLM param extraction for still-default fields";
+  param resolved_params: object = {} "pre-resolved params + provenance from slash layer";
+  param param_sources: object = {};
+  param as_of: string = "" "empty = today";
   seq {
+    step resolve = handler ai.raxor.nip.resolve_params() ensures exists(output.resolved_params) effects [pure];
     step preflight = handler ai.raxor.nip.preflight() ensures exists(output.ok) effects [local_idempotent, fs.read];
     step gather = handler ai.raxor.nip.gather_sources(as_of = params.as_of) ensures exists(output.sources) effects [external_non_idempotent, network, fs.read];
     step fetch = handler ai.raxor.nip.fetch_transcript() ensures exists(output.status) effects [external_non_idempotent, network, fs.write];
     step asr = handler ai.raxor.nip.asr() ensures exists(output.status) effects [local_idempotent, network, fs.write, gpu];
     step extract = handler ai.raxor.nip.extract_claims() ensures exists(output.claims) effects [pure];
     step review = handler ai.raxor.nip.review_claims() requires exists(tokens.after_extract.claims) ensures exists(output.tier) effects [pure];
-    step resolve = handler ai.raxor.nip.resolve_entities() ensures exists(output.entities) effects [pure];
+    step resolve_entities = handler ai.raxor.nip.resolve_entities() ensures exists(output.entities) effects [pure];
     step thesis = handler ai.raxor.nip.thesis_gate() ensures exists(output.status) effects [pure];
     step script = handler ai.raxor.nip.make_script() ensures exists(output.script_lines) effects [pure];
     parallel {

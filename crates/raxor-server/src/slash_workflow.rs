@@ -582,6 +582,864 @@ pub fn coerce_params(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Parameter defaults + natural-language inference.
+//
+// For workflows that declare the well-known media parameters
+// (topics/sectors/period/period_days/source_types/length_*/audience/
+// tone/publish/topic_filter -- e.g. nip-video-maker), the free-text
+// prompt can override the declared defaults:
+//
+//     explicit (parenthesised params) > inferred (prompt) > default
+//
+// Inference is deterministic (no LLM in the server path; handlers may
+// add a validated LLM fallback downstream -- see
+// raxor-nip-handlers resolve_params). It only ever fills parameters
+// the template declares, with values validated against the same
+// enums/ranges, and every resolved value carries a source label
+// (explicit|inferred|default|derived) for the preview shown before
+// the run. The TypeScript mirror in slashWorkflow.ts renders the
+// same preview in the composer; this module is authoritative.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedParams {
+    /// Full parameter object to launch with (defaults applied).
+    pub params: Map<String, Value>,
+    /// Per-parameter source: explicit|inferred|default|derived|prompt.
+    pub sources: Map<String, Value>,
+    /// Human-readable resolved-params preview line.
+    pub preview: String,
+    pub inference_method: &'static str,
+}
+
+const INFERRED_FIELDS: &[&str] = &[
+    "topics",
+    "sectors",
+    "period",
+    "period_days",
+    "source_types",
+    "length_minutes",
+    "length_min_minutes",
+    "length_max_minutes",
+    "audience",
+    "tone",
+    "publish",
+];
+
+fn period_label(days: i64) -> String {
+    match days {
+        1 => "1 day".into(),
+        2 => "2 days".into(),
+        7 => "1 week".into(),
+        30 => "1 month".into(),
+        d if d % 30 == 0 => format!("{} months", d / 30),
+        d if d % 7 == 0 => format!("{} weeks", d / 7),
+        d => format!("{d} days"),
+    }
+}
+
+fn parse_period_days(s: &str) -> Option<i64> {
+    let s = s.trim().to_lowercase();
+    if matches!(
+        s.as_str(),
+        "today" | "yesterday" | "1 day" | "day" | "daily"
+    ) {
+        return Some(1);
+    }
+    let s = s
+        .strip_prefix("past ")
+        .or_else(|| s.strip_prefix("last "))
+        .unwrap_or(&s);
+    let mut it = s.split_whitespace();
+    let n: i64 = it.next()?.parse().ok()?;
+    let mult = match it.next()? {
+        "day" | "days" | "d" => 1,
+        "week" | "weeks" | "w" => 7,
+        "month" | "months" | "mo" => 30,
+        _ => return None,
+    };
+    if n > 0 && it.next().is_none() {
+        Some(n * mult)
+    } else {
+        None
+    }
+}
+
+/// Whole-phrase (word-boundary) containment on already-lowercased text.
+fn contains_phrase(low: &str, phrase: &str) -> Option<usize> {
+    let bytes = low.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = low[start..].find(phrase) {
+        let i = start + pos;
+        let before_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let end = i + phrase.len();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return Some(i);
+        }
+        start = i + 1;
+    }
+    None
+}
+
+/// Find "<number> <unit>" (unit in `units`) in lowercased text,
+/// optionally requiring one of `prefixes` right before the number.
+/// Returns (value, byte index of number).
+fn find_number_unit(low: &str, units: &[&str], prefixes: &[&str]) -> Option<(f64, usize)> {
+    let bytes = low.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                i += 1;
+            }
+            if let Ok(n) = low[start..i].parse::<f64>() {
+                let rest = low[i..].trim_start_matches([' ', '-']);
+                for unit in units {
+                    if rest.starts_with(unit) {
+                        let end = low.len() - rest.len() + unit.len();
+                        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+                        if !after_ok {
+                            continue;
+                        }
+                        if prefixes.is_empty() {
+                            return Some((n, start));
+                        }
+                        let before = low[..start].trim_end();
+                        if prefixes.iter().any(|p| {
+                            before.ends_with(p)
+                                && (before.len() == p.len()
+                                    || !before.as_bytes()[before.len() - p.len() - 1]
+                                        .is_ascii_alphanumeric())
+                        }) {
+                            return Some((n, start));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn num_value(n: f64) -> Value {
+    if n == n.trunc() {
+        json!(n as i64)
+    } else {
+        json!(n)
+    }
+}
+
+/// Deterministic prompt inference: field -> value for fields the
+/// prompt actually mentions. Mirrors raxor-nip-handlers
+/// resolve_params.infer and slashWorkflow.ts inferPromptParams.
+pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
+    let low = format!(
+        " {} ",
+        prompt.split_whitespace().collect::<Vec<_>>().join(" ")
+    )
+    .to_lowercase();
+    let mut out = Map::new();
+    // Period.
+    let period = find_number_unit(
+        &low,
+        &["days", "day", "weeks", "week", "months", "month"],
+        &["past", "last", "previous", "recent"],
+    )
+    .and_then(|(n, at)| {
+        let rest = &low[at..];
+        let unit = ["days", "day", "weeks", "week", "months", "month"]
+            .iter()
+            .find(|u| rest.contains(**u))?;
+        parse_period_days(&format!("{} {}", n as i64, unit))
+    })
+    .or_else(|| {
+        if contains_phrase(&low, "today").is_some() || contains_phrase(&low, "yesterday").is_some()
+        {
+            Some(1)
+        } else if contains_phrase(&low, "this week").is_some() {
+            Some(7)
+        } else if contains_phrase(&low, "this month").is_some() {
+            Some(30)
+        } else {
+            None
+        }
+    });
+    if let Some(days) = period {
+        out.insert("period_days".into(), json!(days));
+        out.insert("period".into(), json!(period_label(days)));
+    }
+    // Source types, in mention order. "youtube" also matches the
+    // audience use; that is intended (source + audience both read it,
+    // audience only when phrased as audience -- see below).
+    let mut found: Vec<(usize, &str)> = Vec::new();
+    for (phrases, name) in [
+        (vec!["youtube", "you tube", "yt"], "youtube"),
+        (
+            vec!["news", "articles", "article", "headlines", "headline"],
+            "news",
+        ),
+        (vec!["podcasts", "podcast"], "podcast"),
+    ] {
+        if let Some(pos) = phrases
+            .iter()
+            .filter_map(|p| contains_phrase(&low, p))
+            .min()
+        {
+            found.push((pos, name));
+        }
+    }
+    if !found.is_empty() {
+        found.sort();
+        out.insert(
+            "source_types".into(),
+            Value::Array(found.iter().map(|(_, n)| json!(n)).collect()),
+        );
+    }
+    // Length: range "5-10 minutes" first, then single "7 minutes".
+    let mut length_done = false;
+    {
+        // Range scan: N-M minutes.
+        let bytes = low.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && !length_done {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'-' {
+                    let hi_start = i + 1;
+                    let mut j = hi_start;
+                    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                        j += 1;
+                    }
+                    let rest = low[j..].trim_start();
+                    if rest.starts_with("minute") || rest.starts_with("min") {
+                        if let (Ok(lo), Ok(hi)) = (
+                            low[start..i].parse::<f64>(),
+                            low[hi_start..j].parse::<f64>(),
+                        ) {
+                            if lo >= 0.5 && lo < hi && hi <= 120.0 {
+                                out.insert("length_min_minutes".into(), num_value(lo));
+                                out.insert("length_max_minutes".into(), num_value(hi));
+                                out.insert("length_minutes".into(), num_value((lo + hi) / 2.0));
+                                length_done = true;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+    }
+    if !length_done {
+        if let Some((n, _)) = find_number_unit(&low, &["minutes", "minute", "mins", "min"], &[]) {
+            if (0.5..=120.0).contains(&n) {
+                out.insert("length_minutes".into(), num_value(n));
+            }
+        }
+    }
+    // Audience.
+    let yt =
+        contains_phrase(&low, "youtube").is_some() || contains_phrase(&low, "you tube").is_some();
+    let wc = contains_phrase(&low, "wechat").is_some() || contains_phrase(&low, "weixin").is_some();
+    let audience = if yt && wc {
+        Some("youtube-wechat")
+    } else if contains_phrase(&low, "for beginners").is_some()
+        || contains_phrase(&low, "beginner").is_some()
+        || contains_phrase(&low, "beginner-friendly").is_some()
+    {
+        Some("beginners")
+    } else if contains_phrase(&low, "for investors").is_some() {
+        Some("investors")
+    } else if contains_phrase(&low, "general audience").is_some() {
+        Some("general")
+    } else if wc {
+        Some("wechat")
+    } else if yt
+        && [
+            "for youtube",
+            "on youtube",
+            "youtube only",
+            "youtube audience",
+            "youtube video",
+        ]
+        .iter()
+        .any(|p| contains_phrase(&low, p).is_some())
+    {
+        Some("youtube")
+    } else {
+        None
+    };
+    if let Some(a) = audience {
+        out.insert("audience".into(), json!(a));
+    }
+    // Tone.
+    let cairn = contains_phrase(&low, "cairn").is_some();
+    let prof = contains_phrase(&low, "professional").is_some();
+    let tone = if cairn && prof {
+        Some("cairn/professional")
+    } else if cairn {
+        Some("cairn")
+    } else if prof {
+        Some("professional")
+    } else {
+        ["measured", "columnist", "warm", "casual", "formal"]
+            .iter()
+            .find(|t| contains_phrase(&low, t).is_some())
+            .copied()
+    };
+    if let Some(t) = tone {
+        out.insert("tone".into(), json!(t));
+    }
+    // Publish: draft/negation beats publish verbs.
+    if [
+        "do not publish",
+        "don't publish",
+        "dont publish",
+        "do not upload",
+        "draft only",
+        "no publish",
+    ]
+    .iter()
+    .any(|p| contains_phrase(&low, p).is_some())
+    {
+        out.insert("publish".into(), json!(false));
+    } else if contains_phrase(&low, "publish").is_some()
+        || contains_phrase(&low, "upload").is_some()
+    {
+        out.insert("publish".into(), json!(true));
+    }
+    // Topics/sectors from known phrases (ordered, specific first).
+    const TOPICS: &[(&[&str], &str, Option<&str>)] = &[
+        (
+            &["ai advance", "ai advances", "ai advancement"],
+            "AI advance",
+            Some("technology"),
+        ),
+        (
+            &["artificial intelligence"],
+            "artificial intelligence",
+            Some("technology"),
+        ),
+        (&["equity trading"], "equity trading", Some("equities")),
+        (
+            &["stock market", "equity market"],
+            "equity market",
+            Some("equities"),
+        ),
+        (
+            &["semiconductors", "semiconductor", "chips"],
+            "semiconductors",
+            Some("semiconductors"),
+        ),
+        (&["cryptocurrency", "crypto", "bitcoin"], "crypto", None),
+        (
+            &["real estate", "housing"],
+            "real estate",
+            Some("real estate"),
+        ),
+        (
+            &["biotechnology", "biotech", "healthcare"],
+            "healthcare",
+            Some("healthcare"),
+        ),
+        (&["oil and gas", "energy"], "energy", Some("energy")),
+        (
+            &[
+                "macroeconomics",
+                "macro",
+                "inflation",
+                "interest rates",
+                "interest rate",
+            ],
+            "macroeconomics",
+            None,
+        ),
+        (&["investment", "investing"], "investment", None),
+        (&["ai"], "AI", Some("technology")),
+    ];
+    let mut topics: Vec<Value> = Vec::new();
+    let mut sectors: Vec<Value> = Vec::new();
+    for (phrases, topic, sector) in TOPICS {
+        if phrases.iter().any(|p| contains_phrase(&low, p).is_some())
+            && !topics.iter().any(|t| t == &json!(topic))
+        {
+            if *topic == "AI"
+                && topics.iter().any(|t| {
+                    t.as_str()
+                        .map(|s| s.starts_with("AI") || s == "artificial intelligence")
+                        .unwrap_or(false)
+                })
+            {
+                continue;
+            }
+            topics.push(json!(topic));
+            if let Some(s) = sector {
+                if !sectors.iter().any(|x| x == &json!(s)) {
+                    sectors.push(json!(s));
+                }
+            }
+        }
+    }
+    for (phrases, sector) in [
+        (vec!["technology sector", "tech sector"], "technology"),
+        (vec!["financials", "banking sector"], "financials"),
+        (vec!["consumer sector"], "consumer"),
+        (vec!["industrials", "industrial"], "industrials"),
+        (vec!["healthcare sector"], "healthcare"),
+        (vec!["energy sector"], "energy"),
+    ] {
+        if phrases.iter().any(|p| contains_phrase(&low, p).is_some())
+            && !sectors.iter().any(|x| x == &json!(sector))
+        {
+            sectors.push(json!(sector));
+        }
+    }
+    if topics.is_empty() {
+        // Residual phrase: strip clauses other fields consumed; a
+        // short remainder is the topic ("Nvidia earnings ...").
+        const STRIP: &[&str] = &[
+            "youtube",
+            "you",
+            "tube",
+            "wechat",
+            "weixin",
+            "news",
+            "articles",
+            "article",
+            "headlines",
+            "headline",
+            "podcasts",
+            "podcast",
+            "publish",
+            "upload",
+            "cairn",
+            "professional",
+            "measured",
+            "columnist",
+            "warm",
+            "casual",
+            "formal",
+            "tone",
+            "audience",
+            "for",
+            "on",
+            "and",
+            "the",
+            "a",
+            "an",
+            "video",
+            "commentary",
+            "make",
+            "create",
+            "about",
+            "please",
+            "past",
+            "last",
+            "previous",
+            "recent",
+            "today",
+            "yesterday",
+            "this",
+            "draft",
+            "only",
+            "minutes",
+            "minute",
+            "mins",
+            "min",
+            "days",
+            "day",
+            "weeks",
+            "week",
+            "months",
+            "month",
+        ];
+        let words: Vec<&str> = low
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| w.len() > 1 && !STRIP.contains(w) && w.parse::<f64>().is_err())
+            .collect();
+        if (1..=5).contains(&words.len()) {
+            topics.push(json!(words.join(" ")));
+        }
+    }
+    if !topics.is_empty() {
+        out.insert("topics".into(), Value::Array(topics));
+    }
+    if !sectors.is_empty() {
+        out.insert("sectors".into(), Value::Array(sectors));
+    }
+    out
+}
+
+fn validate_inferred(field: &str, v: &Value) -> Result<Value, String> {
+    // Inferred values are constructed valid; explicit values for the
+    // well-known fields get the same enum/range checks so a typo
+    // fails in chat instead of deep in a handler.
+    match field {
+        "source_types" => {
+            let arr = v.as_array().ok_or("source_types must be an array")?;
+            let mut out = Vec::new();
+            for item in arr {
+                let s = item.as_str().unwrap_or("").to_lowercase();
+                let s = match s.as_str() {
+                    "yt" => "youtube",
+                    "article" | "articles" | "headline" | "headlines" => "news",
+                    "podcasts" => "podcast",
+                    other => other,
+                };
+                if !matches!(s, "youtube" | "news" | "podcast") {
+                    return Err(format!(
+                        "Parameter `source_types`: unknown source type \
+                         `{s}` (youtube|news|podcast)."
+                    ));
+                }
+                if !out.iter().any(|x: &Value| x == &json!(s)) {
+                    out.push(json!(s));
+                }
+            }
+            if out.is_empty() {
+                return Err("Parameter `source_types` must not be empty.".into());
+            }
+            Ok(Value::Array(out))
+        }
+        "period" => {
+            let s = v.as_str().unwrap_or("");
+            parse_period_days(s)
+                .map(|d| json!(period_label(d)))
+                .ok_or_else(|| {
+                    format!(
+                        "Parameter `period` value `{s}` not understood \
+                         (e.g. \"2 days\", \"1 week\", \"1 month\")."
+                    )
+                })
+        }
+        "period_days" => {
+            let n = v.as_i64().unwrap_or(0);
+            if (1..=366).contains(&n) {
+                Ok(json!(n))
+            } else {
+                Err("Parameter `period_days` must be 1..366.".into())
+            }
+        }
+        "length_minutes" | "length_min_minutes" | "length_max_minutes" => {
+            let n = v.as_f64().unwrap_or(0.0);
+            if (0.5..=120.0).contains(&n) {
+                Ok(num_value(n))
+            } else {
+                Err(format!(
+                    "Parameter `{field}` must be between 0.5 and 120 minutes."
+                ))
+            }
+        }
+        "audience" => {
+            let s = v
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .replace([' ', '_'], "-");
+            let s = match s.as_str() {
+                "youtube+wechat" | "wechat-youtube" => "youtube-wechat",
+                other => other,
+            };
+            if matches!(
+                s,
+                "youtube-wechat" | "youtube" | "wechat" | "general" | "investors" | "beginners"
+            ) {
+                Ok(json!(s))
+            } else {
+                Err(format!(
+                    "Parameter `audience` value `{s}` unknown \
+                     (youtube-wechat|youtube|wechat|general|investors|beginners)."
+                ))
+            }
+        }
+        "tone" => {
+            let s = v.as_str().unwrap_or("").to_lowercase();
+            if matches!(
+                s.as_str(),
+                "cairn/professional"
+                    | "cairn"
+                    | "professional"
+                    | "measured"
+                    | "columnist"
+                    | "warm"
+                    | "casual"
+                    | "formal"
+            ) {
+                Ok(json!(s))
+            } else {
+                Err(format!(
+                    "Parameter `tone` value `{s}` unknown \
+                     (cairn/professional|cairn|professional|measured|\
+                     columnist|warm|casual|formal)."
+                ))
+            }
+        }
+        "topics" => {
+            let arr = v.as_array().ok_or("topics must be an array")?;
+            if arr.is_empty() || arr.iter().any(|t| !t.is_string()) {
+                return Err("Parameter `topics` must be a non-empty array of strings.".into());
+            }
+            Ok(v.clone())
+        }
+        _ => Ok(v.clone()),
+    }
+}
+
+/// Resolve explicit > inferred > default for every declared
+/// parameter, with per-parameter provenance and a preview line.
+/// Explicit values come from `coerce_params` (free text binds to a
+/// declared `prompt`); inference reads the free text and only fills
+/// declared well-known fields that were not set explicitly.
+pub fn resolve_params(
+    specs: &[ParamSpec],
+    inv: &SlashInvocation,
+) -> Result<ResolvedParams, Vec<String>> {
+    let explicit = coerce_params(specs, inv)?;
+    let inferred = infer_prompt_params(&inv.free_text);
+    let mut params = Map::new();
+    let mut sources = Map::new();
+    let mut errors = Vec::new();
+    for spec in specs {
+        let name = spec.name.as_str();
+        if name == "resolved_params" || name == "param_sources" {
+            continue; // injected below, derived
+        }
+        let (value, source) = if let Some(v) = explicit.get(name) {
+            let src = if name == "prompt" && !inv.params.iter().any(|p| p.name == "prompt") {
+                "prompt"
+            } else {
+                "explicit"
+            };
+            (Some(v.clone()), src)
+        } else if INFERRED_FIELDS.contains(&name) {
+            if let Some(v) = inferred.get(name) {
+                (Some(v.clone()), "inferred")
+            } else {
+                (spec.default.clone(), "default")
+            }
+        } else {
+            (spec.default.clone(), "default")
+        };
+        if let Some(v) = value {
+            let v = if INFERRED_FIELDS.contains(&name) && source != "default" {
+                match validate_inferred(name, &v) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        errors.push(e);
+                        continue;
+                    }
+                }
+            } else {
+                v
+            };
+            params.insert(name.into(), v);
+            sources.insert(name.into(), json!(source));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    // Period label/days sync; explicit days beats label.
+    let src_of = |m: &Map<String, Value>, k: &str| {
+        m.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
+    };
+    if params.contains_key("period") && params.contains_key("period_days") {
+        if src_of(&sources, "period_days") == "explicit" {
+            let days = params["period_days"].as_i64().unwrap_or(7);
+            params.insert("period".into(), json!(period_label(days)));
+            sources.insert("period".into(), json!("explicit"));
+        } else if src_of(&sources, "period") == "explicit" {
+            if let Some(days) = parse_period_days(params["period"].as_str().unwrap_or("")) {
+                params.insert("period_days".into(), json!(days));
+                sources.insert("period_days".into(), json!("explicit"));
+            }
+        }
+    }
+    // Length bounds contain the target.
+    if let (Some(tgt), Some(lo), Some(hi)) = (
+        params.get("length_minutes").and_then(|v| v.as_f64()),
+        params.get("length_min_minutes").and_then(|v| v.as_f64()),
+        params.get("length_max_minutes").and_then(|v| v.as_f64()),
+    ) {
+        if tgt < lo {
+            params.insert("length_min_minutes".into(), num_value(tgt));
+            sources.insert("length_min_minutes".into(), json!("derived"));
+        }
+        if tgt > hi {
+            params.insert("length_max_minutes".into(), num_value(tgt));
+            sources.insert("length_max_minutes".into(), json!("derived"));
+        }
+    }
+    // Derived: topic_filter on when topics were chosen (not default);
+    // legacy singular topic mirrors topics.
+    if params.contains_key("topic_filter")
+        && src_of(&sources, "topic_filter") == "default"
+        && matches!(src_of(&sources, "topics").as_str(), "explicit" | "inferred")
+    {
+        params.insert("topic_filter".into(), json!(true));
+        sources.insert("topic_filter".into(), json!("derived"));
+    }
+    if params.contains_key("topic")
+        && src_of(&sources, "topic") == "default"
+        && matches!(src_of(&sources, "topics").as_str(), "explicit" | "inferred")
+    {
+        if let Some(arr) = params.get("topics").and_then(|v| v.as_array()) {
+            let joined = arr
+                .iter()
+                .filter_map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            params.insert("topic".into(), json!(joined));
+            sources.insert("topic".into(), json!("derived"));
+        }
+    }
+    let preview = preview_line(specs, &params, &sources);
+    // Hand provenance to downstream handlers when declared.
+    if specs.iter().any(|s| s.name == "resolved_params") {
+        params.insert("resolved_params".into(), Value::Object(params.clone()));
+        sources.insert("resolved_params".into(), json!("derived"));
+    }
+    if specs.iter().any(|s| s.name == "param_sources") {
+        params.insert("param_sources".into(), Value::Object(sources.clone()));
+        sources.insert("param_sources".into(), json!("derived"));
+    }
+    Ok(ResolvedParams {
+        params,
+        sources,
+        preview,
+        inference_method: "deterministic_only",
+    })
+}
+
+fn preview_line(
+    specs: &[ParamSpec],
+    params: &Map<String, Value>,
+    sources: &Map<String, Value>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for spec in specs {
+        let name = spec.name.as_str();
+        if matches!(name, "resolved_params" | "param_sources" | "prompt") {
+            continue;
+        }
+        if let Some(v) = params.get(name) {
+            let src = sources
+                .get(name)
+                .and_then(|s| s.as_str())
+                .unwrap_or("default");
+            parts.push(format!("{name}={v} ({src})"));
+        }
+    }
+    format!(
+        "Resolved params (explicit > inferred > default): {} · \
+         inference: deterministic_only",
+        parts.join(", ")
+    )
+}
+
+/// CLI: `raxor workflow params resolve [--dsl <path>] "/r[name] ..."`
+/// Prints JSON {workflow, params, sources, preview,
+/// inference_method}. Without --dsl, the bundled nip-video-maker
+/// example schema is used for that workflow name; other names need
+/// --dsl (the server resolves published templates by name instead).
+pub fn run_params_resolve_cli(args: &[String]) -> i32 {
+    const HELP: &str = "Usage: raxor workflow params resolve [--dsl <workflow.raxor>] \"/r[workflow] prompt\"\n\
+        Example: raxor workflow params resolve \"/r[nip-video-maker] AI advance past 2 days YouTube and news, 7 minutes\"";
+    let mut dsl_path: Option<String> = None;
+    let mut text: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dsl" => {
+                i += 1;
+                dsl_path = args.get(i).cloned();
+            }
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return 0;
+            }
+            other => {
+                text = Some(match text {
+                    Some(t) => format!("{t} {other}"),
+                    None => other.to_string(),
+                });
+            }
+        }
+        i += 1;
+    }
+    let Some(text) = text else {
+        eprintln!("{HELP}");
+        return 2;
+    };
+    let inv = match parse_slash(&text) {
+        SlashOutcome::Invocation(inv) => inv,
+        SlashOutcome::Error(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+        _ => {
+            eprintln!("Not a /r workflow invocation.\n{HELP}");
+            return 2;
+        }
+    };
+    let source = match &dsl_path {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Cannot read --dsl {path}: {e}");
+                return 2;
+            }
+        },
+        None if inv.name == "nip-video-maker" => {
+            include_str!("../../../examples/dsl/nip-video-maker.raxor").to_string()
+        }
+        None => {
+            eprintln!(
+                "No schema for workflow \"{}\": pass --dsl <workflow.raxor> \
+                 (only nip-video-maker has a bundled example schema).",
+                inv.name
+            );
+            return 2;
+        }
+    };
+    let compiled = match raxor_workflow::dsl::compile(&source) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("DSL compile error: {e}");
+            return 2;
+        }
+    };
+    match resolve_params(&compiled.definition.params, &inv) {
+        Ok(resolved) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "workflow": inv.name,
+                    "prompt": inv.free_text,
+                    "params": resolved.params,
+                    "sources": resolved.sources,
+                    "preview": resolved.preview,
+                    "inference_method": resolved.inference_method,
+                }))
+                .unwrap()
+            );
+            0
+        }
+        Err(errors) => {
+            eprintln!("{}", errors.join("\n"));
+            2
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -753,5 +1611,102 @@ mod tests {
         // Quoted plaintext is still refused.
         let i = inv(r#"/r[w](count=1, key="hunter2")"#);
         assert!(coerce_params(&specs, &i).is_err());
+    }
+    fn nip_specs() -> Vec<ParamSpec> {
+        let d = |name: &str, t: ParamType, default: Value| ParamSpec {
+            name: name.into(),
+            param_type: t,
+            required: false,
+            default: Some(default),
+            description: None,
+        };
+        vec![
+            d("prompt", ParamType::String, json!("")),
+            d("topics", ParamType::Array, json!(["investment"])),
+            d("sectors", ParamType::Array, json!([])),
+            d("topic", ParamType::String, json!("investment")),
+            d("period", ParamType::String, json!("1 week")),
+            d("period_days", ParamType::Integer, json!(7)),
+            d("source_types", ParamType::Array, json!(["podcast"])),
+            d("length_minutes", ParamType::Number, json!(7)),
+            d("length_min_minutes", ParamType::Number, json!(5)),
+            d("length_max_minutes", ParamType::Number, json!(10)),
+            d("audience", ParamType::String, json!("youtube-wechat")),
+            d("tone", ParamType::String, json!("cairn/professional")),
+            d("publish", ParamType::Boolean, json!(false)),
+            d("topic_filter", ParamType::Boolean, json!(false)),
+            d("resolved_params", ParamType::Object, json!({})),
+            d("param_sources", ParamType::Object, json!({})),
+        ]
+    }
+
+    #[test]
+    fn inference_defaults_and_examples() {
+        let specs = nip_specs();
+        let r = resolve_params(&specs, &inv("/r[nip-video-maker]")).unwrap();
+        assert_eq!(r.params["topics"], json!(["investment"]));
+        assert_eq!(r.params["period_days"], json!(7));
+        assert_eq!(r.params["source_types"], json!(["podcast"]));
+        assert_eq!(r.sources["topics"], json!("default"));
+        assert!(r.preview.contains("explicit > inferred > default"));
+
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker] AI advance past 2 days YouTube and news, 7 minutes"),
+        )
+        .unwrap();
+        assert_eq!(r.params["topics"], json!(["AI advance"]));
+        assert_eq!(r.params["period"], json!("2 days"));
+        assert_eq!(r.params["period_days"], json!(2));
+        assert_eq!(r.params["source_types"], json!(["youtube", "news"]));
+        assert_eq!(r.params["length_minutes"], json!(7));
+        assert_eq!(r.sources["topics"], json!("inferred"));
+        assert_eq!(r.sources["audience"], json!("default"));
+        assert_eq!(r.params["topic_filter"], json!(true));
+        assert_eq!(r.params["resolved_params"]["topics"], json!(["AI advance"]));
+        assert_eq!(r.params["param_sources"]["source_types"], json!("inferred"));
+
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker] equity trading past 1 week podcast"),
+        )
+        .unwrap();
+        assert_eq!(r.params["topics"], json!(["equity trading"]));
+        assert_eq!(r.params["sectors"], json!(["equities"]));
+        assert_eq!(r.params["period_days"], json!(7));
+        assert_eq!(r.params["source_types"], json!(["podcast"]));
+        assert_eq!(r.sources["source_types"], json!("inferred"));
+    }
+
+    #[test]
+    fn inference_explicit_wins_and_validation() {
+        let specs = nip_specs();
+        let r = resolve_params(&specs, &inv(
+            "/r[nip-video-maker](period_days=30, source_types=[\"podcast\"])              AI advance past 2 days YouTube, 3 minutes, professional              tone for beginners, publish it"))
+            .unwrap();
+        assert_eq!(r.params["period"], json!("1 month"));
+        assert_eq!(r.sources["period_days"], json!("explicit"));
+        assert_eq!(r.params["source_types"], json!(["podcast"]));
+        assert_eq!(r.params["length_minutes"], json!(3));
+        assert_eq!(r.params["length_min_minutes"], json!(3));
+        assert_eq!(r.params["tone"], json!("professional"));
+        assert_eq!(r.params["audience"], json!("beginners"));
+        assert_eq!(r.params["publish"], json!(true));
+
+        let err = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker](source_types=[\"tiktok\"]) hi"),
+        )
+        .unwrap_err();
+        assert!(err[0].contains("unknown source type"), "{err:?}");
+        // Period options.
+        for (text, days) in [
+            ("investment past 1 day", 1),
+            ("investment last 2 days", 2),
+            ("investment past 1 month", 30),
+        ] {
+            let r = resolve_params(&specs, &inv(&format!("/r[nip-video-maker] {text}"))).unwrap();
+            assert_eq!(r.params["period_days"], json!(days), "{text}");
+        }
     }
 }

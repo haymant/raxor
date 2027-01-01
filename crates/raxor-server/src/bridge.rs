@@ -4721,8 +4721,11 @@ async fn run_slash_workflow_ag_ui(
                 ));
             }
         };
-    let params = match crate::slash_workflow::coerce_params(&def.params, &inv) {
-        Ok(params) => Value::Object(params),
+    // Explicit > prompt-inferred > declared defaults, with
+    // provenance (param_sources) when the template declares it;
+    // the composer shows the same resolved preview before send.
+    let params = match crate::slash_workflow::resolve_params(&def.params, &inv) {
+        Ok(resolved) => Value::Object(resolved.params),
         Err(errors) => {
             fail!(format!(
                 "Could not run workflow \"{}\":\n{}",

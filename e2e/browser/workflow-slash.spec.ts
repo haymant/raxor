@@ -148,3 +148,64 @@ test("slash errors: unknown param and unknown workflow are human in chat",
     await expect(page.getByText(/Available workflows:/).first())
       .toBeVisible({ timeout: 15_000 });
   });
+
+test("slash resolved-params preview: inference shown before send",
+  async ({ page }) => {
+    // Publish a nip-video-maker-shaped template via API.
+    const def = {
+      schema_version: "raxor.workflow-template.v1",
+      params: [
+        { name: "prompt", type: "string", default: "" },
+        { name: "topics", type: "array", default: ["investment"] },
+        { name: "sectors", type: "array", default: [] },
+        { name: "period", type: "string", default: "1 week" },
+        { name: "period_days", type: "integer", default: 7 },
+        { name: "source_types", type: "array", default: ["podcast"] },
+        { name: "length_minutes", type: "number", default: 7 },
+        { name: "length_min_minutes", type: "number", default: 5 },
+        { name: "length_max_minutes", type: "number", default: 10 },
+        { name: "audience", type: "string", default: "youtube-wechat" },
+        { name: "tone", type: "string", default: "cairn/professional" },
+        { name: "publish", type: "boolean", default: false },
+        { name: "topic_filter", type: "boolean", default: false },
+      ],
+      places: [
+        { key: "start", is_start: true },
+        { key: "done", is_end: true },
+      ],
+      transitions: [{
+        key: "map", handler_key: "builtin.map",
+        output_mappings: [{ to: "/topics", from: "/params/topics" }],
+      }],
+      arcs: [
+        { from: "start", to: "map" },
+        { from: "map", to: "done" },
+      ],
+    };
+    const res = await fetch(BASE + "/api/v1/workflow-templates", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        name: "nip-video-maker", definition: def, publish: true,
+      }),
+    });
+    expect(res.status).toBe(201);
+    await login(page);
+    const input = page.getByPlaceholder(/Send a message/);
+    await input.fill(
+      "/r[nip-video-maker] AI advance past 2 days YouTube and news, 7 minutes");
+    const preview = page.locator('[data-slot="slash-params-preview"]');
+    await expect(preview).toBeVisible({ timeout: 10_000 });
+    await expect(preview).toContainText('topics=["AI advance"] (inferred)');
+    await expect(preview).toContainText('period="2 days" (inferred)');
+    await expect(preview).toContainText(
+      'source_types=["youtube","news"] (inferred)');
+    await expect(preview).toContainText(
+      'audience="youtube-wechat" (default)');
+    await expect(preview).toContainText("publish=false (default)");
+    // Preview only: nothing sent/run yet.
+    await expect(input).toHaveValue(/AI advance past 2 days/);
+  });

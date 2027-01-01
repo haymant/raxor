@@ -556,3 +556,95 @@ async fn workflow_profile_run_gets_petri_projection() {
     // workflow-profile conversations).
     assert_projection(&state, "run-wf-profile-1", "done").await;
 }
+
+#[tokio::test]
+async fn slash_infers_media_params_over_defaults() {
+    // nip-video-maker shape: well-known params with defaults; the
+    // prompt infers overrides, explicit params beat inference, and
+    // provenance lands in param_sources.
+    let (app, token, _state, _dir) = setup().await;
+    let def = json!({
+        "schema_version": "raxor.workflow-template.v1",
+        "params": [
+            {"name": "prompt", "type": "string", "default": ""},
+            {"name": "topics", "type": "array", "default": ["investment"]},
+            {"name": "sectors", "type": "array", "default": []},
+            {"name": "period", "type": "string", "default": "1 week"},
+            {"name": "period_days", "type": "integer", "default": 7},
+            {"name": "source_types", "type": "array", "default": ["podcast"]},
+            {"name": "length_minutes", "type": "number", "default": 7},
+            {"name": "length_min_minutes", "type": "number", "default": 5},
+            {"name": "length_max_minutes", "type": "number", "default": 10},
+            {"name": "audience", "type": "string", "default": "youtube-wechat"},
+            {"name": "tone", "type": "string", "default": "cairn/professional"},
+            {"name": "publish", "type": "boolean", "default": false},
+            {"name": "topic_filter", "type": "boolean", "default": false},
+            {"name": "resolved_params", "type": "object", "default": {}},
+            {"name": "param_sources", "type": "object", "default": {}}
+        ],
+        "places": [
+            {"key": "start", "is_start": true},
+            {"key": "done", "is_end": true}
+        ],
+        "transitions": [
+            {"key": "map", "handler_key": "builtin.map",
+             "output_mappings": [
+                {"to": "/topics", "from": "/params/topics"},
+                {"to": "/period_days", "from": "/params/period_days"}
+             ]}
+        ],
+        "arcs": [
+            {"from": "start", "to": "map"},
+            {"from": "map", "to": "done"}
+        ]
+    });
+    let (s, tpl) = call(
+        &app,
+        "POST",
+        "/api/v1/workflow-templates",
+        &token,
+        Some(json!({"name": "nip-video-maker", "definition": def,
+                    "publish": true})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{tpl}");
+    let conv = conversation(&app, &token, None).await;
+    let raw = send(
+        &app,
+        &token,
+        &conv,
+        "run-slash-nip",
+        "default",
+        None,
+        "/r[nip-video-maker] AI advance past 2 days YouTube and news, 7 minutes",
+    )
+    .await;
+    assert!(raw.contains("RUN_FINISHED"), "{raw}");
+    assert!(!raw.contains("RUN_ERROR"), "{raw}");
+    let runs = raxor_server::db::fetch_all(
+        &_state.pool,
+        "SELECT workflow_run_id FROM runs WHERE id = 'run-slash-nip'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let wf = runs[0]["workflow_run_id"].as_str().unwrap().to_string();
+    let (s, run) = call(
+        &app,
+        "GET",
+        &format!("/api/v1/workflow-runs/{wf}"),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{run}");
+    assert_eq!(run["params"]["topics"], json!(["AI advance"]));
+    assert_eq!(run["params"]["period"], json!("2 days"));
+    assert_eq!(run["params"]["period_days"], json!(2));
+    assert_eq!(run["params"]["source_types"], json!(["youtube", "news"]));
+    assert_eq!(run["params"]["length_minutes"], json!(7));
+    assert_eq!(run["params"]["audience"], json!("youtube-wechat"));
+    assert_eq!(run["params"]["publish"], json!(false));
+    assert_eq!(run["params"]["param_sources"]["topics"], json!("inferred"));
+    assert_eq!(run["params"]["param_sources"]["audience"], json!("default"));
+}

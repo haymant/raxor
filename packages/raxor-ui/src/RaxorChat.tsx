@@ -114,7 +114,7 @@ import {
 } from "./branches.js";
 import {
   SLASH_WORKFLOW_ENTRY, publishedSlashWorkflows,
-  slashWorkflowDescription, slashWorkflowInsertText,
+  slashParamsPreview, slashWorkflowDescription, slashWorkflowInsertText,
   slashWorkflowLabel, type SlashWorkflowTemplate,
 } from "./slashWorkflow.js";
 import {
@@ -1112,6 +1112,25 @@ function QueueAwareComposerInput({ workflow = false, llm = false }: {
       aria-label="Message"
       rows={1}
     />
+  );
+}
+
+
+/** Resolved-params preview for a `/r[workflow] prompt` invocation:
+ *  explicit > prompt-inferred > declared defaults, shown in the
+ *  composer before send (server re-resolves authoritatively). */
+function SlashParamsPreview({ templates }: {
+  templates: SlashWorkflowTemplate[];
+}) {
+  const text = useAuiState((st: any) =>
+    String(st.composer?.text ?? st.thread?.composer?.text ?? ""));
+  const resolved = slashParamsPreview(text, templates);
+  if (!resolved) return null;
+  return (
+    <div className="rx-slash-params-preview" data-slot="slash-params-preview"
+      role="status" aria-label="Resolved workflow parameters">
+      {resolved.preview}
+    </div>
   );
 }
 
@@ -2364,6 +2383,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
           {/* E8: dir="auto" on message bubbles + composer (+ queued
               chips) so mixed-direction content renders sanely; no
               i18n framework / full RTL layout for v1 (WAVES E8). */}
+          <SlashParamsPreview templates={slashWorkflows} />
           <QueueAwareComposerInput workflow={!!ctx.workflowComposer}
             llm={selectedIsLlm} />
           <div className="rx-composer-toolbar">
