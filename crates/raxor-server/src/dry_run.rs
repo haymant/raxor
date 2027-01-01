@@ -371,6 +371,12 @@ pub(crate) async fn gate_transition(
             &class,
             "subagent dispatch spawns external agent children; mocked in dry run",
         ),
+        _ if transition.handler_key == "raxor.hitl_handoff" => mock_output(
+            &ctx,
+            transition,
+            &class,
+            "raxor.hitl_handoff parks waiting for a human/external-agent              result; mocked in dry run (no handoff created)",
+        ),
         _ if transition.handler_key == "builtin.copy_artifact" => mock_output(
             &ctx,
             transition,

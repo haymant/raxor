@@ -597,6 +597,23 @@ pub fn handler_registry() -> Vec<HandlerSpec> {
             retryable_error_classes: vec![],
         },
         HandlerSpec {
+            // HITL handoff (docs/HITL-HANDOFF.md): export a task
+            // packet to an external agent, park in waiting_gate
+            // until the owner accepts/rejects the imported
+            // result. Server-dispatched; idempotent via the
+            // workflow:{run}:{transition} handoff key, so a
+            // retry/restart re-finds the same handoff and an
+            // accepted result replays deterministically.
+            handler_key: "raxor.hitl_handoff".into(),
+            schema_version: 1,
+            input_schema: obj.clone(),
+            output_schema: json!({"type":"object","required":
+                ["handoff_id","result","token_ids","packet_hash","result_hash"]}),
+            effect_class: EffectClass::LocalIdempotent,
+            supports_cancel: true,
+            retryable_error_classes: vec!["handoff_timeout".into()],
+        },
+        HandlerSpec {
             // Wave R2: bounded concurrent subagent dispatch
             // (raxor-agent dispatcher over the ACP executor).
             // Children are external effects; unknown outcomes
@@ -1280,11 +1297,13 @@ pub fn execute_builtin(
                 .into(),
             retryable: false,
         }),
-        "raxor.subworkflow" | "raxor.lake_put" | "raxor.lake_query" => Err(HandlerFailure {
-            error_class: "internal".into(),
-            message: format!("{handler_key} is dispatched by the server"),
-            retryable: false,
-        }),
+        "raxor.subworkflow" | "raxor.lake_put" | "raxor.lake_query" | "raxor.hitl_handoff" => {
+            Err(HandlerFailure {
+                error_class: "internal".into(),
+                message: format!("{handler_key} is dispatched by the server"),
+                retryable: false,
+            })
+        }
         other => Err(HandlerFailure {
             error_class: "unknown_handler".into(),
             message: format!("handler {other} is not registered"),

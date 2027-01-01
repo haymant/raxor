@@ -54,6 +54,13 @@ pub fn document() -> Value {
         "/api/v1/token-lake/tokens/{id}",
         "/api/v1/token-lake/tokens/{id}/lineage",
         "/api/v1/token-lake/export",
+        "/api/v1/handoffs",
+        "/api/v1/handoffs/{id}",
+        "/api/v1/handoffs/{id}/export.md",
+        "/api/v1/handoffs/{id}/export.json",
+        "/api/v1/handoffs/{id}/result",
+        "/api/v1/handoffs/{id}/accept",
+        "/api/v1/handoffs/{id}/reject",
         "/api/v1/handler-repos",
         "/api/v1/handler-repos/drafts",
         "/api/v1/handler-repos/{id}",
@@ -469,6 +476,42 @@ pub fn document() -> Value {
                     "401": {"description": "Authenticated identity required"},
                     "404": {"description": "Workflows disabled or token not found"},
                     "422": {"description": "Payload schema or tier-guard violation"}
+                }
+            }));
+        }
+    }
+    // HITL handoff (docs/HITL-HANDOFF.md).
+    for (path, method, summary) in [
+        ("/api/v1/handoffs", "get",
+         "List handoffs (owner-scoped summaries; ?status=&kind=&limit=)"),
+        ("/api/v1/handoffs", "post",
+         "Create/find handoff packet {kind: extract_claims|review|commentary|custom, instructions?, input?{refs,content,chunks}, transcript? (NIP preset chunks it), output_schema?, example?, idempotency_key?, ttl_secs?|expires_at?}; 201 created, 200 idempotent replay"),
+        ("/api/v1/handoffs/{id}", "get", "Handoff detail: packet, result+preview, accepted token_ids, audit_events"),
+        ("/api/v1/handoffs/{id}/export.md", "get", "Markdown task packet for an external agent (text/markdown)"),
+        ("/api/v1/handoffs/{id}/export.json", "get", "JSON task packet v1 (task_id/kind/instructions/input/input_hash/output_schema/example/provenance_required/idempotency_key/created_at/expires_at/status/packet_hash)"),
+        ("/api/v1/handoffs/{id}/result", "post",
+         "Submit external result {result|result_text (JSON or ```json fenced), provenance{agent,model,date}}; validated fail-closed (schema, envelope ids/hashes, extract_claims quotes verbatim in input); 422 {errors:[{path,message}]}; valid -> submitted + preview counts"),
+        ("/api/v1/handoffs/{id}/accept", "post",
+         "Owner accept: extract_claims ingests Entity+Claim lake tokens tier2_llm (producer human, tier_raise_by names external agent), other kinds store output; idempotent replay returns same token_ids"),
+        ("/api/v1/handoffs/{id}/reject", "post", "Owner reject {reason?} (pending/submitted only, idempotent)"),
+    ] {
+        if let Some(entry) = map.get_mut(path).and_then(|v| v.as_object_mut()) {
+            // /handoffs is GET+POST; the rest are single-method.
+            if method == "post" && path != "/api/v1/handoffs" {
+                entry.remove("get");
+            }
+            if method == "get" && path != "/api/v1/handoffs" {
+                entry.remove("post");
+            }
+            entry.insert(method.into(), json!({
+                "summary": summary,
+                "responses": {
+                    "200": {"description": "OK"},
+                    "201": {"description": "Handoff created"},
+                    "401": {"description": "Authenticated identity required"},
+                    "404": {"description": "Handoff not found for this owner"},
+                    "409": {"description": "Status/idempotency conflict"},
+                    "422": {"description": "Validation failed: {error, errors:[{path,message}]}"}
                 }
             }));
         }

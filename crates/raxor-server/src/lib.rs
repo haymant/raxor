@@ -13,6 +13,7 @@ pub mod dry_run;
 pub mod dsl_api;
 pub mod frontend_mcp;
 pub mod handler_registry;
+pub mod handoff;
 pub mod llm;
 pub mod llm_proxy;
 pub mod llm_tools;
@@ -426,6 +427,30 @@ pub fn router(state: AppState) -> Router {
             get(token_lake::token_lineage),
         )
         .route("/api/v1/token-lake/export", post(token_lake::export_tokens))
+        // HITL handoff (docs/HITL-HANDOFF.md): export a task
+        // packet to an external agent, import + validate its
+        // result, ingest only on owner accept.
+        .route(
+            "/api/v1/handoffs",
+            get(handoff::list_handoffs_api).post(handoff::create_handoff_api),
+        )
+        .route("/api/v1/handoffs/{id}", get(handoff::get_handoff_api))
+        .route(
+            "/api/v1/handoffs/{id}/export.{format}",
+            get(handoff::export_handoff_api),
+        )
+        .route(
+            "/api/v1/handoffs/{id}/result",
+            post(handoff::submit_result_api),
+        )
+        .route(
+            "/api/v1/handoffs/{id}/accept",
+            post(handoff::accept_handoff_api),
+        )
+        .route(
+            "/api/v1/handoffs/{id}/reject",
+            post(handoff::reject_handoff_api),
+        )
         // Git handler registry (docs/HANDLER-REGISTRY.md).
         .route(
             "/api/v1/handler-repos",

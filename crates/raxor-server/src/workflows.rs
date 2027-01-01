@@ -4388,6 +4388,8 @@ async fn execute_handler_live(
         crate::token_lake::execute_lake_put(st, run_id, claim).await?
     } else if transition.handler_key == "raxor.lake_query" {
         crate::token_lake::execute_lake_query(st, run_id, claim).await?
+    } else if transition.handler_key == "raxor.hitl_handoff" {
+        crate::handoff::execute_hitl_handoff(st, run_id, claim).await?
     } else if transition.handler_key == "builtin.copy_artifact" {
         copy_artifact(st, run_id, claim).await?
     } else if transition.handler_key == "builtin.latest_file" {
@@ -7874,7 +7876,16 @@ pub async fn reconcile_stale_run(st: &AppState, run_id: &str) -> anyhow::Result<
         let gate_pending = pending_approval.is_some() || pending_elicitation.is_some();
         // Gate decided with no live driver (restart): denial can
         // branch safely; approval cannot resume the dead prompt.
-        if execution["status"] == "waiting_gate" && !gate_pending {
+        // HITL handoff parks in waiting_gate without an
+        // approval/elicitation gate row: its durable state is
+        // lake_dir/handoffs.json and the idempotency key
+        // workflow:{run}:{transition} re-finds it, so a stale
+        // claim is safely retryable (classify below), never
+        // unknown_external_effect.
+        if execution["status"] == "waiting_gate"
+            && !gate_pending
+            && execution["handler_key"] != "raxor.hitl_handoff"
+        {
             let denied_approval = fetch_one(
                 &st.pool,
                 "SELECT id FROM approvals WHERE transition_execution_id = ? \

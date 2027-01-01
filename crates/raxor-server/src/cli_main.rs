@@ -25,12 +25,27 @@ pub async fn run() -> anyhow::Result<()> {
             std::process::exit(code);
         }
     }
+    // HITL handoff CLI (docs/HITL-HANDOFF.md): direct lake-file
+    // access, before tracing so export output stays clean.
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().map(String::as_str) == Some("handoff") {
+            if args.iter().any(|a| a == "--help" || a == "-h") && args.get(1).is_none() {
+                println!("{}", crate::handoff::CLI_HELP);
+                return Ok(());
+            }
+            let cfg = Config::from_env();
+            let lake_dir = Config::absolutize(&cfg.lake_dir);
+            std::process::exit(crate::handoff::run_cli(&args, &lake_dir));
+        }
+    }
     if std::env::args().any(|a| a == "--help" || a == "-h") {
         println!(
             "raxor [--proxy] [--opencode] [--copilot] ... [--port N]\n\
              raxor setup [--config raxor.yaml] [--skills URL] [--handlers URL]\n\
              \x20           [--mcp URL] [--workflows URL] [--dry-run] [--confirm]\n\
              raxor registry list|add|sync|confirm|disable|remove|resolve ...\n\
+             raxor handoff create|list|export|import|reject ...  (docs/HITL-HANDOFF.md)\n\
              \n\
              One command serves UI (embedded when built) + API + proxy:\n\
              \x20 raxor --proxy --port 8787   then open http://127.0.0.1:8787\n\
