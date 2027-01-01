@@ -71,6 +71,7 @@ import { ExplorerCard, SourceControlCard } from "./explorer.js";
 import { EditorCard } from "./editor.js";
 import { McpAppPanel } from "./mcpApp.js";
 import { DistributionPanel } from "./distribution.js";
+import { HandoffPanel } from "./handoff.js";
 import { TooltipHost } from "./tooltip.js";
 import { AssistantMarkdown } from "./math.js";
 import { EffectsLeasesPanel, RunInspector } from "./ops.js";
@@ -3572,6 +3573,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "ops", title: "Effects & leases", icon: <Wrench size={15} />, w: 460, h: 520 },
     { id: "mcpapp", title: "MCP App", icon: <Blocks size={15} />, w: 720, h: 640 },
     { id: "distribution", title: "Distribution setup", icon: <Package size={15} />, w: 760, h: 720 },
+    { id: "handoff", title: "Agent handoff", icon: <ArrowRightLeft size={15} />, w: 760, h: 760 },
     { id: "prompts", title: "Prompt library", icon: <BookMarked size={15} />, w: 440, h: 560 },
     { id: "approvals", title: "Approvals queue",
       icon: (<span className="rx-badge-wrap"><Inbox size={15} />
@@ -3987,6 +3989,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       ? <McpAppPanel rest={rest} /> : notConnected,
     distribution: status === "connected"
       ? <DistributionPanel rest={rest} /> : notConnected,
+    handoff: status === "connected"
+      ? <HandoffPanel rest={rest} /> : notConnected,
     prompts: status === "connected" ? (
       <SavedPromptsPanel rest={rest}
         onInsert={(p) => { insertSavedPrompt(p); closeDialog("prompts"); }}
@@ -4302,6 +4306,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
             { label: "Agents", actions: [
               dialogAction("monitor"), dialogAction("grants"),
               dialogAction("approvals"), dialogAction("activity"),
+              dialogAction("handoff"),
             ].filter(Boolean) as any },
             { label: "Ops", actions: [
               dialogAction("runs"), dialogAction("ops"),

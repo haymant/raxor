@@ -12,7 +12,7 @@ import {
 
 export type RaxorDialogId =
   | "connection" | "conversations" | "workspace" | "agent"
-  | "grants" | "runs" | "monitor" | "editor" | "explorer" | "sourcecontrol" | "workflow" | "workflows" | "handlers" | "improve" | "packages" | "services" | "marketplace" | "artifacts" | "activity" | "approvals" | "ops" | "prompts" | "mcpapp" | "distribution";
+  | "grants" | "runs" | "monitor" | "editor" | "explorer" | "sourcecontrol" | "workflow" | "workflows" | "handlers" | "improve" | "packages" | "services" | "marketplace" | "artifacts" | "activity" | "approvals" | "ops" | "prompts" | "mcpapp" | "distribution" | "handoff";
 
 export interface DialogGeometry { x: number; y: number; w: number; h: number }
 
@@ -67,6 +67,7 @@ export const DEFAULT_PLACEMENTS: Record<RaxorDialogId, DialogPlacement> = {
   ops: "bottom", prompts: "left",
   explorer: "left", sourcecontrol: "left", monitor: "right",
   editor: "right", mcpapp: "right", distribution: "right",
+  handoff: "right",
 };
 export const DEFAULT_DOCK_LAYOUT: DockLayout = {
   placements: {},
