@@ -70,6 +70,7 @@ import { MarkdownCodeHighlighter } from "./highlight.js";
 import { ExplorerCard, SourceControlCard } from "./explorer.js";
 import { EditorCard } from "./editor.js";
 import { McpAppPanel } from "./mcpApp.js";
+import { DistributionPanel } from "./distribution.js";
 import { TooltipHost } from "./tooltip.js";
 import { AssistantMarkdown } from "./math.js";
 import { EffectsLeasesPanel, RunInspector } from "./ops.js";
@@ -159,7 +160,11 @@ export interface RaxorChatProps {
    *  lights on Mac, standard Lucide icon buttons elsewhere. */
   windowControls?: WindowControlsPreference;
 }
-const DEFAULT_SERVER = "http://127.0.0.1:8787";
+// Embedded/single-binary UI is served same-origin by raxor
+// itself; only the Vite dev server (5173) needs the API port.
+const DEFAULT_SERVER = typeof location !== "undefined"
+  && /^https?:$/.test(location.protocol) && location.port !== "5173"
+  ? location.origin : "http://127.0.0.1:8787";
 
 type Theme = "dark" | "light";
 type ConnStatus = "disconnected" | "connecting" | "connected" | "error";
@@ -3566,6 +3571,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     { id: "activity", title: "Session activity", icon: <Activity size={15} />, w: 440, h: 420 },
     { id: "ops", title: "Effects & leases", icon: <Wrench size={15} />, w: 460, h: 520 },
     { id: "mcpapp", title: "MCP App", icon: <Blocks size={15} />, w: 720, h: 640 },
+    { id: "distribution", title: "Distribution setup", icon: <Package size={15} />, w: 760, h: 720 },
     { id: "prompts", title: "Prompt library", icon: <BookMarked size={15} />, w: 440, h: 560 },
     { id: "approvals", title: "Approvals queue",
       icon: (<span className="rx-badge-wrap"><Inbox size={15} />
@@ -3979,6 +3985,8 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       ? <EffectsLeasesPanel rest={rest} /> : notConnected,
     mcpapp: status === "connected"
       ? <McpAppPanel rest={rest} /> : notConnected,
+    distribution: status === "connected"
+      ? <DistributionPanel rest={rest} /> : notConnected,
     prompts: status === "connected" ? (
       <SavedPromptsPanel rest={rest}
         onInsert={(p) => { insertSavedPrompt(p); closeDialog("prompts"); }}
@@ -4302,7 +4310,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
               dialogAction("improve"), dialogAction("packages"),
               dialogAction("marketplace"), dialogAction("services"),
               dialogAction("prompts"), dialogAction("artifacts"),
-              dialogAction("mcpapp"),
+              dialogAction("mcpapp"), dialogAction("distribution"),
             ].filter(Boolean) as any },
             { label: "View", actions: [{
               id: "theme", label: "Toggle theme",
