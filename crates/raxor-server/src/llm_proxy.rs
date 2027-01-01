@@ -17,9 +17,13 @@
 //! scope for every `/v1/*` route, including `GET /v1/models`).
 //! The caller's RAXOR key is never forwarded upstream: the
 //! upstream `Authorization` header, when set, comes from
-//! `RAXOR_LLM_PROXY_KEY` (default upstream) or
+//! `--llm-key env:UNSLOTH_TOKEN` (preferred; literal
+//! `--llm-key <token>` also accepted) or
+//! `RAXOR_LLM_PROXY_KEY` (default upstream) /
 //! `RAXOR_LLM_PROXY_KEY_<NAME>` (named upstream) in the
-//! server environment, and is never logged.
+//! server environment, flag winning over env, and is never
+//! logged. The remote caller only ever holds the RAXOR key;
+//! the local-model token stays between proxy and upstream.
 //!
 //! Upstreams: `--llm-url URL` / `RAXOR_LLM_PROXY_URL` is the
 //! default upstream (default `http://127.0.0.1:8888` in proxy
@@ -72,13 +76,56 @@ impl ProxyConfig {
     }
 }
 
-/// CLI flags parsed by `main`: `--llm-url URL|--llm-url=URL`
-/// and repeatable `--llm name=url|--llm=name=url`.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// CLI flags parsed by `main`: `--llm-url URL|--llm-url=URL`,
+/// repeatable `--llm name=url|--llm=name=url`, and
+/// `--llm-key env:VAR|--llm-key <token>` (default upstream)
+/// / repeatable `--llm-key name=env:VAR` (named upstream).
+/// Key specs are secrets: `Debug` redacts them.
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct LlmCliArgs {
     pub url: Option<String>,
     pub routes: Vec<(String, String)>,
+    /// (route name or None for default, key spec `env:VAR`
+    /// or literal token).
+    pub keys: Vec<(Option<String>, String)>,
     pub invalid: Vec<String>,
+}
+
+impl std::fmt::Debug for LlmCliArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmCliArgs")
+            .field("url", &self.url)
+            .field("routes", &self.routes)
+            .field("keys", &format!("<{} redacted>", self.keys.len()))
+            .field("invalid", &self.invalid.len())
+            .finish()
+    }
+}
+
+/// Resolve a `--llm-key` spec: `env:VAR` reads the server
+/// environment (preferred — secret stays out of argv/`ps`),
+/// anything else is the literal token. Errors name only the
+/// variable, never a value.
+pub fn resolve_key_spec(
+    spec: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    if let Some(var) = spec.strip_prefix("env:") {
+        if var.is_empty() || !var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!("invalid --llm-key env var name {var:?}"));
+        }
+        lookup(var)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "--llm-key env:{var}: environment variable {var} is unset or empty; export it before starting raxor-server"
+                )
+            })
+    } else if spec.trim().is_empty() {
+        Err("--llm-key value is empty".into())
+    } else {
+        Ok(spec.to_string())
+    }
 }
 
 pub fn parse_llm_cli_args(args: &[String]) -> LlmCliArgs {
@@ -88,9 +135,11 @@ pub fn parse_llm_cli_args(args: &[String]) -> LlmCliArgs {
         let a = &args[i];
         let (flag, inline) = if let Some(v) = a.strip_prefix("--llm-url=") {
             ("--llm-url", Some(v.to_string()))
+        } else if let Some(v) = a.strip_prefix("--llm-key=") {
+            ("--llm-key", Some(v.to_string()))
         } else if let Some(v) = a.strip_prefix("--llm=") {
             ("--llm", Some(v.to_string()))
-        } else if a == "--llm-url" || a == "--llm" {
+        } else if a == "--llm-url" || a == "--llm" || a == "--llm-key" {
             (a.as_str(), None)
         } else {
             i += 1;
@@ -111,6 +160,16 @@ pub fn parse_llm_cli_args(args: &[String]) -> LlmCliArgs {
                 }
                 _ => out.invalid.push(v),
             },
+            // `--llm-key env:VAR` / literal token = default
+            // upstream; `--llm-key name=env:VAR` = named route
+            // (env: form only, so literal tokens containing
+            // `=` stay unambiguous).
+            ("--llm-key", Some(v)) if !v.trim().is_empty() => match v.split_once('=') {
+                Some((name, spec)) if valid_route_name(name) && spec.starts_with("env:") => {
+                    out.keys.push((Some(name.to_string()), spec.to_string()))
+                }
+                _ => out.keys.push((None, v)),
+            },
             (_, other) => out.invalid.push(other.unwrap_or_default()),
         }
         i += 1;
@@ -124,7 +183,15 @@ pub fn parse_llm_cli_args(args: &[String]) -> LlmCliArgs {
 pub fn apply_llm_cli_args(args: &[String]) -> bool {
     let parsed = parse_llm_cli_args(args);
     for bad in &parsed.invalid {
-        eprintln!("ignoring invalid --llm value: {bad:?} (want --llm name=url)");
+        // Never echo a value that might be a key.
+        let shown = if bad.starts_with("env:") || bad.contains("://") {
+            format!("{bad:?}")
+        } else {
+            "<redacted>".to_string()
+        };
+        eprintln!(
+            "ignoring invalid --llm value: {shown} (want --llm name=url / --llm-key env:VAR)"
+        );
     }
     let mut any = false;
     if let Some(url) = &parsed.url {
@@ -140,6 +207,24 @@ pub fn apply_llm_cli_args(args: &[String]) -> bool {
             .join("\n");
         std::env::set_var("RAXOR_LLM_PROXY_ROUTES", spec);
         any = true;
+    }
+    // --llm-key wins over RAXOR_LLM_PROXY_KEY* env. Resolved
+    // value goes to the env slot handlers read; never logged.
+    for (name, spec) in &parsed.keys {
+        any = true;
+        match resolve_key_spec(spec, |v| std::env::var(v).ok()) {
+            Ok(key) => {
+                let var = match name {
+                    None => "RAXOR_LLM_PROXY_KEY".to_string(),
+                    Some(n) => format!(
+                        "RAXOR_LLM_PROXY_KEY_{}",
+                        n.to_ascii_uppercase().replace('-', "_")
+                    ),
+                };
+                std::env::set_var(var, key);
+            }
+            Err(e) => eprintln!("warning: {e}"),
+        }
     }
     any
 }
@@ -729,6 +814,46 @@ mod tests {
             ]
         );
         assert_eq!(parsed.invalid.len(), 1);
+        let args: Vec<String> = [
+            "raxor-server",
+            "--llm-key",
+            "env:UNSLOTH_TOKEN",
+            "--llm-key=ollama=env:OLLAMA_KEY",
+            "--llm-key",
+            "sk-literal=with=equals",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let parsed = parse_llm_cli_args(&args);
+        assert_eq!(
+            parsed.keys,
+            vec![
+                (None, "env:UNSLOTH_TOKEN".to_string()),
+                (Some("ollama".into()), "env:OLLAMA_KEY".to_string()),
+                (None, "sk-literal=with=equals".to_string()),
+            ]
+        );
+        // Debug must never leak a key spec.
+        assert!(!format!("{parsed:?}").contains("sk-literal"));
+        assert!(!format!("{parsed:?}").contains("UNSLOTH_TOKEN"));
+    }
+
+    #[test]
+    fn key_spec_resolution() {
+        let lookup = |v: &str| match v {
+            "UNSLOTH_TOKEN" => Some("sk-unsloth".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_key_spec("env:UNSLOTH_TOKEN", lookup).unwrap(),
+            "sk-unsloth"
+        );
+        assert_eq!(resolve_key_spec("sk-lit", lookup).unwrap(), "sk-lit");
+        let err = resolve_key_spec("env:MISSING_TOKEN", lookup).unwrap_err();
+        assert!(err.contains("MISSING_TOKEN"), "{err}");
+        assert!(resolve_key_spec("env:bad-name", lookup).is_err());
+        assert!(resolve_key_spec("  ", lookup).is_err());
     }
 
     #[test]

@@ -32,10 +32,13 @@ raxor-server --proxy --copilot --opencode     # only these presets
 # get token from Unsloth Desktop settings/API, then
 export UNSLOTH_TOKEN=sk-uxxxxx   # placeholder
 curl http://127.0.0.1:8888/v1/models -H "Authorization: Bearer ${UNSLOTH_TOKEN}"
-export RAXOR_LLM_PROXY_KEY=$UNSLOTH_TOKEN   # before starting raxor-server
-raxor-server --proxy --copilot --llm-url http://127.0.0.1:8888 --port 8787
-raxor-server --proxy --llm ollama=http://127.0.0.1:11434 --llm-url http://127.0.0.1:8888
-# env equivalents: RAXOR_LLM_PROXY_URL, RAXOR_LLM_PROXY_ROUTES (name=url per line)
+# --llm-key env:VAR = upstream token (preferred, secret not
+# in argv); literal --llm-key <token> also accepted.
+# Callers use the RAXOR key only; UNSLOTH_TOKEN stays local.
+raxor-server --proxy --copilot --llm-url http://127.0.0.1:8888 --llm-key env:UNSLOTH_TOKEN --port 8787
+raxor-server --proxy --llm ollama=http://127.0.0.1:11434 --llm-key ollama=env:OLLAMA_KEY --llm-url http://127.0.0.1:8888 --llm-key env:UNSLOTH_TOKEN
+# env equivalents: RAXOR_LLM_PROXY_URL, RAXOR_LLM_PROXY_ROUTES (name=url per line),
+# RAXOR_LLM_PROXY_KEY / RAXOR_LLM_PROXY_KEY_<NAME> (flag wins over env)
 ```
 
 Preset CLIs (install + log in once; RAXOR starts their
@@ -205,8 +208,12 @@ Upstreams:
   `unsloth/Qwen4-35B-A3B-GGUF`, go to the default upstream
   unchanged. Named routes alone (no `--llm-url`) means no
   implicit default: unprefixed models are a 400.
-- Upstream key: `RAXOR_LLM_PROXY_KEY` (default; for Unsloth
-  set it to `$UNSLOTH_TOKEN` — Unsloth :8888 returns 401
+- Upstream key: `--llm-key env:UNSLOTH_TOKEN` (preferred;
+  literal token accepted, named routes
+  `--llm-key name=env:VAR`, missing env var warns at
+  startup naming the variable) or `RAXOR_LLM_PROXY_KEY`
+  env (flag wins; for Unsloth both carry `$UNSLOTH_TOKEN`
+  — Unsloth :8888 returns 401
   `Not authenticated` without a Bearer token, even on
   localhost; direct-LLM profiles to Unsloth use
   `env:UNSLOTH_TOKEN`, media handlers `UNSLOTH_API_KEY`) /

@@ -8,6 +8,25 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("frontend-mcp") {
         return raxor_server::frontend_mcp::run_stdio().await;
     }
+    if std::env::args().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "raxor-server [--proxy] [--opencode] [--copilot] ... [--port N]\n\
+             \n\
+             Proxy gateway (one tunnel for ACP agents + local models):\n\
+             \x20 --proxy              enable /acp/v1/<agent> + /v1/* gateway\n\
+             \x20 --llm-url URL        default OpenAI-compatible upstream\n\
+             \x20                      (default http://127.0.0.1:8888, Unsloth)\n\
+             \x20 --llm name=url       named upstream, routed by model prefix\n\
+             \x20 --llm-key env:VAR    upstream Bearer token from env var\n\
+             \x20                      (preferred; e.g. env:UNSLOTH_TOKEN).\n\
+             \x20                      Literal token also accepted. Repeatable\n\
+             \x20                      as --llm-key name=env:VAR for named routes.\n\
+             \x20                      Callers use the RAXOR key only; the local\n\
+             \x20                      model token never leaves this host.\n\
+             \x20 --port N             bind 0.0.0.0:N"
+        );
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -62,7 +81,8 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        // --llm-url URL / --llm name=url: OpenAI-compatible
+        // --llm-url URL / --llm name=url / --llm-key env:VAR:
+        // OpenAI-compatible
         // LLM proxy upstreams on the same gateway (one tunnel
         // for ACP agents + local models). Like a preset flag,
         // an --llm flag also enables proxy mode.
