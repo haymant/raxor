@@ -244,6 +244,49 @@ Upstreams:
   forwarded upstream and upstream keys are never logged;
   credentials embedded in an upstream URL are rejected.
 
+Model-switch guard (default on): Unsloth-style servers
+load a model on request, so a request naming a different
+model may evict/interrupt work still running on the
+loaded one. Per upstream (keyed by base URL; routes to
+the same server share one guard) the proxy tracks
+in-flight requests by model — same model concurrent,
+different model queues until the in-flight batch drains,
+strict FIFO by model batch (once a different model
+queues, later requests queue behind it even if they match
+the active model: no starvation, no switch under load).
+The model is the JSON/multipart `model` field after
+route-prefix stripping; absent/`"default"` is scoped per
+endpoint (`default@chat/completions`,
+`default@embeddings`, `default@audio/speech`, …) because
+each modality's default is a different physical model —
+so sequential phases (chat/embed → TTS → ASR →
+image/video) serialise automatically, while repeats of
+one phase overlap. Note `"default"` vs the exact id of
+the same loaded model are different guard identities and
+queue against each other; use one spelling consistently.
+A permit is held until the response stream ends
+(streaming chat included; client disconnect releases).
+Async video create converts its permit into a lease held
+until a poll reports `completed`/`failed` (or
+cancelled), the content download finishes, the job is
+deleted, or the lease expires; a failed/premature content
+probe does not release it. `GET /v1/models[/{id}]` and
+video poll/content/delete never queue — they load no
+model, and poll is how a lease releases. Config (server
+env, read per request):
+`RAXOR_LLM_PROXY_MODEL_GUARD=queue|off` (default
+`queue`; unknown values warn and stay `queue`),
+`RAXOR_LLM_PROXY_MODEL_GUARD_TIMEOUT_SECS` (default 600;
+on expiry an honest OpenAI-style `503`
+`error.code: llm_proxy_model_guard_timeout` with
+`Retry-After: 30`, never a silent model switch),
+`RAXOR_LLM_PROXY_MODEL_GUARD_VIDEO_LEASE_SECS` (default
+1800). Set `=off` only for upstreams that switch models
+safely under load (e.g. a hosted API). The guard only
+coordinates requests through this proxy instance: direct
+localhost calls to Unsloth, or a second proxy instance,
+bypass it.
+
 Semantics / limits:
 
 - Status and end-to-end headers preserved; hop-by-hop
@@ -270,7 +313,14 @@ Semantics / limits:
   `UNSLOTH_BASE_URL` at the tunnel root. Same key gates
   ACP + models — anyone with it can drive both.
 
-Verified (VM, stub upstream): modality discovery
+Verified (VM, stub upstream): model-switch guard
+(different-model queued sequential upstream order,
+same-model parallel overlap, guard-off parallel, strict
+FIFO batch, wait-timeout 503, streaming hold to stream
+end, default-per-modality queueing, multipart model
+queueing, video lease held across create and released by
+terminal poll / content download / lease expiry);
+modality discovery
 merge/dedupe/annotate + explicit filter passthrough,
 model detail (encoded slashy id, named-route strip),
 chat non-stream + SSE, embeddings, speech/generate
@@ -284,4 +334,7 @@ was ignored and `GET /v1/models/{id}` 404 — both fixed
 here, needs owner pull/rebuild of the proxy side before
 the tunnel reflects it. Real Unsloth media generation on
 the owner Mac and ngrok SSE are owner-side evidence, not
-claimed here.
+claimed here. Whether Unsloth actually interrupts
+in-flight work on a model switch is likewise unproven —
+the guard is precautionary and makes the switch wait
+regardless.

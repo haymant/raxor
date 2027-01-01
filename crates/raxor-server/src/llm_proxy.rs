@@ -27,6 +27,33 @@
 //! and Unsloth's internal JWT `/api/*` inventory is never
 //! proxied (sk-key `/v1` surface only).
 //!
+//! Model-switch guard (default on): local servers such as
+//! Unsloth load a model on request, so a request naming a
+//! different model may evict/interrupt work still running
+//! on the loaded one. Per upstream (keyed by base URL), the
+//! proxy therefore tracks in-flight requests by model:
+//! same-model requests run concurrently, a different model
+//! waits for the in-flight batch to drain, strict FIFO by
+//! model batch (once a different model queues, later
+//! requests queue behind it even if they match the active
+//! model — no starvation, no switch under load). The model
+//! is the JSON/multipart `model` field after route-prefix
+//! stripping; absent/`"default"` is scoped per endpoint
+//! (`default@chat/completions`, `default@embeddings`, …)
+//! because each modality's default is a different physical
+//! model, so chat/embed → TTS → ASR → image/video phases
+//! serialise automatically. A permit is held until the
+//! response stream ends (streaming chat included). Async
+//! video create converts its permit into a lease held
+//! until a poll reports `completed`/`failed`, the content
+//! is downloaded, the job is deleted, or the lease expires.
+//! `GET /v1/models[/{id}]` and video poll/content/delete
+//! never queue (they load no model; poll is how a lease
+//! releases). Config: `RAXOR_LLM_PROXY_MODEL_GUARD=queue|off`
+//! (default `queue`), `..._MODEL_GUARD_TIMEOUT_SECS`
+//! (default 600, then an honest OpenAI-style 503),
+//! `..._MODEL_GUARD_VIDEO_LEASE_SECS` (default 1800).
+//!
 //! Only in `--proxy` mode (`RAXOR_ACP_PROXY=1`); otherwise
 //! 404. Auth is the normal RAXOR API-key middleware (`run`
 //! scope for every `/v1/*` route, including `GET /v1/models`).
@@ -58,8 +85,9 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_LLM_URL: &str = "http://127.0.0.1:8888";
 /// Hard request-body ceiling for the proxy routes (audio
@@ -565,17 +593,451 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
     )
 }
 
-/// Send one request upstream and stream the response back,
-/// preserving status and end-to-end headers. Upstream
-/// connect/timeout failure is an honest 502 JSON error.
-async fn forward(
+/// Model-switch guard settings, read from the environment
+/// per request (like the other proxy knobs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GuardSettings {
+    pub enabled: bool,
+    pub wait_timeout: Duration,
+    pub video_lease: Duration,
+}
+
+impl Default for GuardSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            wait_timeout: Duration::from_secs(600),
+            video_lease: Duration::from_secs(1800),
+        }
+    }
+}
+
+/// Pure env parsing for tests. Unknown guard mode falls
+/// back to the safe default (`queue`) with a warning;
+/// unparseable durations fall back to the defaults. A
+/// timeout/lease of 0 is honoured (fail fast / no hold).
+pub fn guard_settings_from_env(
+    mode: Option<&str>,
+    timeout_secs: Option<&str>,
+    lease_secs: Option<&str>,
+) -> (GuardSettings, Option<String>) {
+    let mut settings = GuardSettings::default();
+    let mut warning = None;
+    match mode.map(str::trim).filter(|v| !v.is_empty()) {
+        None => {}
+        Some(v) if v.eq_ignore_ascii_case("queue") => {}
+        Some(v) if v.eq_ignore_ascii_case("off") => settings.enabled = false,
+        Some(v) => {
+            warning = Some(format!(
+                "ignoring RAXOR_LLM_PROXY_MODEL_GUARD={v:?} (want queue|off); guard stays on"
+            ));
+        }
+    }
+    if let Some(secs) = timeout_secs.and_then(|v| v.trim().parse::<u64>().ok()) {
+        settings.wait_timeout = Duration::from_secs(secs);
+    }
+    if let Some(secs) = lease_secs.and_then(|v| v.trim().parse::<u64>().ok()) {
+        settings.video_lease = Duration::from_secs(secs);
+    }
+    (settings, warning)
+}
+
+fn guard_settings() -> GuardSettings {
+    let (settings, warning) = guard_settings_from_env(
+        std::env::var("RAXOR_LLM_PROXY_MODEL_GUARD").ok().as_deref(),
+        std::env::var("RAXOR_LLM_PROXY_MODEL_GUARD_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+        std::env::var("RAXOR_LLM_PROXY_MODEL_GUARD_VIDEO_LEASE_SECS")
+            .ok()
+            .as_deref(),
+    );
+    if let Some(warning) = warning {
+        eprintln!("warning: {warning}");
+    }
+    settings
+}
+
+/// Guard identity for a routed model. Absent/empty/
+/// `"default"` is scoped to the endpoint: the loaded
+/// default for chat, embeddings, TTS, ASR, image and video
+/// are different physical models, so they must queue
+/// against each other, while repeats of the same endpoint
+/// may overlap. Explicit ids are used as-is — note
+/// `"default"` and the exact id of the same loaded model
+/// are different identities and will queue (conservative;
+/// use one spelling consistently).
+fn guard_model_id(routed_model: Option<&str>, openai_path: &str) -> String {
+    match routed_model.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(model) if model != "default" => model.to_string(),
+        _ => format!("default@{openai_path}"),
+    }
+}
+
+struct VideoLease {
+    #[allow(dead_code)] // kept for diagnostics / future status surface
+    model: String,
+    expires: Instant,
+}
+
+#[derive(Default)]
+struct GuardState {
+    /// Model of the in-flight batch (permits + video
+    /// leases); `None` iff `active == 0`.
+    active_model: Option<String>,
+    active: usize,
+    /// Strict FIFO waiters `(id, model)`; consecutive
+    /// same-model waiters form one batch granted together
+    /// once the active batch drains.
+    queue: VecDeque<(u64, String)>,
+    next_id: u64,
+    leases: HashMap<String, VideoLease>,
+}
+
+impl GuardState {
+    /// Drop expired video leases (the per-lease timer also
+    /// does this proactively so queued waiters wake even
+    /// when nothing else arrives).
+    fn sweep_expired_leases(&mut self) {
+        let now = Instant::now();
+        let before = self.leases.len();
+        self.leases.retain(|_, lease| lease.expires > now);
+        let expired = before - self.leases.len();
+        if expired > 0 {
+            self.active = self.active.saturating_sub(expired);
+            if self.active == 0 {
+                self.active_model = None;
+            }
+        }
+    }
+
+    fn release_one(&mut self) {
+        self.active = self.active.saturating_sub(1);
+        if self.active == 0 {
+            self.active_model = None;
+        }
+    }
+}
+
+/// Per-upstream guard. Keyed by normalized base URL (a
+/// trailing `/v1` is folded) so two routes pointing at the
+/// same physical server share one guard.
+struct UpstreamGuard {
+    state: Mutex<GuardState>,
+    notify: tokio::sync::Notify,
+}
+
+fn guard_for(base: &str) -> Arc<UpstreamGuard> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<UpstreamGuard>>>> = OnceLock::new();
+    let key = base.strip_suffix("/v1").unwrap_or(base).to_string();
+    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = registry.lock().unwrap();
+    map.entry(key)
+        .or_insert_with(|| {
+            Arc::new(UpstreamGuard {
+                state: Mutex::new(GuardState::default()),
+                notify: tokio::sync::Notify::new(),
+            })
+        })
+        .clone()
+}
+
+/// One in-flight slot. Dropping releases it; the permit is
+/// moved into the response stream so streaming responses
+/// hold the guard until the stream ends (or the client
+/// disconnects).
+struct GuardPermit {
+    guard: Arc<UpstreamGuard>,
+    model: String,
+    armed: bool,
+}
+
+impl GuardPermit {
+    /// Convert this permit into a video-job lease: the
+    /// in-flight count is unchanged, ownership moves to
+    /// the lease until poll-terminal / content / delete /
+    /// expiry releases it. A zero lease duration registers
+    /// nothing and the permit simply releases on drop.
+    fn into_video_lease(mut self, job_id: &str, lease: Duration) {
+        if lease.is_zero() {
+            return;
+        }
+        let expires = Instant::now() + lease;
+        {
+            let mut state = self.guard.state.lock().unwrap();
+            // A reused job id supersedes the old lease:
+            // release its slot so the count cannot leak
+            // (the old expiry timer checks `expires` and
+            // will not release this newer lease).
+            if state
+                .leases
+                .insert(
+                    job_id.to_string(),
+                    VideoLease {
+                        model: self.model.clone(),
+                        expires,
+                    },
+                )
+                .is_some()
+            {
+                state.release_one();
+            }
+        }
+        self.armed = false;
+        eprintln!(
+            "llm proxy model guard: video job {job_id} holds model {:?} lease for {}s",
+            self.model,
+            lease.as_secs()
+        );
+        // Proactive expiry: wake queued different-model
+        // waiters even if no poll/content ever arrives.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let guard = self.guard.clone();
+            let job_id = job_id.to_string();
+            handle.spawn(async move {
+                tokio::time::sleep(lease).await;
+                if guard.release_lease_if_expired(&job_id, expires) {
+                    eprintln!(
+                        "llm proxy model guard: video job {job_id} lease expired, model slot released"
+                    );
+                }
+            });
+        }
+    }
+}
+
+impl Drop for GuardPermit {
+    fn drop(&mut self) {
+        if self.armed {
+            self.guard.release_one();
+        }
+    }
+}
+
+/// Releases a video lease when dropped (attached to the
+/// content-download stream). `disarm` when the download
+/// did not actually succeed, so a premature content probe
+/// cannot free the model slot early.
+struct LeaseRelease {
+    guard: Arc<UpstreamGuard>,
+    job_id: String,
+    armed: bool,
+}
+
+impl Drop for LeaseRelease {
+    fn drop(&mut self) {
+        if self.armed {
+            self.guard.release_lease(&self.job_id);
+        }
+    }
+}
+
+/// Whatever holds a model slot for the life of a response
+/// stream. Fields are held for their `Drop`, not read.
+#[allow(dead_code)]
+enum GuardHold {
+    Permit(GuardPermit),
+    LeaseRelease(LeaseRelease),
+}
+
+impl GuardHold {
+    fn disarm_lease_release(&mut self) {
+        if let GuardHold::LeaseRelease(release) = self {
+            release.armed = false;
+        }
+    }
+}
+
+struct GuardTimeout {
+    active_model: Option<String>,
+}
+
+/// Removes a queued waiter if the waiting future is
+/// cancelled (client disconnect) or times out, then wakes
+/// the queue — the next batch may now be grantable.
+struct WaiterCleanup {
+    guard: Arc<UpstreamGuard>,
+    id: u64,
+    armed: bool,
+}
+
+impl Drop for WaiterCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let removed = {
+            let mut state = self.guard.state.lock().unwrap();
+            let before = state.queue.len();
+            state.queue.retain(|(id, _)| *id != self.id);
+            state.queue.len() != before
+        };
+        if removed {
+            self.guard.notify.notify_waiters();
+        }
+    }
+}
+
+impl UpstreamGuard {
+    fn release_one(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.release_one();
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn release_lease(&self, job_id: &str) -> bool {
+        let released = {
+            let mut state = self.state.lock().unwrap();
+            if state.leases.remove(job_id).is_some() {
+                state.release_one();
+                true
+            } else {
+                false
+            }
+        };
+        if released {
+            self.notify.notify_waiters();
+        }
+        released
+    }
+
+    fn release_lease_if_expired(&self, job_id: &str, expires: Instant) -> bool {
+        let released = {
+            let mut state = self.state.lock().unwrap();
+            // Only the lease this timer was armed for; a
+            // re-registered job id keeps its newer lease.
+            if state
+                .leases
+                .get(job_id)
+                .is_some_and(|lease| lease.expires == expires)
+            {
+                state.leases.remove(job_id);
+                state.release_one();
+                true
+            } else {
+                false
+            }
+        };
+        if released {
+            self.notify.notify_waiters();
+        }
+        released
+    }
+
+    fn has_lease(&self, job_id: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.sweep_expired_leases();
+        state.leases.contains_key(job_id)
+    }
+
+    /// Acquire a slot for `model`, queueing FIFO behind a
+    /// different in-flight/queued model batch until it
+    /// drains or `wait_timeout` elapses.
+    async fn acquire(
+        self: &Arc<Self>,
+        model: &str,
+        wait_timeout: Duration,
+    ) -> Result<GuardPermit, GuardTimeout> {
+        let waiter_id = {
+            let mut state = self.state.lock().unwrap();
+            state.sweep_expired_leases();
+            let grantable = state.queue.is_empty()
+                && (state.active == 0 || state.active_model.as_deref() == Some(model));
+            if grantable {
+                state.active += 1;
+                state.active_model = Some(model.to_string());
+                return Ok(GuardPermit {
+                    guard: self.clone(),
+                    model: model.to_string(),
+                    armed: true,
+                });
+            }
+            if wait_timeout.is_zero() {
+                return Err(GuardTimeout {
+                    active_model: state.active_model.clone(),
+                });
+            }
+            state.next_id += 1;
+            let id = state.next_id;
+            state.queue.push_back((id, model.to_string()));
+            id
+        };
+        eprintln!(
+            "llm proxy model guard: model {model:?} queued behind in-flight/queued batch (wait budget {}s)",
+            wait_timeout.as_secs()
+        );
+        let mut cleanup = WaiterCleanup {
+            guard: self.clone(),
+            id: waiter_id,
+            armed: true,
+        };
+        let deadline = tokio::time::Instant::now() + wait_timeout;
+        loop {
+            // Register for wakeups before checking, so a
+            // release between check and await is not lost.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.state.lock().unwrap();
+                state.sweep_expired_leases();
+                // Grantable when the active batch is mine or
+                // drained, and no different-model waiter is
+                // ahead of me (strict FIFO by model batch:
+                // same-model waiters ahead are my batch).
+                let blocked_ahead = state
+                    .queue
+                    .iter()
+                    .take_while(|(id, _)| *id != waiter_id)
+                    .any(|(_, queued_model)| queued_model != model);
+                let active_ok = state.active == 0 || state.active_model.as_deref() == Some(model);
+                if active_ok && !blocked_ahead {
+                    state.queue.retain(|(id, _)| *id != waiter_id);
+                    state.active += 1;
+                    state.active_model = Some(model.to_string());
+                    cleanup.armed = false;
+                    drop(state);
+                    // Wake batch-mates behind me.
+                    self.notify.notify_waiters();
+                    return Ok(GuardPermit {
+                        guard: self.clone(),
+                        model: model.to_string(),
+                        armed: true,
+                    });
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let active_model = {
+                    let state = self.state.lock().unwrap();
+                    state.active_model.clone()
+                };
+                // cleanup drop removes the waiter + wakes queue.
+                return Err(GuardTimeout { active_model });
+            }
+        }
+    }
+}
+
+/// Terminal async-video statuses that release the lease.
+fn video_status_terminal(status: Option<&str>) -> bool {
+    matches!(
+        status.map(str::trim),
+        Some("completed" | "failed" | "cancelled" | "canceled")
+    )
+}
+
+/// Send one request upstream; `Err` is the honest 502
+/// response to return to the caller.
+async fn send_upstream(
     upstream: &Upstream,
     method: Method,
     openai_path: &str,
     query: Option<&str>,
     headers: &HeaderMap,
     body: Bytes,
-) -> Response {
+) -> Result<reqwest::Response, Response> {
     let mut url = upstream_url(&upstream.base, openai_path);
     if let Some(q) = query.filter(|q| !q.is_empty()) {
         url.push('?');
@@ -594,8 +1056,8 @@ async fn forward(
     if !body.is_empty() {
         req = req.body(body);
     }
-    let resp = match tokio::time::timeout(read_timeout(), req.send()).await {
-        Ok(Ok(resp)) => resp,
+    match tokio::time::timeout(read_timeout(), req.send()).await {
+        Ok(Ok(resp)) => Ok(resp),
         Ok(Err(e)) => {
             let kind = if e.is_connect() {
                 "could not connect to"
@@ -604,7 +1066,7 @@ async fn forward(
             } else {
                 "request to"
             };
-            return openai_error(
+            Err(openai_error(
                 StatusCode::BAD_GATEWAY,
                 &format!(
                     "LLM proxy {kind} upstream {} ({}) — is the local model server running?",
@@ -612,20 +1074,47 @@ async fn forward(
                     upstream.name.as_deref().unwrap_or("default")
                 ),
                 "llm_proxy_upstream_down",
-            );
+            ))
         }
-        Err(_) => {
-            return openai_error(
-                StatusCode::BAD_GATEWAY,
-                &format!(
-                    "LLM proxy timed out waiting for upstream {} response headers",
-                    upstream.base
-                ),
-                "llm_proxy_upstream_timeout",
-            );
-        }
+        Err(_) => Err(openai_error(
+            StatusCode::BAD_GATEWAY,
+            &format!(
+                "LLM proxy timed out waiting for upstream {} response headers",
+                upstream.base
+            ),
+            "llm_proxy_upstream_timeout",
+        )),
+    }
+}
+
+/// Stream an upstream response back, preserving status and
+/// end-to-end headers. `hold` (model-guard permit / video
+/// lease release) rides the stream state, so the model
+/// slot is held until the stream ends or the client
+/// disconnects — streaming chat included. A lease release
+/// is disarmed on a non-success status (a premature
+/// content probe must not free the slot); a permit on an
+/// error response still releases at stream end.
+async fn forward(
+    upstream: &Upstream,
+    method: Method,
+    openai_path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: Bytes,
+    mut hold: Option<GuardHold>,
+) -> Response {
+    let resp = match send_upstream(upstream, method, openai_path, query, headers, body).await {
+        Ok(resp) => resp,
+        // hold drops here: upstream never started the work.
+        Err(resp) => return resp,
     };
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if !status.is_success() {
+        if let Some(hold) = hold.as_mut() {
+            hold.disarm_lease_release();
+        }
+    }
     let mut builder = Response::builder().status(status);
     for (name, value) in resp.headers() {
         if !is_hop_by_hop(name) {
@@ -637,20 +1126,23 @@ async fn forward(
     // the client (and the tunnel) forever.
     let idle = read_timeout();
     let stream = futures_util::stream::unfold(
-        (resp.bytes_stream(), idle),
-        |(mut stream, idle)| async move {
+        (resp.bytes_stream(), idle, hold),
+        |(mut stream, idle, hold)| async move {
             match tokio::time::timeout(idle, stream.next()).await {
-                Ok(Some(Ok(chunk))) => Some((Ok::<Bytes, std::io::Error>(chunk), (stream, idle))),
-                Ok(Some(Err(e))) => {
-                    Some((Err(std::io::Error::other(e.to_string())), (stream, idle)))
+                Ok(Some(Ok(chunk))) => {
+                    Some((Ok::<Bytes, std::io::Error>(chunk), (stream, idle, hold)))
                 }
+                Ok(Some(Err(e))) => Some((
+                    Err(std::io::Error::other(e.to_string())),
+                    (stream, idle, hold),
+                )),
                 Ok(None) => None,
                 Err(_) => Some((
                     Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
                         "llm proxy upstream stream idle timeout",
                     )),
-                    (stream, idle),
+                    (stream, idle, hold),
                 )),
             }
         },
@@ -661,6 +1153,85 @@ async fn forward(
             "proxy response build failed",
             "llm_proxy_error",
         )
+    })
+}
+
+struct BufferedResponse {
+    status: StatusCode,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    body: Bytes,
+}
+
+impl BufferedResponse {
+    fn into_response(self) -> Response {
+        let mut builder = Response::builder().status(self.status);
+        for (name, value) in self.headers {
+            builder = builder.header(name, value);
+        }
+        builder.body(Body::from(self.body)).unwrap_or_else(|_| {
+            openai_error(
+                StatusCode::BAD_GATEWAY,
+                "proxy response build failed",
+                "llm_proxy_error",
+            )
+        })
+    }
+}
+
+/// Buffered variant for responses the proxy must inspect
+/// (video create job id/status, video poll status, video
+/// delete): small JSON by contract, still capped.
+async fn forward_buffered(
+    upstream: &Upstream,
+    method: Method,
+    openai_path: &str,
+    query: Option<&str>,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<BufferedResponse, Response> {
+    let resp = send_upstream(upstream, method, openai_path, query, headers, body).await?;
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let headers: Vec<(HeaderName, HeaderValue)> = resp
+        .headers()
+        .iter()
+        .filter(|(name, _)| !is_hop_by_hop(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    let mut stream = resp.bytes_stream();
+    let mut buf = Vec::new();
+    loop {
+        match tokio::time::timeout(read_timeout(), stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                buf.extend_from_slice(&chunk);
+                if buf.len() > MAX_MEDIA_BODY_BYTES {
+                    return Err(openai_error(
+                        StatusCode::BAD_GATEWAY,
+                        "LLM proxy buffered upstream response exceeds cap",
+                        "llm_proxy_upstream_too_large",
+                    ));
+                }
+            }
+            Ok(Some(Err(e))) => {
+                return Err(openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("LLM proxy upstream response failed: {e}"),
+                    "llm_proxy_upstream_down",
+                ));
+            }
+            Ok(None) => break,
+            Err(_) => {
+                return Err(openai_error(
+                    StatusCode::BAD_GATEWAY,
+                    "LLM proxy timed out reading upstream response",
+                    "llm_proxy_upstream_timeout",
+                ));
+            }
+        }
+    }
+    Ok(BufferedResponse {
+        status,
+        headers,
+        body: Bytes::from(buf),
     })
 }
 
@@ -688,6 +1259,29 @@ async fn proxy_post(
         Ok(cfg) => cfg,
         Err(e) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e, "llm_proxy_config"),
     };
+    proxy_post_inner(
+        &cfg,
+        &guard_settings(),
+        openai_path,
+        uri.query(),
+        headers,
+        body,
+    )
+    .await
+}
+
+/// POST core with explicit config/settings (stub-testable
+/// without env races). Every POST endpoint is guarded:
+/// each names (or defaults) a model the upstream may have
+/// to load.
+async fn proxy_post_inner(
+    cfg: &ProxyConfig,
+    settings: &GuardSettings,
+    openai_path: &str,
+    query: Option<&str>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let is_multipart = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -697,7 +1291,7 @@ async fn proxy_post(
     } else {
         json_model(&body)
     };
-    let (upstream, routed_model) = match route_model(&cfg, model.as_deref()) {
+    let (upstream, routed_model) = match route_model(cfg, model.as_deref()) {
         Ok(pair) => pair,
         Err(e) => return openai_error(StatusCode::BAD_REQUEST, &e, "llm_proxy_no_route"),
     };
@@ -711,13 +1305,94 @@ async fn proxy_post(
         }
         _ => body,
     };
+    let guard_model = guard_model_id(routed_model.as_deref(), openai_path);
+    let permit = if settings.enabled {
+        match guard_for(&upstream.base)
+            .acquire(&guard_model, settings.wait_timeout)
+            .await
+        {
+            Ok(permit) => Some(permit),
+            Err(timeout) => {
+                eprintln!(
+                    "llm proxy model guard: model {guard_model:?} timed out after {}s waiting for upstream {} (active {:?})",
+                    settings.wait_timeout.as_secs(),
+                    upstream.base,
+                    timeout.active_model
+                );
+                let mut resp = openai_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &format!(
+                        "LLM proxy model guard: timed out after {}s waiting for upstream {} to finish model {:?} before switching to {:?}; retry later, or set RAXOR_LLM_PROXY_MODEL_GUARD=off if this upstream can switch models safely",
+                        settings.wait_timeout.as_secs(),
+                        upstream.base,
+                        timeout.active_model.as_deref().unwrap_or("(queued batch)"),
+                        guard_model
+                    ),
+                    "llm_proxy_model_guard_timeout",
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
+                return resp;
+            }
+        }
+    } else {
+        None
+    };
+    // Async video create: buffer the (small JSON) response
+    // so a created job can hold the model slot as a lease
+    // until poll-terminal / content / delete / expiry —
+    // the render continues upstream after this response.
+    let is_video_create = matches!(openai_path, "videos" | "videos/generations");
+    if is_video_create {
+        if let Some(permit) = permit {
+            return match forward_buffered(
+                upstream,
+                Method::POST,
+                openai_path,
+                query,
+                &headers,
+                body,
+            )
+            .await
+            {
+                Ok(buffered) => {
+                    let parsed = serde_json::from_slice::<Value>(&buffered.body).ok();
+                    let job_id = parsed
+                        .as_ref()
+                        .and_then(|v| v["id"].as_str())
+                        .map(str::to_string);
+                    let status = parsed
+                        .as_ref()
+                        .and_then(|v| v["status"].as_str().map(str::to_string));
+                    if buffered.status.is_success() && !video_status_terminal(status.as_deref()) {
+                        match job_id {
+                            Some(job_id) => {
+                                permit.into_video_lease(&job_id, settings.video_lease)
+                            }
+                            // No job id to lease against: the
+                            // permit releases on drop. Logged,
+                            // never silently assumed async-safe.
+                            None => eprintln!(
+                                "llm proxy model guard: video create on {} returned no job id; model slot not leased",
+                                upstream.base
+                            ),
+                        }
+                    }
+                    buffered.into_response()
+                }
+                // permit drops: no job was created.
+                Err(resp) => resp,
+            };
+        }
+    }
     forward(
         upstream,
         Method::POST,
         openai_path,
-        uri.query(),
+        query,
         &headers,
         body,
+        permit.map(GuardHold::Permit),
     )
     .await
 }
@@ -811,11 +1486,22 @@ fn upstream_hint(query: Option<&str>) -> (Option<String>, Option<String>) {
     )
 }
 
+/// What an id-addressed request means for the model
+/// guard. None of these queue (they load no model, and
+/// poll is how a video lease releases); they only release
+/// leases as a side effect.
+enum IdKind {
+    Poll(String),
+    Content(String),
+    Delete(String),
+}
+
 async fn proxy_id(
     method: Method,
     openai_path: String,
     uri: OriginalUri,
     headers: HeaderMap,
+    kind: IdKind,
 ) -> Response {
     if !crate::acp_proxy::proxy_enabled() {
         return proxy_disabled();
@@ -825,6 +1511,18 @@ async fn proxy_id(
         Err(e) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e, "llm_proxy_config"),
     };
     let (hint, query) = upstream_hint(uri.query());
+    proxy_id_inner(&cfg, method, &openai_path, hint, query, headers, kind).await
+}
+
+async fn proxy_id_inner(
+    cfg: &ProxyConfig,
+    method: Method,
+    openai_path: &str,
+    hint: Option<String>,
+    query: Option<String>,
+    headers: HeaderMap,
+    kind: IdKind,
+) -> Response {
     let upstream = match &hint {
         Some(name) => match cfg.named(name) {
             Some(up) => up,
@@ -847,15 +1545,87 @@ async fn proxy_id(
             }
         },
     };
-    forward(
-        upstream,
-        method,
-        &openai_path,
-        query.as_deref(),
-        &headers,
-        Bytes::new(),
-    )
-    .await
+    match kind {
+        // Poll: buffered so a terminal status releases the
+        // lease before the caller (and queued models) move
+        // on. Non-terminal / non-JSON keeps the lease.
+        IdKind::Poll(job_id) => {
+            match forward_buffered(
+                upstream,
+                method,
+                openai_path,
+                query.as_deref(),
+                &headers,
+                Bytes::new(),
+            )
+            .await
+            {
+                Ok(buffered) => {
+                    let status = serde_json::from_slice::<Value>(&buffered.body)
+                        .ok()
+                        .and_then(|v| v["status"].as_str().map(str::to_string));
+                    if buffered.status.is_success()
+                        && video_status_terminal(status.as_deref())
+                        && guard_for(&upstream.base).release_lease(&job_id)
+                    {
+                        eprintln!(
+                            "llm proxy model guard: video job {job_id} poll terminal ({:?}), model slot released",
+                            status.as_deref().unwrap_or("")
+                        );
+                    }
+                    buffered.into_response()
+                }
+                Err(resp) => resp,
+            }
+        }
+        // Content download releases the lease when the
+        // download stream ends (disarmed if the download
+        // itself fails, e.g. job not ready yet).
+        IdKind::Content(job_id) => {
+            let guard = guard_for(&upstream.base);
+            let hold = guard.has_lease(&job_id).then(|| {
+                GuardHold::LeaseRelease(LeaseRelease {
+                    guard,
+                    job_id,
+                    armed: true,
+                })
+            });
+            forward(
+                upstream,
+                method,
+                openai_path,
+                query.as_deref(),
+                &headers,
+                Bytes::new(),
+                hold,
+            )
+            .await
+        }
+        IdKind::Delete(job_id) => {
+            match forward_buffered(
+                upstream,
+                method,
+                openai_path,
+                query.as_deref(),
+                &headers,
+                Bytes::new(),
+            )
+            .await
+            {
+                Ok(buffered) => {
+                    if (buffered.status.is_success() || buffered.status == StatusCode::NOT_FOUND)
+                        && guard_for(&upstream.base).release_lease(&job_id)
+                    {
+                        eprintln!(
+                            "llm proxy model guard: video job {job_id} deleted, model slot released"
+                        );
+                    }
+                    buffered.into_response()
+                }
+                Err(resp) => resp,
+            }
+        }
+    }
 }
 
 /// `GET /v1/models/{id}`: id may be `default`, an exact HF
@@ -878,6 +1648,7 @@ pub async fn model_detail(
         Ok((up, None)) => (up, id.clone()),
         Err(e) => return openai_error(StatusCode::BAD_REQUEST, &e, "llm_proxy_no_route"),
     };
+    // Model detail loads nothing: no guard (like the list).
     forward(
         upstream,
         Method::GET,
@@ -885,6 +1656,7 @@ pub async fn model_detail(
         uri.query(),
         &headers,
         Bytes::new(),
+        None,
     )
     .await
 }
@@ -899,6 +1671,7 @@ pub async fn video_detail(
         format!("videos/{}", encode_segment(&id)),
         uri,
         headers,
+        IdKind::Poll(id),
     )
     .await
 }
@@ -913,6 +1686,7 @@ pub async fn video_delete(
         format!("videos/{}", encode_segment(&id)),
         uri,
         headers,
+        IdKind::Delete(id),
     )
     .await
 }
@@ -927,6 +1701,7 @@ pub async fn video_content(
         format!("videos/{}/content", encode_segment(&id)),
         uri,
         headers,
+        IdKind::Content(id),
     )
     .await
 }
@@ -1255,5 +2030,583 @@ mod tests {
             (Some("ollama".into()), Some("foo=bar".into()))
         );
         assert!(max_body_bytes_for("videos") > max_body_bytes_for("chat/completions"));
+    }
+
+    #[test]
+    fn guard_settings_and_model_identity() {
+        let (settings, warning) = guard_settings_from_env(None, None, None);
+        assert!(settings.enabled);
+        assert_eq!(settings.wait_timeout, Duration::from_secs(600));
+        assert_eq!(settings.video_lease, Duration::from_secs(1800));
+        assert!(warning.is_none());
+        let (settings, _) = guard_settings_from_env(Some("off"), Some("5"), Some("60"));
+        assert!(!settings.enabled);
+        assert_eq!(settings.wait_timeout, Duration::from_secs(5));
+        assert_eq!(settings.video_lease, Duration::from_secs(60));
+        // Unknown mode: safe default stays on, with warning.
+        let (settings, warning) = guard_settings_from_env(Some("banana"), Some("x"), None);
+        assert!(settings.enabled);
+        assert_eq!(settings.wait_timeout, Duration::from_secs(600));
+        assert!(warning.is_some());
+        // Explicit ids as-is; default/absent scoped per
+        // endpoint so modality defaults queue vs each other.
+        assert_eq!(
+            guard_model_id(Some("unsloth/Qwen"), "chat/completions"),
+            "unsloth/Qwen"
+        );
+        assert_eq!(
+            guard_model_id(Some("default"), "chat/completions"),
+            "default@chat/completions"
+        );
+        assert_eq!(guard_model_id(None, "embeddings"), "default@embeddings");
+        assert_ne!(
+            guard_model_id(Some("default"), "audio/speech"),
+            guard_model_id(Some("default"), "audio/transcriptions")
+        );
+        assert!(video_status_terminal(Some("completed")));
+        assert!(video_status_terminal(Some("failed")));
+        assert!(!video_status_terminal(Some("in_progress")));
+        assert!(!video_status_terminal(None));
+    }
+
+    // ---- model-guard stub-upstream tests ----
+    // Each test gets its own stub port, hence its own
+    // per-upstream guard (keyed by base URL); settings are
+    // passed explicitly, so no env races between tests.
+
+    #[derive(Default)]
+    struct StubState {
+        events: Mutex<Vec<String>>,
+        active: Mutex<usize>,
+        max_active: Mutex<usize>,
+        poll_status: Mutex<String>,
+        video_seq: Mutex<usize>,
+    }
+
+    impl StubState {
+        fn record(&self, event: String) {
+            self.events.lock().unwrap().push(event);
+        }
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+        fn starts(&self) -> Vec<String> {
+            self.events()
+                .into_iter()
+                .filter(|e| e.starts_with("start:"))
+                .collect()
+        }
+        fn max_active(&self) -> usize {
+            *self.max_active.lock().unwrap()
+        }
+    }
+
+    async fn stub_work(state: &StubState, label: &str, delay_ms: u64) {
+        state.record(format!("start:{label}"));
+        {
+            let mut active = state.active.lock().unwrap();
+            *active += 1;
+            let mut max = state.max_active.lock().unwrap();
+            *max = (*max).max(*active);
+        }
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        *state.active.lock().unwrap() -= 1;
+        state.record(format!("end:{label}"));
+    }
+
+    async fn spawn_stub() -> (String, Arc<StubState>) {
+        use axum::extract::{Path, State};
+        use axum::routing::{get, post};
+        let state = Arc::new(StubState {
+            poll_status: Mutex::new("in_progress".to_string()),
+            ..Default::default()
+        });
+        let app = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(
+                    |State(state): State<Arc<StubState>>, Json(body): Json<Value>| async move {
+                        let model = body["model"].as_str().unwrap_or("?").to_string();
+                        if body["stream"].as_bool() == Some(true) {
+                            state.record(format!("start:{model}"));
+                            let stream_state = state.clone();
+                            let stream = futures_util::stream::unfold(0usize, move |i| {
+                                let stream_state = stream_state.clone();
+                                let model = model.clone();
+                                async move {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    if i < 2 {
+                                        Some((
+                                            Ok::<Bytes, std::io::Error>(Bytes::from(
+                                                "data: chunk\n\n",
+                                            )),
+                                            i + 1,
+                                        ))
+                                    } else {
+                                        stream_state.record(format!("end:{model}"));
+                                        None
+                                    }
+                                }
+                            });
+                            return Response::builder()
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .body(Body::from_stream(stream))
+                                .unwrap();
+                        }
+                        let delay = body["delay_ms"].as_u64().unwrap_or(300);
+                        stub_work(&state, &model, delay).await;
+                        Json(json!({"id": "chatcmpl-stub", "model": model})).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/v1/embeddings",
+                post(
+                    |State(state): State<Arc<StubState>>, Json(body): Json<Value>| async move {
+                        let model = body["model"].as_str().unwrap_or("?").to_string();
+                        let delay = body["delay_ms"].as_u64().unwrap_or(300);
+                        stub_work(&state, &format!("embed:{model}"), delay).await;
+                        Json(json!({"data": []})).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/v1/audio/transcriptions",
+                post(
+                    |State(state): State<Arc<StubState>>, body: Bytes| async move {
+                        let model = multipart_model(&body).unwrap_or_else(|| "?".into());
+                        stub_work(&state, &format!("asr:{model}"), 50).await;
+                        Json(json!({"text": "stub"})).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/v1/videos",
+                post(
+                    |State(state): State<Arc<StubState>>, Json(body): Json<Value>| async move {
+                        let model = body["model"].as_str().unwrap_or("?").to_string();
+                        let id = {
+                            let mut seq = state.video_seq.lock().unwrap();
+                            *seq += 1;
+                            format!("vid_{seq}")
+                        };
+                        state.record(format!("start:video:{model}:{id}"));
+                        Json(json!({"id": id, "status": "queued", "model": model})).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/v1/videos/{id}",
+                get(
+                    |State(state): State<Arc<StubState>>, Path(id): Path<String>| async move {
+                        let status = state.poll_status.lock().unwrap().clone();
+                        state.record(format!("poll:{id}:{status}"));
+                        Json(json!({"id": id, "status": status})).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/v1/videos/{id}/content",
+                get(
+                    |State(state): State<Arc<StubState>>, Path(id): Path<String>| async move {
+                        state.record(format!("content:{id}"));
+                        "FAKEVIDEO".to_string()
+                    },
+                ),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), state)
+    }
+
+    fn stub_cfg(base: &str) -> ProxyConfig {
+        ProxyConfig {
+            default: Some(Upstream {
+                name: None,
+                base: base.to_string(),
+            }),
+            named: Vec::new(),
+        }
+    }
+
+    fn guard_cfg(enabled: bool, wait_ms: u64, lease_ms: u64) -> GuardSettings {
+        GuardSettings {
+            enabled,
+            wait_timeout: Duration::from_millis(wait_ms),
+            video_lease: Duration::from_millis(lease_ms),
+        }
+    }
+
+    fn json_headers() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        headers
+    }
+
+    async fn consume(resp: Response) -> (StatusCode, String) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    async fn chat_call(
+        cfg: ProxyConfig,
+        settings: GuardSettings,
+        model: &str,
+        delay_ms: u64,
+    ) -> (StatusCode, String) {
+        let body =
+            Bytes::from(json!({"model": model, "delay_ms": delay_ms, "messages": []}).to_string());
+        let resp = proxy_post_inner(
+            &cfg,
+            &settings,
+            "chat/completions",
+            None,
+            json_headers(),
+            body,
+        )
+        .await;
+        consume(resp).await
+    }
+
+    async fn wait_event(state: &StubState, needle: &str) {
+        for _ in 0..1000 {
+            if state.events().iter().any(|e| e == needle) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "event {needle:?} never arrived; events: {:?}",
+            state.events()
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_different_model_queues_sequentially() {
+        let (base, state) = spawn_stub().await;
+        let cfg = stub_cfg(&base);
+        let settings = guard_cfg(true, 10_000, 30_000);
+        let a = tokio::spawn(chat_call(cfg.clone(), settings, "model-a", 600));
+        wait_event(&state, "start:model-a").await;
+        let b = tokio::spawn(chat_call(cfg.clone(), settings, "model-b", 50));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            state.starts(),
+            vec!["start:model-a"],
+            "B must wait for A drain"
+        );
+        assert_eq!(a.await.unwrap().0, StatusCode::OK);
+        assert_eq!(b.await.unwrap().0, StatusCode::OK);
+        assert_eq!(
+            state.starts(),
+            vec!["start:model-a", "start:model-b"],
+            "upstream order must be sequential A then B"
+        );
+        assert_eq!(state.max_active(), 1);
+    }
+
+    #[tokio::test]
+    async fn guard_same_model_runs_in_parallel() {
+        let (base, state) = spawn_stub().await;
+        let cfg = stub_cfg(&base);
+        let settings = guard_cfg(true, 10_000, 30_000);
+        let a1 = tokio::spawn(chat_call(cfg.clone(), settings, "model-a", 500));
+        let a2 = tokio::spawn(chat_call(cfg.clone(), settings, "model-a", 500));
+        wait_event(&state, "start:model-a").await;
+        for _ in 0..100 {
+            if state.starts().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            state.starts().len(),
+            2,
+            "both same-model requests in flight"
+        );
+        assert_eq!(state.max_active(), 2, "same-model overlap upstream");
+        assert_eq!(a1.await.unwrap().0, StatusCode::OK);
+        assert_eq!(a2.await.unwrap().0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn guard_off_allows_different_models_in_parallel() {
+        let (base, state) = spawn_stub().await;
+        let cfg = stub_cfg(&base);
+        let settings = guard_cfg(false, 10_000, 30_000);
+        let a = tokio::spawn(chat_call(cfg.clone(), settings, "model-a", 600));
+        wait_event(&state, "start:model-a").await;
+        let b = tokio::spawn(chat_call(cfg.clone(), settings, "model-b", 50));
+        wait_event(&state, "start:model-b").await;
+        assert_eq!(state.max_active(), 2);
+        assert_eq!(a.await.unwrap().0, StatusCode::OK);
+        assert_eq!(b.await.unwrap().0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn guard_fifo_batch_no_starvation() {
+        let (base, state) = spawn_stub().await;
+        let cfg = stub_cfg(&base);
+        let settings = guard_cfg(true, 10_000, 30_000);
+        let a = tokio::spawn(chat_call(cfg.clone(), settings, "model-a", 600));
+        wait_event(&state, "start:model-a").await;
+        let b = tokio::spawn(chat_call(cfg.clone(), settings, "model-b", 50));
+        // Let B enqueue, then a later model-a must queue
+        // behind B (strict FIFO), not jump in with active A.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let a2 = tokio::spawn(chat_call(cfg.clone(), settings, "model-a", 50));
+        assert_eq!(a.await.unwrap().0, StatusCode::OK);
+        assert_eq!(b.await.unwrap().0, StatusCode::OK);
+        assert_eq!(a2.await.unwrap().0, StatusCode::OK);
+        assert_eq!(
+            state.starts(),
+            vec!["start:model-a", "start:model-b", "start:model-a"]
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_wait_timeout_is_honest_503() {
+        let (base, state) = spawn_stub().await;
+        let cfg = stub_cfg(&base);
+        let a = tokio::spawn(chat_call(
+            cfg.clone(),
+            guard_cfg(true, 10_000, 30_000),
+            "model-a",
+            800,
+        ));
+        wait_event(&state, "start:model-a").await;
+        let (status, body) =
+            chat_call(cfg.clone(), guard_cfg(true, 120, 30_000), "model-b", 50).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("llm_proxy_model_guard_timeout"), "{body}");
+        assert!(body.contains("model-b"), "{body}");
+        assert_eq!(
+            state.starts(),
+            vec!["start:model-a"],
+            "B never reached upstream"
+        );
+        assert_eq!(a.await.unwrap().0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn guard_streaming_chat_holds_until_stream_end() {
+        let (base, state) = spawn_stub().await;
+        let cfg = stub_cfg(&base);
+        let settings = guard_cfg(true, 10_000, 30_000);
+        let body =
+            Bytes::from(json!({"model": "model-a", "stream": true, "messages": []}).to_string());
+        let resp = proxy_post_inner(
+            &cfg,
+            &settings,
+            "chat/completions",
+            None,
+            json_headers(),
+            body,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        wait_event(&state, "start:model-a").await;
+        let b = tokio::spawn(chat_call(cfg.clone(), settings, "model-b", 50));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            state.starts(),
+            vec!["start:model-a"],
+            "B waits for stream end"
+        );
+        let (status, text) = consume(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains("data: chunk"), "{text}");
+        assert_eq!(b.await.unwrap().0, StatusCode::OK);
+        assert_eq!(state.starts(), vec!["start:model-a", "start:model-b"]);
+    }
+
+    #[tokio::test]
+    async fn guard_default_models_queue_across_modalities() {
+        let (base, state) = spawn_stub().await;
+        let cfg = stub_cfg(&base);
+        let settings = guard_cfg(true, 10_000, 30_000);
+        // chat "default" vs embeddings "default": different
+        // physical models, must serialise.
+        let a = tokio::spawn(chat_call(cfg.clone(), settings, "default", 600));
+        wait_event(&state, "start:default").await;
+        let embed_cfg = cfg.clone();
+        let embed = tokio::spawn(async move {
+            let body =
+                Bytes::from(json!({"model": "default", "input": "x", "delay_ms": 50}).to_string());
+            let resp = proxy_post_inner(
+                &embed_cfg,
+                &settings,
+                "embeddings",
+                None,
+                json_headers(),
+                body,
+            )
+            .await;
+            consume(resp).await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(state.starts(), vec!["start:default"]);
+        assert_eq!(a.await.unwrap().0, StatusCode::OK);
+        assert_eq!(embed.await.unwrap().0, StatusCode::OK);
+        assert_eq!(state.starts(), vec!["start:default", "start:embed:default"]);
+    }
+
+    #[tokio::test]
+    async fn guard_multipart_model_queues() {
+        let (base, state) = spawn_stub().await;
+        let cfg = stub_cfg(&base);
+        let settings = guard_cfg(true, 10_000, 30_000);
+        let a = tokio::spawn(chat_call(cfg.clone(), settings, "model-a", 600));
+        wait_event(&state, "start:model-a").await;
+        let asr_cfg = cfg.clone();
+        let asr = tokio::spawn(async move {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("multipart/form-data; boundary=BOUNDARY"),
+            );
+            let body = Bytes::from(
+                "--BOUNDARY\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nmodel-whisper\r\n--BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF\r\n--BOUNDARY--\r\n",
+            );
+            let resp = proxy_post_inner(
+                &asr_cfg,
+                &settings,
+                "audio/transcriptions",
+                None,
+                headers,
+                body,
+            )
+            .await;
+            consume(resp).await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(state.starts(), vec!["start:model-a"]);
+        assert_eq!(a.await.unwrap().0, StatusCode::OK);
+        assert_eq!(asr.await.unwrap().0, StatusCode::OK);
+        assert_eq!(
+            state.starts(),
+            vec!["start:model-a", "start:asr:model-whisper"]
+        );
+    }
+
+    async fn create_video(
+        cfg: &ProxyConfig,
+        settings: &GuardSettings,
+        model: &str,
+    ) -> (StatusCode, String) {
+        let body = Bytes::from(json!({"model": model, "prompt": "b-roll"}).to_string());
+        let resp = proxy_post_inner(cfg, settings, "videos", None, json_headers(), body).await;
+        consume(resp).await
+    }
+
+    async fn video_id_call(
+        cfg: &ProxyConfig,
+        method: Method,
+        path: &str,
+        kind: IdKind,
+    ) -> (StatusCode, String) {
+        let resp = proxy_id_inner(cfg, method, path, None, None, HeaderMap::new(), kind).await;
+        consume(resp).await
+    }
+
+    #[tokio::test]
+    async fn guard_video_lease_released_by_terminal_poll() {
+        let (base, state) = spawn_stub().await;
+        let cfg = stub_cfg(&base);
+        let settings = guard_cfg(true, 10_000, 30_000);
+        let (status, body) = create_video(&cfg, &settings, "model-v").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("vid_1"), "{body}");
+        // Different model queues behind the async render
+        // even though the create response already returned.
+        let b = tokio::spawn(chat_call(cfg.clone(), settings, "model-b", 50));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(state.starts(), vec!["start:video:model-v:vid_1"]);
+        // Non-terminal poll keeps the lease.
+        let (status, body) = video_id_call(
+            &cfg,
+            Method::GET,
+            "videos/vid_1",
+            IdKind::Poll("vid_1".into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("in_progress"), "{body}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(state.starts(), vec!["start:video:model-v:vid_1"]);
+        // Terminal poll releases; queued model proceeds.
+        *state.poll_status.lock().unwrap() = "completed".to_string();
+        let (status, _) = video_id_call(
+            &cfg,
+            Method::GET,
+            "videos/vid_1",
+            IdKind::Poll("vid_1".into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(b.await.unwrap().0, StatusCode::OK);
+        assert_eq!(
+            state.starts(),
+            vec!["start:video:model-v:vid_1", "start:model-b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_video_lease_released_by_content_download() {
+        let (base, state) = spawn_stub().await;
+        let cfg = stub_cfg(&base);
+        let settings = guard_cfg(true, 10_000, 30_000);
+        let (status, _) = create_video(&cfg, &settings, "model-v").await;
+        assert_eq!(status, StatusCode::OK);
+        let b = tokio::spawn(chat_call(cfg.clone(), settings, "model-b", 50));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(state.starts(), vec!["start:video:model-v:vid_1"]);
+        let (status, body) = video_id_call(
+            &cfg,
+            Method::GET,
+            "videos/vid_1/content",
+            IdKind::Content("vid_1".into()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "FAKEVIDEO");
+        assert_eq!(b.await.unwrap().0, StatusCode::OK);
+        assert_eq!(
+            state.starts(),
+            vec!["start:video:model-v:vid_1", "start:model-b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_video_lease_expires() {
+        let (base, state) = spawn_stub().await;
+        let cfg = stub_cfg(&base);
+        let settings = guard_cfg(true, 10_000, 250);
+        let (status, _) = create_video(&cfg, &settings, "model-v").await;
+        assert_eq!(status, StatusCode::OK);
+        let started = Instant::now();
+        // No poll/content ever arrives: expiry alone must
+        // free the queued model.
+        let (status, _) = chat_call(cfg.clone(), settings, "model-b", 50).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            started.elapsed() >= Duration::from_millis(180),
+            "B waited for lease expiry: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            state.starts(),
+            vec!["start:video:model-v:vid_1", "start:model-b"]
+        );
     }
 }
