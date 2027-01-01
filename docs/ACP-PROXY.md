@@ -27,7 +27,12 @@ https://<assigned>.ngrok-free.app/v1/audio/speech
 raxor-server --proxy --port 8787              # all presets + registered agents, custom port
 raxor-server --proxy --copilot --opencode     # only these presets
 # env equivalent: RAXOR_ACP_PROXY=1 RAXOR_PROXY_AGENTS=copilot,opencode
-# LLM proxy upstream (default http://127.0.0.1:8888 in proxy mode):
+# LLM proxy upstream (default http://127.0.0.1:8888 in proxy mode).
+# Unsloth requires auth even on localhost (401 without token):
+# get token from Unsloth Desktop settings/API, then
+export UNSLOTH_TOKEN=sk-uxxxxx   # placeholder
+curl http://127.0.0.1:8888/v1/models -H "Authorization: Bearer ${UNSLOTH_TOKEN}"
+export RAXOR_LLM_PROXY_KEY=$UNSLOTH_TOKEN   # before starting raxor-server
 raxor-server --proxy --copilot --llm-url http://127.0.0.1:8888 --port 8787
 raxor-server --proxy --llm ollama=http://127.0.0.1:11434 --llm-url http://127.0.0.1:8888
 # env equivalents: RAXOR_LLM_PROXY_URL, RAXOR_LLM_PROXY_ROUTES (name=url per line)
@@ -200,7 +205,11 @@ Upstreams:
   `unsloth/Qwen4-35B-A3B-GGUF`, go to the default upstream
   unchanged. Named routes alone (no `--llm-url`) means no
   implicit default: unprefixed models are a 400.
-- Upstream key: `RAXOR_LLM_PROXY_KEY` (default) /
+- Upstream key: `RAXOR_LLM_PROXY_KEY` (default; for Unsloth
+  set it to `$UNSLOTH_TOKEN` — Unsloth :8888 returns 401
+  `Not authenticated` without a Bearer token, even on
+  localhost; direct-LLM profiles to Unsloth use
+  `env:UNSLOTH_TOKEN`, media handlers `UNSLOTH_API_KEY`) /
   `RAXOR_LLM_PROXY_KEY_<NAME>` (named, upper-snake) in the
   server environment. The caller's RAXOR key is **never**
   forwarded upstream and upstream keys are never logged;

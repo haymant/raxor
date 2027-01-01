@@ -39,7 +39,9 @@ agent actually sent.
 
 `raxor-server --proxy --copilot --opencode --port 8787` exposes
 ACP agents at `/acp/v1/<agent>` and a local OpenAI-compatible
-model server (default Unsloth `http://127.0.0.1:8888`, override
+model server (default Unsloth `http://127.0.0.1:8888` —
+requires its Bearer token even on localhost; export
+`RAXOR_LLM_PROXY_KEY=$UNSLOTH_TOKEN` before starting, override
 `--llm-url URL`, extra servers `--llm name=url`) at `/v1/*`
 (chat/embeddings/audio/images/models), behind the RAXOR API
 key (`run` scope). One ngrok tunnel then serves both to a
