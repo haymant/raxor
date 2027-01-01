@@ -1,0 +1,16 @@
+# Example distribution config (docs/DISTRIBUTION.md).
+#   raxor setup --config examples/raxor.yaml --dry-run
+#   raxor setup --config examples/raxor.yaml --confirm
+version: 1
+sources:
+  - kind: skill
+    url: https://github.com/org/skills.git
+    ref: main
+    trust: review
+  - kind: handler
+    url: https://github.com/org/handlers.git
+  - kind: mcp
+    url: https://github.com/org/my-mcp-app.git
+  - kind: workflow
+    url: https://github.com/org/workflows.git
+    path: workflows

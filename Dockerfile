@@ -13,6 +13,9 @@ RUN pnpm install --frozen-lockfile \
 FROM rust:1.100-slim AS build
 WORKDIR /src
 COPY . .
+# Embed the built UI into the single binary (build.rs walks
+# apps/raxor-ui/dist); RAXOR_UI_DIR below stays a runtime override.
+COPY --from=ui /src/apps/raxor-ui/dist/ apps/raxor-ui/dist/
 RUN cargo build --release -p raxor-server -p raxor-fake-agent
 
 FROM debian:bookworm-slim

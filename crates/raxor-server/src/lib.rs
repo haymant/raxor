@@ -4,9 +4,11 @@ pub mod acp_proxy;
 pub mod auth;
 pub mod autonomous;
 pub mod bridge;
+pub mod cli_main;
 pub mod config;
 pub mod dataparts;
 pub mod db;
+pub mod distribution;
 pub mod dry_run;
 pub mod dsl_api;
 pub mod frontend_mcp;
@@ -272,6 +274,17 @@ pub fn router(state: AppState) -> Router {
             axum::routing::patch(mcp_apps::update_app).delete(mcp_apps::delete_app),
         )
         .route("/api/v1/mcp-apps/{id}/confirm", post(mcp_apps::confirm_app))
+        // Distribution setup (docs/DISTRIBUTION.md): unified
+        // skills/handlers/MCP/workflows registry, import
+        // preview/apply with conflict parking + resolution.
+        .route("/api/v1/distribution", get(distribution::get_registry))
+        .route("/api/v1/distribution/preview", post(distribution::preview))
+        .route("/api/v1/distribution/apply", post(distribution::apply))
+        .route(
+            "/api/v1/distribution/entries/action",
+            post(distribution::entry_action_api),
+        )
+        .route("/api/v1/distribution/sync", post(distribution::sync_api))
         .route("/api/v1/mcp-apps/{id}/ui", get(mcp_apps::app_ui))
         .route(
             "/api/v1/mcp-apps/{id}/tools/call",
@@ -816,6 +829,15 @@ pub fn router(state: AppState) -> Router {
         .fallback(ui_fallback)
 }
 
+// Embedded web UI (build.rs): non-empty when apps/raxor-ui/dist
+// existed at build time, so `raxor --proxy` is one command for
+// UI + API + proxy. $RAXOR_UI_DIR overrides at runtime (Docker).
+include!(concat!(env!("OUT_DIR"), "/embedded_ui.rs"));
+
+pub fn embedded_ui_len() -> usize {
+    EMBEDDED_UI.len()
+}
+
 async fn ui_fallback(
     axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
 ) -> axum::response::Response {
@@ -833,49 +855,68 @@ async fn ui_fallback(
         )
             .into_response();
     }
-    let Some(dir) = std::env::var_os("RAXOR_UI_DIR") else {
-        return (
-            axum::http::StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({"error": "not found"})),
-        )
-            .into_response();
-    };
-    let dir = std::path::PathBuf::from(dir);
     let rel = path.trim_start_matches('/');
-    let candidate = if rel.is_empty() {
-        dir.join("index.html")
-    } else {
-        dir.join(rel)
-    };
-    // Containment: no escaping the UI dir; SPA fallback to index.
-    let file = match candidate.canonicalize() {
-        Ok(c)
-            if c.starts_with(dir.canonicalize().unwrap_or_else(|_| dir.clone())) && c.is_file() =>
-        {
-            c
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+    // Runtime override first (Docker/PaaS mount a fresher UI).
+    if let Some(dir) = std::env::var_os("RAXOR_UI_DIR") {
+        let dir = std::path::PathBuf::from(dir);
+        let candidate = dir.join(rel);
+        // Containment: no escaping the UI dir; SPA fallback.
+        let file = match candidate.canonicalize() {
+            Ok(c)
+                if c.starts_with(dir.canonicalize().unwrap_or_else(|_| dir.clone()))
+                    && c.is_file() =>
+            {
+                c
+            }
+            _ => dir.join("index.html"),
+        };
+        if let Ok(bytes) = tokio::fs::read(&file).await {
+            let mime = ui_mime(file.extension().and_then(|e| e.to_str()));
+            return ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response();
         }
-        _ => dir.join("index.html"),
-    };
-    match tokio::fs::read(&file).await {
-        Ok(bytes) => {
-            let mime = match file.extension().and_then(|e| e.to_str()) {
-                Some("html") => "text/html; charset=utf-8",
-                Some("js") => "text/javascript",
-                Some("css") => "text/css",
-                Some("svg") => "image/svg+xml",
-                Some("png") => "image/png",
-                Some("ico") => "image/x-icon",
-                Some("json") => "application/json",
-                Some("woff2") => "font/woff2",
-                _ => "application/octet-stream",
-            };
-            ([(axum::http::header::CONTENT_TYPE, mime)], bytes).into_response()
-        }
-        Err(_) => (
-            axum::http::StatusCode::NOT_FOUND,
-            axum::Json(serde_json::json!({"error": "ui not built"})),
+        // Fall through to embedded UI when the dir is stale/empty.
+    }
+    let found = EMBEDDED_UI
+        .iter()
+        .find(|(p, _, _)| *p == rel)
+        .or_else(|| EMBEDDED_UI.iter().find(|(p, _, _)| *p == "index.html"));
+    match found {
+        Some((_, mime, bytes)) => (
+            [(axum::http::header::CONTENT_TYPE, *mime)],
+            *bytes,
         )
             .into_response(),
+        None => (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({
+                "error": "ui not built: run `pnpm --filter @raxor/ui-app build`                           then rebuild raxor, or set RAXOR_UI_DIR"
+            })),
+        )
+            .into_response(),
+    }
+}
+
+fn ui_mime(ext: Option<&str>) -> &'static str {
+    match ext {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript",
+        Some("css") => "text/css",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
+        Some("ico") => "image/x-icon",
+        Some("json" | "map") => "application/json",
+        Some("webmanifest") => "application/manifest+json",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
     }
 }
 
@@ -886,7 +927,16 @@ pub async fn serve(cfg: Config) -> anyhow::Result<()> {
     workflows::resume_workflow_runs(&state).await;
     let app = router(state);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
-    tracing::info!("raxor-server listening on {bind}");
+    tracing::info!(
+        "raxor listening on {bind} (UI: {})",
+        if std::env::var_os("RAXOR_UI_DIR").is_some() {
+            "RAXOR_UI_DIR"
+        } else if EMBEDDED_UI.is_empty() {
+            "not embedded — API only, build UI + rebuild or set RAXOR_UI_DIR"
+        } else {
+            "embedded, same-origin"
+        }
+    );
     // ConnectInfo lets the R6 artifact preview enforce its
     // loopback-peer (local-only) rule.
     axum::serve(

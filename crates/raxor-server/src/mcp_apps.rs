@@ -376,6 +376,52 @@ where
     }
 }
 
+/// Distribution setup delegate (docs/DISTRIBUTION.md): park or
+/// activate an app discovered from a git source, pinning the
+/// source commit + app.toml hash in the registry row. Upserts by
+/// id — the distribution layer owns conflict detection, so this
+/// is only called for non-conflicting or explicitly resolved
+/// entries.
+pub fn upsert_distribution_app(
+    state: &AppState,
+    detail: &Value,
+    status: &str,
+    commit: &str,
+) -> Result<(), String> {
+    let mut app = McpAppConfig::from_json(detail)
+        .ok_or_else(|| "mcp detail missing id/command".to_string())?;
+    app.status = status.into();
+    app.source = "discovered".into();
+    if app.commit.is_none() {
+        app.commit = Some(commit.to_string());
+    }
+    let mut items = load_registry(state);
+    match items.iter_mut().find(|a| a.id == app.id) {
+        Some(existing) => *existing = app,
+        None => items.push(app),
+    }
+    save_registry(state, &items)
+}
+
+pub fn set_distribution_app_status(state: &AppState, id: &str, status: &str) -> Result<(), String> {
+    let mut items = load_registry(state);
+    let app = items
+        .iter_mut()
+        .find(|a| a.id == id)
+        .ok_or_else(|| format!("unknown MCP app '{id}'"))?;
+    app.status = status.into();
+    save_registry(state, &items)
+}
+
+pub fn remove_distribution_app(state: &AppState, id: &str) -> Result<(), String> {
+    if configured().iter().any(|a| a.id == id) {
+        return Err("env-configured app cannot be deleted".into());
+    }
+    let mut items = load_registry(state);
+    items.retain(|a| a.id != id);
+    save_registry(state, &items)
+}
+
 pub async fn list_apps(State(state): State<AppState>) -> Json<Value> {
     Json(json!({"items": all_apps(&state).iter()
         .map(|a| a.to_json()).collect::<Vec<_>>()}))

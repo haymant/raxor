@@ -37,6 +37,11 @@ fn required_scope(method: &Method, path: &str) -> &'static str {
         // (fetching indexes/bundles) is an approve-scope owner
         // decision, like packages; discovery reads stay read.
         "approve"
+    } else if *method != Method::GET && path.starts_with("/api/v1/distribution") {
+        // Distribution setup: importing/confirming code-bearing
+        // registries (handlers/MCP commands) is an approve-scope
+        // owner decision, like packages; listing stays read.
+        "approve"
     } else if *method != Method::GET && path.starts_with("/api/v1/packages") {
         // RSI R5: exporting/installing/updating/removing a package
         // (and generating the signing key) is an approve-scope
