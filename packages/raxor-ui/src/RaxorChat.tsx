@@ -29,7 +29,7 @@ import {
   Activity, AlignLeft, Archive, Ban, ArrowDown, ArrowRightLeft, ArrowUp, Blocks, Bot, Check, ChevronLeft,
   ChevronRight, Compass, Copy, Download, Ellipsis, FolderGit2, GitBranch, History, ListPlus, ListTree, ChevronDown,
   BookMarked, BrainCircuit, FilePlay, FilePlus, Inbox, MessagesSquare, Mic, Moon, Package, Paperclip, PlugZap, Plus, RefreshCw,
-  Columns2, Columns3, PanelBottom, PenLine, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
+  Columns2, Columns3, Minimize2, PanelBottom, PanelLeft, PanelRight, PenLine, PictureInPicture2, Search, ShieldCheck, Square, Sun, ThumbsUp, Volume2, WandSparkles,
   Server, Store, Workflow as WorkflowIcon, Wrench, X,
 } from "lucide-react";
 import { RaxorHttpAgent } from "@raxor.ai/react";
@@ -2623,16 +2623,55 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         for (const side of ["left", "right", "bottom"] as DockSide[]) {
           order[side] = (prev.order[side] ?? []).filter((d) => d !== id);
         }
-        if (placement !== "popup") {
+        if (placement === "left" || placement === "right"
+          || placement === "bottom") {
           order[placement] = [...(order[placement] ?? []), id];
         }
+        const current = prev.placements[id]
+          ?? DEFAULT_PLACEMENTS[id] ?? "right";
+        const restorePlacements = { ...prev.restorePlacements };
+        if (placement === "max" && current !== "max") {
+          restorePlacements[id] = current;
+        }
+        // Leaving max: hand the header tab to another maximised
+        // card if this one was active.
+        let maxActive = prev.maxActive;
+        if (placement === "max") maxActive = id;
+        else if (maxActive === id) {
+          maxActive = (Object.keys(prev.placements).find((other) =>
+            other !== id
+            && prev.placements[other as RaxorDialogId] === "max")
+            ) as RaxorDialogId | undefined;
+        }
         return {
-          ...prev, order,
+          ...prev, order, maxActive, restorePlacements,
           placements: { ...prev.placements, [id]: placement },
         };
       });
       setOpenDialogs((open) => open.includes(id) ? open : [...open, id]);
     }, [updateDockLayout]);
+  const restoreMaximised = useCallback((id: RaxorDialogId) => {
+    const back = dockLayoutRef.current.restorePlacements[id] ?? "popup";
+    changePlacement(id, back);
+  }, [changePlacement]);
+  const [maxMenuOpen, setMaxMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!maxMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement).closest(".rx-max-tab-wrap")) {
+        setMaxMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMaxMenuOpen(false);
+    };
+    addEventListener("mousedown", onDown);
+    addEventListener("keydown", onKey);
+    return () => {
+      removeEventListener("mousedown", onDown);
+      removeEventListener("keydown", onKey);
+    };
+  }, [maxMenuOpen]);
   const dockPanelRefs =
     useRef<Partial<Record<DockSide, HTMLElement | null>>>({});
   const panelDragStart = useRef(0);
@@ -2642,18 +2681,50 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   const focusDialog = useCallback((id: RaxorDialogId) => {
     setOpenDialogs((open) => open[open.length - 1] === id
       ? open : [...open.filter((d) => d !== id), id]);
-  }, []);
+    if (dockLayoutRef.current.placements[id] === "max"
+      && dockLayoutRef.current.maxActive !== id) {
+      updateDockLayout((prev) => ({ ...prev, maxActive: id }));
+    }
+  }, [updateDockLayout]);
   const closeDialog = useCallback((id: RaxorDialogId) => {
-    setOpenDialogs((open) => open.filter((d) => d !== id));
-  }, []);
+    setOpenDialogs((open) => {
+      const next = open.filter((d) => d !== id);
+      if (dockLayoutRef.current.maxActive === id) {
+        const other = next.find((d) =>
+          dockLayoutRef.current.placements[d] === "max");
+        updateDockLayout((prev) => ({ ...prev, maxActive: other }));
+      }
+      return next;
+    });
+  }, [updateDockLayout]);
+  const openDialogsRef = useRef<RaxorDialogId[]>([]);
+  // Opening a card while another is maximised would strand it in
+  // the hidden workspace; maximise the newly opened card instead
+  // (restore returns it to its remembered placement).
+  const maybeAutoMax = useCallback((id: RaxorDialogId) => {
+    const layout = dockLayoutRef.current;
+    const anyMax = openDialogsRef.current.some(
+      (d) => layout.placements[d] === "max");
+    if (anyMax && layout.placements[id] !== "max"
+      && !openDialogsRef.current.includes(id)) {
+      changePlacement(id, "max");
+      return true;
+    }
+    return false;
+  }, [changePlacement]);
   const toggleDialog = useCallback((id: RaxorDialogId) => {
+    if (maybeAutoMax(id)) return;
     setOpenDialogs((open) => open.includes(id)
       ? open.filter((d) => d !== id) : [...open, id]);
-  }, []);
+  }, [maybeAutoMax]);
   const openDialog = useCallback((id: RaxorDialogId) => {
+    if (maybeAutoMax(id)) return;
     setOpenDialogs((open) => open.includes(id)
       ? [...open.filter((d) => d !== id), id] : [...open, id]);
-  }, []);
+    if (dockLayoutRef.current.placements[id] === "max") {
+      updateDockLayout((prev) => ({ ...prev, maxActive: id }));
+    }
+  }, [updateDockLayout, maybeAutoMax]);
   // Workflow view state lives here so its toggles render in the
   // dialog title bar (left of maximise/close), not as body rows.
   const [workflowView, setWorkflowView] = useState<WorkflowViewState>({
@@ -2737,6 +2808,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   useEffect(() => {
     const prev = prevOpenDialogs.current;
     prevOpenDialogs.current = openDialogs;
+    openDialogsRef.current = openDialogs;
     for (const id of openDialogs) {
       if (prev.includes(id)) continue;
       const side = dockLayoutRef.current.placements[id]
@@ -3944,7 +4016,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         const targetSide = (["left", "right", "bottom"] as DockSide[])
           .find((side) => (prev.order[side] ?? []).includes(target))
           ?? DEFAULT_PLACEMENTS[target];
-        if (!targetSide || targetSide === "popup") return prev;
+        if (!targetSide || targetSide === "popup" || targetSide === "max") return prev;
         const order: DockLayout["order"] = {};
         for (const side of ["left", "right", "bottom"] as DockSide[]) {
           order[side] = (prev.order[side] ?? []).filter((d) => d !== dragged);
@@ -3970,6 +4042,11 @@ export function RaxorChat(props: RaxorChatProps = {}) {
   const popupIds = openDialogs.filter((id) =>
     effectivePlacement(desiredPlacement(id), containerBounds) === "popup"
     && dialogDefs.some((d) => d.id === id));
+  const maximisedIds = openDialogs.filter((id) =>
+    desiredPlacement(id) === "max"
+    && dialogDefs.some((d) => d.id === id));
+  const activeMaxId = maximisedIds.includes(dockLayout.maxActive as RaxorDialogId)
+    ? dockLayout.maxActive : maximisedIds[maximisedIds.length - 1];
   const renderDialog = (id: RaxorDialogId, i: number) => {
     const def = dialogDefs.find((d) => d.id === id)!;
     const desired = desiredPlacement(id);
@@ -3985,6 +4062,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         sectionWeight={dockLayout.sectionWeights[id] ?? 1}
         onPlacementChange={changePlacement}
         onCardDrop={onCardDrop}
+        maxActive={id === activeMaxId}
         titleTooltip={id === "workflow" ? workflowMeta : undefined}
         windowControls={windowControls}
         titleBarControls={id === "workflow" && status === "connected"
@@ -4085,6 +4163,36 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       </aside>
     );
   };
+
+  // Chrome-style tab tear-off (LI 2027-01-01): drag the maximised
+  // header tab away from the tab bar (>48px) and drop -> popup at
+  // the drop point. Accessible alternative: tab dropdown actions.
+  const startMaxTabDrag = (id: RaxorDialogId) =>
+    (e: React.PointerEvent) => {
+      if ((e.target as HTMLElement).closest("button")) return;
+      const startX = e.clientX, startY = e.clientY;
+      let torn = false;
+      const move = (ev: PointerEvent) => {
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) > 48) {
+          torn = true;
+        }
+      };
+      const up = (ev: PointerEvent) => {
+        removeEventListener("pointermove", move);
+        removeEventListener("pointerup", up);
+        if (!torn) return;
+        const root = rootRef.current?.getBoundingClientRect();
+        const g = geometryFor(id);
+        setGeometry(id, clampGeometry({
+          ...g,
+          x: ev.clientX - (root?.left ?? 0) - 120,
+          y: Math.max(44, ev.clientY - (root?.top ?? 0) - 16),
+        }, boundsRef.current));
+        changePlacement(id, "popup");
+      };
+      addEventListener("pointermove", move);
+      addEventListener("pointerup", up);
+    };
 
   return (
     <div ref={rootRef}
@@ -4263,6 +4371,98 @@ export function RaxorChat(props: RaxorChatProps = {}) {
               </span>
             )}
             <div className="topbar-right">
+              {activeMaxId ? (() => {
+                const activeDef = dialogDefs.find(
+                  (d) => d.id === activeMaxId)!;
+                return (
+                <span className="rx-max-tab-wrap">
+                  <span className="rx-max-tab" data-slot="max-card-tab"
+                    role="tab" aria-selected="true"
+                    title={`${activeDef.title} (maximised) — drag tab out to pop up`}
+                    onPointerDown={startMaxTabDrag(activeMaxId)}>
+                    {activeDef.icon}
+                    <span className="rx-max-tab-title">
+                      {activeDef.title}</span>
+                    <button type="button" className="rx-max-tab-btn"
+                      aria-label="Maximised cards"
+                      title="Maximised cards"
+                      aria-haspopup="menu" aria-expanded={maxMenuOpen}
+                      data-slot="max-cards-dropdown"
+                      onClick={() => setMaxMenuOpen((o) => !o)}>
+                      <ChevronDown size={14} aria-hidden />
+                    </button>
+                    <button type="button" className="rx-max-tab-btn"
+                      aria-label={`Restore ${activeDef.title}`}
+                      title={`Restore ${activeDef.title}`}
+                      data-slot="max-card-restore"
+                      onClick={() => restoreMaximised(activeMaxId)}>
+                      <Minimize2 size={13} aria-hidden />
+                    </button>
+                    <button type="button" className="rx-max-tab-btn"
+                      aria-label={`Close ${activeDef.title}`}
+                      title={`Close ${activeDef.title}`}
+                      onClick={() => closeDialog(activeMaxId)}>
+                      <X size={13} aria-hidden />
+                    </button>
+                  </span>
+                  {activeMaxId === "workflow" && status === "connected" ? (
+                    <span className="rx-max-tab-controls">
+                      <WorkflowTitleControls view={workflowView}
+                        onChange={patchWorkflowView}
+                        prompts={workflowPrompts} />
+                    </span>
+                  ) : null}
+                  {maxMenuOpen ? (
+                    <span className="rx-max-menu" role="menu"
+                      aria-label="Maximised cards">
+                      {maximisedIds.map((mid) => {
+                        const def = dialogDefs.find((d) => d.id === mid)!;
+                        return (
+                          <button key={mid} type="button"
+                            role="menuitemradio"
+                            aria-checked={mid === activeMaxId}
+                            className="rx-max-menu-item"
+                            onClick={() => {
+                              setMaxMenuOpen(false);
+                              focusDialog(mid);
+                            }}>
+                            {def.icon}<span>{def.title}</span>
+                            {mid === activeMaxId
+                              ? <Check size={13} aria-hidden /> : null}
+                          </button>
+                        );
+                      })}
+                      <span className="rx-max-menu-sep" aria-hidden />
+                      <button type="button" role="menuitem"
+                        className="rx-max-menu-item"
+                        aria-label={`Pop up ${activeDef.title}`}
+                        onClick={() => {
+                          setMaxMenuOpen(false);
+                          changePlacement(activeMaxId, "popup");
+                        }}>
+                        <PictureInPicture2 size={15} aria-hidden />
+                        <span>Popup</span>
+                      </button>
+                      {([["left", PanelLeft], ["right", PanelRight],
+                        ["bottom", PanelBottom]] as const).map(
+                        ([side, Icon]) => (
+                        <button key={side} type="button" role="menuitem"
+                          className="rx-max-menu-item"
+                          aria-label={`Dock ${activeDef.title} ${side}`}
+                          disabled={!dockAvailable}
+                          onClick={() => {
+                            setMaxMenuOpen(false);
+                            changePlacement(activeMaxId, side);
+                          }}>
+                          <Icon size={15} aria-hidden />
+                          <span>Dock {side}</span>
+                        </button>
+                      ))}
+                    </span>
+                  ) : null}
+                </span>
+                );
+              })() : null}
               <span className={`dot dot-${status}`} aria-hidden />
               <span className="status-text" role="status">
                 {status === "connected" ? `Connected · ${profileId}` : status}
@@ -4322,7 +4522,13 @@ export function RaxorChat(props: RaxorChatProps = {}) {
       </header>
 
       {popupIds.map((id, i) => renderDialog(id, i))}
-      <div className="rx-workspace">
+      {maximisedIds.length ? (
+        <div className="rx-max-workspace" data-slot="max-workspace">
+          {maximisedIds.map((id, i) => renderDialog(id, i))}
+        </div>
+      ) : null}
+      <div className="rx-workspace"
+        style={maximisedIds.length ? { display: "none" } : undefined}>
         {renderDockPanel("left")}
         {panelDivider("left")}
         <div className="rx-workspace-main">

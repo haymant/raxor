@@ -1801,7 +1801,8 @@ test("window controls: mac traffic lights left, standard right", async ({ page }
   // Controls still work: maximise/restore, minimise/expand, close.
   await maximise.click();
   await expect(dlg).toHaveAttribute("data-maximised", "true");
-  await bar.getByRole("button", { name: "Restore Conversations" }).click();
+  // Maximised: title bar hidden, restore lives in the header tab.
+  await page.getByRole("button", { name: "Restore Conversations" }).click();
   await minimise.click();
   await expect(dlg).toHaveAttribute("data-minimised", "true");
   await bar.getByRole("button", { name: "Expand Conversations" }).click();

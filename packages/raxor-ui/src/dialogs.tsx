@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Check, Maximize2, Minimize2, Minus, PanelBottom, PanelLeft,
+  Check, Maximize2, Minus, PanelBottom, PanelLeft,
   PanelRight, PictureInPicture2, Plus, X, GripVertical,
   ChevronDown, ChevronRight,
 } from "lucide-react";
@@ -39,7 +39,7 @@ export interface DialogBounds { w: number; h: number }
  *  weights persist; narrow containers fall back to popups without
  *  losing the remembered dock placement. */
 export type DockSide = "left" | "right" | "bottom";
-export type DialogPlacement = "popup" | DockSide;
+export type DialogPlacement = "popup" | DockSide | "max";
 
 export interface DockLayout {
   placements: Partial<Record<RaxorDialogId, DialogPlacement>>;
@@ -49,6 +49,10 @@ export interface DockLayout {
   sectionWeights: Partial<Record<RaxorDialogId, number>>;
   /** Section order per panel (ids not listed append in open order). */
   order: Partial<Record<DockSide, RaxorDialogId[]>>;
+  /** Active maximised card (header tab); others stay maximised. */
+  maxActive?: RaxorDialogId;
+  /** Placement to return to when a maximised card is restored. */
+  restorePlacements: Partial<Record<RaxorDialogId, DialogPlacement>>;
 }
 
 export const DOCK_MIN_CONTAINER_WIDTH = 1024;
@@ -69,12 +73,14 @@ export const DEFAULT_DOCK_LAYOUT: DockLayout = {
   panelSizes: { left: 340, right: 380, bottom: 280 },
   sectionWeights: {},
   order: {},
+  restorePlacements: {},
 };
 
 const DOCK_LAYOUT_KEY = "raxor-dialog-dock-layout";
 const DOCK_SIDES: DockSide[] = ["left", "right", "bottom"];
 const isPlacement = (v: unknown): v is DialogPlacement =>
-  v === "popup" || v === "left" || v === "right" || v === "bottom";
+  v === "popup" || v === "left" || v === "right" || v === "bottom"
+  || v === "max";
 const positive = (v: unknown, fallback: number) =>
   typeof v === "number" && Number.isFinite(v) && v > 0 ? v : fallback;
 
@@ -86,6 +92,7 @@ export function parseDockLayout(raw: unknown): DockLayout {
     panelSizes: { ...DEFAULT_DOCK_LAYOUT.panelSizes },
     sectionWeights: {},
     order: {},
+    restorePlacements: {},
   };
   if (!raw || typeof raw !== "object") return layout;
   const src = raw as Record<string, any>;
@@ -105,6 +112,16 @@ export function parseDockLayout(raw: unknown): DockLayout {
   if (src.sectionWeights && typeof src.sectionWeights === "object") {
     for (const [id, weight] of Object.entries(src.sectionWeights)) {
       layout.sectionWeights[id as RaxorDialogId] = positive(weight, 1);
+    }
+  }
+  if (typeof src.maxActive === "string") {
+    layout.maxActive = src.maxActive as RaxorDialogId;
+  }
+  if (src.restorePlacements && typeof src.restorePlacements === "object") {
+    for (const [id, placement] of Object.entries(src.restorePlacements)) {
+      if (isPlacement(placement) && placement !== "max") {
+        layout.restorePlacements[id as RaxorDialogId] = placement;
+      }
     }
   }
   if (src.order && typeof src.order === "object") {
@@ -141,8 +158,8 @@ export function isDockingAvailable(bounds?: DialogBounds): boolean {
 export function effectivePlacement(
   desired: DialogPlacement, bounds?: DialogBounds,
 ): DialogPlacement {
-  return desired !== "popup" && !isDockingAvailable(bounds)
-    ? "popup" : desired;
+  if (desired === "max" || desired === "popup") return desired;
+  return !isDockingAvailable(bounds) ? "popup" : desired;
 }
 
 /** Clamp a panel thickness so the chat column keeps a usable
@@ -237,7 +254,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
   onClose, onFocus, titleBarControls, titleTooltip, bounds,
   windowControls = "auto", placement = "popup", dockPlacement,
   dockAvailable = true, sectionWeight = 1, onPlacementChange,
-  onCardDrop, children }: {
+  onCardDrop, maxActive = true, children }: {
   id: RaxorDialogId;
   title: string;
   icon?: React.ReactNode;
@@ -270,18 +287,22 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
   onPlacementChange?: (id: RaxorDialogId, p: DialogPlacement) => void;
   /** Drag-to-reorder across panels (LI 2026-12-30). */
   onCardDrop?: (draggedId: RaxorDialogId, targetId: RaxorDialogId) => void;
+  /** Maximised but not the header-tab-active card: stay mounted
+   *  (state preserved), hidden. */
+  maxActive?: boolean;
   children: React.ReactNode;
 }) {
-  const docked = placement !== "popup";
+  const maximised = placement === "max";
+  const docked = placement !== "popup" && !maximised;
   const desired = dockPlacement ?? placement;
   const controlsStyle = resolveWindowControls(windowControls);
   const geoRef = useRef(geometry);
   geoRef.current = geometry;
   const boundsRef = useRef(bounds);
   boundsRef.current = bounds;
-  // Maximised is a view state only: the persisted geometry is left
-  // untouched so restore returns exactly where the dialog was.
-  const [maximised, setMaximised] = useState(false);
+  // Maximised is a placement (LI 2027-01-01): persisted like dock
+  // placements, header tab switches between maximised cards, and
+  // restore returns to the remembered placement/geometry.
   const maximisedRef = useRef(maximised);
   maximisedRef.current = maximised;
   // Minimised (LI scroll-to-element refinement): collapse to the
@@ -371,8 +392,8 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
 
   const toggleMaximised = useCallback(() => {
     onFocus(id);
-    setMaximised((m) => !m);
-  }, [id, onFocus]);
+    onPlacementChange?.(id, "max");
+  }, [id, onFocus, onPlacementChange]);
 
   // One control set, two platform presentations. Standard: borderless
   // Lucide icon buttons identical to header/ribbon icons (15px,
@@ -409,24 +430,20 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
   const maximiseBtn = (
     <button key="maximise" type="button"
       className="rx-icon-btn rx-popup-control rx-popup-maximise"
-      aria-label={maximised ? `Restore ${title}` : `Maximise ${title}`}
-      title={maximised ? `Restore ${title}` : `Maximise ${title}`}
-      data-tooltip={maximised ? "Restore" : "Maximise"}
+      aria-label={`Maximise ${title}`}
+      title={`Maximise ${title}`}
+      data-tooltip="Maximise"
       aria-pressed={maximised}
       onClick={toggleMaximised}>
-      {glyph(maximised
-        ? <Minimize2 size={iconSize} strokeWidth={iconStroke} />
-        : <Maximize2 size={iconSize} strokeWidth={iconStroke} />)}
+      {glyph(<Maximize2 size={iconSize} strokeWidth={iconStroke} />)}
     </button>
   );
   const windowControlsEl = (
     <div className="rx-popup-window-controls" data-no-drag
       data-window-controls={controlsStyle}>
       {controlsStyle === "mac"
-        ? (docked ? [closeBtn, minimiseBtn]
-          : [closeBtn, minimiseBtn, maximiseBtn])
-        : (docked ? [minimiseBtn, closeBtn]
-          : [minimiseBtn, maximiseBtn, closeBtn])}
+        ? [closeBtn, minimiseBtn, maximiseBtn]
+        : [minimiseBtn, maximiseBtn, closeBtn]}
     </div>
   );
 
@@ -434,7 +451,9 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
   // opening a placement menu — popup, or dock left/right/bottom.
   // Icon reflects the remembered placement; in a narrow container
   // dock options disable (the dialog is already popup-fallback).
-  const placementIcon = (p: DialogPlacement) => p === "left"
+  const placementIcon = (p: DialogPlacement) => p === "max"
+    ? <Maximize2 size={15} />
+    : p === "left"
     ? <PanelLeft size={15} />
     : p === "right" ? <PanelRight size={15} />
     : p === "bottom" ? <PanelBottom size={15} />
@@ -444,6 +463,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
     { value: "left", label: `Dock ${title} left` },
     { value: "right", label: `Dock ${title} right` },
     { value: "bottom", label: `Dock ${title} bottom` },
+    { value: "max", label: `Max ${title}` },
   ];
   const dockToggle = onPlacementChange ? (
     <div className="rx-dock-toggle" data-no-drag ref={dockMenuRef}>
@@ -452,7 +472,8 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
         aria-label={`Change placement for ${title}`}
         title={docked
           ? `Docked ${placement} — change placement`
-          : desired !== "popup"
+          : desired === "max" ? "Maximised — change placement"
+            : desired !== "popup"
             ? `Docked ${desired} (popup in narrow window) — change placement`
             : "Dock to side panel"}
         data-tooltip={docked ? `Docked ${placement}` : "Dock / popup"}
@@ -471,7 +492,8 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
             }
           }}>
           {placementOptions.map((option) => {
-            const disabled = option.value !== "popup" && !dockAvailable;
+            const disabled = option.value !== "popup"
+              && option.value !== "max" && !dockAvailable;
             return (
               <button key={option.value} type="button" role="menuitemradio"
                 className="rx-dock-menu-item"
@@ -486,6 +508,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
                 }}>
                 {placementIcon(option.value)}
                 <span>{option.value === "popup" ? "Popup"
+                  : option.value === "max" ? "Max"
                   : `Dock ${option.value}`}</span>
                 {desired === option.value
                   ? <Check size={13} aria-hidden /> : null}
@@ -504,24 +527,26 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
 
   return (
     <section
-      className={`rx-popup-dialog${maximised && !docked
-        ? " rx-popup-maximised" : ""}${docked ? " rx-docked-section" : ""}${
+      className={`rx-popup-dialog${maximised
+        ? " rx-popup-maximised rx-card-max" : ""}${docked ? " rx-docked-section" : ""}${
         dockMenuOpen ? " rx-dock-menu-open" : ""}`}
       role="dialog"
       aria-label={title}
       data-dialog={id}
       data-placement={placement}
       data-dock-placement={desired}
-      data-maximised={maximised && !docked || undefined}
+      data-maximised={maximised || undefined}
+      data-max-active={maximised ? maxActive : undefined}
       data-minimised={minimised || undefined}
       data-window-controls={controlsStyle}
-      style={docked
+      style={maximised
+        ? { position: "relative", flex: "1 1 auto",
+            minWidth: 0, minHeight: 0,
+            display: maxActive ? undefined : "none" }
+        : docked
         ? { position: "relative",
             flex: minimised ? "0 0 auto" : `${sectionWeight} 1 0`,
             minWidth: 0, minHeight: 0 }
-        : maximised && !minimised
-        ? { position: bounds ? "absolute" : "fixed",
-            left: 6, top: 42, right: 6, bottom: 6, zIndex }
         : {
           position: bounds ? "absolute" : "fixed",
           left: geometry.x, top: geometry.y,
@@ -540,6 +565,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
         if (dragged && dragged !== id) onCardDrop(dragged, id);
       } : undefined}
     >
+      {maximised ? null : (
       <div className="rx-popup-titlebar" onPointerDown={startDrag}
         onDoubleClick={(e) => {
           if (!docked && !(e.target as HTMLElement)
@@ -549,8 +575,6 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
         }}
         title={docked
           ? `Docked ${placement} panel`
-          : maximised
-          ? "Double-click to restore"
           : "Drag to move · double-click to maximise"}>
         {controlsStyle === "mac" ? windowControlsEl : null}
         {docked ? (
@@ -568,7 +592,7 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
         ) : null}
         <button type="button" className="rx-icon-btn rx-popup-control"
           data-no-drag data-slot="card-fold-toggle"
-          aria-label={minimised ? `Expand ${title}` : `Fold ${title}`}
+          aria-label={minimised ? `Unfold ${title}` : `Fold ${title}`}
           aria-expanded={!minimised}
           title={minimised ? "Expand" : "Fold"}
           onClick={() => { onFocus(id); setMinimised((m) => !m); }}>
@@ -591,7 +615,8 @@ export function PopupDialog({ id, title, icon, geometry, zIndex, onGeometry,
         {dockToggle}
         {controlsStyle === "standard" ? windowControlsEl : null}
       </div>
-      {minimised ? null : (
+      )}
+      {minimised && !maximised ? null : (
         <div className="rx-popup-body">{children}</div>
       )}
       {docked || maximised || minimised ? null : (

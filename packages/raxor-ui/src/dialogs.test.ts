@@ -66,6 +66,17 @@ describe("dock layout (LI 2026-12-28)", () => {
       .toBe("popup");
     expect(effectivePlacement("popup", { w: 1920, h: 1080 }))
       .toBe("popup");
+    // Maximised stays maximised even in narrow containers.
+    expect(effectivePlacement("max", { w: 700, h: 900 })).toBe("max");
+    const maxLayout = parseDockLayout({
+      placements: { editor: "max", prompts: "max" },
+      maxActive: "prompts",
+      restorePlacements: { editor: "right", prompts: "max", ops: "junk" },
+    });
+    expect(maxLayout.placements).toEqual(
+      { editor: "max", prompts: "max" });
+    expect(maxLayout.maxActive).toBe("prompts");
+    expect(maxLayout.restorePlacements).toEqual({ editor: "right" });
   });
 
   it("panel size clamps keep a usable chat column", () => {
