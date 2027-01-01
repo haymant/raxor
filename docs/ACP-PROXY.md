@@ -186,12 +186,34 @@ for every route, including `GET /v1/models`):
 
 | Route | Notes |
 |---|---|
-| `GET /v1/models` | aggregated across upstreams; named-route ids prefixed `name/` |
+| `GET /v1/models` | discovery: aggregated across upstreams **and** output modalities (below); named-route ids prefixed `name/` |
+| `GET /v1/models?output_modalities=image\|audio\|video\|embedding\|decisions` | explicit modality filter, passed through per upstream |
+| `GET /v1/models/{id}` | one model; URL-encode slashy ids (`unsloth%2FQwen4-…`), `route-name/<id>` hits a named upstream |
 | `POST /v1/chat/completions` | JSON and SSE streaming (`stream: true`) chunked through |
-| `POST /v1/embeddings` | JSON |
-| `POST /v1/audio/speech` | binary audio response preserved |
-| `POST /v1/audio/transcriptions` | multipart upload forwarded as-is |
-| `POST /v1/images/generations` | JSON (incl. `b64_json`) |
+| `POST /v1/completions` / `/v1/decisions` / `/v1/rerank` | JSON |
+| `POST /v1/embeddings` | JSON; `model: "default"` = upstream default embedding model |
+| `POST /v1/audio/speech` / `/v1/audio/generate` | binary audio response preserved |
+| `POST /v1/audio/transcriptions` / `/v1/audio/translations` | multipart upload forwarded as-is |
+| `POST /v1/images/generations` / `edits` / `variations` | JSON (incl. `b64_json`) |
+| `POST /v1/videos` (+ legacy `/v1/videos/generations`) | async video job create |
+| `GET`/`DELETE /v1/videos/{id}`, `GET /v1/videos/{id}/content` | job poll / cancel / download (`?upstream=name` for named routes; `Range` forwarded) |
+
+Discovery semantics: Unsloth's default `GET /v1/models`
+lists text/chat models only and hides image/video/audio/
+embedding/decision models. With no query, the proxy asks
+each upstream for the default list plus
+`?output_modalities=image|audio|video|embedding|decisions`,
+dedupes by id, and annotates each entry with
+`raxor_output_modalities` (loaded/status metadata merged).
+A modality list identical to the default list is treated
+as "filter unsupported upstream" and not annotated, so
+generic OpenAI servers that ignore the query don't get
+false modality claims. Media models are addressed by
+`model: "default"` (upstream's loaded/default for that
+endpoint) or the exact id from discovery. Routes are an
+allowlist — there is no generic `/v1/*` passthrough, and
+Unsloth's internal JWT `/api/*` inventory is never proxied
+(sk-key `/v1` surface only).
 
 Upstreams:
 
@@ -229,8 +251,10 @@ Semantics / limits:
   through). Request headers forwarded are an allowlist
   (content-type, accept, idempotency-key, openai-beta,
   x-request-id) — cookies/host/RAXOR auth never leak.
-- Request body cap 64 MiB (`RAXOR_LLM_PROXY_MAX_BODY_BYTES`
-  may lower it) → `413`. Connect timeout 10s
+- Request body cap 64 MiB, 256 MiB for
+  `videos`/`images`/`audio` uploads
+  (`RAXOR_LLM_PROXY_MAX_BODY_BYTES` may lower it) → `413`.
+  Bodies are buffered, not streamed, hence the bound. Connect timeout 10s
   (`RAXOR_LLM_PROXY_CONNECT_TIMEOUT_SECS`); response-header
   and stream-idle timeout 300s
   (`RAXOR_LLM_PROXY_READ_TIMEOUT_SECS`), no total cap on a
@@ -246,10 +270,18 @@ Semantics / limits:
   `UNSLOTH_BASE_URL` at the tunnel root. Same key gates
   ACP + models — anyone with it can drive both.
 
-Verified (VM, stub upstream): models aggregation, chat
-non-stream + SSE, embeddings, speech binary,
-transcription multipart, images, named-route prefix
-strip, auth 401, proxy-off 404, body-cap 413, upstream
-down 502; plus live server + direct-LLM profile through
-the proxy. Real Unsloth on the owner Mac and ngrok SSE
-are owner-side evidence, not claimed here.
+Verified (VM, stub upstream): modality discovery
+merge/dedupe/annotate + explicit filter passthrough,
+model detail (encoded slashy id, named-route strip),
+chat non-stream + SSE, embeddings, speech/generate
+binary, transcription multipart, images, video
+create/poll/content/delete, unknown-route 404, named-route
+prefix strip, auth 401, proxy-off 404, body-cap 413,
+upstream down 502; plus live server + direct-LLM profile
+through the proxy. Tunnel probe 2027-01-01 against the
+owner's then-current proxy build: `output_modalities`
+was ignored and `GET /v1/models/{id}` 404 — both fixed
+here, needs owner pull/rebuild of the proxy side before
+the tunnel reflects it. Real Unsloth media generation on
+the owner Mac and ngrok SSE are owner-side evidence, not
+claimed here.

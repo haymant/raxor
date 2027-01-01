@@ -5,7 +5,7 @@
 //! request, so cases toggle env in order.
 use axum::{
     body::{Body, Bytes},
-    extract::State,
+    extract::{OriginalUri, Path, State},
     http::{HeaderMap, Request, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -44,13 +44,93 @@ fn record(shared: &Shared, path: &str, headers: &HeaderMap, body: &[u8]) {
     );
 }
 
-async fn stub_models(State(shared): State<Shared>, headers: HeaderMap) -> Response {
-    record(&shared, "/v1/models", &headers, b"");
-    Json(json!({"object": "list", "data": [
-        {"id": "unsloth/Qwen4-35B-A3B-GGUF", "object": "model"},
-        {"id": "whisper-large-v3-turbo", "object": "model"},
-    ]}))
-    .into_response()
+async fn stub_models(
+    State(shared): State<Shared>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    let q = uri.query().unwrap_or_default().to_string();
+    record(&shared, &format!("/v1/models?{q}"), &headers, b"");
+    // Unsloth-like: default = text only; modality filter
+    // surfaces hidden media/embedding models.
+    let data = match q.as_str() {
+        "output_modalities=image" => {
+            json!([{"id": "Qwen-Image-2.1-Turbo-GGUF", "object": "model", "loaded": false}])
+        }
+        "output_modalities=audio" => {
+            json!([{"id": "Kokoro-82M", "object": "model", "loaded": true}])
+        }
+        "output_modalities=video" => {
+            json!([{"id": "Wan2.2-TI2V-5B-GGUF", "object": "model", "loaded": false}])
+        }
+        "output_modalities=embedding" => {
+            json!([{"id": "Qwen3-Embedding-0.6B", "object": "model", "loaded": true}])
+        }
+        "output_modalities=decisions" => json!([]),
+        _ => json!([
+            {"id": "unsloth/Qwen4-35B-A3B-GGUF", "object": "model", "loaded": true},
+            {"id": "whisper-large-v3-turbo", "object": "model"},
+        ]),
+    };
+    Json(json!({"object": "list", "data": data})).into_response()
+}
+
+async fn stub_model_detail(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    record(&shared, &format!("/v1/models/{id}"), &headers, b"");
+    Json(json!({"id": id, "object": "model", "loaded": true})).into_response()
+}
+
+async fn stub_audio_generate(
+    State(shared): State<Shared>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    record(&shared, "/v1/audio/generate", &headers, &body);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "audio/wav")
+        .body(Body::from(b"RIFFstub".to_vec()))
+        .unwrap()
+}
+
+async fn stub_videos(State(shared): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+    record(&shared, "/v1/videos", &headers, &body);
+    Json(json!({"id": "vid-123", "object": "video", "status": "queued"})).into_response()
+}
+
+async fn stub_video_detail(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    record(&shared, &format!("/v1/videos/{id}"), &headers, b"");
+    Json(json!({"id": id, "object": "video", "status": "completed"})).into_response()
+}
+
+async fn stub_video_content(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    record(&shared, &format!("/v1/videos/{id}/content"), &headers, b"");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "video/mp4")
+        .body(Body::from(vec![0, 0, 0, 24, b'f', b't', b'y', b'p']))
+        .unwrap()
+}
+
+async fn stub_video_delete(
+    State(shared): State<Shared>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    record(&shared, &format!("DELETE /v1/videos/{id}"), &headers, b"");
+    Json(json!({"id": id, "deleted": true})).into_response()
 }
 
 async fn stub_chat(State(shared): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
@@ -116,6 +196,14 @@ async fn spawn_stub() -> (String, Shared) {
     let shared: Shared = Arc::new(Mutex::new(Recorded::default()));
     let app = Router::new()
         .route("/v1/models", get(stub_models))
+        .route("/v1/models/{*id}", get(stub_model_detail))
+        .route("/v1/audio/generate", post(stub_audio_generate))
+        .route("/v1/videos", post(stub_videos))
+        .route(
+            "/v1/videos/{id}",
+            get(stub_video_detail).delete(stub_video_delete),
+        )
+        .route("/v1/videos/{id}/content", get(stub_video_content))
         .route("/v1/chat/completions", post(stub_chat))
         .route("/v1/embeddings", post(stub_embeddings))
         .route("/v1/audio/speech", post(stub_speech))
@@ -288,12 +376,95 @@ async fn llm_proxy_endpoints_auth_routing_and_failures() {
         ids.contains(&"ollama/unsloth/Qwen4-35B-A3B-GGUF".to_string()),
         "{ids:?}"
     );
+    // Discovery merged hidden modalities, deduped, annotated.
+    for (id, modality) in [
+        ("Qwen-Image-2.1-Turbo-GGUF", "image"),
+        ("Kokoro-82M", "audio"),
+        ("Wan2.2-TI2V-5B-GGUF", "video"),
+        ("Qwen3-Embedding-0.6B", "embedding"),
+        ("ollama/Wan2.2-TI2V-5B-GGUF", "video"),
+    ] {
+        assert!(ids.contains(&id.to_string()), "{id} missing in {ids:?}");
+        let item = r.json()["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == json!(id))
+            .unwrap()
+            .clone();
+        assert!(
+            item["raxor_output_modalities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(modality)),
+            "{id}: {item}"
+        );
+    }
+    assert_eq!(
+        ids.iter()
+            .filter(|i| *i == "unsloth/Qwen4-35B-A3B-GGUF")
+            .count(),
+        1,
+        "deduped: {ids:?}"
+    );
+    // Explicit modality filter passes through.
+    let r = call(
+        &app,
+        "GET",
+        "/v1/models?output_modalities=video",
+        Some(&token),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let vids: Vec<String> = r.json()["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        vids,
+        vec!["Wan2.2-TI2V-5B-GGUF", "ollama/Wan2.2-TI2V-5B-GGUF"]
+    );
+    // Model detail: URL-encoded slashy id + named route strip.
+    let r = call(
+        &app,
+        "GET",
+        "/v1/models/unsloth%2FQwen4-35B-A3B-GGUF",
+        Some(&token),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["id"], json!("unsloth/Qwen4-35B-A3B-GGUF"));
+    let r = call(
+        &app,
+        "GET",
+        "/v1/models/ollama%2Fllama3",
+        Some(&token),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["id"], json!("llama3"));
     // Upstream saw the local key, never the RAXOR key.
     {
         let rec = shared.lock().unwrap();
-        assert_eq!(rec.auth, vec![Some("Bearer local-upstream-key".into())]);
+        assert_eq!(rec.auth.len(), 8, "6 discovery + filter + detail");
+        assert!(rec
+            .auth
+            .iter()
+            .all(|a| a.as_deref() == Some("Bearer local-upstream-key")));
         let rec = ollama_shared.lock().unwrap();
-        assert_eq!(rec.auth, vec![Some("Bearer ollama-upstream-key".into())]);
+        assert_eq!(rec.auth.len(), 8);
+        assert!(rec
+            .auth
+            .iter()
+            .all(|a| a.as_deref() == Some("Bearer ollama-upstream-key")));
     }
 
     // Chat non-stream: slashy model stays on default upstream.
@@ -448,6 +619,68 @@ async fn llm_proxy_endpoints_auth_routing_and_failures() {
             Some("multipart/form-data; boundary=BOUNDARY")
         );
     }
+
+    // Audio generate binary + video async create/poll/content/delete.
+    let r = call(
+        &app,
+        "POST",
+        "/v1/audio/generate",
+        Some(&token),
+        Some("application/json"),
+        json!({"model": "default", "input": "hello"})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.headers.get("content-type").unwrap(), "audio/wav");
+    let r = call(
+        &app,
+        "POST",
+        "/v1/videos",
+        Some(&token),
+        Some("application/json"),
+        json!({"model": "default", "prompt": "b-roll"})
+            .to_string()
+            .into_bytes(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["id"], json!("vid-123"));
+    let r = call(
+        &app,
+        "GET",
+        "/v1/videos/vid-123",
+        Some(&token),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(r.json()["status"], json!("completed"), "{}", r.text());
+    let r = call(
+        &app,
+        "GET",
+        "/v1/videos/vid-123/content",
+        Some(&token),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(r.headers.get("content-type").unwrap(), "video/mp4");
+    assert_eq!(&r.bytes[4..], b"ftyp");
+    let r = call(
+        &app,
+        "DELETE",
+        "/v1/videos/vid-123",
+        Some(&token),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(r.json()["deleted"], json!(true), "{}", r.text());
+    // Unknown /v1 route is not proxied (allowlist).
+    let r = call(&app, "GET", "/v1/unknown-thing", Some(&token), None, vec![]).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 
     // Body cap: lowered env cap rejects with 413.
     std::env::set_var("RAXOR_LLM_PROXY_MAX_BODY_BYTES", "16");

@@ -200,19 +200,40 @@ pub fn router(state: AppState) -> Router {
     // enforces RAXOR_LLM_PROXY_MAX_BODY_BYTES.
     let llm_proxy_routes = Router::new()
         .route("/v1/models", get(llm_proxy::models))
+        .route("/v1/models/{*id}", get(llm_proxy::model_detail))
         .route("/v1/chat/completions", post(llm_proxy::chat_completions))
+        .route("/v1/completions", post(llm_proxy::completions))
+        .route("/v1/decisions", post(llm_proxy::decisions))
+        .route("/v1/rerank", post(llm_proxy::rerank))
         .route("/v1/embeddings", post(llm_proxy::embeddings))
         .route("/v1/audio/speech", post(llm_proxy::audio_speech))
+        .route("/v1/audio/generate", post(llm_proxy::audio_generate))
         .route(
             "/v1/audio/transcriptions",
             post(llm_proxy::audio_transcriptions),
         )
         .route(
+            "/v1/audio/translations",
+            post(llm_proxy::audio_translations),
+        )
+        .route(
             "/v1/images/generations",
             post(llm_proxy::images_generations),
         )
+        .route("/v1/images/edits", post(llm_proxy::images_edits))
+        .route("/v1/images/variations", post(llm_proxy::images_variations))
+        .route("/v1/videos", post(llm_proxy::videos))
+        .route(
+            "/v1/videos/generations",
+            post(llm_proxy::videos_generations),
+        )
+        .route(
+            "/v1/videos/{id}",
+            get(llm_proxy::video_detail).delete(llm_proxy::video_delete),
+        )
+        .route("/v1/videos/{id}/content", get(llm_proxy::video_content))
         .layer(axum::extract::DefaultBodyLimit::max(
-            llm_proxy::MAX_BODY_BYTES,
+            llm_proxy::MAX_MEDIA_BODY_BYTES,
         ));
     Router::new()
         .merge(llm_proxy_routes)

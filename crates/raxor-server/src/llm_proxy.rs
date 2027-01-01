@@ -5,12 +5,27 @@
 //! (`/acp/v1/<agent>`, see `acp_proxy.rs`) and local models
 //! to a remote RAXOR / other apps.
 //!
-//! - `GET  /v1/models` (aggregated across upstreams)
+//! - `GET  /v1/models` (aggregated across upstreams AND
+//!   output modalities: Unsloth's default list is text/chat
+//!   only, so with no query the proxy also asks
+//!   `?output_modalities=image|audio|video|embedding|decisions`,
+//!   dedupes, and annotates `raxor_output_modalities`;
+//!   an explicit `?output_modalities=X` passes through)
+//! - `GET  /v1/models/{id}` (id URL-encoded, slashes ok)
 //! - `POST /v1/chat/completions` (JSON + SSE streaming)
+//! - `POST /v1/completions`, `/v1/decisions`, `/v1/rerank`
 //! - `POST /v1/embeddings`
-//! - `POST /v1/audio/speech` (binary audio response)
-//! - `POST /v1/audio/transcriptions` (multipart upload)
-//! - `POST /v1/images/generations`
+//! - `POST /v1/audio/speech` + `/v1/audio/generate`
+//!   (binary audio), `/v1/audio/transcriptions` +
+//!   `/v1/audio/translations` (multipart upload)
+//! - `POST /v1/images/generations|edits|variations`
+//! - `POST /v1/videos` (+ legacy `/v1/videos/generations`),
+//!   `GET|DELETE /v1/videos/{id}`,
+//!   `GET /v1/videos/{id}/content` (async job poll/download)
+//!
+//! Allowlisted routes only — no generic `/v1/*` passthrough,
+//! and Unsloth's internal JWT `/api/*` inventory is never
+//! proxied (sk-key `/v1` surface only).
 //!
 //! Only in `--proxy` mode (`RAXOR_ACP_PROXY=1`); otherwise
 //! 404. Auth is the normal RAXOR API-key middleware (`run`
@@ -51,6 +66,13 @@ pub const DEFAULT_LLM_URL: &str = "http://127.0.0.1:8888";
 /// uploads / base64 images); `RAXOR_LLM_PROXY_MAX_BODY_BYTES`
 /// may lower it.
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Media uploads (video/image/audio reference files) get a
+/// larger ceiling; still buffered, so bounded.
+pub const MAX_MEDIA_BODY_BYTES: usize = 256 * 1024 * 1024;
+/// Modalities probed for discovery when the caller does not
+/// pass `output_modalities` (Unsloth hides non-text models
+/// from the default list).
+pub const DISCOVERY_MODALITIES: &[&str] = &["image", "audio", "video", "embedding", "decisions"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Upstream {
@@ -330,12 +352,24 @@ fn load_config() -> Result<ProxyConfig, String> {
 }
 
 pub fn max_body_bytes() -> usize {
+    max_body_bytes_for("")
+}
+
+pub fn max_body_bytes_for(openai_path: &str) -> usize {
+    let ceiling = if openai_path.starts_with("videos")
+        || openai_path.starts_with("images")
+        || openai_path.starts_with("audio")
+    {
+        MAX_MEDIA_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
     std::env::var("RAXOR_LLM_PROXY_MAX_BODY_BYTES")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v > 0)
-        .map(|v| v.min(MAX_BODY_BYTES))
-        .unwrap_or(MAX_BODY_BYTES)
+        .map(|v| v.min(ceiling))
+        .unwrap_or(ceiling)
 }
 
 fn connect_timeout() -> Duration {
@@ -504,6 +538,7 @@ fn forward_headers(headers: &HeaderMap) -> Vec<(HeaderName, HeaderValue)> {
         "idempotency-key",
         "openai-beta",
         "x-request-id",
+        "range",
     ];
     ALLOW
         .iter()
@@ -639,12 +674,12 @@ async fn proxy_post(
     if !crate::acp_proxy::proxy_enabled() {
         return proxy_disabled();
     }
-    if body.len() > max_body_bytes() {
+    if body.len() > max_body_bytes_for(openai_path) {
         return openai_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             &format!(
                 "request body exceeds LLM proxy cap of {} bytes",
-                max_body_bytes()
+                max_body_bytes_for(openai_path)
             ),
             "llm_proxy_body_too_large",
         );
@@ -707,12 +742,81 @@ pub async fn images_generations(uri: OriginalUri, headers: HeaderMap, body: Byte
     proxy_post("images/generations", uri, headers, body).await
 }
 
-/// `GET /v1/models`: aggregate every upstream, prefixing
-/// named-route model ids with `name/` so clients can route
-/// back. One upstream down degrades to a partial list (with
-/// an `x-raxor-llm-proxy-errors` count header); all down is
-/// an honest 502.
-pub async fn models(headers: HeaderMap) -> Response {
+pub async fn completions(uri: OriginalUri, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_post("completions", uri, headers, body).await
+}
+pub async fn decisions(uri: OriginalUri, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_post("decisions", uri, headers, body).await
+}
+pub async fn rerank(uri: OriginalUri, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_post("rerank", uri, headers, body).await
+}
+pub async fn audio_generate(uri: OriginalUri, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_post("audio/generate", uri, headers, body).await
+}
+pub async fn audio_translations(uri: OriginalUri, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_post("audio/translations", uri, headers, body).await
+}
+pub async fn images_edits(uri: OriginalUri, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_post("images/edits", uri, headers, body).await
+}
+pub async fn images_variations(uri: OriginalUri, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_post("images/variations", uri, headers, body).await
+}
+pub async fn videos(uri: OriginalUri, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_post("videos", uri, headers, body).await
+}
+pub async fn videos_generations(uri: OriginalUri, headers: HeaderMap, body: Bytes) -> Response {
+    proxy_post("videos/generations", uri, headers, body).await
+}
+
+/// Percent-encode one path segment (model/job ids contain
+/// `/`, which must reach upstream as `%2F` in a single
+/// segment, matching Unsloth's `GET /v1/models/{model_id}`).
+pub fn encode_segment(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Split `?upstream=name&rest` routing hint for id-addressed
+/// GET/DELETE (video jobs carry no model field to route on).
+fn upstream_hint(query: Option<&str>) -> (Option<String>, Option<String>) {
+    let mut name = None;
+    let mut rest: Vec<&str> = Vec::new();
+    for part in query
+        .unwrap_or_default()
+        .split('&')
+        .filter(|p| !p.is_empty())
+    {
+        match part.strip_prefix("upstream=") {
+            Some(v) if name.is_none() => name = Some(v.to_string()),
+            _ => rest.push(part),
+        }
+    }
+    (
+        name,
+        if rest.is_empty() {
+            None
+        } else {
+            Some(rest.join("&"))
+        },
+    )
+}
+
+async fn proxy_id(
+    method: Method,
+    openai_path: String,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Response {
     if !crate::acp_proxy::proxy_enabled() {
         return proxy_disabled();
     }
@@ -720,50 +824,260 @@ pub async fn models(headers: HeaderMap) -> Response {
         Ok(cfg) => cfg,
         Err(e) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e, "llm_proxy_config"),
     };
+    let (hint, query) = upstream_hint(uri.query());
+    let upstream = match &hint {
+        Some(name) => match cfg.named(name) {
+            Some(up) => up,
+            None => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("unknown LLM proxy upstream {name:?}"),
+                    "llm_proxy_no_route",
+                )
+            }
+        },
+        None => match &cfg.default {
+            Some(up) => up,
+            None => {
+                return openai_error(
+                    StatusCode::BAD_REQUEST,
+                    "no default LLM upstream; add ?upstream=<route-name>",
+                    "llm_proxy_no_route",
+                )
+            }
+        },
+    };
+    forward(
+        upstream,
+        method,
+        &openai_path,
+        query.as_deref(),
+        &headers,
+        Bytes::new(),
+    )
+    .await
+}
+
+/// `GET /v1/models/{id}`: id may be `default`, an exact HF
+/// id with slashes (URL-encoded by caller, decoded by axum
+/// wildcard), or `route-name/<id>` for a named upstream.
+pub async fn model_detail(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    if !crate::acp_proxy::proxy_enabled() {
+        return proxy_disabled();
+    }
+    let cfg = match load_config() {
+        Ok(cfg) => cfg,
+        Err(e) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e, "llm_proxy_config"),
+    };
+    let (upstream, routed) = match route_model(&cfg, Some(&id)) {
+        Ok((up, Some(m))) => (up, m),
+        Ok((up, None)) => (up, id.clone()),
+        Err(e) => return openai_error(StatusCode::BAD_REQUEST, &e, "llm_proxy_no_route"),
+    };
+    forward(
+        upstream,
+        Method::GET,
+        &format!("models/{}", encode_segment(&routed)),
+        uri.query(),
+        &headers,
+        Bytes::new(),
+    )
+    .await
+}
+
+pub async fn video_detail(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    proxy_id(
+        Method::GET,
+        format!("videos/{}", encode_segment(&id)),
+        uri,
+        headers,
+    )
+    .await
+}
+
+pub async fn video_delete(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    proxy_id(
+        Method::DELETE,
+        format!("videos/{}", encode_segment(&id)),
+        uri,
+        headers,
+    )
+    .await
+}
+
+pub async fn video_content(
+    axum::extract::Path(id): axum::extract::Path<String>,
+    uri: OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    proxy_id(
+        Method::GET,
+        format!("videos/{}/content", encode_segment(&id)),
+        uri,
+        headers,
+    )
+    .await
+}
+
+/// Parse `output_modalities` values (comma-separated and/or
+/// repeated) from a query string.
+pub fn parse_modalities(query: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in query.unwrap_or_default().split('&') {
+        if let Some(v) = part.strip_prefix("output_modalities=") {
+            for m in v.split(',').map(str::trim).filter(|m| !m.is_empty()) {
+                let m = m.to_ascii_lowercase();
+                if !out.contains(&m) {
+                    out.push(m);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `GET /v1/models`: aggregate every upstream, prefixing
+/// named-route model ids with `name/` so clients can route
+/// back. Explicit `?output_modalities=X` passes through to
+/// each upstream. Without it, discovery asks the default
+/// (text/chat) list plus each `DISCOVERY_MODALITIES` list,
+/// dedupes by id, and annotates `raxor_output_modalities`
+/// — a modality whose list is identical to the default
+/// list is treated as "filter unsupported upstream" and
+/// not annotated (generic OpenAI servers ignore the query).
+/// One upstream/modality down degrades to a partial list
+/// (`x-raxor-llm-proxy-errors` count); all down is 502.
+pub async fn models(uri: OriginalUri, headers: HeaderMap) -> Response {
+    if !crate::acp_proxy::proxy_enabled() {
+        return proxy_disabled();
+    }
+    let cfg = match load_config() {
+        Ok(cfg) => cfg,
+        Err(e) => return openai_error(StatusCode::INTERNAL_SERVER_ERROR, &e, "llm_proxy_config"),
+    };
+    let _ = &headers; // caller headers (incl. RAXOR key) never forwarded
+    let requested = parse_modalities(uri.query());
+    // (modality label, query) probes per upstream.
+    let probes: Vec<(Option<String>, Option<String>)> = if requested.is_empty() {
+        let mut v: Vec<(Option<String>, Option<String>)> = vec![(Some("text".into()), None)];
+        for m in DISCOVERY_MODALITIES {
+            v.push((Some(m.to_string()), Some(format!("output_modalities={m}"))));
+        }
+        v
+    } else {
+        requested
+            .iter()
+            .map(|m| (Some(m.clone()), Some(format!("output_modalities={m}"))))
+            .collect()
+    };
     let mut data: Vec<Value> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut errors = 0usize;
     let mut last_error = String::new();
     for upstream in cfg.all() {
-        let url = upstream_url(&upstream.base, "models");
-        let mut req = client()
-            .get(&url)
-            .header(header::ACCEPT, "application/json");
-        if let Some(key) = upstream_key(upstream) {
-            req = req.bearer_auth(key);
-        }
-        let _ = &headers; // caller headers (incl. RAXOR key) never forwarded
-        let fetched = async {
-            let resp = req.send().await.map_err(|e| e.to_string())?;
-            let status = resp.status();
-            let text = resp.text().await.map_err(|e| e.to_string())?;
-            if !status.is_success() {
-                return Err(format!("upstream {} returned HTTP {status}", upstream.base));
+        let mut default_ids: Option<Vec<String>> = None;
+        for (modality, query) in &probes {
+            let mut url = upstream_url(&upstream.base, "models");
+            if let Some(q) = query {
+                url.push('?');
+                url.push_str(q);
             }
-            serde_json::from_str::<Value>(&text)
-                .map_err(|e| format!("upstream {} returned non-JSON models: {e}", upstream.base))
-        };
-        match tokio::time::timeout(read_timeout(), fetched).await {
-            Ok(Ok(v)) => {
-                if let Some(items) = v["data"].as_array() {
-                    for mut item in items.clone() {
-                        if let (Some(name), Some(id)) =
-                            (&upstream.name, item["id"].as_str().map(str::to_string))
-                        {
-                            if !id.starts_with(&format!("{name}/")) {
-                                item["id"] = json!(format!("{name}/{id}"));
+            let mut req = client()
+                .get(&url)
+                .header(header::ACCEPT, "application/json");
+            if let Some(key) = upstream_key(upstream) {
+                req = req.bearer_auth(key);
+            }
+            let fetched = async {
+                let resp = req.send().await.map_err(|e| e.to_string())?;
+                let status = resp.status();
+                let text = resp.text().await.map_err(|e| e.to_string())?;
+                if !status.is_success() {
+                    return Err(format!("upstream {} returned HTTP {status}", upstream.base));
+                }
+                serde_json::from_str::<Value>(&text).map_err(|e| {
+                    format!("upstream {} returned non-JSON models: {e}", upstream.base)
+                })
+            };
+            match tokio::time::timeout(read_timeout(), fetched).await {
+                Ok(Ok(v)) => {
+                    let items = v["data"].as_array().cloned().unwrap_or_default();
+                    let raw_ids: Vec<String> = items
+                        .iter()
+                        .filter_map(|i| i["id"].as_str().map(str::to_string))
+                        .collect();
+                    // Filter unsupported: modality list identical
+                    // to default list => do not annotate/merge.
+                    if query.is_some()
+                        && requested.is_empty()
+                        && default_ids.as_deref() == Some(raw_ids.as_slice())
+                    {
+                        continue;
+                    }
+                    if query.is_none() {
+                        default_ids = Some(raw_ids);
+                    }
+                    for mut item in items {
+                        let Some(raw_id) = item["id"].as_str().map(str::to_string) else {
+                            continue;
+                        };
+                        let id = match &upstream.name {
+                            Some(name) if !raw_id.starts_with(&format!("{name}/")) => {
+                                format!("{name}/{raw_id}")
+                            }
+                            _ => raw_id,
+                        };
+                        item["id"] = json!(id);
+                        match index.get(&id) {
+                            Some(&at) => {
+                                if let Some(m) = modality {
+                                    let arr = data[at]["raxor_output_modalities"]
+                                        .as_array()
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if !arr.iter().any(|x| x.as_str() == Some(m)) {
+                                        let mut arr = arr;
+                                        arr.push(json!(m));
+                                        data[at]["raxor_output_modalities"] = json!(arr);
+                                    }
+                                }
+                                // Fresher metadata (loaded/status) wins.
+                                for k in ["loaded", "status"] {
+                                    if !item[k].is_null() {
+                                        data[at][k] = item[k].clone();
+                                    }
+                                }
+                            }
+                            None => {
+                                if let Some(m) = modality {
+                                    item["raxor_output_modalities"] = json!([m]);
+                                }
+                                index.insert(id, data.len());
+                                data.push(item);
                             }
                         }
-                        data.push(item);
                     }
                 }
-            }
-            Ok(Err(e)) => {
-                errors += 1;
-                last_error = e;
-            }
-            Err(_) => {
-                errors += 1;
-                last_error = format!("upstream {} timed out", upstream.base);
+                Ok(Err(e)) => {
+                    errors += 1;
+                    last_error = e;
+                }
+                Err(_) => {
+                    errors += 1;
+                    last_error = format!("upstream {} timed out", upstream.base);
+                }
             }
         }
     }
@@ -919,5 +1233,27 @@ mod tests {
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("\r\n\r\nwhisper-1\r\n"), "{text}");
         assert!(text.contains("RIFFdata"));
+    }
+    #[test]
+    fn modality_parse_and_segment_encode() {
+        assert_eq!(
+            parse_modalities(Some("output_modalities=image,audio&x=1")),
+            vec!["image", "audio"]
+        );
+        assert_eq!(
+            parse_modalities(Some("output_modalities=video&output_modalities=video")),
+            vec!["video"]
+        );
+        assert!(parse_modalities(None).is_empty());
+        assert_eq!(
+            encode_segment("unsloth/Qwen4-35B-A3B-GGUF"),
+            "unsloth%2FQwen4-35B-A3B-GGUF"
+        );
+        assert_eq!(encode_segment("default"), "default");
+        assert_eq!(
+            upstream_hint(Some("upstream=ollama&foo=bar")),
+            (Some("ollama".into()), Some("foo=bar".into()))
+        );
+        assert!(max_body_bytes_for("videos") > max_body_bytes_for("chat/completions"));
     }
 }
