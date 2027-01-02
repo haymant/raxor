@@ -629,12 +629,16 @@ export function Sparkline({ points }: { points: any[] }) {
   );
 }
 
-/** Owner assignment table: taxonomy bucket -> provider/model/ACP
- *  assignment with metrics evidence (samples/confidence/
- *  latency/quality/cost). Edit = pin an override for the exact
- *  bucket, disable a rule/provider, or reset learned evidence.
- *  Discovered ACP agents + local models listed with availability;
- *  unknown values render "—", never invented. */
+/** Owner assignment table: taxonomy bucket -> assignment
+ *  (transport ACP/local + agent/model + effort + context)
+ *  with metrics evidence. Only discovered installed +
+ *  enabled + healthy targets are assignable (select, drag,
+ *  pin); the preset catalog is listed separately and is NOT
+ *  assignable until installed (e.g. kilo via npx when only
+ *  opencode+copilot are installed). Historical provider
+ *  stats for unavailable targets stay visible as evidence
+ *  but cannot be pinned. Unknown renders "—"/"unknown",
+ *  never invented. */
 export function AssignmentTablePanel({ rest }: { rest: RestFn }) {
   const [data, setData] = useState<any>(null);
   const [error, setError] = useState("");
@@ -654,12 +658,40 @@ export function AssignmentTablePanel({ rest }: { rest: RestFn }) {
       body: JSON.stringify(body),
     });
     if (r.ok) { setData(await r.json()); setError(""); }
-    else setError(`assignment edit failed (${r.status})`);
+    else {
+      const detail = await r.json().catch(() => null);
+      setError(`assignment edit failed (${r.status})${detail?.error ? `: ${detail.error}` : ""}`);
+    }
   };
-  const providers: any[] = data?.discovered ?? [];
-  const assignable = providers.filter((p) =>
-    p.source === "capability_registry" || p.source === "registered_agent"
-    || p.source === "discovered_acp");
+  const assignable: any[] = (data?.assignable ?? data?.discovered ?? [])
+    .filter((p: any) => p.assignable !== false);
+  const catalog: any[] = data?.preset_catalog ?? [];
+  const byKey = new Map(assignable.map((p: any) => [p.assignment_key, p]));
+  const label = (p: any) =>
+    `${p.transport} · ${p.provider_id} · ${p.model ?? "model unknown"} · effort ${p.effort ?? "unknown"} · ctx ${p.context_tokens ?? p.max_context_tokens ?? "unknown"}`;
+  const pin = (a: any, assignmentKey: string) => {
+    // Exact assignable entry, or the current assignable entry a
+    // historical stats key matches (unknown model/effort/ctx in
+    // the historical key are wildcards).
+    const entry = byKey.get(assignmentKey) ?? assignable.find((p: any) => {
+      const m = /^([^/]+)\/([^|]+)\|model:([^|]+)\|effort:([^|]+)\|ctx:(.+)$/
+        .exec(assignmentKey);
+      if (!m) return false;
+      const [, transport, provider, model, effort, ctx] = m;
+      return p.transport === transport && p.provider_id === provider
+        && (model === "unknown" || p.model === model)
+        && (effort === "unknown" || p.effort === effort)
+        && (ctx === "unknown" || String(p.context_tokens) === ctx);
+    });
+    if (!entry) return; // unavailable targets are never pinned
+    void act({
+      action: "pin", bucket_key: a.bucket_key,
+      dimensions: a.dimensions,
+      target: entry.transport,
+      provider_id: entry.provider_id,
+      assignment_key: entry.assignment_key,
+    });
+  };
   const num = (v: any, digits = 2) =>
     v == null ? "—" : Number(v).toFixed(digits);
   const cost = (m: any) => {
@@ -673,37 +705,67 @@ export function AssignmentTablePanel({ rest }: { rest: RestFn }) {
       style={{ overflowX: "auto", fontSize: 12 }}>
       <div className="rx-inspector-head">
         <strong>Assignment table</strong>
-        <span className="muted">taxonomy bucket → provider / model / ACP</span>
+        <span className="muted">
+          taxonomy bucket → transport / agent / model / effort / context
+        </span>
         <button onClick={() => void load()}>Refresh</button>
       </div>
       {error ? <p className="rx-error" role="alert">{error}</p> : null}
-      <div className="rx-inspector-head"><strong>Discovered providers</strong>
-        <span className="muted">{providers.length}</span></div>
-      {providers.length ? providers.map((p: any, i: number) => (
-        <div key={`${p.source}:${p.provider_id}:${p.profile_id ?? i}`}
-          className="rx-queue-row" data-slot="discovered-provider">
+      <div className="rx-inspector-head">
+        <strong>Assignable — installed + enabled + healthy only</strong>
+        <span className="muted">{assignable.length}</span>
+      </div>
+      {assignable.length ? assignable.map((p: any) => (
+        <div key={p.assignment_key}
+          className="rx-queue-row" data-slot="assignable-provider"
+          draggable
+          onDragStart={(e) =>
+            e.dataTransfer.setData("text/plain", p.assignment_key)}>
           <div className="rx-queue-head">
-            <code>{p.provider_id}{p.model ? ` · ${p.model}` : ""}</code>
+            <code>{label(p)}</code>
             <span className="muted">
-              {p.provider_kind} · {p.source} ·{" "}
-              {p.available ? "available" : "unavailable"}
-              {p.quota_cooled ? " · quota-cooled" : ""}
-              {p.enabled === false ? " · disabled" : ""}
-              {p.max_context_tokens ? ` · ctx ${p.max_context_tokens}` : ""}
+              {p.source} · {p.health}
+              {p.profile_id ? ` · profile ${p.profile_id}` : ""}
               {p.quality_tier ? ` · q ${p.quality_tier}` : ""}
               {p.throughput_tok_s != null
                 ? ` · ${p.throughput_tok_s} tok/s` : " · throughput —"}
+              {" · "}<code>{p.assignment_key}</code>
             </span>
-            {p.source === "capability_registry" ? (
-              <button onClick={() => void act({
-                action: p.enabled === false
-                  ? "enable_provider" : "disable_provider",
-                provider_id: p.provider_id,
-              })}>{p.enabled === false ? "Enable" : "Disable"}</button>
-            ) : null}
+            <button onClick={() => void act({
+              action: "disable_provider",
+              provider_id: p.provider_id,
+              transport: p.transport,
+            })}>Disable</button>
           </div>
         </div>
-      )) : <p className="hint">No providers discovered yet.</p>}
+      )) : data ? (
+        <p className="hint">
+          No assignable targets discovered — install/enable an ACP CLI
+          (opencode/copilot) or configure a local LLM profile.
+        </p>
+      ) : null}
+      <div className="rx-inspector-head">
+        <strong>Preset catalog — not assignable until installed</strong>
+        <span className="muted">{catalog.length}</span>
+      </div>
+      <div data-slot="preset-catalog">
+        {catalog.map((p: any) => (
+          <div key={p.id} className="rx-queue-row"
+            data-slot="preset-catalog-row" data-preset={p.id}
+            data-assignable={p.assignable ? "true" : "false"}>
+            <div className="rx-queue-head">
+              <code>{p.id}</code>
+              <span className="muted">
+                {p.assignable ? "assignable" : "catalog only"} ·{" "}
+                installed {p.installed ? "yes" : "no"} ·{" "}
+                enabled {p.enabled ? "yes" : "no"} · {p.health}
+                {p.package ? ` · package ${p.package}` : ` · ${p.command}`}
+                {p.health_reason ? ` — ${p.health_reason}` : ""}
+              </span>
+            </div>
+          </div>
+        ))}
+      </div>
       <div className="rx-inspector-head"><strong>Assignments</strong>
         <span className="muted">{data?.assignments?.length ?? 0}</span></div>
       {data?.assignments?.length ? (
@@ -716,20 +778,16 @@ export function AssignmentTablePanel({ rest }: { rest: RestFn }) {
             {data.assignments.map((a: any) => {
               const d = a.dimensions ?? {};
               const pinned = a.rule_source === "user";
-              const selected = choice[a.bucket_key] ?? a.provider_id ?? "local";
+              const selected = choice[a.bucket_key]
+                ?? (a.assignment_key && byKey.has(a.assignment_key)
+                  ? a.assignment_key : assignable[0]?.assignment_key ?? "");
               return (
                 <React.Fragment key={a.bucket_key}>
                 <tr data-slot="assignment-row" data-bucket={a.bucket_key}
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => {
-                    const provider = e.dataTransfer.getData("text/plain");
-                    if (provider) void act({
-                      action: "pin", bucket_key: a.bucket_key,
-                      dimensions: a.dimensions,
-                      target: ["copilot", "opencode", "antigravity"]
-                        .includes(provider) ? "acp" : "local",
-                      provider_id: provider,
-                    });
+                    const key = e.dataTransfer.getData("text/plain");
+                    if (key) pin(a, key);
                   }}>
                   <td>
                     <button aria-label={`expand ${a.bucket_key}`}
@@ -744,12 +802,21 @@ export function AssignmentTablePanel({ rest }: { rest: RestFn }) {
                     </div>
                   </td>
                   <td>
-                    <strong>{a.target} · {a.provider_id ?? "—"}</strong>
-                    {a.model ? <div className="muted">{a.model}</div> : null}
+                    {a.assignment ? (
+                      <>
+                        <strong>{label(a.assignment)}</strong>
+                        <div className="muted"><code>{a.assignment_key}</code></div>
+                      </>
+                    ) : (
+                      <strong>{a.target} · unavailable</strong>
+                    )}
                     <div className="muted">
                       {a.matched_rule ?? "—"} ({a.decided_by})
                       {pinned ? " · pinned" : ""}
                     </div>
+                    {!a.assignment && a.reason ? (
+                      <div className="muted">{a.reason}</div>
+                    ) : null}
                   </td>
                   <td className="muted">
                     {a.evidence_samples == null
@@ -768,18 +835,13 @@ export function AssignmentTablePanel({ rest }: { rest: RestFn }) {
                       onChange={(e) => setChoice({
                         ...choice, [a.bucket_key]: e.target.value })}>
                       {assignable.map((p: any) => (
-                        <option key={p.provider_id} value={p.provider_id}>
-                          {p.provider_id}
+                        <option key={p.assignment_key} value={p.assignment_key}>
+                          {label(p)}
                         </option>
                       ))}
                     </select>
-                    <button onClick={() => void act({
-                      action: "pin", bucket_key: a.bucket_key,
-                      dimensions: a.dimensions,
-                      target: ["copilot", "opencode", "antigravity"]
-                        .includes(selected) ? "acp" : "local",
-                      provider_id: selected,
-                    })}>Pin</button>
+                    <button disabled={!selected}
+                      onClick={() => pin(a, selected)}>Pin</button>
                     {pinned ? (
                       <button onClick={() => void act({
                         action: "unpin", bucket_key: a.bucket_key,
@@ -800,24 +862,31 @@ export function AssignmentTablePanel({ rest }: { rest: RestFn }) {
                     <div>Latency <Sparkline points={a.sparkline ?? []} />
                       <span className="muted"> priority fallback:{" "}
                         {(a.priority_fallback ?? []).map((f: any) =>
-                          `#${f.rank} ${f.provider_id} (utility ${num(f.utility, 3)}${f.pareto_optimal ? ", Pareto" : ""}, conf ${num(f.confidence, 3)})`
+                          `#${f.rank} ${f.transport}/${f.provider_id} effort ${f.effort ?? "unknown"} ctx ${f.context_tokens ?? "unknown"} (utility ${num(f.utility, 3)}${f.pareto_optimal ? ", Pareto" : ""}, conf ${num(f.confidence, 3)})`
                         ).join(" → ") || "—"}</span></div>
                     {(a.provider_stats ?? []).length ? (
                       <table data-slot="provider-model-table">
-                        <thead><tr><th>Provider / model</th><th>Samples</th>
+                        <thead><tr><th>Assignment</th><th>Samples</th>
                           <th>p50</th><th>p95</th><th>Throughput</th>
                           <th>Success</th><th>Quality</th><th>Task-specific</th>
                           <th>Cost</th><th>Utility</th><th>Conf</th><th></th>
                         </tr></thead>
                         <tbody>{a.provider_stats.map((s: any) => (
-                          <tr key={`${s.provider_id}:${s.model ?? ""}`}
-                            draggable data-slot="provider-model-row"
-                            onDragStart={(e) =>
-                              e.dataTransfer.setData("text/plain", s.provider_id)}>
-                            <td><code>{s.provider_id}</code>
-                              {s.model ? <div className="muted">{s.model}</div> : null}
+                          <tr key={s.assignment_key ?? `${s.provider_id}:${s.model ?? ""}`}
+                            draggable={!!s.assignable}
+                            data-slot="provider-model-row"
+                            data-assignable={s.assignable ? "true" : "false"}
+                            onDragStart={(e) => {
+                              if (s.assignable) {
+                                e.dataTransfer.setData(
+                                  "text/plain", s.assignment_key);
+                              }
+                            }}>
+                            <td><code>{label(s)}</code>
                               <div className="muted">#{s.priority_rank}
-                                {s.pareto_optimal ? " · Pareto" : ""}</div></td>
+                                {s.pareto_optimal ? " · Pareto" : ""}
+                                {s.assignable ? "" : " · unavailable (evidence only)"}</div>
+                              <div className="muted"><code>{s.assignment_key}</code></div></td>
                             <td>{s.samples} (eff {num(s.effective_samples, 1)})</td>
                             <td>{s.latency_p50_ms == null ? "—" : formatElapsed(s.latency_p50_ms)}</td>
                             <td>{s.latency_p95_ms == null ? "—" : formatElapsed(s.latency_p95_ms)}</td>
@@ -832,17 +901,14 @@ export function AssignmentTablePanel({ rest }: { rest: RestFn }) {
                             <td>{num(s.mean_cost, 4)}</td>
                             <td>{num(s.utility, 3)}</td>
                             <td>{num(s.confidence, 3)}</td>
-                            <td><button onClick={() => void act({
-                              action: "pin", bucket_key: a.bucket_key,
-                              dimensions: a.dimensions,
-                              target: ["copilot", "opencode", "antigravity"]
-                                .includes(s.provider_id) ? "acp" : "local",
-                              provider_id: s.provider_id,
-                            })}>Pin</button></td>
+                            <td>{s.assignable ? (
+                              <button onClick={() => pin(a, s.assignment_key)}>
+                                Pin</button>
+                            ) : <span className="muted">unavailable</span>}</td>
                           </tr>))}
                         </tbody>
                       </table>
-                    ) : <p className="hint">No provider evidence for this bucket yet — drag a discovered provider here or pin from the Edit column.</p>}
+                    ) : <p className="hint">No provider evidence for this bucket yet — drag an assignable target here or pin from the Edit column.</p>}
                   </td></tr>
                 ) : null}
                 </React.Fragment>

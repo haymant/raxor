@@ -86,6 +86,10 @@ pub fn proxy_agents() -> Vec<String> {
         .collect()
 }
 
+pub fn agent_selected(agent_id: &str) -> bool {
+    agent_allowed(agent_id)
+}
+
 fn agent_allowed(agent_id: &str) -> bool {
     let selected = proxy_agents();
     selected.is_empty() || selected.iter().any(|a| a == agent_id)
@@ -319,31 +323,185 @@ pub async fn acp_proxy_close(Path(_agent_id): Path<String>, headers: HeaderMap) 
     StatusCode::NO_CONTENT.into_response()
 }
 
-/// Is `command` resolvable on PATH (health probe without
-/// spawning the agent; spawning is initialize's job)?
+fn is_executable(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Is `command` resolvable on PATH as an executable (health
+/// probe without spawning the agent; spawning is
+/// initialize's job)?
 pub fn command_on_path(command: &str) -> bool {
+    if command.is_empty() {
+        return false;
+    }
     if command.contains('/') {
-        return std::path::Path::new(command).exists();
+        return is_executable(std::path::Path::new(command));
     }
     std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|dir| {
-                let candidate = dir.join(command);
-                candidate.is_file()
-            })
-        })
+        .map(|paths| std::env::split_paths(&paths).any(|dir| is_executable(&dir.join(command))))
         .unwrap_or(false)
 }
 
-/// ACP providers currently usable for delegation: selected
-/// presets whose CLI is installed + enabled registered agents,
+/// Package an `npx -y <package> …` preset would fetch. The
+/// launcher (`npx`) being on PATH says nothing about the
+/// package: kilo/claude/codex presets were shown assignable
+/// on hosts with only opencode+copilot installed because
+/// Node ships npx. Installed means the package itself is
+/// present (npx cache or a global node_modules), or a direct
+/// binary for the agent is on PATH.
+pub fn npx_package(args: &[&str]) -> Option<String> {
+    args.iter()
+        .find(|a| !a.starts_with('-'))
+        .map(|a| a.to_string())
+}
+
+fn package_in_node_modules(package: &str, node_modules: &std::path::Path) -> bool {
+    node_modules.join(package).join("package.json").is_file()
+}
+
+/// Pure check over candidate roots (unit-testable): each root
+/// is a directory that may contain `node_modules/<package>`
+/// (global prefix / NODE_PATH entry) or, for the npx cache
+/// root, `<hash>/node_modules/<package>` entries.
+pub fn npx_package_installed_in(package: &str, roots: &[std::path::PathBuf]) -> bool {
+    for root in roots {
+        if package_in_node_modules(package, &root.join("node_modules"))
+            || package_in_node_modules(package, root)
+        {
+            return true;
+        }
+        // npx cache: <root>/<hash>/node_modules/<package>
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                if package_in_node_modules(package, &entry.path().join("node_modules")) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn npx_package_installed(package: &str) -> bool {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = std::path::PathBuf::from(home);
+        roots.push(home.join(".npm").join("_npx"));
+        roots.push(home.join(".npm-global").join("lib"));
+        roots.push(home.join(".local").join("lib"));
+    }
+    if let Some(prefix) = std::env::var_os("npm_config_prefix") {
+        roots.push(std::path::PathBuf::from(prefix).join("lib"));
+    }
+    if let Some(node_path) = std::env::var_os("NODE_PATH") {
+        roots.extend(std::env::split_paths(&node_path));
+    }
+    for root in ["/usr/local/lib", "/opt/homebrew/lib", "/usr/lib"] {
+        roots.push(std::path::PathBuf::from(root));
+    }
+    npx_package_installed_in(package, &roots)
+}
+
+/// Measured preset health: (installed, health, reason).
+/// Catalog presence is not installation.
+pub fn preset_health(id: &str, command: &str, args: &[&str]) -> (bool, &'static str, String) {
+    if command == "npx" {
+        let package = npx_package(args).unwrap_or_default();
+        if command_on_path(id) {
+            return (true, "cli_installed", format!("{id} binary on PATH"));
+        }
+        if npx_package_installed(&package) {
+            return (
+                true,
+                "package_installed",
+                format!("{package} present in npx cache / global node_modules"),
+            );
+        }
+        return (
+            false,
+            "package_missing",
+            format!(
+                "npx launcher {} but {package} is not installed; catalog only, not assignable until installed",
+                if command_on_path("npx") { "present" } else { "missing" }
+            ),
+        );
+    }
+    if command_on_path(command) {
+        (
+            true,
+            "cli_installed",
+            format!("{command} executable on PATH"),
+        )
+    } else {
+        (
+            false,
+            "cli_missing",
+            format!("{command} not on PATH; catalog only, not assignable until installed"),
+        )
+    }
+}
+
+/// Preset catalog with measured discovery state. Every preset
+/// is listed (so the owner can see what could be installed),
+/// but `assignable` is true only when installed + selected
+/// (enabled) + healthy (not quota-cooled). Assignment UI and
+/// routing must use assignable entries only.
+pub fn preset_catalog() -> Vec<Value> {
+    let cooled = crate::rsi::cooled_profiles();
+    PRESETS
+        .iter()
+        .map(|(id, command, args)| {
+            let (installed, health, reason) = preset_health(id, command, args);
+            let selected = agent_allowed(id);
+            let quota_cooled = cooled.iter().any(|c| c == id);
+            let assignable = installed && selected && !quota_cooled;
+            json!({
+                "id": id,
+                "kind": "preset",
+                "transport": "acp",
+                "command": command,
+                "args": args,
+                "package": if *command == "npx" { json!(npx_package(args)) } else { Value::Null },
+                "installed": installed,
+                "selected": selected,
+                "enabled": selected,
+                "health": if !selected { "not_selected" }
+                          else if quota_cooled && installed { "quota_cooled" }
+                          else { health },
+                "health_reason": reason,
+                "quota_cooled": quota_cooled,
+                "assignable": assignable,
+                "available_for_delegate": assignable,
+            })
+        })
+        .collect()
+}
+
+/// ACP providers currently usable for delegation/assignment:
+/// selected presets whose CLI/package is actually installed +
+/// enabled registered agents whose command is installed,
 /// minus quota-cooled ids. Measured availability, not config
-/// intent — a preset with no CLI installed is not available.
+/// intent — a catalog preset with no CLI installed (or only
+/// the npx launcher present) is not available.
 pub async fn available_acp_providers(st: &AppState) -> Vec<String> {
     let cooled = crate::rsi::cooled_profiles();
     let mut out: Vec<String> = Vec::new();
-    for (id, command, _) in PRESETS {
-        if agent_allowed(id) && command_on_path(command) && !cooled.iter().any(|c| c == id) {
+    for (id, command, args) in PRESETS {
+        let (installed, _, _) = preset_health(id, command, args);
+        if agent_allowed(id) && installed && !cooled.iter().any(|c| c == id) {
             out.push(id.to_string());
         }
     }
@@ -390,37 +548,33 @@ pub async fn acp_discovery(State(st): State<AppState>) -> Response {
             .filter(|s| s.provider_id == provider)
             .collect::<Vec<_>>())
     };
+    // Presets: full catalog, assignable only when measured
+    // installed + selected + healthy (see preset_catalog).
+    let catalog = preset_catalog();
     let mut agents: Vec<Value> = Vec::new();
-    for (id, command, args) in PRESETS {
-        let installed = command_on_path(command);
-        let selected = agent_allowed(id);
-        let quota_cooled = cooled.iter().any(|c| c == id);
-        agents.push(json!({
-            "id": id,
-            "kind": "preset",
-            "command": command,
-            "args": args,
-            "endpoint": format!("/acp/v1/{id}"),
-            "selected": selected,
-            "enabled": selected,
-            "health": if !selected { "not_selected" }
-                      else if installed { "cli_installed" }
-                      else { "cli_missing" },
-            "available_for_delegate": selected && installed && !quota_cooled,
-            "quota": {
-                "cooled": quota_cooled,
-                "remaining": Value::Null,
-                "limit": Value::Null,
-                "note": "provider-side; unknown until a task metric reports it",
-            },
-            "capabilities": {
+    for mut entry in catalog.clone() {
+        let id = entry["id"].as_str().unwrap_or_default().to_string();
+        let cooled_flag = entry["quota_cooled"].clone();
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("endpoint".into(), json!(format!("/acp/v1/{id}")));
+            obj.insert(
+                "quota".into(),
+                json!({
+                    "cooled": cooled_flag,
+                    "remaining": Value::Null,
+                    "limit": Value::Null,
+                    "note": "provider-side; unknown until a task metric reports it",
+                }),
+            );
+            obj.insert("capabilities".into(), json!({
                 "acp": ["initialize", "session/new", "session/prompt",
                         "session/cancel", "session/load", "session/resume"],
                 "delegate_task_kinds": raxor_workflow::rsi::ACP_BOTTLENECK_KINDS,
-                "preferred_delegate": raxor_workflow::rsi::ACP_DELEGATE_PREFERENCE.contains(id),
-            },
-            "provider_stats": stats_for(id),
-        }));
+                "preferred_delegate": raxor_workflow::rsi::ACP_DELEGATE_PREFERENCE.contains(&id.as_str()),
+            }));
+            obj.insert("provider_stats".into(), stats_for(&id));
+        }
+        agents.push(entry);
     }
     if let Ok(rows) = crate::db::fetch_all(
         &st.pool,
@@ -440,6 +594,12 @@ pub async fn acp_discovery(State(st): State<AppState>) -> Response {
             let remote = row["endpoint_ref"].as_str().filter(|s| !s.is_empty());
             let selected = agent_allowed(&id);
             let quota_cooled = cooled.iter().any(|c| c == &id);
+            // Assignable only on measured health: an enabled
+            // stdio agent whose command is installed. A remote
+            // endpoint alone is configured, not health-probed,
+            // so it stays catalog/configured, not assignable
+            // for delegate/assignment routing.
+            let assignable = selected && enabled && installed && !quota_cooled;
             agents.push(json!({
                 "id": id,
                 "name": row["name"],
@@ -448,14 +608,21 @@ pub async fn acp_discovery(State(st): State<AppState>) -> Response {
                 "command": row["command"],
                 "endpoint": format!("/acp/v1/{id}"),
                 "remote_endpoint": remote,
+                "installed": installed,
                 "selected": selected,
                 "enabled": enabled,
                 "health": if !enabled { "disabled" }
-                          else if remote.is_some() { "remote_configured" }
+                          else if quota_cooled && installed { "quota_cooled" }
                           else if installed { "cli_installed" }
+                          else if remote.is_some() { "remote_configured_unprobed" }
                           else { "cli_missing" },
-                "available_for_delegate": selected && enabled
-                    && (installed || remote.is_some()) && !quota_cooled,
+                "health_reason": if assignable { "command executable on PATH" }
+                    else if !enabled { "agent disabled" }
+                    else if remote.is_some() && !installed { "remote endpoint configured but not health-probed; not assignable" }
+                    else { "command not installed; not assignable" },
+                "quota_cooled": quota_cooled,
+                "assignable": assignable,
+                "available_for_delegate": assignable,
                 "quota": {
                     "cooled": quota_cooled,
                     "remaining": Value::Null,
@@ -471,10 +638,20 @@ pub async fn acp_discovery(State(st): State<AppState>) -> Response {
             }));
         }
     }
+    let assignable_ids: Vec<Value> = agents
+        .iter()
+        .filter(|a| a["assignable"] == json!(true))
+        .map(|a| a["id"].clone())
+        .collect();
     Json(json!({
         "schema": "raxor.acp-discovery.v1",
         "proxy_enabled": true,
+        // Full catalog (presets + registered) with measured
+        // installed/enabled/health; only `assignable` entries
+        // may be assigned/routed to.
         "agents": agents,
+        "preset_catalog": catalog,
+        "assignable_ids": assignable_ids,
     }))
     .into_response()
 }
@@ -582,5 +759,40 @@ mod discovery_tests {
         assert!(command_on_path("sh"));
         assert!(!command_on_path("raxor-definitely-not-a-cli-xyz"));
         assert!(command_on_path("/bin/sh") || command_on_path("/usr/bin/sh"));
+    }
+
+    #[test]
+    fn npx_launcher_alone_is_not_installed() {
+        // Regression: kilo shown assignable on a host with only
+        // opencode+copilot installed, because npx ships with
+        // Node. Package presence is the installed signal.
+        assert_eq!(
+            npx_package(&["-y", "@kilocode/cli", "acp"]).as_deref(),
+            Some("@kilocode/cli")
+        );
+        let dir = std::env::temp_dir().join(format!("raxor-npx-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!npx_package_installed_in(
+            "@kilocode/cli",
+            std::slice::from_ref(&dir)
+        ));
+        // npx cache layout: <root>/<hash>/node_modules/<pkg>
+        let pkg = dir
+            .join("abc123")
+            .join("node_modules")
+            .join("@kilocode")
+            .join("cli");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("package.json"), "{}").unwrap();
+        assert!(npx_package_installed_in(
+            "@kilocode/cli",
+            std::slice::from_ref(&dir)
+        ));
+        assert!(!npx_package_installed_in(
+            "@zed-industries/codex-acp",
+            std::slice::from_ref(&dir)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

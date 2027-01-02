@@ -293,6 +293,35 @@ async fn acp_discovery_lists_presets_health_and_quota_unknown() {
         assert_eq!(a["quota"]["remaining"], Value::Null);
         assert_eq!(a["capabilities"]["preferred_delegate"], json!(true));
     }
+    // Catalog vs assignable: assignable implies measured
+    // installed+enabled+healthy; kilo (npx package) is
+    // catalog-only unless its package/binary is installed —
+    // the npx launcher alone never makes it assignable.
+    let catalog = data["preset_catalog"].as_array().unwrap();
+    assert_eq!(
+        catalog.len(),
+        agents.iter().filter(|a| a["kind"] == "preset").count()
+    );
+    for a in agents {
+        if a["assignable"] == json!(true) {
+            assert_eq!(a["installed"], json!(true), "{a}");
+            assert_eq!(a["enabled"], json!(true), "{a}");
+            assert_eq!(a["quota_cooled"], json!(false), "{a}");
+        }
+    }
+    let kilo = catalog.iter().find(|a| a["id"] == "kilo").unwrap();
+    assert_eq!(kilo["package"], json!("@kilocode/cli"), "{kilo}");
+    if kilo["installed"] != json!(true) {
+        assert_eq!(kilo["assignable"], json!(false), "{kilo}");
+        assert_eq!(kilo["health"], json!("package_missing"), "{kilo}");
+        assert!(
+            !data["assignable_ids"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("kilo")),
+            "{data}"
+        );
+    }
     // Unauthenticated discovery is refused (run scope).
     std::env::set_var("RAXOR_ACP_PROXY", "1");
     let (s, _) = call(&app, "GET", "/acp/v1/agents", None, None).await;
@@ -356,7 +385,19 @@ async fn workflow_auto_profile_routes_bottleneck_to_acp_and_records_metric() {
 
 #[tokio::test]
 async fn routing_policy_assignment_table_pin_disable_reset_resolve() {
-    let (app, token, _state) = setup(true).await;
+    let (app, token, state) = setup(true).await;
+    // A configured local LLM profile is a discovered assignable
+    // local target (transport/agent/model/effort/context).
+    raxor_server::db::execute(
+        &state.pool,
+        "INSERT INTO profiles (id,revision,name,agent_id,model_id,executor_kind,\
+         llm_base_url,llm_model,status,created_at,updated_at) \
+         VALUES ('local-qwen',1,'Local Qwen','local','Qwen4','llm',\
+         'http://127.0.0.1:8888/v1','Qwen4','active','2027-01-02','2027-01-02')",
+        &[],
+    )
+    .await
+    .unwrap();
     // Resolve examples: extraction short local, long ACP;
     // script zh ACP; tts local-only.
     for (body, target) in [
@@ -411,22 +452,62 @@ async fn routing_policy_assignment_table_pin_disable_reset_resolve() {
         ),
         "{data}"
     );
-    assert!(
-        data["discovered"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["provider_id"] == "copilot"),
-        "{data}"
-    );
-    assert!(
-        data["discovered"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["provider_id"] == "media_local"),
-        "{data}"
-    );
+    // Assignable = discovered installed+enabled+healthy only,
+    // at assignment granularity. Capability declarations and
+    // catalog presets (copilot/media_local/kilo when not
+    // installed/configured on this host) are NOT assignable.
+    let assignable = data["assignable"].as_array().unwrap();
+    assert_eq!(assignable, data["discovered"].as_array().unwrap());
+    for p in assignable {
+        assert_eq!(p["assignable"], json!(true), "{p}");
+        assert_eq!(p["installed"], json!(true), "{p}");
+        assert_eq!(p["enabled"], json!(true), "{p}");
+        let key = p["assignment_key"].as_str().unwrap();
+        assert!(
+            key.contains("|model:") && key.contains("|effort:") && key.contains("|ctx:"),
+            "{key}"
+        );
+        assert!(
+            key.starts_with("acp/") || key.starts_with("local/"),
+            "{key}"
+        );
+    }
+    let local = assignable
+        .iter()
+        .find(|p| p["provider_id"] == "local" && p["transport"] == "local")
+        .unwrap_or_else(|| panic!("local LLM profile not assignable: {data}"));
+    assert_eq!(local["model"], json!("Qwen4"), "{local}");
+    assert_eq!(local["health"], json!("configured_unprobed"), "{local}");
+    // Preset catalog is separate; kilo catalog-only unless installed.
+    let catalog = data["preset_catalog"].as_array().unwrap();
+    for id in ["copilot", "opencode", "kilo"] {
+        assert!(
+            catalog.iter().any(|p| p["id"] == id),
+            "{id} missing from catalog"
+        );
+    }
+    let kilo = catalog.iter().find(|p| p["id"] == "kilo").unwrap();
+    if kilo["installed"] != json!(true) {
+        assert_eq!(kilo["assignable"], json!(false), "{kilo}");
+        assert!(
+            !assignable.iter().any(|p| p["provider_id"] == "kilo"),
+            "kilo must not be assignable: {data}"
+        );
+        // Pinning catalog-only kilo is rejected, not stored.
+        let (s, err) = call(
+            &app,
+            "POST",
+            "/api/v1/routing-policy/actions",
+            Some(&token),
+            Some(json!({"action": "pin",
+                "bucket_key": rows[0]["bucket_key"],
+                "dimensions": rows[0]["dimensions"],
+                "target": "acp", "provider_id": "kilo"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{err}");
+        assert!(err.to_string().contains("not assignable"), "{err}");
+    }
     // Pin long extraction to local; assignment reflects it.
     let long = rows
         .iter()
@@ -437,6 +518,7 @@ async fn routing_policy_assignment_table_pin_disable_reset_resolve() {
         })
         .unwrap()
         .clone();
+    let local_key = local["assignment_key"].clone();
     let (s, data) = call(
         &app,
         "POST",
@@ -444,7 +526,8 @@ async fn routing_policy_assignment_table_pin_disable_reset_resolve() {
         Some(&token),
         Some(json!({"action": "pin",
             "bucket_key": long["bucket_key"], "dimensions": long["dimensions"],
-            "target": "local", "provider_id": "local"})),
+            "target": "local", "provider_id": "local",
+            "assignment_key": local_key})),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{data}");
@@ -461,6 +544,13 @@ async fn routing_policy_assignment_table_pin_disable_reset_resolve() {
         data["policy"]["rules"]
     );
     assert_eq!(pinned["rule_source"], json!("user"), "{pinned}");
+    assert_eq!(pinned["assignment_key"], local_key, "{pinned}");
+    assert_eq!(
+        pinned["assignment"]["transport"],
+        json!("local"),
+        "{pinned}"
+    );
+    assert_eq!(pinned["assignment"]["model"], json!("Qwen4"), "{pinned}");
     // Disable provider + reset learned + unpin round-trip.
     let (s, data) = call(
         &app,
@@ -472,11 +562,14 @@ async fn routing_policy_assignment_table_pin_disable_reset_resolve() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{data}");
-    assert!(data["discovered"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|p| p["provider_id"] == "antigravity" && p["enabled"] == false));
+    assert!(
+        !data["assignable"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["provider_id"] == "antigravity"),
+        "disabled provider filtered from assignable: {data}"
+    );
     let (s, _) = call(
         &app,
         "POST",
@@ -505,6 +598,8 @@ async fn routing_policy_assignment_table_pin_disable_reset_resolve() {
         Some(&token),
         Some(json!({"id": "tax-1", "task_kind": "extraction",
             "provider_kind": "acp", "provider_id": "copilot",
+            "model": "gpt-x", "transport": "acp", "effort": "high",
+            "context_tokens": 128000,
             "status": "completed", "duration_ms": 1200,
             "quality_score": 0.9,
             "dimensions": {"modality": "text_to_text",
@@ -526,5 +621,26 @@ async fn routing_policy_assignment_table_pin_disable_reset_resolve() {
         "{data}"
     );
     assert!(!data["bucket_provider_stats"].as_array().unwrap().is_empty());
+    let tax = data["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "tax-1")
+        .unwrap();
+    assert_eq!(
+        tax["assignment_key"],
+        json!("acp/copilot|model:gpt-x|effort:high|ctx:128000"),
+        "{tax}"
+    );
+    assert_eq!(tax["transport"], json!("acp"));
+    assert_eq!(tax["effort"], json!("high"));
+    assert!(
+        data["rollup"]["by_assignment"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["key"] == "acp/copilot|model:gpt-x|effort:high|ctx:128000"),
+        "{data}"
+    );
     assert_eq!(data["taxonomy"]["schema"], json!("raxor.task-taxonomy.v1"));
 }

@@ -426,6 +426,161 @@ pub const LOCAL_ONLY_KINDS: &[&str] = &[
 ];
 /// Preferred ACP delegate providers, in tie-break order.
 pub const ACP_DELEGATE_PREFERENCE: &[&str] = &["copilot", "opencode", "antigravity"];
+/// Reasoning-effort levels an assignment may pin. `unknown` is
+/// the honest value when the agent/profile does not expose an
+/// effort config option (Copilot/OpenCode builds vary); it is
+/// never silently upgraded to a guessed level.
+pub const EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max", "unknown"];
+pub fn normalize_effort(raw: Option<&str>) -> String {
+    match raw
+        .unwrap_or("unknown")
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['-', ' '], "_")
+        .as_str()
+    {
+        "low" | "minimal" => "low".into(),
+        "medium" | "med" | "default" => "medium".into(),
+        "high" => "high".into(),
+        "xhigh" | "extra_high" | "very_high" => "xhigh".into(),
+        "max" | "maximum" => "max".into(),
+        _ => "unknown".into(),
+    }
+}
+fn esc_key_part(s: &str) -> String {
+    s.replace('%', "%25")
+        .replace('|', "%7C")
+        .replace(':', "%3A")
+        .replace('/', "%2F")
+}
+fn unesc_key_part(s: &str) -> String {
+    s.replace("%2F", "/")
+        .replace("%3A", ":")
+        .replace("%7C", "|")
+        .replace("%25", "%")
+}
+
+/// One assignable execution target at assignment granularity:
+/// transport (acp|local) + agent/provider + model +
+/// reasoning-effort level + context window. The same agent at
+/// a different model/effort/context is a different assignment
+/// (different cost/latency/quality evidence), so metrics,
+/// learned overrides, pins and routing all key on this, not
+/// on provider_id alone. Unknown model/context stay explicit
+/// (`model:unknown`, `ctx:unknown`), never invented.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssignmentTarget {
+    /// acp | local
+    pub transport: String,
+    /// Agent id (ACP) or local provider/profile id.
+    pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default = "d_unknown")]
+    pub effort: String,
+    /// Context window available to this target, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+}
+impl AssignmentTarget {
+    pub fn new(
+        transport: &str,
+        provider_id: &str,
+        model: Option<String>,
+        effort: Option<&str>,
+        context_tokens: Option<u64>,
+    ) -> Self {
+        Self {
+            transport: if transport == "acp" { "acp" } else { "local" }.into(),
+            provider_id: provider_id.trim().to_string(),
+            model: model.filter(|m| !m.trim().is_empty()),
+            effort: normalize_effort(effort),
+            context_tokens,
+        }
+    }
+    pub fn normalized(self) -> Self {
+        Self::new(
+            &self.transport,
+            &self.provider_id,
+            self.model,
+            Some(&self.effort),
+            self.context_tokens,
+        )
+    }
+    /// Stable key, e.g.
+    /// `acp/copilot|model:unknown|effort:high|ctx:128000`,
+    /// `local/local|model:unsloth%2FQwen4|effort:unknown|ctx:32000`.
+    pub fn key(&self) -> String {
+        let t = self.clone().normalized();
+        format!(
+            "{}/{}|model:{}|effort:{}|ctx:{}",
+            t.transport,
+            esc_key_part(&t.provider_id),
+            t.model
+                .as_deref()
+                .map(esc_key_part)
+                .unwrap_or_else(|| "unknown".into()),
+            t.effort,
+            t.context_tokens
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unknown".into())
+        )
+    }
+    pub fn parse(key: &str) -> Option<Self> {
+        let mut parts = key.split('|');
+        let head = parts.next()?;
+        let (transport, provider) = head.split_once('/')?;
+        if !matches!(transport, "acp" | "local") || provider.is_empty() {
+            return None;
+        }
+        let (mut model, mut effort, mut ctx) = (None, None, None);
+        for part in parts {
+            let (k, v) = part.split_once(':')?;
+            match k {
+                "model" => {
+                    model = if v == "unknown" {
+                        None
+                    } else {
+                        Some(unesc_key_part(v))
+                    }
+                }
+                "effort" => effort = Some(v.to_string()),
+                "ctx" => {
+                    ctx = if v == "unknown" {
+                        None
+                    } else {
+                        Some(v.parse().ok()?)
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(Self::new(
+            transport,
+            &unesc_key_part(provider),
+            model,
+            effort.as_deref(),
+            ctx,
+        ))
+    }
+    pub fn label(&self) -> String {
+        format!(
+            "{} · {} · {} · effort {} · ctx {}",
+            self.transport,
+            self.provider_id,
+            self.model.as_deref().unwrap_or("model unknown"),
+            self.effort,
+            self.context_tokens
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "unknown".into())
+        )
+    }
+    /// Same transport+agent, ignoring model/effort/context
+    /// refinement (legacy provider-level preference matching).
+    pub fn same_agent(&self, other: &Self) -> bool {
+        self.transport == other.transport && self.provider_id == other.provider_id
+    }
+}
 
 pub fn normalize_task_kind(raw: &str) -> String {
     let k = raw.trim().to_ascii_lowercase().replace(['-', ' '], "_");
@@ -536,6 +691,20 @@ pub struct TaskMetric {
     pub profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Assignment granularity: transport (acp|local),
+    /// reasoning-effort level, context window, and the derived
+    /// assignment_key (transport/agent/model/effort/ctx).
+    /// Derived in normalized() from provider_kind/id/model when
+    /// an old emitter did not send them; effort/context stay
+    /// unknown rather than guessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_key: Option<String>,
     /// completed | failed | cancelled | unknown
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -610,6 +779,11 @@ impl TaskMetric {
         self.task_specific = self.task_specific.take().map(|t| t.clamped());
         self.bucket_key = Some(dims.bucket_key());
         self.dimensions = Some(dims);
+        let target = self.assignment_target();
+        self.transport = Some(target.transport.clone());
+        self.effort = Some(target.effort.clone());
+        self.context_tokens = target.context_tokens;
+        self.assignment_key = Some(target.key());
         if let Some(q) = self.quality_score {
             self.quality_score = Some(q.clamp(0.0, 1.0));
         }
@@ -639,6 +813,44 @@ impl TaskMetric {
     }
     pub fn succeeded(&self) -> bool {
         self.status == "completed" && self.qa_passed != Some(false)
+    }
+    /// Assignment target this leaf ran under. An explicit
+    /// assignment_key wins; otherwise transport derives from
+    /// provider_kind (acp/delegate_acp -> acp, else local) and
+    /// effort/context are whatever the emitter reported
+    /// (unknown when absent).
+    pub fn assignment_target(&self) -> AssignmentTarget {
+        if let Some(t) = self
+            .assignment_key
+            .as_deref()
+            .and_then(AssignmentTarget::parse)
+        {
+            // Explicit fields refine a parsed key when present.
+            return AssignmentTarget::new(
+                self.transport.as_deref().unwrap_or(&t.transport),
+                self.provider_id.as_deref().unwrap_or(&t.provider_id),
+                self.model.clone().or(t.model),
+                self.effort.as_deref().or(Some(&t.effort)),
+                self.context_tokens.or(t.context_tokens),
+            );
+        }
+        let transport = self.transport.as_deref().unwrap_or(
+            if matches!(self.provider_kind.as_str(), "acp" | "delegate_acp") {
+                "acp"
+            } else {
+                "local"
+            },
+        );
+        AssignmentTarget::new(
+            transport,
+            self.provider_id.as_deref().unwrap_or(&self.provider_kind),
+            self.model.clone(),
+            self.effort.as_deref(),
+            self.context_tokens,
+        )
+    }
+    pub fn effective_assignment_key(&self) -> String {
+        self.assignment_target().key()
     }
 }
 
@@ -671,6 +883,9 @@ pub struct MetricRollup {
     pub vram_peak_bytes: Option<u64>,
     pub providers: BTreeMap<String, u64>,
     pub models: BTreeMap<String, u64>,
+    /// Leaves per assignment_key (transport/agent/model/effort/ctx).
+    #[serde(default)]
+    pub assignments: BTreeMap<String, u64>,
     pub task_kinds: BTreeMap<String, u64>,
     pub buckets: BTreeMap<String, u64>,
 }
@@ -742,6 +957,9 @@ pub fn rollup(level: &str, key: &str, metrics: &[TaskMetric]) -> MetricRollup {
             .clone()
             .unwrap_or_else(|| m.provider_kind.clone());
         *r.providers.entry(provider).or_default() += 1;
+        *r.assignments
+            .entry(m.effective_assignment_key())
+            .or_default() += 1;
         if let Some(model) = &m.model {
             *r.models.entry(model.clone()).or_default() += 1;
         }
@@ -765,6 +983,8 @@ pub struct HierarchicalRollup {
     pub by_goal: Vec<MetricRollup>,
     pub by_task_kind: Vec<MetricRollup>,
     pub by_provider: Vec<MetricRollup>,
+    #[serde(default)]
+    pub by_assignment: Vec<MetricRollup>,
     pub by_bucket: Vec<MetricRollup>,
 }
 
@@ -797,10 +1017,14 @@ pub fn hierarchical_rollup(metrics: &[TaskMetric]) -> HierarchicalRollup {
                     .unwrap_or_else(|| m.provider_kind.clone()),
             )
         }),
+        by_assignment: group_rollups("assignment", metrics, |m| {
+            Some(m.effective_assignment_key())
+        }),
     }
 }
 
-/// Beta/UCB provider statistics for one (task_kind, provider).
+/// Beta/UCB statistics for one (task_kind, assignment target):
+/// transport/agent/model/effort/context, not provider alone.
 /// Reward-weighted: alpha += reward, beta += 1-reward, so a
 /// 0.8-quality completion is partial evidence, not a full win.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -810,6 +1034,16 @@ pub struct ProviderStats {
     pub bucket_key: Option<String>,
     pub provider_id: String,
     pub provider_kind: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default = "d_unknown")]
+    pub effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default)]
+    pub assignment_key: String,
     pub samples: u64,
     pub successes: u64,
     pub failures: u64,
@@ -829,18 +1063,16 @@ pub fn provider_stats(metrics: &[TaskMetric]) -> Vec<ProviderStats> {
     let total = metrics.len().max(1) as f64;
     let mut groups: BTreeMap<(String, String), Vec<&TaskMetric>> = BTreeMap::new();
     for m in metrics {
-        let provider = m
-            .provider_id
-            .clone()
-            .unwrap_or_else(|| m.provider_kind.clone());
         groups
-            .entry((m.task_kind.clone(), provider))
+            .entry((m.task_kind.clone(), m.effective_assignment_key()))
             .or_default()
             .push(m);
     }
     let mut out: Vec<ProviderStats> = groups
         .into_iter()
-        .map(|((task_kind, provider_id), ms)| {
+        .map(|((task_kind, assignment_key), ms)| {
+            let target = ms[0].assignment_target();
+            let provider_id = target.provider_id.clone();
             let (mut alpha, mut beta) = (1.0, 1.0);
             let (mut dur, mut dur_n, mut qual, mut qual_n, mut cost, mut cost_n) =
                 (0.0, 0u64, 0.0, 0u64, 0.0, 0u64);
@@ -849,6 +1081,11 @@ pub fn provider_stats(metrics: &[TaskMetric]) -> Vec<ProviderStats> {
                 bucket_key: None,
                 provider_id,
                 provider_kind: ms[0].provider_kind.clone(),
+                transport: target.transport.clone(),
+                model: target.model.clone(),
+                effort: target.effort.clone(),
+                context_tokens: target.context_tokens,
+                assignment_key,
                 samples: ms.len() as u64,
                 successes: 0,
                 failures: 0,
@@ -1373,6 +1610,13 @@ pub struct ProviderCapability {
     pub provider_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Reasoning-effort levels this target exposes (declared or
+    /// discovered from ACP config options). Empty = not exposed;
+    /// the assignment effort is then `unknown`, not guessed.
+    #[serde(default)]
+    pub effort_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
     #[serde(default)]
     pub modalities: Vec<String>,
     /// Empty = all operations.
@@ -1424,6 +1668,23 @@ impl ProviderCapability {
                 return Err(format!("context {req} > max {max}"));
             }
         }
+        // Context bucket alone (no exact estimate) still bounds:
+        // a ctx:l task needs a window reaching into l (>=16k).
+        if let Some(max) = self.max_context_tokens {
+            let bucket_floor = match d.context_bucket.as_str() {
+                "s" => 1_000,
+                "m" => 4_000,
+                "l" => 16_000,
+                "xl" => 64_000,
+                _ => 0,
+            };
+            if max < bucket_floor {
+                return Err(format!(
+                    "context window {max} below ctx bucket {} floor {bucket_floor}",
+                    d.context_bucket
+                ));
+            }
+        }
         if let (Some(max), Some(req)) = (self.max_output_tokens, d.output_tokens_est) {
             if req > max {
                 return Err(format!("output {req} > max {max}"));
@@ -1438,6 +1699,51 @@ impl ProviderCapability {
         Ok(())
     }
 }
+impl ProviderCapability {
+    pub fn transport(&self) -> &'static str {
+        if self.provider_kind == "acp" {
+            "acp"
+        } else {
+            "local"
+        }
+    }
+    /// Assignment targets this capability describes: one per
+    /// exposed effort level (default first), or a single
+    /// effort=unknown target when none are exposed. This is a
+    /// declaration only — assignability additionally requires
+    /// measured discovery (installed/enabled/health), enforced
+    /// by the server's discovery layer, never by this registry.
+    pub fn assignment_targets(&self) -> Vec<AssignmentTarget> {
+        let mut efforts: Vec<String> = self
+            .effort_levels
+            .iter()
+            .map(|e| normalize_effort(Some(e)))
+            .filter(|e| e != "unknown")
+            .collect();
+        efforts.sort();
+        efforts.dedup();
+        if let Some(d) = &self.default_effort {
+            let d = normalize_effort(Some(d));
+            efforts.retain(|e| e != &d);
+            efforts.insert(0, d);
+        }
+        if efforts.is_empty() {
+            efforts.push("unknown".into());
+        }
+        efforts
+            .iter()
+            .map(|e| {
+                AssignmentTarget::new(
+                    self.transport(),
+                    &self.provider_id,
+                    self.model.clone(),
+                    Some(e),
+                    self.max_context_tokens,
+                )
+            })
+            .collect()
+    }
+}
 fn cap(
     id: &str,
     kind: &str,
@@ -1450,6 +1756,8 @@ fn cap(
         provider_id: id.into(),
         provider_kind: kind.into(),
         model: None,
+        effort_levels: vec![],
+        default_effort: None,
         modalities: mods.iter().map(|s| s.to_string()).collect(),
         operations: vec![],
         languages: vec![],
@@ -1555,8 +1863,14 @@ pub struct RoutingRule {
     pub latency_tier: Option<String>,
     /// acp | local
     pub target: String,
+    /// Legacy provider-level preference (agent ids).
     #[serde(default)]
     pub preferred_providers: Vec<String>,
+    /// Assignment-granularity preference: transport + agent/
+    /// model + effort + context. Pins store this; routing
+    /// matches it against discovered assignable targets only.
+    #[serde(default)]
+    pub preferred_assignments: Vec<AssignmentTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -1577,6 +1891,7 @@ impl Default for RoutingRule {
             latency_tier: None,
             target: "local".into(),
             preferred_providers: vec![],
+            preferred_assignments: vec![],
             note: None,
         }
     }
@@ -1635,6 +1950,8 @@ pub struct LearnedReset {
     pub bucket_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_key: Option<String>,
     pub reset_at_unix: i64,
 }
 fn d_policy_schema() -> String {
@@ -1680,6 +1997,7 @@ fn rule(
         latency_tier: None,
         target: target.into(),
         preferred_providers: pref.iter().map(|s| s.to_string()).collect(),
+        preferred_assignments: vec![],
         note: Some(note.into()),
     }
 }
@@ -1932,6 +2250,16 @@ impl RoutingPolicy {
 pub struct LearnedOverride {
     pub bucket_key: String,
     pub provider_id: String,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default = "d_unknown")]
+    pub effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default)]
+    pub assignment_key: String,
     pub samples: u64,
     pub successes: u64,
     pub failures: u64,
@@ -1945,7 +2273,7 @@ pub struct LearnedOverride {
     pub last_seen_unix: Option<i64>,
     pub source: String, // rsi
 }
-/// Decayed per-(bucket, provider) evidence. Age from
+/// Decayed per-(bucket, assignment target) evidence. Age from
 /// observed_at_unix; unknown age weighs 1 (labelled by
 /// last_seen None) rather than being discarded or invented.
 pub fn learned_overrides(
@@ -1960,18 +2288,15 @@ pub fn learned_overrides(
     };
     let mut groups: BTreeMap<(String, String), Vec<&TaskMetric>> = BTreeMap::new();
     for m in metrics {
-        let provider = m
-            .provider_id
-            .clone()
-            .unwrap_or_else(|| m.provider_kind.clone());
         groups
-            .entry((m.effective_bucket_key(), provider))
+            .entry((m.effective_bucket_key(), m.effective_assignment_key()))
             .or_default()
             .push(m);
     }
     let mut out: Vec<LearnedOverride> = groups
         .into_iter()
-        .map(|((bucket_key, provider_id), ms)| {
+        .map(|((bucket_key, assignment_key), ms)| {
+            let target = ms[0].assignment_target();
             let (mut alpha, mut beta, mut eff) = (1.0, 1.0, 0.0);
             let (mut ok, mut fail, mut last) = (0u64, 0u64, None::<i64>);
             for m in &ms {
@@ -1996,7 +2321,12 @@ pub fn learned_overrides(
             let confidence = (eff / (eff + 5.0)) * ((beta_mean - 0.5).abs() * 2.0);
             LearnedOverride {
                 bucket_key,
-                provider_id,
+                provider_id: target.provider_id.clone(),
+                transport: target.transport.clone(),
+                model: target.model.clone(),
+                effort: target.effort.clone(),
+                context_tokens: target.context_tokens,
+                assignment_key,
                 samples: ms.len() as u64,
                 successes: ok,
                 failures: fail,
@@ -2027,6 +2357,14 @@ pub struct RouteDecision {
     /// acp | local
     pub target: String,
     pub provider_id: Option<String>,
+    /// Chosen assignment at full granularity (transport +
+    /// agent/model + effort + context). None when no
+    /// discovered assignable target is eligible — routing
+    /// never invents an unavailable assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<AssignmentTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment_key: Option<String>,
     pub matched_rule: Option<String>,
     pub rule_source: Option<String>,
     /// policy | learned_override | local_only | fallback
@@ -2034,18 +2372,55 @@ pub struct RouteDecision {
     pub reason: String,
     pub evidence: String,
     pub eligible_providers: Vec<String>,
+    #[serde(default)]
+    pub eligible_assignments: Vec<String>,
+    /// Exclusion reasons keyed by assignment_key.
     pub excluded: BTreeMap<String, String>,
     pub learned: Vec<LearnedOverride>,
 }
-/// Full routing: local-only hard rule > user rule > learned
-/// override (thresholded, capability+availability filtered) >
-/// default policy rule > local fallback. `available` = provider
-/// ids actually usable now (CLI present, not quota-cooled);
-/// empty available_acp means ACP target falls back to local.
-pub fn resolve_route(
+
+/// Preferred/learned target matching: transport+agent must
+/// match; unknown model/effort/context in the preference are
+/// wildcards (discovery may learn them later), known values
+/// must match exactly — a pinned high-effort/model assignment
+/// is never silently substituted with a different one.
+pub fn assignment_matches(preferred: &AssignmentTarget, candidate: &AssignmentTarget) -> bool {
+    preferred.transport == candidate.transport
+        && preferred.provider_id == candidate.provider_id
+        && preferred
+            .model
+            .as_ref()
+            .is_none_or(|m| candidate.model.as_ref() == Some(m))
+        && (preferred.effort == "unknown" || preferred.effort == candidate.effort)
+        && preferred
+            .context_tokens
+            .is_none_or(|c| candidate.context_tokens == Some(c))
+}
+
+fn capability_for<'a>(
+    policy: &'a RoutingPolicy,
+    target: &AssignmentTarget,
+) -> Option<&'a ProviderCapability> {
+    policy.capabilities.iter().find(|c| {
+        c.provider_id == target.provider_id
+            && c.transport() == target.transport
+            && c.model
+                .as_ref()
+                .is_none_or(|m| target.model.as_ref() == Some(m))
+    })
+}
+
+/// Full routing at assignment granularity: local-only hard
+/// rule > user rule > learned override (thresholded,
+/// capability+availability filtered) > default policy rule >
+/// fallback. `available` is the discovered assignable set
+/// ONLY (installed + enabled + healthy, quota-cooled and
+/// catalog-only presets already filtered by discovery);
+/// routing can never select a target outside it.
+pub fn resolve_route_assignments(
     dims: &TaskDimensions,
     policy: &RoutingPolicy,
-    available_acp: &[String],
+    available: &[AssignmentTarget],
     metrics: &[TaskMetric],
     now_unix: i64,
 ) -> RouteDecision {
@@ -2056,6 +2431,9 @@ pub fn resolve_route(
         .filter(|m| {
             !policy.learned_resets.iter().any(|r| {
                 r.bucket_key == m.effective_bucket_key()
+                    && r.assignment_key
+                        .as_deref()
+                        .is_none_or(|k| k == m.effective_assignment_key())
                     && r.provider_id.as_deref().map_or(true, |p| {
                         Some(p) == m.provider_id.as_deref() || p == m.provider_kind
                     })
@@ -2069,174 +2447,329 @@ pub fn resolve_route(
             .into_iter()
             .filter(|o| o.bucket_key == bucket)
             .collect();
-    let mut excluded = BTreeMap::new();
-    let eligible = |ids: &[String], excluded: &mut BTreeMap<String, String>| -> Vec<String> {
-        ids.iter()
-            .filter(|id| {
-                match policy.capabilities.iter().find(|c| &c.provider_id == *id) {
-                    Some(c) => match c.eligibility(&d) {
-                        Ok(()) => true,
-                        Err(why) => {
-                            excluded.insert((*id).clone(), why);
-                            false
-                        }
-                    },
-                    None => true, // unregistered provider: no declared limits
-                }
-            })
-            .cloned()
-            .collect()
+    let mut excluded: BTreeMap<String, String> = BTreeMap::new();
+    // Eligibility of one discovered target for these dimensions.
+    let check = |t: &AssignmentTarget, excluded: &mut BTreeMap<String, String>| -> bool {
+        if let Some(c) = capability_for(policy, t) {
+            if let Err(why) = c.eligibility(&d) {
+                excluded.insert(t.key(), why);
+                return false;
+            }
+        }
+        if let (Some(max), Some(req)) = (t.context_tokens, d.context_tokens_req) {
+            if req > max {
+                excluded.insert(t.key(), format!("context {req} > assignment ctx {max}"));
+                return false;
+            }
+        }
+        true
     };
+    let rule = policy.match_rule(&d);
     let base = |target: &str,
-                provider: Option<String>,
-                rule: Option<&RoutingRule>,
+                assignment: Option<AssignmentTarget>,
                 by: &str,
                 reason: String,
                 evidence: String,
-                eligible_providers: Vec<String>,
-                excluded: BTreeMap<String, String>| RouteDecision {
-        bucket_key: bucket.clone(),
-        dimensions: d.clone(),
-        target: target.into(),
-        provider_id: provider,
-        matched_rule: rule.map(|r| r.id.clone()),
-        rule_source: rule.map(|r| r.source.clone()),
-        decided_by: by.into(),
-        reason,
-        evidence,
-        eligible_providers,
-        excluded,
-        learned: learned.clone(),
-    };
-    if d.is_local_only() {
-        return base(
-            "local",
-            Some("media_local".into()),
-            policy.match_rule(&d),
-            "local_only",
-            format!("modality {} stays on local models", d.modality),
-            "hard rule: local-only modality".into(),
-            vec!["media_local".into()],
+                eligible: Vec<AssignmentTarget>,
+                excluded: BTreeMap<String, String>| {
+        let mut providers: Vec<String> = Vec::new();
+        for t in &eligible {
+            if !providers.contains(&t.provider_id) {
+                providers.push(t.provider_id.clone());
+            }
+        }
+        RouteDecision {
+            bucket_key: bucket.clone(),
+            dimensions: d.clone(),
+            target: target.into(),
+            provider_id: assignment.as_ref().map(|a| a.provider_id.clone()),
+            assignment_key: assignment.as_ref().map(|a| a.key()),
+            assignment,
+            matched_rule: rule.map(|r| r.id.clone()),
+            rule_source: rule.map(|r| r.source.clone()),
+            decided_by: by.into(),
+            reason,
+            evidence,
+            eligible_providers: providers,
+            eligible_assignments: eligible.iter().map(|t| t.key()).collect(),
             excluded,
-        );
+            learned: learned.clone(),
+        }
+    };
+    // Order candidates: exact preferred assignments, then
+    // preferred provider order, then delegate preference.
+    let order = |mut cands: Vec<AssignmentTarget>| -> Vec<AssignmentTarget> {
+        let pref_assign: Vec<AssignmentTarget> = rule
+            .map(|r| r.preferred_assignments.clone())
+            .unwrap_or_default();
+        let pref_prov: Vec<String> = rule
+            .map(|r| r.preferred_providers.clone())
+            .unwrap_or_default();
+        cands.sort_by_key(|t| {
+            let a = pref_assign
+                .iter()
+                .position(|p| assignment_matches(p, t))
+                .unwrap_or(usize::MAX / 4);
+            let b = pref_prov
+                .iter()
+                .position(|p| p == &t.provider_id)
+                .unwrap_or(usize::MAX / 4);
+            let c = ACP_DELEGATE_PREFERENCE
+                .iter()
+                .position(|p| *p == t.provider_id)
+                .unwrap_or(usize::MAX / 4);
+            (a, b, c, t.key())
+        });
+        cands
+    };
+    let eligible_of =
+        |transport: &str, excluded: &mut BTreeMap<String, String>| -> Vec<AssignmentTarget> {
+            order(
+                available
+                    .iter()
+                    .filter(|t| t.transport == transport)
+                    .cloned()
+                    .collect(),
+            )
+            .into_iter()
+            .filter(|t| check(t, excluded))
+            .collect()
+        };
+    if d.is_local_only() {
+        let elig = eligible_of("local", &mut excluded);
+        return match elig.first().cloned() {
+            Some(t) => base(
+                "local",
+                Some(t.clone()),
+                "local_only",
+                format!(
+                    "modality {} stays on local models ({})",
+                    d.modality,
+                    t.label()
+                ),
+                "hard rule: local-only modality".into(),
+                elig,
+                excluded,
+            ),
+            None => base(
+                "local",
+                None,
+                "fallback",
+                format!(
+                    "modality {} is local-only but no assignable local target is discovered",
+                    d.modality
+                ),
+                format!(
+                    "available={:?} excluded={excluded:?}",
+                    available.iter().map(|t| t.key()).collect::<Vec<_>>()
+                ),
+                vec![],
+                excluded,
+            ),
+        };
     }
-    let rule = policy.match_rule(&d);
     let rule_target = rule
         .map(|r| r.target.clone())
         .unwrap_or_else(|| "local".into());
-    let preferred: Vec<String> = rule
-        .map(|r| r.preferred_providers.clone())
-        .unwrap_or_else(|| vec!["local".into()]);
-    // Learned override: best decayed provider for this exact
-    // bucket, only past evidence thresholds, never vs user rule.
+    let user_pinned = rule.map(|r| r.source.as_str()) == Some("user")
+        && rule
+            .map(|r| !r.preferred_assignments.is_empty())
+            .unwrap_or(false);
+    // Learned override: best decayed assignment for this exact
+    // bucket, only past thresholds, never vs a user rule, and
+    // only when that assignment is still discovered assignable.
     if rule.map(|r| r.source.as_str()) != Some("user") {
-        if let Some(best) = learned
+        let mut ranked: Vec<&LearnedOverride> = learned
             .iter()
             .filter(|o| {
                 o.effective_samples >= policy.learned_min_effective_samples
                     && o.confidence >= policy.learned_min_confidence
             })
-            .max_by(|a, b| {
-                a.beta_mean
-                    .partial_cmp(&b.beta_mean)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-        {
-            let is_acp = available_acp.contains(&best.provider_id)
-                || ACP_DELEGATE_PREFERENCE.contains(&best.provider_id.as_str());
-            let pool: Vec<String> = if is_acp {
-                available_acp
-                    .iter()
-                    .filter(|p| *p == &best.provider_id)
-                    .cloned()
-                    .collect()
-            } else {
-                vec![best.provider_id.clone()]
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.beta_mean
+                .partial_cmp(&a.beta_mean)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for best in ranked {
+            let learned_target =
+                AssignmentTarget::parse(&best.assignment_key).unwrap_or_else(|| {
+                    AssignmentTarget::new(
+                        &best.transport,
+                        &best.provider_id,
+                        best.model.clone(),
+                        Some(&best.effort),
+                        best.context_tokens,
+                    )
+                });
+            let Some(candidate) = order(available.to_vec())
+                .into_iter()
+                .find(|t| assignment_matches(&learned_target, t))
+            else {
+                excluded.insert(
+                    best.assignment_key.clone(),
+                    "learned assignment not currently discovered assignable".into(),
+                );
+                continue;
             };
-            let elig = eligible(&pool, &mut excluded);
-            if let Some(provider) = elig.first() {
-                let target = if is_acp { "acp" } else { "local" };
-                // Only report as override when it changes the
-                // policy outcome; agreement is policy evidence.
-                if target != rule_target || preferred.first().map(|p| p != provider).unwrap_or(true)
-                {
-                    return base(
-                        target,
-                        Some(provider.clone()),
-                        rule,
-                        "learned_override",
-                        format!("RSI evidence for bucket prefers {provider}"),
-                        format!(
-                            "samples={} eff={:.1} ok={} fail={} beta_mean={:.3} confidence={:.3}",
-                            best.samples,
-                            best.effective_samples,
-                            best.successes,
-                            best.failures,
-                            best.beta_mean,
-                            best.confidence
-                        ),
-                        elig,
-                        excluded,
-                    );
-                }
+            if !check(&candidate, &mut excluded) {
+                continue;
             }
+            let elig = eligible_of(&candidate.transport, &mut excluded);
+            // Only report as override when it changes the policy
+            // outcome; agreement is policy evidence.
+            let policy_first = eligible_of(&rule_target, &mut BTreeMap::new())
+                .first()
+                .cloned();
+            if candidate.transport != rule_target
+                || policy_first.as_ref().map(|p| p.key()) != Some(candidate.key())
+            {
+                return base(
+                    &candidate.transport.clone(),
+                    Some(candidate.clone()),
+                    "learned_override",
+                    format!("RSI evidence for bucket prefers {}", candidate.label()),
+                    format!(
+                        "assignment={} samples={} eff={:.1} ok={} fail={} beta_mean={:.3} confidence={:.3}",
+                        candidate.key(),
+                        best.samples,
+                        best.effective_samples,
+                        best.successes,
+                        best.failures,
+                        best.beta_mean,
+                        best.confidence
+                    ),
+                    elig,
+                    excluded,
+                );
+            }
+            break;
         }
     }
-    if rule_target == "acp" {
-        // Preferred order first, then any other available ACP.
-        let mut ordered: Vec<String> = preferred
-            .iter()
-            .filter(|p| available_acp.contains(p))
-            .cloned()
+    // Policy / user rule.
+    let mut elig = eligible_of(&rule_target, &mut excluded);
+    if user_pinned {
+        let prefs = rule.unwrap().preferred_assignments.clone();
+        elig.retain(|t| prefs.iter().any(|p| assignment_matches(p, t)));
+        if elig.is_empty() {
+            // An explicit owner pin overrides capability limits
+            // (context/quality: the owner's knowing choice,
+            // warning kept in `excluded`), but never
+            // availability: the target must still be discovered
+            // assignable.
+            let matching: Vec<AssignmentTarget> = order(
+                available
+                    .iter()
+                    .filter(|t| t.transport == rule_target)
+                    .cloned()
+                    .collect(),
+            )
+            .into_iter()
+            .filter(|t| prefs.iter().any(|p| assignment_matches(p, t)))
             .collect();
-        for p in available_acp {
-            if !ordered.contains(p) {
-                ordered.push(p.clone());
+            if let Some(t) = matching.first().cloned() {
+                let warning = excluded.get(&t.key()).cloned().unwrap_or_default();
+                return base(
+                    &rule_target,
+                    Some(t.clone()),
+                    "policy",
+                    format!(
+                        "owner-pinned assignment {} (capability warning: {warning})",
+                        t.label()
+                    ),
+                    format!("bucket={bucket} assignment={}", t.key()),
+                    matching,
+                    excluded,
+                );
             }
         }
-        let elig = eligible(&ordered, &mut excluded);
-        if let Some(provider) = elig.first() {
+        if elig.is_empty() {
+            for p in &prefs {
+                excluded.entry(p.key()).or_insert_with(|| {
+                    "pinned assignment not currently discovered assignable".into()
+                });
+            }
             return base(
-                "acp",
-                Some(provider.clone()),
-                rule,
-                "policy",
+                &rule_target,
+                None,
+                "fallback",
+                "pinned assignment is unavailable (not installed/enabled/healthy); \
+                 no silent substitution"
+                    .into(),
                 format!(
-                    "rule {} delegates {} to ACP {provider}",
-                    rule.map(|r| r.id.as_str()).unwrap_or("-"),
-                    d.operation
+                    "pinned={:?} excluded={excluded:?}",
+                    prefs.iter().map(|t| t.key()).collect::<Vec<_>>()
                 ),
-                format!("bucket={bucket}"),
-                elig,
+                vec![],
                 excluded,
             );
         }
-        return base(
-            "local",
-            Some("local".into()),
-            rule,
-            "fallback",
-            "no eligible ACP provider available; local fallback".into(),
-            format!("available={available_acp:?} excluded={excluded:?}"),
-            vec!["local".into()],
-            excluded,
-        );
     }
-    let elig = eligible(&preferred, &mut excluded);
-    base(
-        "local",
-        Some(elig.first().cloned().unwrap_or_else(|| "local".into())),
-        rule,
-        "policy",
-        format!(
-            "rule {} keeps {} local",
-            rule.map(|r| r.id.as_str()).unwrap_or("-"),
-            d.operation
+    match elig.first().cloned() {
+        Some(t) => base(
+            &rule_target,
+            Some(t.clone()),
+            "policy",
+            format!(
+                "rule {} assigns {} to {}",
+                rule.map(|r| r.id.as_str()).unwrap_or("-"),
+                d.operation,
+                t.label()
+            ),
+            format!("bucket={bucket} assignment={}", t.key()),
+            elig,
+            excluded,
         ),
-        format!("bucket={bucket}"),
-        elig,
-        excluded,
-    )
+        None => base(
+            &rule_target,
+            None,
+            "fallback",
+            format!(
+                "no eligible assignable {rule_target} target discovered; \
+                 unavailable/catalog-only providers are not assignable"
+            ),
+            format!(
+                "available={:?} excluded={excluded:?}",
+                available.iter().map(|t| t.key()).collect::<Vec<_>>()
+            ),
+            vec![],
+            excluded,
+        ),
+    }
+}
+
+/// Legacy/dry-run wrapper: `available_acp` ids are taken as
+/// already-measured available (callers that measured CLI
+/// presence), annotated from the capability registry, plus
+/// the declared local targets. Live server paths use
+/// `resolve_route_assignments` with the discovered assignable
+/// set so catalog-only presets can never be selected.
+pub fn resolve_route(
+    dims: &TaskDimensions,
+    policy: &RoutingPolicy,
+    available_acp: &[String],
+    metrics: &[TaskMetric],
+    now_unix: i64,
+) -> RouteDecision {
+    let mut available: Vec<AssignmentTarget> = Vec::new();
+    for id in available_acp {
+        match policy
+            .capabilities
+            .iter()
+            .find(|c| &c.provider_id == id && c.transport() == "acp")
+        {
+            Some(c) => available.extend(c.assignment_targets()),
+            None => available.push(AssignmentTarget::new("acp", id, None, None, None)),
+        }
+    }
+    for c in policy
+        .capabilities
+        .iter()
+        .filter(|c| c.transport() == "local")
+    {
+        available.extend(c.assignment_targets());
+    }
+    resolve_route_assignments(dims, policy, &available, metrics, now_unix)
 }
 
 /// Parse a bucket_key back into dimensions (assignment table
@@ -2451,6 +2984,14 @@ pub struct BucketProviderStats {
     pub operation: String,
     pub provider_id: String,
     pub model: Option<String>,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default = "d_unknown")]
+    pub effort: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(default)]
+    pub assignment_key: String,
     pub samples: u64,
     pub effective_samples: f64,
     pub success_rate: f64,
@@ -2479,7 +3020,7 @@ pub struct BucketProviderStats {
     /// 1-based fallback order within the bucket.
     pub priority_rank: usize,
 }
-/// Per-(bucket, provider, model) stats with decayed confidence,
+/// Per-(bucket, assignment target) stats with decayed confidence,
 /// utility, Pareto flag and priority fallback order.
 pub fn task_type_stats(
     metrics: &[TaskMetric],
@@ -2491,14 +3032,10 @@ pub fn task_type_stats(
     } else {
         30.0
     };
-    let mut groups: BTreeMap<(String, String, Option<String>), Vec<&TaskMetric>> = BTreeMap::new();
+    let mut groups: BTreeMap<(String, String), Vec<&TaskMetric>> = BTreeMap::new();
     for m in metrics {
-        let provider = m
-            .provider_id
-            .clone()
-            .unwrap_or_else(|| m.provider_kind.clone());
         groups
-            .entry((m.effective_bucket_key(), provider, m.model.clone()))
+            .entry((m.effective_bucket_key(), m.effective_assignment_key()))
             .or_default()
             .push(m);
     }
@@ -2511,7 +3048,10 @@ pub fn task_type_stats(
     };
     let mut out: Vec<BucketProviderStats> = groups
         .into_iter()
-        .map(|((bucket_key, provider_id, model), ms)| {
+        .map(|((bucket_key, assignment_key), ms)| {
+            let target = ms[0].assignment_target();
+            let provider_id = target.provider_id.clone();
+            let model = target.model.clone();
             let operation = ms[0]
                 .dimensions
                 .as_ref()
@@ -2584,6 +3124,10 @@ pub fn task_type_stats(
                 operation,
                 provider_id,
                 model,
+                transport: target.transport.clone(),
+                effort: target.effort.clone(),
+                context_tokens: target.context_tokens,
+                assignment_key,
                 samples: ms.len() as u64,
                 effective_samples: eff,
                 success_rate: ms.iter().filter(|m| m.succeeded()).count() as f64 / ms.len() as f64,
@@ -2916,7 +3460,8 @@ mod metric_tests {
             );
         }
         // Capability: XL context beyond copilot cap -> excluded
-        // with reason, local fallback (not silent success).
+        // with reason and NO assignment (unavailable targets are
+        // never silently substituted, not even with local).
         let huge = classify_dimensions(
             "extract claims",
             Some("extraction"),
@@ -2924,9 +3469,10 @@ mod metric_tests {
             Some(800),
         );
         let r = resolve_route(&huge, &policy, &acp, &[], 0);
-        assert_eq!(r.target, "local");
+        assert_eq!(r.decided_by, "fallback");
+        assert!(r.assignment.is_none(), "{r:?}");
         assert!(
-            r.excluded["copilot"].contains("context"),
+            r.excluded.values().any(|why| why.contains("context")),
             "{:?}",
             r.excluded
         );
@@ -3090,5 +3636,118 @@ mod metric_tests {
             ..Default::default()
         };
         assert!((task_specific_quality("asr", &asr).unwrap() - 0.925).abs() < 1e-9);
+    }
+    #[test]
+    fn assignment_key_granularity_and_unavailable_filtering() {
+        // Key carries transport/agent/model/effort/context and
+        // round-trips model ids containing slashes.
+        let t = AssignmentTarget::new(
+            "local",
+            "local",
+            Some("unsloth/Qwen4-35B".into()),
+            Some("high"),
+            Some(32_000),
+        );
+        assert_eq!(
+            t.key(),
+            "local/local|model:unsloth%2FQwen4-35B|effort:high|ctx:32000"
+        );
+        assert_eq!(AssignmentTarget::parse(&t.key()), Some(t.clone()));
+        let unknown = AssignmentTarget::new("acp", "copilot", None, None, Some(128_000));
+        assert_eq!(
+            unknown.key(),
+            "acp/copilot|model:unknown|effort:unknown|ctx:128000"
+        );
+
+        // Metrics/stats split by effort, not just provider.
+        let dims = classify_dimensions("extract", Some("extraction"), Some(30_000), Some(800));
+        let mk = |id: &str, effort: &str| {
+            let mut m = metric(id, "extraction", "copilot", "completed");
+            m.dimensions = Some(dims.clone());
+            m.transport = Some("acp".into());
+            m.model = Some("gpt-x".into());
+            m.effort = Some(effort.into());
+            m.context_tokens = Some(128_000);
+            m.assignment_key = None;
+            m.normalized()
+        };
+        let ms = vec![mk("a", "low"), mk("b", "high"), mk("c", "high")];
+        assert_eq!(
+            ms[0].assignment_key.as_deref(),
+            Some("acp/copilot|model:gpt-x|effort:low|ctx:128000")
+        );
+        let stats = task_type_stats(&ms, 1_700_000_000, 30.0);
+        assert_eq!(
+            stats.len(),
+            2,
+            "low vs high effort are separate assignments"
+        );
+        assert!(stats.iter().all(|s| s.transport == "acp"
+            && s.context_tokens == Some(128_000)
+            && s.assignment_key.contains("effort:")));
+
+        // Routing selects only discovered assignable targets:
+        // owner host has opencode+copilot; kilo is catalog-only
+        // (absent from available) and can never be chosen, even
+        // when a stale pin names it.
+        let policy = default_routing_policy();
+        let available = vec![
+            AssignmentTarget::new("acp", "opencode", None, None, Some(128_000)),
+            AssignmentTarget::new("acp", "copilot", None, Some("high"), Some(128_000)),
+            AssignmentTarget::new("local", "local", Some("Qwen4".into()), None, Some(32_000)),
+        ];
+        let r = resolve_route_assignments(&dims, &policy, &available, &[], 0);
+        assert_eq!(r.provider_id.as_deref(), Some("copilot"));
+        assert_eq!(r.assignment.as_ref().unwrap().effort, "high");
+        assert!(!r.eligible_assignments.iter().any(|k| k.contains("kilo")));
+
+        let mut pinned_policy = policy.clone();
+        pinned_policy.rules.push(RoutingRule {
+            id: format!("pin:{}", dims.bucket_key()),
+            source: "user".into(),
+            enabled: true,
+            priority: 100,
+            pinned: true,
+            modality: Some(dims.modality.clone()),
+            operation: Some(dims.operation.clone()),
+            input_bucket: Some(dims.input_bucket.clone()),
+            language: Some(dims.language.clone()),
+            domain: Some(dims.domain.clone()),
+            quality_tier: Some(dims.quality_tier.clone()),
+            latency_tier: Some(dims.latency_tier.clone()),
+            target: "acp".into(),
+            preferred_providers: vec!["kilo".into()],
+            preferred_assignments: vec![AssignmentTarget::new("acp", "kilo", None, None, None)],
+            note: None,
+        });
+        let r = resolve_route_assignments(&dims, &pinned_policy, &available, &[], 0);
+        assert_eq!(r.decided_by, "fallback");
+        assert!(
+            r.assignment.is_none(),
+            "unavailable pin never substituted: {r:?}"
+        );
+        assert!(
+            r.excluded.keys().any(|k| k.contains("kilo")),
+            "{:?}",
+            r.excluded
+        );
+
+        // Effort-exact pin does not match a different effort.
+        let mut effort_policy = policy.clone();
+        let mut rule = pinned_policy.rules.last().unwrap().clone();
+        rule.preferred_providers = vec!["copilot".into()];
+        rule.preferred_assignments = vec![AssignmentTarget::new(
+            "acp",
+            "copilot",
+            None,
+            Some("low"),
+            Some(128_000),
+        )];
+        effort_policy.rules.push(rule);
+        let r = resolve_route_assignments(&dims, &effort_policy, &available, &[], 0);
+        assert!(
+            r.assignment.is_none(),
+            "low-effort pin vs high-only discovery: {r:?}"
+        );
     }
 }

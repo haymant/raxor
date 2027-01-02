@@ -5773,48 +5773,84 @@ async fn run_delegate(
     let explicit_provider = args["provider"].as_str().map(str::to_string);
     let target_arg = args["target"].as_str().unwrap_or("auto");
     let started = Instant::now();
-    let record_delegate_metric = |provider_kind: &str,
-                                  provider_id: Option<String>,
-                                  status: &str,
-                                  error_class: Option<String>| {
-        let metric = raxor_workflow::rsi::TaskMetric {
-            id: format!("delegate:{}-{}", gate.run_id, delegate_index),
-            parent_task_id: Some(gate.run_id.clone()),
-            conversation_id: Some(gate.conversation_id.clone()),
-            handler_key: Some("delegate".into()),
-            task_kind: task_kind.clone(),
-            dimensions: Some(raxor_workflow::rsi::classify_dimensions(
-                task,
-                Some(&task_kind),
-                None,
-                None,
-            )),
-            provider_kind: provider_kind.into(),
-            provider_id,
-            model: Some(cfg.model.clone()),
-            status: status.into(),
-            duration_ms: Some(started.elapsed().as_millis() as u64),
-            errors: if status == "failed" { 1 } else { 0 },
-            error_class,
-            ..Default::default()
+    let record_delegate_metric =
+        |provider_kind: &str,
+         provider_id: Option<String>,
+         status: &str,
+         error_class: Option<String>,
+         assignment: Option<raxor_workflow::rsi::AssignmentTarget>| {
+            let metric = raxor_workflow::rsi::TaskMetric {
+                id: format!("delegate:{}-{}", gate.run_id, delegate_index),
+                parent_task_id: Some(gate.run_id.clone()),
+                conversation_id: Some(gate.conversation_id.clone()),
+                handler_key: Some("delegate".into()),
+                task_kind: task_kind.clone(),
+                dimensions: Some(raxor_workflow::rsi::classify_dimensions(
+                    task,
+                    Some(&task_kind),
+                    None,
+                    None,
+                )),
+                provider_kind: provider_kind.into(),
+                provider_id: provider_id
+                    .clone()
+                    .or_else(|| assignment.as_ref().map(|a| a.provider_id.clone())),
+                model: assignment
+                    .as_ref()
+                    .and_then(|a| a.model.clone())
+                    .or_else(|| {
+                        if provider_kind == "delegate_local" {
+                            Some(cfg.model.clone())
+                        } else {
+                            None
+                        }
+                    }),
+                transport: assignment.as_ref().map(|a| a.transport.clone()),
+                effort: assignment.as_ref().map(|a| a.effort.clone()),
+                context_tokens: assignment.as_ref().and_then(|a| a.context_tokens),
+                assignment_key: assignment.as_ref().map(|a| a.key()),
+                status: status.into(),
+                duration_ms: Some(started.elapsed().as_millis() as u64),
+                errors: if status == "failed" { 1 } else { 0 },
+                error_class,
+                ..Default::default()
+            };
+            let pool = st.pool.clone();
+            let owner = gate.owner_id.clone();
+            async move {
+                let _ = crate::telemetry::record_task_metric(&pool, owner.as_deref(), metric).await;
+            }
         };
-        let pool = st.pool.clone();
-        let owner = gate.owner_id.clone();
-        async move {
-            let _ = crate::telemetry::record_task_metric(&pool, owner.as_deref(), metric).await;
-        }
-    };
     if target_arg != "local" && !raxor_workflow::rsi::LOCAL_ONLY_KINDS.contains(&task_kind.as_str())
     {
         let available = crate::acp_proxy::available_acp_providers(st).await;
         let decision =
             crate::telemetry::routing_decision(st, task, Some(&task_kind), &available).await;
+        // Explicit provider must be discovered assignable;
+        // a catalog-only preset (e.g. uninstalled kilo) is
+        // rejected here, never spawned on spec.
+        if let Some(explicit) = &explicit_provider {
+            if !available.contains(explicit) {
+                return ToolOutcome::err(format!(
+                    "ACP provider {explicit} is not assignable: not discovered installed+enabled+healthy (catalog-only presets become assignable only once installed); available: {available:?}"
+                ));
+            }
+        }
         let provider = explicit_provider.clone().or_else(|| {
             if target_arg == "acp" || decision.target == "acp" {
                 decision.provider_id.clone()
             } else {
                 None
             }
+        });
+        let assignment = provider.as_ref().map(|provider| {
+            decision
+                .assignment
+                .clone()
+                .filter(|a| &a.provider_id == provider)
+                .unwrap_or_else(|| {
+                    raxor_workflow::rsi::AssignmentTarget::new("acp", provider, None, None, None)
+                })
         });
         if let Some(provider) = provider {
             let cwd = prepared
@@ -5841,6 +5877,7 @@ async fn run_delegate(
                         Some(provider.clone()),
                         "completed",
                         None,
+                        assignment.clone(),
                     )
                     .await;
                     return ToolOutcome::ok(format!(
@@ -5859,6 +5896,7 @@ async fn run_delegate(
                         Some(provider.clone()),
                         "failed",
                         Some("acp_delegate_failed".into()),
+                        assignment.clone(),
                     )
                     .await;
                     if explicit_provider.is_some() || target_arg == "acp" {
@@ -5873,6 +5911,7 @@ async fn run_delegate(
                         Some(provider.clone()),
                         "failed",
                         Some("timeout".into()),
+                        assignment.clone(),
                     )
                     .await;
                     if explicit_provider.is_some() || target_arg == "acp" {
@@ -5933,7 +5972,20 @@ async fn run_delegate(
     let _ = drain.await;
     match result {
         Ok(outcome) => {
-            record_delegate_metric("delegate_local", Some("local".into()), "completed", None).await;
+            record_delegate_metric(
+                "delegate_local",
+                Some("local".into()),
+                "completed",
+                None,
+                Some(raxor_workflow::rsi::AssignmentTarget::new(
+                    "local",
+                    "local",
+                    Some(cfg.model.clone()),
+                    None,
+                    None,
+                )),
+            )
+            .await;
             ToolOutcome::ok(format!(
                 "[raxor delegate summary (local, kind={task_kind}): {} turn(s), {} tool call(s), \
                  {} compaction(s)]\n{}",
@@ -5949,6 +6001,13 @@ async fn run_delegate(
                 Some("local".into()),
                 "failed",
                 Some(error.error_class().to_string()),
+                Some(raxor_workflow::rsi::AssignmentTarget::new(
+                    "local",
+                    "local",
+                    Some(cfg.model.clone()),
+                    None,
+                    None,
+                )),
             )
             .await;
             ToolOutcome::err(format!(

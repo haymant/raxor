@@ -106,10 +106,21 @@ curl -N -X POST .../acp/v1/copilot -H "x-raxor-acp-session: $SID" \
 
 ### Discovery
 
-`GET /acp/v1/agents` (run scope) lists preset + registered
-agents: selection, CLI health (installed/missing/disabled/
-remote), quota-cooldown state, delegate capabilities, and
-measured Beta/UCB provider stats per task kind. Quota
+`GET /acp/v1/agents` (run scope) lists the full preset
+catalog + registered agents with measured `installed` /
+`enabled` (selected) / `health`, quota-cooldown state,
+delegate capabilities, and Beta/UCB stats per assignment.
+Only entries with `assignable: true` (installed + enabled +
+healthy, not quota-cooled) may be assigned or routed to;
+`assignable_ids` lists them and `preset_catalog` is the
+separate catalog. Catalog presence is not installation:
+npx-launched presets (kilo `@kilocode/cli`, claude/codex
+adapters) are installed only when the package is present
+(npx cache / global `node_modules`) or a direct binary is
+on PATH — the `npx` launcher shipping with Node does not
+make kilo assignable on a host with only opencode+copilot
+installed. A registered remote endpoint alone is
+`remote_configured_unprobed`, not assignable. Quota
 remaining/limit are provider-side and reported null/unknown
 until a task metric observes them (docs/RSI-COORDINATOR.md).
 

@@ -1351,8 +1351,9 @@ pub async fn record_task_metric(
          quota_limit, quota_unit, quality_score, qa_passed, retries, \
          errors, error_class, cpu_ms, peak_rss_bytes, gpu_ms, \
          vram_peak_bytes, started_at, completed_at, created_at, \
-         dimensions_json, bucket_key, observed_at_unix, task_specific_json) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+         dimensions_json, bucket_key, observed_at_unix, task_specific_json, \
+         transport, effort, context_tokens, assignment_key) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
          ON CONFLICT(id) DO NOTHING",
         &[
             json!(m.id),
@@ -1401,6 +1402,10 @@ pub async fn record_task_metric(
             m.observed_at_unix.map(|t| json!(t)).unwrap_or(Value::Null),
             opt_str(&m.task_specific.as_ref()
                 .map(|t| serde_json::to_string(t).unwrap_or_default())),
+            opt_str(&m.transport),
+            opt_str(&m.effort),
+            metric_opt_i64(m.context_tokens),
+            opt_str(&m.assignment_key),
         ],
     )
     .await?;
@@ -1425,6 +1430,10 @@ pub fn row_to_task_metric(row: &Value) -> TaskMetric {
         provider_id: s("provider_id"),
         profile_id: s("profile_id"),
         model: s("model"),
+        transport: s("transport"),
+        effort: s("effort"),
+        context_tokens: u("context_tokens"),
+        assignment_key: s("assignment_key"),
         status: s("status").unwrap_or_else(|| "unknown".into()),
         duration_ms: u("duration_ms"),
         queue_wait_ms: u("queue_wait_ms"),
@@ -1456,7 +1465,7 @@ pub fn row_to_task_metric(row: &Value) -> TaskMetric {
     }
 }
 
-const METRIC_FILTERS: [&str; 9] = [
+const METRIC_FILTERS: [&str; 12] = [
     "task_id",
     "workflow_run_id",
     "conversation_id",
@@ -1466,6 +1475,9 @@ const METRIC_FILTERS: [&str; 9] = [
     "provider_kind",
     "handler_key",
     "bucket_key",
+    "assignment_key",
+    "transport",
+    "effort",
 ];
 
 pub async fn fetch_task_metrics(
@@ -1721,11 +1733,26 @@ pub async fn record_workflow_leaf_metric(
             .or_else(|| Some(handler_key.to_string())),
         profile_id: d_str("profile_id")
             .or_else(|| route["profile_id"].as_str().map(str::to_string)),
-        model: d_str("model").or_else(|| {
-            usage
-                .as_ref()
-                .and_then(|r| r["model"].as_str().map(str::to_string))
-        }),
+        model: d_str("model")
+            .or_else(|| route["assignment"]["model"].as_str().map(str::to_string))
+            .or_else(|| {
+                usage
+                    .as_ref()
+                    .and_then(|r| r["model"].as_str().map(str::to_string))
+            }),
+        transport: d_str("transport")
+            .or_else(|| {
+                route["assignment"]["transport"]
+                    .as_str()
+                    .map(str::to_string)
+            })
+            .or_else(|| route["target"].as_str().map(str::to_string)),
+        effort: d_str("effort")
+            .or_else(|| route["assignment"]["effort"].as_str().map(str::to_string)),
+        context_tokens: d_u64("context_tokens")
+            .or_else(|| route["assignment"]["context_tokens"].as_u64()),
+        assignment_key: d_str("assignment_key")
+            .or_else(|| route["assignment_key"].as_str().map(str::to_string)),
         status: status.to_string(),
         duration_ms: u(&exec, "execution_elapsed_ms").or_else(|| u(&exec, "total_elapsed_ms")),
         queue_wait_ms: u(&exec, "queue_wait_ms"),
@@ -1777,8 +1804,8 @@ pub async fn record_workflow_leaf_metric(
 
 use raxor_workflow::rsi::{
     assignment_seed_dimensions, bucket_provider_stats, classify_dimensions, learned_overrides,
-    parse_bucket_key, resolve_route, rollup, task_type_stats, RouteDecision, RoutingPolicy,
-    RoutingRule, TaskDimensions,
+    parse_bucket_key, resolve_route, resolve_route_assignments, rollup, task_type_stats,
+    AssignmentTarget, RouteDecision, RoutingPolicy, RoutingRule, TaskDimensions,
 };
 
 pub fn now_unix() -> i64 {
@@ -1851,73 +1878,220 @@ async fn all_metrics(pool: &Db) -> Vec<TaskMetric> {
     rows.iter().map(row_to_task_metric).collect()
 }
 
-/// Discovered assignable providers: ACP presets/registered
-/// (measured availability), local LLM profiles + their models,
-/// media-local. Capability registry rows annotate limits;
-/// unknown throughput/context stay null.
-pub async fn discovered_providers(st: &AppState, policy: &RoutingPolicy) -> Value {
-    let available = crate::acp_proxy::available_acp_providers(st).await;
+/// Discovery for assignment: measured assignable targets vs
+/// catalog. A target is assignable ONLY when discovered
+/// installed + enabled + healthy (not quota-cooled, not
+/// capability-disabled):
+/// - ACP presets: CLI/package actually installed (npx
+///   launcher alone is not installation — kilo/claude/codex
+///   stay catalog-only until their package/binary exists)
+///   and selected;
+/// - registered ACP agents: enabled + command installed +
+///   selected (a remote endpoint alone is configured, not
+///   health-probed, so not assignable);
+/// - ACP profiles: active profile whose agent is assignable
+///   (model from the profile);
+/// - local LLM profiles: active, base URL + model configured
+///   (health labelled configured_unprobed, never claimed
+///   live-probed);
+/// - local proxy upstream explicitly configured
+///   (RAXOR_LLM_PROXY_URL/ROUTES): local_llm + media_local.
+///
+/// Capability-registry rows only annotate discovered targets
+/// (model/effort/context/limits); a declaration alone is
+/// never assignable. Presets always appear in the separate
+/// preset_catalog so the owner can see what to install.
+pub async fn discovery_payload(st: &AppState, policy: &RoutingPolicy) -> Value {
     let cooled = crate::rsi::cooled_profiles();
-    let mut out: Vec<Value> = Vec::new();
-    for cap in &policy.capabilities {
-        out.push(json!({
-            "provider_id": cap.provider_id, "provider_kind": cap.provider_kind,
-            "model": cap.model, "modalities": cap.modalities,
-            "operations": cap.operations, "languages": cap.languages,
-            "max_context_tokens": cap.max_context_tokens,
-            "max_output_tokens": cap.max_output_tokens,
-            "throughput_tok_s": cap.throughput_tok_s,
-            "quality_tier": cap.quality_tier, "latency_tier": cap.latency_tier,
-            "local_only": cap.local_only, "enabled": cap.enabled,
-            "available": if cap.provider_kind == "acp" {
-                available.contains(&cap.provider_id)
-            } else { cap.enabled },
-            "quota_cooled": cooled.contains(&cap.provider_id),
-            "source": "capability_registry",
-        }));
+    let catalog = crate::acp_proxy::preset_catalog();
+    let mut assignable: Vec<Value> = Vec::new();
+    let mut unavailable: Vec<Value> = Vec::new();
+
+    let cap_for = |transport: &str, provider: &str| {
+        policy
+            .capabilities
+            .iter()
+            .find(|c| c.provider_id == provider && c.transport() == transport)
+    };
+    // Push one discovered target (expanded per exposed effort
+    // level), deduped by assignment_key; profile sources win
+    // over bare preset/registered entries for the same key.
+    macro_rules! push_target {
+        ($transport:expr, $provider:expr, $model:expr, $source:expr,
+         $health:expr, $reason:expr, $profile_id:expr) => {{
+            let transport: &str = $transport;
+            let provider: String = $provider;
+            let cap = cap_for(transport, &provider);
+            if cooled.iter().any(|c| c == &provider) {
+                unavailable.push(json!({
+                    "provider_id": provider, "transport": transport,
+                    "source": $source, "assignable": false,
+                    "health": "quota_cooled",
+                    "health_reason": "quota-cooled; filtered until cooldown expires",
+                }));
+            } else if cap.map(|c| !c.enabled).unwrap_or(false) {
+                unavailable.push(json!({
+                    "provider_id": provider, "transport": transport,
+                    "source": $source, "assignable": false,
+                    "health": "disabled",
+                    "health_reason": "disabled in capability registry",
+                }));
+            } else {
+                let model: Option<String> = $model
+                    .filter(|m: &String| !m.trim().is_empty())
+                    .or_else(|| cap.and_then(|c| c.model.clone()));
+                let context = cap.and_then(|c| c.max_context_tokens);
+                let mut efforts: Vec<String> = cap
+                    .map(|c| {
+                        c.effort_levels
+                            .iter()
+                            .map(|e| raxor_workflow::rsi::normalize_effort(Some(e)))
+                            .filter(|e| e != "unknown")
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                efforts.sort();
+                efforts.dedup();
+                if let Some(d) = cap.and_then(|c| c.default_effort.clone()) {
+                    let d = raxor_workflow::rsi::normalize_effort(Some(&d));
+                    efforts.retain(|e| e != &d);
+                    efforts.insert(0, d);
+                }
+                if efforts.is_empty() {
+                    efforts.push("unknown".into());
+                }
+                for effort in efforts {
+                    let target = AssignmentTarget::new(
+                        transport,
+                        &provider,
+                        model.clone(),
+                        Some(&effort),
+                        context,
+                    );
+                    let key = target.key();
+                    let entry = json!({
+                        "assignment_key": key,
+                        "assignment": target,
+                        "transport": transport,
+                        "provider_id": provider,
+                        "agent_id": provider,
+                        "provider_kind": if transport == "acp" { "acp" } else { "llm" },
+                        "model": model,
+                        "effort": effort,
+                        "effort_levels": cap.map(|c| c.effort_levels.clone()).unwrap_or_default(),
+                        "context_tokens": context,
+                        "max_context_tokens": context,
+                        "max_output_tokens": cap.and_then(|c| c.max_output_tokens),
+                        "modalities": cap.map(|c| c.modalities.clone()).unwrap_or_else(|| vec!["text_to_text".into()]),
+                        "operations": cap.map(|c| c.operations.clone()).unwrap_or_default(),
+                        "languages": cap.map(|c| c.languages.clone()).unwrap_or_default(),
+                        "throughput_tok_s": cap.and_then(|c| c.throughput_tok_s),
+                        "quality_tier": cap.map(|c| c.quality_tier.clone()),
+                        "latency_tier": cap.map(|c| c.latency_tier.clone()),
+                        "local_only": cap.map(|c| c.local_only).unwrap_or(transport == "local"),
+                        "profile_id": $profile_id,
+                        "source": $source,
+                        "installed": true,
+                        "enabled": true,
+                        "health": $health,
+                        "health_reason": $reason,
+                        "quota_cooled": false,
+                        "assignable": true,
+                        "available": true,
+                    });
+                    match assignable
+                        .iter_mut()
+                        .find(|e| e["assignment_key"] == entry["assignment_key"])
+                    {
+                        Some(existing) => {
+                            // Prefer the more specific source.
+                            let rank = |src: &Value| match src.as_str() {
+                                Some("profile") | Some("llm_profile") => 2,
+                                Some("registered_agent") => 1,
+                                _ => 0,
+                            };
+                            if rank(&entry["source"]) > rank(&existing["source"]) {
+                                *existing = entry;
+                            }
+                        }
+                        None => assignable.push(entry),
+                    }
+                }
+            }
+        }};
     }
-    // Available ACP presets not in the capability registry
-    // (measured CLI presence; limits unknown, not invented).
-    for id in &available {
-        if !out.iter().any(|p| p["provider_id"] == id.as_str()) {
-            out.push(json!({
-                "provider_id": id, "provider_kind": "acp",
-                "model": Value::Null, "modalities": ["text_to_text"],
-                "enabled": true, "available": true,
-                "quota_cooled": cooled.contains(id),
-                "source": "discovered_acp",
-            }));
+
+    // 1. Assignable presets (installed+selected+healthy).
+    let mut assignable_acp_agents: Vec<String> = Vec::new();
+    for entry in &catalog {
+        if entry["assignable"] == json!(true) {
+            let id = entry["id"].as_str().unwrap_or_default().to_string();
+            assignable_acp_agents.push(id.clone());
+            push_target!(
+                "acp",
+                id,
+                None::<String>,
+                "discovered_acp",
+                entry["health"].as_str().unwrap_or("cli_installed"),
+                entry["health_reason"].as_str().unwrap_or_default(),
+                Value::Null
+            );
         }
     }
-    // Registered ACP agents not in the registry yet.
+    // 2. Registered agents.
     if let Ok(rows) = fetch_all(
         &st.pool,
-        "SELECT id, name, command, enabled, endpoint_ref FROM agents ORDER BY id",
+        "SELECT id, name, transport, command, enabled, endpoint_ref FROM agents ORDER BY id",
         &[],
     )
     .await
     {
         for row in rows {
-            let id = row["id"].as_str().unwrap_or_default();
-            if id.is_empty() || out.iter().any(|p| p["provider_id"] == id) {
+            let id = row["id"].as_str().unwrap_or_default().to_string();
+            if id.is_empty() || crate::acp_proxy::PRESETS.iter().any(|(p, _, _)| *p == id) {
                 continue;
             }
-            out.push(json!({
-                "provider_id": id, "provider_kind": "acp", "model": Value::Null,
-                "name": row["name"], "command": row["command"],
-                "remote_endpoint": row["endpoint_ref"],
-                "modalities": ["text_to_text"], "enabled": row["enabled"].as_i64() != Some(0),
-                "available": available.iter().any(|a| a == id),
-                "quota_cooled": cooled.iter().any(|c| c == id),
-                "source": "registered_agent",
-            }));
+            let enabled = row["enabled"].as_i64() != Some(0);
+            let command = row["command"].as_str().unwrap_or_default();
+            let installed = !command.is_empty() && crate::acp_proxy::command_on_path(command);
+            let remote = row["endpoint_ref"].as_str().filter(|s| !s.is_empty());
+            let selected = crate::acp_proxy::agent_selected(&id);
+            if enabled && installed && selected {
+                assignable_acp_agents.push(id.clone());
+                push_target!(
+                    "acp",
+                    id,
+                    None::<String>,
+                    "registered_agent",
+                    "cli_installed",
+                    "command executable on PATH",
+                    Value::Null
+                );
+            } else {
+                unavailable.push(json!({
+                    "provider_id": id, "transport": "acp",
+                    "name": row["name"], "source": "registered_agent",
+                    "installed": installed, "enabled": enabled,
+                    "selected": selected, "assignable": false,
+                    "health": if !enabled { "disabled" }
+                              else if remote.is_some() && !installed {
+                                  "remote_configured_unprobed"
+                              } else if !selected { "not_selected" }
+                              else { "cli_missing" },
+                    "health_reason": if !enabled { "agent disabled" }
+                        else if remote.is_some() && !installed {
+                            "remote endpoint configured but not health-probed; not assignable"
+                        } else if !selected { "not selected for proxy" }
+                        else { "command not installed; not assignable" },
+                }));
+            }
         }
     }
-    // Local models from configured LLM profiles (discovery of
-    // record; live upstream /v1/models stays the proxy's job).
+    // 3. Profiles: ACP (agent assignable) + local LLM.
     if let Ok(rows) = fetch_all(
         &st.pool,
-        "SELECT id, executor_kind, agent_id, llm_model FROM profiles \
+        "SELECT id, executor_kind, agent_id, model_id, llm_model, llm_base_url \
+         FROM profiles \
          WHERE revision = (SELECT MAX(revision) FROM profiles p2 WHERE p2.id = profiles.id) \
          AND status = 'active' ORDER BY id",
         &[],
@@ -1925,25 +2099,172 @@ pub async fn discovered_providers(st: &AppState, policy: &RoutingPolicy) -> Valu
     .await
     {
         for row in rows {
-            out.push(json!({
-                "provider_id": row["agent_id"].as_str().unwrap_or_else(|| row["id"].as_str().unwrap_or("")),
-                "profile_id": row["id"], "provider_kind": row["executor_kind"],
-                "model": row["llm_model"],
-                "available": true, "enabled": true,
-                "source": "profile",
+            let profile_id = row["id"].as_str().unwrap_or_default().to_string();
+            match row["executor_kind"].as_str() {
+                Some("llm") => {
+                    let base = row["llm_base_url"].as_str().filter(|s| !s.is_empty());
+                    let model = row["llm_model"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if base.is_some() && model.is_some() {
+                        let agent = row["agent_id"].as_str().unwrap_or_default();
+                        let provider = if agent.is_empty() || agent == "local_llm" {
+                            "local".to_string()
+                        } else {
+                            agent.to_string()
+                        };
+                        push_target!(
+                            "local",
+                            provider,
+                            model,
+                            "llm_profile",
+                            "configured_unprobed",
+                            "local LLM profile configured (base URL + model); not live-probed",
+                            json!(profile_id)
+                        );
+                    } else {
+                        unavailable.push(json!({
+                            "provider_id": profile_id, "transport": "local",
+                            "source": "llm_profile", "assignable": false,
+                            "health": "not_configured",
+                            "health_reason": "LLM profile missing base URL or model; not assignable",
+                        }));
+                    }
+                }
+                Some("workflow") => {}
+                _ => {
+                    let agent = row["agent_id"].as_str().unwrap_or_default().to_string();
+                    if assignable_acp_agents.contains(&agent) {
+                        push_target!(
+                            "acp",
+                            agent,
+                            row["model_id"].as_str().map(str::to_string),
+                            "profile",
+                            "cli_installed",
+                            "active ACP profile; agent installed+enabled+healthy",
+                            json!(profile_id)
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // 4. Explicitly configured local proxy upstream.
+    let proxy_configured = std::env::var("RAXOR_LLM_PROXY_URL")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+        || std::env::var("RAXOR_LLM_PROXY_ROUTES")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+    if proxy_configured {
+        push_target!(
+            "local",
+            "local_llm".to_string(),
+            None::<String>,
+            "llm_proxy_upstream",
+            "configured_unprobed",
+            "local LLM proxy upstream configured; not live-probed",
+            Value::Null
+        );
+        push_target!(
+            "local",
+            "media_local".to_string(),
+            None::<String>,
+            "llm_proxy_upstream",
+            "configured_unprobed",
+            "local media models via configured proxy upstream; not live-probed",
+            Value::Null
+        );
+    }
+    // Capability declarations with no discovered target are
+    // annotations, not assignable providers.
+    for cap in &policy.capabilities {
+        if !assignable
+            .iter()
+            .any(|e| e["provider_id"] == cap.provider_id.as_str())
+        {
+            unavailable.push(json!({
+                "provider_id": cap.provider_id,
+                "transport": cap.transport(),
+                "model": cap.model,
+                "source": "capability_registry",
+                "installed": false, "enabled": cap.enabled,
+                "assignable": false,
+                "health": if cap.enabled { "not_discovered" } else { "disabled" },
+                "health_reason": "capability declaration only; no installed/enabled/healthy target discovered",
             }));
         }
     }
-    json!(out)
+    assignable.sort_by(|a, b| {
+        a["assignment_key"]
+            .as_str()
+            .cmp(&b["assignment_key"].as_str())
+    });
+    // Enrich catalog with assignment keys when assignable.
+    let preset_catalog: Vec<Value> = catalog
+        .into_iter()
+        .map(|mut entry| {
+            let id = entry["id"].as_str().unwrap_or_default().to_string();
+            let keys: Vec<Value> = assignable
+                .iter()
+                .filter(|e| e["provider_id"] == id.as_str() && e["transport"] == "acp")
+                .map(|e| e["assignment_key"].clone())
+                .collect();
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("assignment_keys".into(), json!(keys));
+                if let Some(cap) = cap_for("acp", &id) {
+                    obj.insert("model".into(), json!(cap.model));
+                    obj.insert("effort_levels".into(), json!(cap.effort_levels));
+                    obj.insert("context_tokens".into(), json!(cap.max_context_tokens));
+                }
+            }
+            entry
+        })
+        .collect();
+    json!({
+        "assignable": assignable,
+        "preset_catalog": preset_catalog,
+        "unavailable": unavailable,
+    })
+}
+
+/// Assignable targets only (back-compat name; previously this
+/// leaked catalog/capability entries such as kilo).
+pub async fn discovered_providers(st: &AppState, policy: &RoutingPolicy) -> Value {
+    discovery_payload(st, policy).await["assignable"].clone()
+}
+
+pub async fn assignable_targets(st: &AppState, policy: &RoutingPolicy) -> Vec<AssignmentTarget> {
+    discovery_payload(st, policy).await["assignable"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| {
+                    serde_json::from_value::<AssignmentTarget>(r["assignment"].clone()).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Assignment rows: seed taxonomy examples + every observed
-/// bucket, each resolved against policy/capabilities/evidence
-/// with its bucket metrics (latency/quality/cost/coverage).
+/// bucket, each resolved against policy + discovered
+/// assignable targets + evidence, with bucket metrics.
 pub async fn assignment_payload(st: &AppState, owner_id: &str) -> Value {
     let policy = load_routing_policy(st, Some(owner_id)).await;
     let metrics = all_metrics(&st.pool).await;
-    let available = crate::acp_proxy::available_acp_providers(st).await;
+    let discovery = discovery_payload(st, &policy).await;
+    let available: Vec<AssignmentTarget> = discovery["assignable"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| {
+                    serde_json::from_value::<AssignmentTarget>(r["assignment"].clone()).ok()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let now = now_unix();
     let mut dims_list = assignment_seed_dimensions();
     let mut seen: Vec<String> = dims_list.iter().map(|d| d.bucket_key()).collect();
@@ -1960,7 +2281,7 @@ pub async fn assignment_payload(st: &AppState, owner_id: &str) -> Value {
     let assignments: Vec<Value> = dims_list
         .iter()
         .map(|dims| {
-            let decision = resolve_route(dims, &policy, &available, &metrics, now);
+            let decision = resolve_route_assignments(dims, &policy, &available, &metrics, now);
             let bucket_metrics: Vec<TaskMetric> = metrics
                 .iter()
                 .filter(|m| m.effective_bucket_key() == decision.bucket_key)
@@ -1976,11 +2297,6 @@ pub async fn assignment_payload(st: &AppState, owner_id: &str) -> Value {
                         .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .cloned();
-            let model = policy
-                .capabilities
-                .iter()
-                .find(|c| Some(&c.provider_id) == decision.provider_id.as_ref())
-                .and_then(|c| c.model.clone());
             let mut spark: Vec<Value> = bucket_metrics
                 .iter()
                 .rev()
@@ -1989,14 +2305,38 @@ pub async fn assignment_payload(st: &AppState, owner_id: &str) -> Value {
                     json!({"duration_ms": m.duration_ms,
                     "quality": m.quality_score, "status": m.status,
                     "provider_id": m.provider_id,
+                    "assignment_key": m.effective_assignment_key(),
                     "observed_at_unix": m.observed_at_unix})
                 })
                 .collect();
             spark.reverse();
+            // Historical stats stay visible as evidence, but
+            // pinning is offered only for currently assignable
+            // targets (filter unavailable).
             let provider_stats: Vec<Value> = type_stats
                 .iter()
                 .filter(|s| s.bucket_key == decision.bucket_key)
-                .map(|s| json!(s))
+                .map(|s| {
+                    let mut v = json!(s);
+                    let assignable_now = available.iter().any(|t| {
+                        raxor_workflow::rsi::assignment_matches(
+                            &AssignmentTarget::parse(&s.assignment_key).unwrap_or_else(|| {
+                                AssignmentTarget::new(
+                                    &s.transport,
+                                    &s.provider_id,
+                                    s.model.clone(),
+                                    Some(&s.effort),
+                                    s.context_tokens,
+                                )
+                            }),
+                            t,
+                        )
+                    });
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("assignable".into(), json!(assignable_now));
+                    }
+                    v
+                })
                 .collect();
             let priority_fallback: Vec<Value> = type_stats
                 .iter()
@@ -2004,6 +2344,9 @@ pub async fn assignment_payload(st: &AppState, owner_id: &str) -> Value {
                 .map(|s| {
                     json!({"rank": s.priority_rank,
                     "provider_id": s.provider_id, "model": s.model,
+                    "transport": s.transport, "effort": s.effort,
+                    "context_tokens": s.context_tokens,
+                    "assignment_key": s.assignment_key,
                     "utility": s.utility, "pareto_optimal": s.pareto_optimal,
                     "confidence": s.confidence})
                 })
@@ -2016,13 +2359,18 @@ pub async fn assignment_payload(st: &AppState, owner_id: &str) -> Value {
                 "dimensions": decision.dimensions,
                 "target": decision.target,
                 "provider_id": decision.provider_id,
-                "model": model,
+                "assignment": decision.assignment,
+                "assignment_key": decision.assignment_key,
+                "model": decision.assignment.as_ref().and_then(|a| a.model.clone()),
+                "effort": decision.assignment.as_ref().map(|a| a.effort.clone()),
+                "context_tokens": decision.assignment.as_ref().and_then(|a| a.context_tokens),
                 "matched_rule": decision.matched_rule,
                 "rule_source": decision.rule_source,
                 "decided_by": decision.decided_by,
                 "reason": decision.reason,
                 "evidence": decision.evidence,
                 "eligible_providers": decision.eligible_providers,
+                "eligible_assignments": decision.eligible_assignments,
                 "excluded": decision.excluded,
                 "learned": decision.learned,
                 "confidence": best.as_ref().map(|b| b.confidence),
@@ -2039,17 +2387,33 @@ pub async fn assignment_payload(st: &AppState, owner_id: &str) -> Value {
                     "quota_used_by_unit": r.quota_used_by_unit,
                     "input_tokens": r.input_tokens, "output_tokens": r.output_tokens,
                     "providers": r.providers, "models": r.models,
+                    "assignments": r.assignments,
                 },
             })
         })
         .collect();
+    let available_acp: Vec<String> = {
+        let mut ids: Vec<String> = available
+            .iter()
+            .filter(|t| t.transport == "acp")
+            .map(|t| t.provider_id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    };
     json!({
         "schema": raxor_workflow::rsi::ROUTING_POLICY_SCHEMA,
         "taxonomy_schema": raxor_workflow::rsi::TAXONOMY_SCHEMA,
         "policy": policy,
         "assignments": assignments,
-        "discovered": discovered_providers(st, &policy).await,
-        "available_acp": available,
+        // Assignable only (installed+enabled+healthy).
+        "discovered": discovery["assignable"],
+        "assignable": discovery["assignable"],
+        // Separate catalog: presets not assignable until installed.
+        "preset_catalog": discovery["preset_catalog"],
+        "unavailable": discovery["unavailable"],
+        "available_acp": available_acp,
         "learned_overrides": learned_overrides(&metrics, now, policy.learned_half_life_days),
     })
 }
@@ -2115,19 +2479,21 @@ pub async fn resolve_routing(
             body["output_tokens"].as_u64(),
         )
     };
-    let available: Vec<String> = match body.get("available_acp") {
-        Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
-        None => crate::acp_proxy::available_acp_providers(&st).await,
-    };
     let metrics = all_metrics(&st.pool).await;
-    Ok(Json(json!(resolve_route(
-        &dims,
-        &policy,
-        &available,
-        &metrics,
-        now_unix()
-    )))
-    .into_response())
+    // Default: discovered assignable targets only (catalog
+    // presets such as an uninstalled kilo can never resolve).
+    // An explicit available_acp list is a hypothetical dry-run.
+    let decision = match body.get("available_acp") {
+        Some(v) => {
+            let available: Vec<String> = serde_json::from_value(v.clone()).unwrap_or_default();
+            resolve_route(&dims, &policy, &available, &metrics, now_unix())
+        }
+        None => {
+            let available = assignable_targets(&st, &policy).await;
+            resolve_route_assignments(&dims, &policy, &available, &metrics, now_unix())
+        }
+    };
+    Ok(Json(json!(decision)).into_response())
 }
 
 /// POST /api/v1/routing-policy/actions — assignment-table edits:
@@ -2169,7 +2535,48 @@ pub async fn routing_policy_action(
                     "local-only modality cannot be pinned to ACP",
                 ));
             }
-            let provider = body["provider_id"].as_str().unwrap_or("local").to_string();
+            // Resolve the requested assignment at full
+            // granularity and validate it against discovered
+            // assignable targets: pinning a catalog-only or
+            // otherwise unavailable provider (e.g. kilo when
+            // only opencode+copilot are installed) is rejected,
+            // never stored as a silent dead pin.
+            let requested: AssignmentTarget = if let Some(key) = body["assignment_key"].as_str() {
+                AssignmentTarget::parse(key)
+                    .ok_or_else(|| err(StatusCode::BAD_REQUEST, "unparseable assignment_key"))?
+            } else if let Some(a) = body.get("assignment") {
+                serde_json::from_value(a.clone())
+                    .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid assignment: {e}")))?
+            } else {
+                AssignmentTarget::new(
+                    target,
+                    body["provider_id"].as_str().unwrap_or("local"),
+                    body["model"].as_str().map(str::to_string),
+                    body["effort"].as_str(),
+                    body["context_tokens"].as_u64(),
+                )
+            };
+            if requested.transport != target {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "assignment transport must match target",
+                ));
+            }
+            let available = assignable_targets(&st, &policy).await;
+            let Some(chosen) = available
+                .iter()
+                .find(|t| raxor_workflow::rsi::assignment_matches(&requested, t))
+                .cloned()
+            else {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "assignment {} is not assignable: not discovered installed+enabled+healthy (catalog-only presets become assignable only once installed)",
+                        requested.key()
+                    ),
+                ));
+            };
+            let provider = chosen.provider_id.clone();
             let id = format!("pin:{}", dims.bucket_key());
             policy.rules.retain(|r| r.id != id);
             policy.rules.push(RoutingRule {
@@ -2187,6 +2594,7 @@ pub async fn routing_policy_action(
                 latency_tier: Some(dims.latency_tier.clone()),
                 target: target.into(),
                 preferred_providers: vec![provider],
+                preferred_assignments: vec![chosen],
                 note: Some("owner-pinned assignment".into()),
             });
         }
@@ -2218,6 +2626,9 @@ pub async fn routing_policy_action(
         }
         "disable_provider" | "enable_provider" => {
             let id = body["provider_id"].as_str().unwrap_or_default();
+            if id.is_empty() {
+                return Err(err(StatusCode::BAD_REQUEST, "provider_id required"));
+            }
             let mut found = false;
             for c in &mut policy.capabilities {
                 if c.provider_id == id {
@@ -2226,10 +2637,29 @@ pub async fn routing_policy_action(
                 }
             }
             if !found {
-                return Err(err(
-                    StatusCode::NOT_FOUND,
-                    format!("provider {id} not in capability registry"),
-                ));
+                // Discovered target with no registry row yet:
+                // record the disable so discovery filters it.
+                let is_acp = crate::acp_proxy::PRESETS.iter().any(|(p, _, _)| *p == id)
+                    || body["transport"].as_str() == Some("acp");
+                policy
+                    .capabilities
+                    .push(raxor_workflow::rsi::ProviderCapability {
+                        provider_id: id.into(),
+                        provider_kind: if is_acp { "acp" } else { "llm" }.into(),
+                        model: None,
+                        effort_levels: vec![],
+                        default_effort: None,
+                        modalities: vec!["text_to_text".into()],
+                        operations: vec![],
+                        languages: vec![],
+                        max_context_tokens: None,
+                        max_output_tokens: None,
+                        throughput_tok_s: None,
+                        quality_tier: "critical".into(),
+                        latency_tier: "standard".into(),
+                        local_only: !is_acp,
+                        enabled: action == "enable_provider",
+                    });
             }
         }
         "reset_learned" => {
@@ -2244,6 +2674,7 @@ pub async fn routing_policy_action(
                 .push(raxor_workflow::rsi::LearnedReset {
                     bucket_key: key.into(),
                     provider_id: body["provider_id"].as_str().map(str::to_string),
+                    assignment_key: body["assignment_key"].as_str().map(str::to_string),
                     reset_at_unix: now_unix(),
                 });
         }
@@ -2261,17 +2692,34 @@ pub async fn routing_policy_action(
 }
 
 /// Routing decision for live paths (chat Auto / workflow auto /
-/// delegate tool): policy + capabilities + decayed evidence.
+/// delegate tool): discovered assignable targets only, with
+/// ACP targets additionally intersected with the caller's
+/// usable agent ids (chat/workflow pass agents that have an
+/// active profile; delegate passes all available ACP).
+/// Catalog-only/unavailable providers can never be chosen.
+async fn live_decision(
+    st: &AppState,
+    dims: &TaskDimensions,
+    available_acp: &[String],
+) -> RouteDecision {
+    let policy = load_routing_policy(st, None).await;
+    let metrics = all_metrics(&st.pool).await;
+    let available: Vec<AssignmentTarget> = assignable_targets(st, &policy)
+        .await
+        .into_iter()
+        .filter(|t| t.transport != "acp" || available_acp.iter().any(|a| a == &t.provider_id))
+        .collect();
+    resolve_route_assignments(dims, &policy, &available, &metrics, now_unix())
+}
+
 pub async fn routing_decision(
     st: &AppState,
     text: &str,
     task_kind: Option<&str>,
     available_acp: &[String],
 ) -> RouteDecision {
-    let policy = load_routing_policy(st, None).await;
     let dims = classify_dimensions(text, task_kind, None, None);
-    let metrics = all_metrics(&st.pool).await;
-    resolve_route(&dims, &policy, available_acp, &metrics, now_unix())
+    live_decision(st, &dims, available_acp).await
 }
 
 pub async fn routing_decision_dims(
@@ -2279,9 +2727,7 @@ pub async fn routing_decision_dims(
     dims: &TaskDimensions,
     available_acp: &[String],
 ) -> RouteDecision {
-    let policy = load_routing_policy(st, None).await;
-    let metrics = all_metrics(&st.pool).await;
-    resolve_route(dims, &policy, available_acp, &metrics, now_unix())
+    live_decision(st, dims, available_acp).await
 }
 
 #[cfg(test)]

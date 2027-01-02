@@ -205,9 +205,16 @@ agent-task args; the routing decision + evidence is stored on
 the task row (`_raxor_route`) and flows into the leaf metric.
 
 Proxy discovery: `GET /acp/v1/agents` (run scope, proxy mode)
-lists preset + registered agents with selection, CLI health
-(installed/missing/disabled/remote), quota-cooldown state,
-delegate capabilities, and measured provider stats. Quota
+lists the preset catalog + registered agents with measured
+installed/enabled/health, quota-cooldown state, delegate
+capabilities, and measured assignment stats. Only
+`assignable` entries (installed + enabled + healthy) may be
+assigned/routed to; catalog-only presets are not assignable
+until installed. In particular npx-launched presets (kilo,
+claude/codex adapters) require the package itself (npx
+cache / global node_modules) or a direct binary — the npx
+launcher alone is not installation (regression: kilo shown
+assignable on an opencode+copilot-only host). Quota
 remaining/limit are provider-side: reported as null/unknown
 until a leaf metric actually observes them — never invented.
 
@@ -262,12 +269,13 @@ replace policy), `POST /api/v1/routing-policy/resolve`
 (`pin` exact bucket, `unpin`, `disable_rule`/`enable_rule`,
 `disable_provider`/`enable_provider`, `reset_learned`).
 The Ops card assignment table renders seed taxonomy rows +
-every observed bucket: assigned target/provider/model,
-matched rule/decided-by, evidence samples/confidence,
-latency/quality/cost, discovered ACP agents + local models
-(availability, quota-cooled, capability limits), and edits
-(pin via select or drag a provider/model row onto the
-assignment row, unpin, disable rule/provider, reset
+every observed bucket: assigned transport/agent/model/
+effort/context + assignment_key, matched rule/decided-by,
+evidence samples/confidence, latency/quality/cost, the
+assignable list (installed+enabled+healthy only) and the
+separate preset catalog (not assignable until installed),
+and edits (pin via select or drag an assignable row onto
+the assignment row, unpin, disable rule/provider, reset
 learned). Chat Auto, workflow `profile_id:"auto"` (declared
 `dimensions` arg wins over instruction-text estimate, since
 instructions are capped and transcripts live in workspace
@@ -284,7 +292,7 @@ user rating — plus named task-specific fields per operation
 citation coverage; TTS pace syllables/min + deviation, F0
 CV, timbre similarity, CER; ASR WER/CER; image readability;
 video QA; publish success; `extra` map for future fields).
-`task_type_stats` groups by (bucket, provider, model) with
+`task_type_stats` groups by (bucket, assignment_key) with
 decayed confidence, a transparent composite utility
 (0.50·quality + 0.20·success + 0.15·rating − 0.10·relative
 p95 − 0.05·relative cost − 0.05·retry), a Pareto-optimal
@@ -294,3 +302,42 @@ order (Pareto first, then utility, then confidence).
 Expanded assignment rows show the latency sparkline, the
 priority fallback chain, and the per-provider/model table.
 Unknown stays null/"—" at every layer.
+
+Assignment granularity (migration 0038): an assignment is
+not a provider id. The assignable unit is transport
+(`acp`|`local`) + agent/provider + model + reasoning-effort
+level + context window, keyed as
+`acp/copilot|model:copilot-cli|effort:high|ctx:128000` /
+`local/local|model:unsloth%2FQwen4|effort:unknown|ctx:32000`
+(unknown model/effort/context explicit, never guessed;
+effort is `unknown` unless the agent/profile/capability
+registry exposes levels). This `assignment_key` is carried
+by leaf metrics (`transport`/`effort`/`context_tokens`/
+`assignment_key` columns), rollup (`by_assignment`),
+provider/task-type stats, learned overrides and resets,
+routing rules (`preferred_assignments`; pins store the
+resolved discovered target), route decisions
+(`assignment`/`assignment_key`/`eligible_assignments`,
+exclusions keyed by assignment_key), `_raxor_route`, and
+the Ops UI. Discovery (`GET /api/v1/routing-policy`
+payload: `assignable`/`discovered` = assignable only,
+`preset_catalog` separate, `unavailable` with reasons)
+admits only measured installed+enabled+healthy targets:
+installed+selected ACP presets, enabled registered agents
+with installed command, active ACP profiles on assignable
+agents, active local LLM profiles (base URL+model,
+health `configured_unprobed`), and an explicitly configured
+local proxy upstream (`local_llm`/`media_local`).
+Capability-registry rows only annotate discovered targets
+(model/effort levels/context/limits); a declaration alone
+is never assignable, and quota-cooled or
+capability-disabled targets are filtered. Routing (chat
+Auto, workflow auto, delegate, assignment table) selects
+only from the assignable set; a pinned/learned assignment
+that is no longer assignable resolves to fallback with the
+reason, never a silent substitution (an explicit owner pin
+may override capability context/quality limits with the
+warning recorded, but never availability or local-only).
+Pinning an unavailable/catalog-only assignment via the API
+is rejected. Historical stats for unavailable targets stay
+visible as evidence in the UI but offer no pin/drag.

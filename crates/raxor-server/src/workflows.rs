@@ -6630,17 +6630,28 @@ async fn execute_agent_task(
         if args.delegate_target.as_deref() == Some("local") {
             decision.target = "local".into();
             decision.provider_id = None;
+            decision.assignment = None;
+            decision.assignment_key = None;
             decision.reason = "delegate_target=local (explicit)".into();
         } else if args.delegate_target.as_deref() == Some("acp")
-            && decision.target != "acp"
+            && decision.provider_id.is_none()
             && !raxor_workflow::rsi::LOCAL_ONLY_KINDS.contains(&task_kind.as_str())
             && !acp_ids.is_empty()
         {
+            // Explicit ACP: first measured-available ACP profile
+            // agent (acp_ids is discovery-filtered, never catalog).
             decision.target = "acp".into();
             decision.provider_id = acp_ids.first().cloned();
+            decision.assignment = decision
+                .provider_id
+                .as_ref()
+                .map(|id| raxor_workflow::rsi::AssignmentTarget::new("acp", id, None, None, None));
+            decision.assignment_key = decision.assignment.as_ref().map(|a| a.key());
             decision.reason = "delegate_target=acp (explicit)".into();
         }
-        let chosen: Option<&Value> = if decision.target == "acp" {
+        // No assignable ACP assignment -> local profile fallback;
+        // an unavailable provider is never executed.
+        let chosen: Option<&Value> = if decision.target == "acp" && decision.provider_id.is_some() {
             acp_profiles
                 .iter()
                 .find(|p| p["agent_id"].as_str() == decision.provider_id.as_deref())
@@ -6686,6 +6697,10 @@ async fn execute_agent_task(
             "dimensions": decision.dimensions,
             "matched_rule": decision.matched_rule,
             "decided_by": decision.decided_by,
+            "assignment": decision.assignment,
+            "assignment_key": decision.assignment_key,
+            "eligible_assignments": decision.eligible_assignments,
+            "excluded": decision.excluded,
         });
         // Persist route evidence on the task row for the leaf
         // metric; failure here never blocks execution.
