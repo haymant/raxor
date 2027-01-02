@@ -3944,8 +3944,16 @@ async fn execute_handler(
                 .await
                 {
                     if let Some(owner_id) = run["owner_id"].as_str() {
+                        // Audit against ALL registered entries, not just
+                        // current: a published revision pins the handler
+                        // commit at publish time, and re-registering the
+                        // pack (new commit) must not make the pin
+                        // unfindable and launder observed effects into
+                        // the conservative external_non_idempotent
+                        // default (sole run 2027-01-02: pure resolve
+                        // contract-violation after pack update).
                         if let Ok(current) =
-                            crate::handler_registry::current_registered(st, owner_id).await
+                            crate::handler_registry::all_registered(st, owner_id).await
                         {
                             if let Some(h) = current
                                 .iter()
