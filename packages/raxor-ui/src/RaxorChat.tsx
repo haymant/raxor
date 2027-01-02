@@ -1091,19 +1091,46 @@ class ArtifactAttachmentAdapter {
  *  while a run streams (LI 2026-12-25 couldn't find how to queue —
  *  the old control was an icon-only button with a tooltip). Must
  *  render inside AssistantRuntimeProvider to read thread state. */
-function QueueAwareComposerInput({ workflow = false, llm = false }: {
+function QueueAwareComposerInput({ workflow = false, llm = false,
+  dispatchMode = "queue" }: {
   workflow?: boolean;
   llm?: boolean;
+  dispatchMode?: DispatchMode;
 }) {
   const isRunning = useAuiState((st: any) => !!st.thread?.isRunning);
   return (
     <ComposerPrimitive.Input
       className="rx-composer-input"
       dir="auto"
+      onKeyDown={(e: any) => {
+        // Enter must honour the selected mid-run dispatch mode.
+        // assistant-ui's default Enter submits to its queue while
+        // running, bypassing DispatchControls entirely — Parallel
+        // (owner 2027-01-02) showed a QUEUED chip instead of
+        // starting an independent run. Route Enter through the
+        // same dispatch-send button the click path uses.
+        // Shift+Enter = newline; IME composition and slash/@
+        // trigger selection keep their Enter.
+        if (!isRunning || dispatchMode === "queue") return;
+        if (e.key !== "Enter" || e.shiftKey
+            || e.nativeEvent?.isComposing) return;
+        const value = String(e.currentTarget?.value ?? "");
+        if (!value.trim() || value.trimStart().startsWith("/")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        document.querySelector<HTMLButtonElement>(
+          '[data-slot="dispatch-send"]')?.click();
+      }}
       placeholder={isRunning
-        ? llm
-          ? "Queue or Steer a follow-up… (Steer injects at next turn boundary)"
-          : "Queue a follow-up… (sends when run finishes)"
+        ? dispatchMode === "parallel"
+          ? "Parallel follow-up… (independent run now)"
+          : dispatchMode === "steer"
+            ? "Steer the running loop… (applies at next turn boundary)"
+            : dispatchMode === "auto"
+              ? "Follow-up… (coordinator guesses queue/steer/parallel)"
+              : llm
+                ? "Queue or Steer a follow-up… (Steer injects at next turn boundary)"
+                : "Queue a follow-up… (sends when run finishes)"
         : workflow
           ? "Send a prompt to run the workflow…"
           : llm
@@ -1284,19 +1311,13 @@ function SteerChipWatcher({ chips, onResolve }: {
  *  responsive container queries (LI 2026-12-30): nothing
  *  hidden is unreachable — context ring, dictation and the
  *  model pill live here when the composer is narrow. */
-function ComposerOverflow({ children }: { children: React.ReactNode }) {
+function ComposerOverflow({ children, mode, onChooseMode }: {
+  children: React.ReactNode;
+  mode: DispatchMode;
+  onChooseMode: (m: DispatchMode) => void;
+}) {
   const [open, setOpen] = useState(false);
-  const [mode, setMode] = useState<DispatchMode>(() => {
-    try {
-      const saved = localStorage.getItem("raxor-dispatch-mode");
-      return saved === "steer" || saved === "parallel" || saved === "auto"
-        ? saved : "queue";
-    } catch { return "queue"; }
-  });
-  const chooseMode = (m: DispatchMode) => {
-    setMode(m);
-    try { localStorage.setItem("raxor-dispatch-mode", m); } catch { /* noop */ }
-  };
+  const chooseMode = onChooseMode;
   return (
     <span className="rx-composer-overflow">
       <button type="button" className="rx-icon-btn"
@@ -1343,29 +1364,21 @@ export interface ParallelChip {
  *  run now), Auto (coordinator classifies — opt-in, a wrong
  *  guess is the user's risk, labelled on the chip). */
 function DispatchControls({ agent, conversationId, profileId, isLlm,
-  onChip, onParallel }: {
+  mode, onChooseMode, onChip, onParallel }: {
   agent: RaxorHttpAgent;
   conversationId: string;
   profileId?: string;
   isLlm: boolean;
+  mode: DispatchMode;
+  onChooseMode: (m: DispatchMode) => void;
   onChip: (chip: SteerChip) => void;
   onParallel: (chip: ParallelChip) => void;
 }) {
   const aui = useAui();
   const composerText = useAuiState((st: any) =>
     String(st.composer?.text ?? st.thread?.composer?.text ?? ""));
-  const [mode, setMode] = useState<DispatchMode>(() => {
-    try {
-      const saved = localStorage.getItem("raxor-dispatch-mode");
-      return saved === "steer" || saved === "parallel" || saved === "auto"
-        ? saved : "queue";
-    } catch { return "queue"; }
-  });
   const [menuOpen, setMenuOpen] = useState(false);
-  const choose = (m: DispatchMode) => {
-    setMode(m);
-    try { localStorage.setItem("raxor-dispatch-mode", m); } catch { /* noop */ }
-  };
+  const choose = onChooseMode;
   const text = composerText.trim();
   const clear = () => {
     try { (aui as any).thread.composer().setText(""); } catch { /* noop */ }
@@ -1734,6 +1747,20 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const composerRef = useRef<((text: string) => void) | null>(null);
   const [steerChips, setSteerChips] = useState<SteerChip[]>([]);
   const [parallelChips, setParallelChips] = useState<ParallelChip[]>([]);
+  // Single dispatch-mode state shared by the dropdown, overflow
+  // preselect and composer Enter handling (previously each kept
+  // its own localStorage-backed copy, so they could disagree).
+  const [dispatchMode, setDispatchMode] = useState<DispatchMode>(() => {
+    try {
+      const saved = localStorage.getItem("raxor-dispatch-mode");
+      return saved === "steer" || saved === "parallel" || saved === "auto"
+        ? saved : "queue";
+    } catch { return "queue"; }
+  });
+  const chooseDispatchMode = useCallback((m: DispatchMode) => {
+    setDispatchMode(m);
+    try { localStorage.setItem("raxor-dispatch-mode", m); } catch { /* noop */ }
+  }, []);
   const upsertSteerChip = useCallback((chip: SteerChip) => {
     setSteerChips((prev) => {
       const i = prev.findIndex((c) => c.id === chip.id);
@@ -1777,6 +1804,11 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
   const acp = mergeAcpState(ctx.acpSeed?.acp ?? ctx.acpSeed ?? {}, liveAcp ?? {});
   const selectedProfile = ctx.profiles.find((p) => p.id === ctx.profileId);
   const selectedIsLlm = isLlmProfile(selectedProfile);
+  // Steer/Parallel are direct-LLM only; a saved mode must not
+  // hijack Enter on an ACP/workflow profile (queue there).
+  const effectiveDispatchMode: DispatchMode = !selectedIsLlm
+    && (dispatchMode === "steer" || dispatchMode === "parallel")
+    ? "queue" : dispatchMode;
   // Profile explanation: why it exists — workflow/direct-LLM
   // profiles send somewhere other than an ACP agent, which is not
   // obvious from the composer. Shown as a brain-icon tooltip after
@@ -2385,7 +2417,7 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               i18n framework / full RTL layout for v1 (WAVES E8). */}
           <SlashParamsPreview templates={slashWorkflows} />
           <QueueAwareComposerInput workflow={!!ctx.workflowComposer}
-            llm={selectedIsLlm} />
+            llm={selectedIsLlm} dispatchMode={effectiveDispatchMode} />
           <div className="rx-composer-toolbar">
             <ComposerPrimitive.AddAttachment
               className="rx-icon-btn" aria-label="Attach file" title="Attach file (uploads to artifact lake)">
@@ -2465,7 +2497,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               className="rx-icon-btn" aria-label="Stop dictation" title="Stop dictation">
               <Square size={14} />
             </ComposerPrimitive.StopDictation>
-            <ComposerOverflow>
+            <ComposerOverflow mode={effectiveDispatchMode}
+              onChooseMode={chooseDispatchMode}>
               <span className="rx-overflow-row">
                 <span className="rx-overflow-label">Context</span>
                 <ContextRing
@@ -2503,6 +2536,8 @@ function Chat({ agent, ctx }: { agent: RaxorHttpAgent; ctx: ChatContext }) {
               <DispatchControls agent={agent}
                 conversationId={ctx.conversationId}
                 profileId={ctx.profileId} isLlm={selectedIsLlm}
+                mode={effectiveDispatchMode}
+                onChooseMode={chooseDispatchMode}
                 onChip={upsertSteerChip}
                 onParallel={(chip) =>
                   setParallelChips((prev) => [...prev, chip])} />

@@ -1345,3 +1345,50 @@ test("cancelled turn: static cancelled icon, no animated dots",
       .first()).toBeVisible({ timeout: 15_000 });
     await expect(page.locator(".rx-typing-dots")).toHaveCount(0);
   });
+
+test("parallel mode: Enter starts independent run, never queues",
+  async ({ page }) => {
+    // Owner 2027-01-02: Parallel selected, sent "hi" with Enter,
+    // got a QUEUED chip — Enter bypassed DispatchControls and
+    // submitted to assistant-ui's queue.
+    const created = await fetch(BASE + "/api/v1/profiles", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`,
+        "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "llm-parallel-enter-e2e", name: "Fake LLM parallel",
+        executor_kind: "llm", agent_id: "", llm_preset: "generic",
+        llm_base_url: providerBaseUrl, llm_model: MODEL,
+        approval_policy_id: "default",
+        llm_tools_json: { enabled: true, builtin: [], mcp_servers: [] },
+      }),
+    });
+    expect(created.ok, await created.clone().text()).toBeTruthy();
+    await page.addInitScript(() =>
+      localStorage.setItem("raxor-dispatch-mode", "parallel"));
+    await page.goto("/");
+    await expect(page.getByRole("dialog",
+      { name: "ACP service", exact: true })).toBeVisible();
+    await page.getByLabel("API key").fill(token);
+    await page.getByRole("button", { name: "Connect" }).click();
+    await expect(page.getByPlaceholder(/Send a message/)).toBeVisible();
+    const dlg = await openDialog(page, "ACP service");
+    await dlg.getByLabel("Profile", { exact: true })
+      .selectOption("llm-parallel-enter-e2e");
+    await page.getByRole("button",
+      { name: "Close ACP service", exact: true }).click();
+
+    // Main run stays busy ~3s (slow prefill); send "hi" by Enter.
+    await page.getByPlaceholder(/Send a message/)
+      .fill("slowprefilltest main run");
+    await page.getByRole("button", { name: "Send" }).click();
+    const input = page.getByPlaceholder(/Parallel follow-up/);
+    await expect(input).toBeVisible({ timeout: 10_000 });
+    await input.fill("hi");
+    await input.press("Enter");
+    const chip = page.locator('[data-slot="parallel-chip"]');
+    await expect(chip).toBeVisible({ timeout: 10_000 });
+    await expect(chip).toContainText("hi");
+    await expect(page.locator('[data-slot="queued-message"]'))
+      .toHaveCount(0);
+  });
