@@ -64,6 +64,45 @@ const COMMAND_KIND: &str = "workflow_dry_run_create";
 /// the reason instead of silently truncating the workspace.
 pub const MAX_SNAPSHOT_FILES: usize = 20_000;
 pub const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Snapshot caps, overridable for sole/local execution
+/// (`RAXOR_SNAPSHOT_MAX_FILES`, `RAXOR_SNAPSHOT_MAX_BYTES`);
+/// values only ever tighten or loosen within sane bounds and
+/// are recorded in the sandbox description.
+#[derive(Clone, Copy, Debug)]
+pub struct SnapshotCaps {
+    pub max_files: usize,
+    pub max_bytes: u64,
+}
+impl SnapshotCaps {
+    pub fn from_env() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let files = lookup("RAXOR_SNAPSHOT_MAX_FILES")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(MAX_SNAPSHOT_FILES)
+            .min(200_000);
+        let bytes = lookup("RAXOR_SNAPSHOT_MAX_BYTES")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(MAX_SNAPSHOT_BYTES)
+            .min(8 * 1024 * 1024 * 1024);
+        Self {
+            max_files: files,
+            max_bytes: bytes,
+        }
+    }
+}
+impl Default for SnapshotCaps {
+    fn default() -> Self {
+        Self {
+            max_files: MAX_SNAPSHOT_FILES,
+            max_bytes: MAX_SNAPSHOT_BYTES,
+        }
+    }
+}
 const MAX_PATCH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_HASH_BYTES_TOTAL: u64 = 256 * 1024 * 1024;
 const MAX_DIFF_LIST: usize = 500;
@@ -487,6 +526,7 @@ fn restore_mtime(_from: &FsPath, _to: &FsPath) {}
 struct CopyStats {
     files: usize,
     bytes: u64,
+    caps: SnapshotCaps,
     skipped_symlinks: Vec<String>,
     excluded_git_dirs: usize,
 }
@@ -552,16 +592,17 @@ fn copy_tree(
     if ft.is_file() {
         stats.files += 1;
         stats.bytes += meta.len();
-        if stats.files > MAX_SNAPSHOT_FILES {
+        if stats.files > stats.caps.max_files {
             return Err(format!(
-                "workspace snapshot exceeds {MAX_SNAPSHOT_FILES} files; \
-                 bind a smaller workspace or a subdirectory worktree"
+                "workspace snapshot exceeds {} files; \
+                 bind a smaller workspace or a subdirectory worktree",
+                stats.caps.max_files
             ));
         }
-        if stats.bytes > MAX_SNAPSHOT_BYTES {
+        if stats.bytes > stats.caps.max_bytes {
             return Err(format!(
                 "workspace snapshot exceeds {} bytes; bind a smaller workspace",
-                MAX_SNAPSHOT_BYTES
+                stats.caps.max_bytes
             ));
         }
         if let Some(parent) = dst.parent() {
@@ -711,6 +752,22 @@ fn prepare_sandbox(
     original_root: Option<&FsPath>,
     retain: bool,
 ) -> Result<PreparedSandbox, String> {
+    prepare_sandbox_with_caps(
+        lake_dir,
+        dry_run_id,
+        original_root,
+        retain,
+        SnapshotCaps::from_env(),
+    )
+}
+
+fn prepare_sandbox_with_caps(
+    lake_dir: &FsPath,
+    dry_run_id: &str,
+    original_root: Option<&FsPath>,
+    retain: bool,
+    caps: SnapshotCaps,
+) -> Result<PreparedSandbox, String> {
     let base = lake_dir.join("dry-runs").join(dry_run_id);
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).map_err(|e| format!("cannot create sandbox dir: {e}"))?;
@@ -728,8 +785,8 @@ fn prepare_sandbox(
         sandbox["cleanup_policy"] = json!(cleanup_policy);
         sandbox["retained"] = json!(retain);
         sandbox["caps"] = json!({
-            "max_files": MAX_SNAPSHOT_FILES,
-            "max_bytes": MAX_SNAPSHOT_BYTES,
+            "max_files": caps.max_files,
+            "max_bytes": caps.max_bytes,
         });
         let baseline = manifest(&workspace_root);
         sandbox["baseline_file_count"] = baseline["file_count"].clone();
@@ -758,7 +815,7 @@ fn prepare_sandbox(
     {
         if root.starts_with(&toplevel) {
             if let Some(head) = git_text(&toplevel, &["rev-parse", "HEAD"]) {
-                return prepare_git_sandbox(&base, &root, &toplevel, &head, finish);
+                return prepare_git_sandbox(&base, &root, &toplevel, &head, caps, finish);
             }
             // Unborn HEAD: fall through to a copy, recorded below.
         }
@@ -767,6 +824,7 @@ fn prepare_sandbox(
     let mut stats = CopyStats {
         files: 0,
         bytes: 0,
+        caps,
         skipped_symlinks: Vec::new(),
         excluded_git_dirs: 0,
     };
@@ -810,8 +868,41 @@ fn prepare_git_sandbox(
     root: &FsPath,
     toplevel: &FsPath,
     head: &str,
+    caps: SnapshotCaps,
     finish: impl FnOnce(Value, PathBuf) -> Result<PreparedSandbox, String>,
 ) -> Result<PreparedSandbox, String> {
+    // Size cap preflight for the tracked tree (the copy path
+    // caps as it copies; a git worktree would otherwise
+    // materialise an unbounded checkout before any check).
+    let rel_root_pre = root.strip_prefix(toplevel).unwrap_or(FsPath::new(""));
+    let mut ls_args: Vec<String> =
+        vec!["ls-tree".into(), "-r".into(), "-l".into(), head.to_string()];
+    if !rel_root_pre.as_os_str().is_empty() {
+        ls_args.push("--".into());
+        ls_args.push(rel_root_pre.to_string_lossy().to_string());
+    }
+    let ls_refs: Vec<&str> = ls_args.iter().map(|a| a.as_str()).collect();
+    let (_, ls_bytes, _) = git_output(toplevel, &ls_refs)?;
+    let (mut tracked_files, mut tracked_bytes) = (0usize, 0u64);
+    for line in String::from_utf8_lossy(&ls_bytes).lines() {
+        // "<mode> <type> <sha> <size>\t<path>" (size '-' for trees)
+        if let Some(meta) = line.split('\t').next() {
+            if let Some(size) = meta.split_whitespace().nth(3) {
+                if let Ok(n) = size.parse::<u64>() {
+                    tracked_files += 1;
+                    tracked_bytes = tracked_bytes.saturating_add(n);
+                }
+            }
+        }
+    }
+    if tracked_files > caps.max_files || tracked_bytes > caps.max_bytes {
+        return Err(format!(
+            "workspace snapshot exceeds caps ({tracked_files} tracked files / \
+             {tracked_bytes} bytes; caps {} files / {} bytes); \
+             bind a smaller workspace or a subdirectory worktree",
+            caps.max_files, caps.max_bytes
+        ));
+    }
     let branch = git_text(toplevel, &["branch", "--show-current"]);
     let (_, status_bytes, _) = git_output(
         toplevel,
@@ -886,9 +977,12 @@ fn prepare_git_sandbox(
         }
     }
     // Untracked files (ignored files are not copied; recorded).
+    // Untracked copies count against the same caps as the
+    // tracked tree, so the combined snapshot stays bounded.
     let mut stats = CopyStats {
-        files: 0,
-        bytes: 0,
+        files: tracked_files,
+        bytes: tracked_bytes,
+        caps,
         skipped_symlinks: Vec::new(),
         excluded_git_dirs: 0,
     };
@@ -2401,4 +2495,76 @@ pub async fn delete_dry_sandbox(
     }
     let row = owned_dry_run(&st, &owner_id, &id).await?;
     Ok(Json(dry_view(&st, &row).await).into_response())
+}
+
+#[cfg(test)]
+mod snapshot_cap_tests {
+    use super::*;
+
+    #[test]
+    fn caps_from_env_lookup() {
+        let caps = SnapshotCaps::from_lookup(|k| match k {
+            "RAXOR_SNAPSHOT_MAX_FILES" => Some("10".into()),
+            "RAXOR_SNAPSHOT_MAX_BYTES" => Some("1024".into()),
+            _ => None,
+        });
+        assert_eq!(caps.max_files, 10);
+        assert_eq!(caps.max_bytes, 1024);
+        let caps = SnapshotCaps::from_lookup(|_| None);
+        assert_eq!(caps.max_files, MAX_SNAPSHOT_FILES);
+        assert_eq!(caps.max_bytes, MAX_SNAPSHOT_BYTES);
+    }
+
+    #[test]
+    fn git_snapshot_size_cap_preflight() {
+        let dir = std::env::temp_dir().join(format!("raxor-snap-{}", new_id()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("big.bin"), vec![b'x'; 4096]).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["add", "-A"],
+            vec!["commit", "-m", "x"],
+        ] {
+            let out = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&ws)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@localhost")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@localhost")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        }
+        let lake = dir.join("lake");
+        let err = prepare_sandbox_with_caps(
+            &lake,
+            "cap-test",
+            Some(&ws),
+            false,
+            SnapshotCaps {
+                max_files: 100,
+                max_bytes: 1024,
+            },
+        )
+        .err()
+        .expect("oversized git workspace must fail the snapshot cap");
+        assert!(err.contains("snapshot exceeds caps"), "{err}");
+        // Within caps it prepares.
+        let ok = prepare_sandbox_with_caps(
+            &lake,
+            "cap-ok",
+            Some(&ws),
+            false,
+            SnapshotCaps {
+                max_files: 100,
+                max_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.sandbox_json["kind"], json!("git_worktree"));
+        assert_eq!(ok.sandbox_json["caps"]["max_bytes"], json!(1024 * 1024));
+        cleanup_sandbox(&ok.sandbox_json);
+    }
 }

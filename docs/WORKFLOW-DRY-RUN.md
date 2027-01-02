@@ -103,6 +103,12 @@ Sandboxes live under `<lake_dir>/dry-runs/<dry_run_id>/`.
   subdirectory maps to the corresponding sandbox subdirectory.
   File mtimes are restored from the original so time-ordered
   builtins (e.g. `builtin.latest_file`) see the same ordering.
+- **Snapshot caps** apply to git and non-git workspaces alike
+  (tracked-tree size is preflighted via `git ls-tree` before any
+  worktree is created; untracked copies count against the same
+  caps): default 20,000 files / 512 MiB, overridable with
+  `RAXOR_SNAPSHOT_MAX_FILES` / `RAXOR_SNAPSHOT_MAX_BYTES` and
+  recorded in the sandbox description. Over-cap fails visibly.
 - **Non-git workspace**: capped recursive copy (20,000 files /
   512 MiB; over-cap fails visibly). `.git` directories are
   excluded and recorded; symlinks are recreated only when their

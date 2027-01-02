@@ -32,6 +32,29 @@ handler repo at `$RAXOR_LAKE_DIR/handlers-repo`:
   archived, and `confirm` does not apply to it (activation is via
   explicit commit/merge, below).
 
+## Configured repos (fresh-lake sole execution)
+
+`RAXOR_HANDLER_REPOS` (comma/newline/semicolon separated local
+paths, `file://` URLs, or remote git URLs) auto-registers
+handler repos as system-owned at startup and syncs local
+changes on each restart — a fresh lake needs no manual copy or
+UI step:
+
+```bash
+export RAXOR_HANDLER_REPOS=/path/to/handlers-repo,file:///path/to/other
+# optional, explicit only: activate without pending review
+export RAXOR_AUTO_CONFIRM_HANDLERS=1
+raxor-server --proxy --port 8787
+```
+
+Without `RAXOR_AUTO_CONFIRM_HANDLERS=1`, discovery parks
+`pending_review` exactly like a UI/API registration; with it,
+confirm pins the commit and per-handler source hashes.
+Local/`file://` clone+sync involve no network. The same pack
+can be registered declaratively with
+`raxor setup --handlers /path/to/repo` (also discovers the
+pack's `workflows/`, `presets/`, `app/`; docs/DISTRIBUTION.md).
+
 ## Repo layout
 
 ```
@@ -77,7 +100,30 @@ output_schema = '''
 network = false
 workspace = "none"                 # none | read | write
 env = ["MY_FLAG"]                  # env names copied from server env
+secret_env = ["RAXOR_KEY=env:RAXOR_PROXY_KEY"]  # secret refs, see below
 ```
+
+Handler subprocess environment: cleared, then (a) the
+non-secret endpoint allowlist when present in the server env
+(`MEDIA_BASE_URL`, `RAXOR_MEDIA_BASE_URL`,
+`RAXOR_PROXY_BASE_URL`, `UNSLOTH_BASE_URL`, `LLM_BASE_URL`),
+(b) declared `permissions.env` names copied when present, and
+(c) `permissions.secret_env` refs (`NAME` or
+`NAME=env:SERVER_NAME`) resolved from the server environment at
+execution only. Secret values are never stored in the registry,
+logged, or returned: handler stdout/stderr is redacted for them,
+and a missing ref fails closed naming the variable only. Dry
+runs receive none of it. **Credential separation:** the upstream
+(Unsloth) token and RAXOR admin/bootstrap credentials are denied
+even if declared (`UNSLOTH_TOKEN`, `RAXOR_LLM_PROXY_KEY*`,
+`RAXOR_ADMIN_API_KEY`, `RAXOR_API_KEYS`, `ACP_TUNNEL_TOKEN`) —
+handlers that call the proxy get the RAXOR proxy key via an
+explicit ref (e.g. `RAXOR_KEY=env:RAXOR_PROXY_KEY`, or
+`UNSLOTH_API_KEY` set to the RAXOR key), never the Unsloth token.
+Media handlers may declare `timeout_ms` up to the 600000
+(600s) cap. A publish handler/transition receiving
+`publish: false` is a no-op and never parks on the approval
+gate; `publish: true` gates as usual.
 
 Parsed by a TOML-subset parser (comments, sections, basic/literal
 and multiline strings, integers, booleans, string arrays — no new

@@ -52,6 +52,7 @@ pub enum Kind {
     Handler,
     Mcp,
     Workflow,
+    Preset,
 }
 impl Kind {
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -60,8 +61,9 @@ impl Kind {
             "handler" | "handlers" | "tool" | "tools" => Ok(Kind::Handler),
             "mcp" | "mcp-app" | "mcp-apps" | "mcp_app" | "mcp_apps" => Ok(Kind::Mcp),
             "workflow" | "workflows" => Ok(Kind::Workflow),
+            "preset" | "presets" => Ok(Kind::Preset),
             other => Err(format!(
-                "unknown kind {other:?} (expected skill|handler|mcp|workflow)"
+                "unknown kind {other:?} (expected skill|handler|mcp|workflow|preset)"
             )),
         }
     }
@@ -71,6 +73,7 @@ impl Kind {
             Kind::Handler => "handler",
             Kind::Mcp => "mcp",
             Kind::Workflow => "workflow",
+            Kind::Preset => "preset",
         }
     }
 }
@@ -89,6 +92,11 @@ pub struct SourceSpec {
     pub trust: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Synthesised handler-pack companion spec (workflows /
+    /// presets / app discovered alongside handlers): empty
+    /// discovery is fine, not an error. Never serialised.
+    #[serde(skip)]
+    pub optional: bool,
 }
 fn default_trust() -> String {
     "review".into()
@@ -116,6 +124,12 @@ impl SourceSpec {
     }
     fn trusted(&self) -> bool {
         self.trust == "trusted"
+    }
+    /// Local path / `file://` sources canonicalise to an
+    /// absolute path so clone/sync need no network and no cwd.
+    fn normalized(mut self) -> Self {
+        self.url = handler_registry::normalize_git_source(&self.url);
+        self
     }
 }
 fn is_sha(s: &str) -> bool {
@@ -220,7 +234,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// (indentation maps, `- ` lists, scalars, quoted strings,
 /// comments — no anchors/flow style). Schema:
 /// `{version?, sources: [{kind,url,ref?,path?,trust?,name?}]}`
-/// plus shorthand `{skills|handlers|mcp|workflows: [url|{url,…}]}`.
+/// plus shorthand `{skills|handlers|mcp|workflows|presets: [url|{url,…}]}`.
+/// Sources may be remote git URLs, local paths, or `file://` URLs.
 pub fn parse_setup_config(text: &str) -> Result<Vec<SourceSpec>, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -235,9 +250,9 @@ pub fn parse_setup_config(text: &str) -> Result<Vec<SourceSpec>, String> {
 }
 
 fn normalize_config(v: &Value) -> Result<Vec<SourceSpec>, String> {
-    let obj = v
-        .as_object()
-        .ok_or("config must be a mapping with `sources:` (or skills:/handlers:/mcp:/workflows:)")?;
+    let obj = v.as_object().ok_or(
+        "config must be a mapping with `sources:` (or skills:/handlers:/mcp:/workflows:/presets:)",
+    )?;
     let mut out: Vec<SourceSpec> = Vec::new();
     let mut push = |spec: SourceSpec| -> Result<(), String> {
         spec.validate()?;
@@ -261,6 +276,7 @@ fn normalize_config(v: &Value) -> Result<Vec<SourceSpec>, String> {
         ("mcp", Kind::Mcp),
         ("mcp_apps", Kind::Mcp),
         ("workflows", Kind::Workflow),
+        ("presets", Kind::Preset),
     ] {
         if let Some(list) = obj.get(key) {
             let arr = list
@@ -287,14 +303,16 @@ fn spec_from_value(v: &Value, kind_hint: Option<Kind>) -> Result<SourceSpec, Str
             path: None,
             trust: default_trust(),
             name: None,
-        });
+            optional: false,
+        }
+        .normalized());
     }
     let o = v
         .as_object()
         .ok_or("source must be a URL string or a mapping")?;
     let kind = match o.get("kind").and_then(Value::as_str) {
         Some(k) => Kind::parse(k)?,
-        None => kind_hint.ok_or("source.kind is required (skill|handler|mcp|workflow)")?,
+        None => kind_hint.ok_or("source.kind is required (skill|handler|mcp|workflow|preset)")?,
     };
     let url = o
         .get("url")
@@ -319,7 +337,9 @@ fn spec_from_value(v: &Value, kind_hint: Option<Kind>) -> Result<SourceSpec, Str
         path: opt_str(&["path", "subdir"]),
         trust: opt_str(&["trust"]).unwrap_or_else(default_trust),
         name: opt_str(&["name"]),
-    })
+        optional: false,
+    }
+    .normalized())
 }
 
 /// Minimal YAML subset -> JSON value. Supports nested maps and
@@ -616,7 +636,8 @@ fn discover_workflows(root: &Path) -> Vec<Discovered> {
             Some("workflow.json" | "workflow.yaml" | "workflow.yml" | "workflow.petri")
         );
         if !(named
-            || (in_workflows_dir && matches!(ext.as_str(), "json" | "yaml" | "yml" | "petri")))
+            || (in_workflows_dir
+                && matches!(ext.as_str(), "json" | "yaml" | "yml" | "petri" | "dsl")))
         {
             continue;
         }
@@ -633,10 +654,73 @@ fn discover_workflows(root: &Path) -> Vec<Discovered> {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default()
         };
-        let (name, description) = if ext == "json" {
+        let (name, description) = if ext == "dsl" {
+            // `workflow <name> {` names the template.
+            let dsl_name = content
+                .lines()
+                .find_map(|l| {
+                    l.trim()
+                        .strip_prefix("workflow ")
+                        .and_then(|r| r.split_whitespace().next())
+                        .map(|n| n.trim_end_matches('{').to_string())
+                })
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| stem.clone());
+            (dsl_name, String::new())
+        } else if ext == "json" {
             let v: Value = serde_json::from_str(&content).unwrap_or(Value::Null);
             (
                 v["name"].as_str().unwrap_or(&stem).to_string(),
+                v["description"].as_str().unwrap_or("").to_string(),
+            )
+        } else {
+            (stem, String::new())
+        };
+        if name.is_empty() {
+            continue;
+        }
+        out.push(Discovered {
+            content_hash: sha256_hex(content.as_bytes()),
+            path: rel_path,
+            description,
+            detail: json!({"content": truncate_str(&content, MAX_CONTENT_BYTES),
+                           "ext": ext}),
+            name,
+        });
+    }
+    dedupe_discovered(out)
+}
+
+/// Handler-pack presets: `presets/*.{json,yaml,yml,toml}`
+/// (name from JSON `name`/`id`, else file stem).
+fn discover_presets(root: &Path) -> Vec<Discovered> {
+    let mut out = Vec::new();
+    for file in walk_files(root, 4) {
+        let rel_path = rel(root, &file);
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let in_presets = rel_path.starts_with("presets/") || rel_path.contains("/presets/");
+        if !in_presets || !matches!(ext.as_str(), "json" | "yaml" | "yml" | "toml") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let stem = file
+            .file_stem()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let (name, description) = if ext == "json" {
+            let v: Value = serde_json::from_str(&content).unwrap_or(Value::Null);
+            (
+                v["name"]
+                    .as_str()
+                    .or_else(|| v["id"].as_str())
+                    .unwrap_or(&stem)
+                    .to_string(),
                 v["description"].as_str().unwrap_or("").to_string(),
             )
         } else {
@@ -700,7 +784,8 @@ fn truncate_str(s: &str, max: usize) -> String {
 /// are not git repos are used in place with commit
 /// `working-tree` (skills/workflows/mcp only).
 async fn fetch_source(lake: &Path, spec: &SourceSpec) -> Result<(String, PathBuf), String> {
-    let local = Path::new(&spec.url);
+    let normalized = handler_registry::normalize_git_source(&spec.url);
+    let local = Path::new(&normalized);
     if local.is_dir() && !local.join(".git").exists() {
         return Ok(("working-tree".into(), local.to_path_buf()));
     }
@@ -816,6 +901,7 @@ async fn discover_source(
     let items = match spec.kind {
         Kind::Skill => discover_skills(&root),
         Kind::Workflow => discover_workflows(&root),
+        Kind::Preset => discover_presets(&root),
         Kind::Mcp => discover_mcp(&root),
         Kind::Handler => {
             if commit == "working-tree" {
@@ -845,7 +931,7 @@ async fn discover_source(
                 .collect()
         }
     };
-    if items.is_empty() {
+    if items.is_empty() && !spec.optional {
         return Err(format!(
             "no {} entries discovered in {} (path {:?})",
             spec.kind.as_str(),
@@ -897,11 +983,47 @@ fn entry_summary(e: &Entry) -> Value {
     })
 }
 
+/// Expand handler-pack sources: a handlers repo also carries
+/// `workflows/`, `presets/`, and an MCP `app/` — registering
+/// `--handlers <repo>` (local path, `file://`, or URL) discovers
+/// all of them in one setup, each pending_review/confirm-pinned
+/// like any other entry. Companions are optional (absent dirs
+/// are fine) and dedupe against explicit specs for the same repo.
+pub fn expand_handler_packs(specs: &[SourceSpec]) -> Vec<SourceSpec> {
+    let mut out: Vec<SourceSpec> = specs.iter().cloned().map(|s| s.normalized()).collect();
+    for spec in specs {
+        if spec.kind != Kind::Handler {
+            continue;
+        }
+        for kind in [Kind::Workflow, Kind::Preset, Kind::Mcp] {
+            let companion = SourceSpec {
+                kind,
+                url: handler_registry::normalize_git_source(&spec.url),
+                ref_: spec.ref_.clone(),
+                path: spec.path.clone(),
+                trust: spec.trust.clone(),
+                name: None,
+                optional: true,
+            };
+            if !out.iter().any(|s| {
+                s.kind == companion.kind
+                    && s.url == companion.url
+                    && s.ref_ == companion.ref_
+                    && s.path == companion.path
+            }) {
+                out.push(companion);
+            }
+        }
+    }
+    out
+}
+
 pub async fn plan_setup(state: &AppState, specs: &[SourceSpec]) -> Result<Plan, String> {
     let store = load_store(&state.cfg.lake_dir);
+    let expanded = expand_handler_packs(specs);
     let mut items: Vec<PlanItem> = Vec::new();
     let mut sources = Vec::new();
-    for spec in specs {
+    for spec in &expanded {
         spec.validate()?;
         let (commit, discovered) = discover_source(&state.cfg.lake_dir, spec).await?;
         sources.push(json!({
@@ -1011,7 +1133,8 @@ pub async fn apply_plan(
     let mut store = load_store(&lake);
     let now = now_rfc3339();
     let mut results = Vec::new();
-    for spec in specs {
+    let specs: Vec<SourceSpec> = specs.iter().cloned().map(|s| s.normalized()).collect();
+    for spec in &specs {
         let commit = plan
             .sources
             .iter()
@@ -1225,7 +1348,34 @@ async fn activate_delegate(
             ))
         }
         Kind::Handler => activate_handler_repo(state, owner_id, entry).await,
-        Kind::Skill | Kind::Workflow => {
+        Kind::Workflow if entry.detail["ext"].as_str() == Some("dsl") => {
+            // A DSL workflow in a handler pack becomes a real
+            // published template on confirm (revision-reuse by
+            // name), so `/r[name]` runs it after setup. Handler
+            // entries from the same pack must confirm first —
+            // publish validation pins against the current
+            // registry and fails honestly otherwise.
+            let path = materialise(state, entry)?;
+            let source = entry.detail["content"]
+                .as_str()
+                .ok_or("workflow entry has no stored DSL content")?;
+            let published = api_body(
+                crate::dsl_api::publish_dsl(
+                    State(state.clone()),
+                    identity(owner_id),
+                    Json(json!({"source": source, "publish": true})),
+                )
+                .await,
+            )
+            .await?;
+            Ok(format!(
+                "materialised {} and published template {} revision {}",
+                path.display(),
+                published["name"].as_str().unwrap_or(&entry.name),
+                published["revision"]["revision"].as_i64().unwrap_or(0)
+            ))
+        }
+        Kind::Skill | Kind::Workflow | Kind::Preset => {
             let path = materialise(state, entry)?;
             Ok(format!("materialised {}", path.display()))
         }
@@ -1257,7 +1407,7 @@ async fn deactivate_delegate(
             }
             archive_handler_repo(state, owner_id, entry).await
         }
-        Kind::Skill | Kind::Workflow => Ok("distribution entry disabled".into()),
+        Kind::Skill | Kind::Workflow | Kind::Preset => Ok("distribution entry disabled".into()),
     }
 }
 
@@ -1287,6 +1437,14 @@ fn materialise(state: &AppState, entry: &Entry) -> Result<PathBuf, String> {
             .join("skills")
             .join(&safe)
             .join("SKILL.md"),
+        Kind::Preset => {
+            let ext = entry.detail["ext"].as_str().unwrap_or("json");
+            state
+                .cfg
+                .lake_dir
+                .join("presets")
+                .join(format!("{safe}.{ext}"))
+        }
         _ => {
             let ext = entry.detail["ext"].as_str().unwrap_or("json");
             state
@@ -1621,13 +1779,21 @@ pub async fn sync_sources(
     let mut specs: Vec<SourceSpec> = store
         .sources
         .iter()
-        .filter(|r| kind.is_none_or(|k| r.kind == k))
+        .filter(|r| {
+            kind.is_none_or(|k| {
+                r.kind == k
+                    // Handler-pack companions sync via their
+                    // handler source record.
+                    || (r.kind == Kind::Handler
+                        && matches!(k, Kind::Workflow | Kind::Preset | Kind::Mcp))
+            })
+        })
         .filter(|r| {
             name.is_none_or(|n| {
                 store
                     .entries
                     .iter()
-                    .any(|e| e.kind == r.kind && e.name == n && e.source_url == r.url)
+                    .any(|e| e.name == n && e.source_url == r.url)
             })
         })
         .map(|r| SourceSpec {
@@ -1637,6 +1803,7 @@ pub async fn sync_sources(
             path: r.path.clone(),
             trust: r.trust.clone(),
             name: None,
+            optional: false,
         })
         .collect();
     specs.dedup_by(|a, b| {
@@ -1699,7 +1866,7 @@ fn specs_from_body(body: &Value) -> Result<Vec<SourceSpec>, String> {
         return normalize_config(cfg);
     }
     if body.get("sources").is_some()
-        || ["skills", "handlers", "mcp", "workflows"]
+        || ["skills", "handlers", "mcp", "workflows", "presets"]
             .iter()
             .any(|k| body.get(k).is_some())
     {
@@ -1793,9 +1960,14 @@ pub async fn sync_api(
 
 pub const CLI_HELP: &str = "\
 raxor setup [--config FILE | FILE] [--skills URL]... [--handlers URL]...
-            [--mcp URL]... [--workflows URL]... [--ref REF] [--path SUBDIR]
+            [--mcp URL]... [--workflows URL]... [--presets URL]...
+            [--ref REF] [--path SUBDIR]
             [--trust review|trusted] [--dry-run] [--confirm] [--json]
-  Register skills/handlers/MCP apps/workflows from git repos.
+  Register skills/handlers/MCP apps/workflows/presets from git
+  repos. URL may be a remote git URL, a local path
+  (/path/to/repo), or file:///path/to/repo (no network for
+  local repos). --handlers also discovers the pack's workflows/,
+  presets/, and app/ (MCP) alongside handlers/.
   Without --config/flags, ./raxor.yaml|raxor.yml|raxor.json is used.
   Default: apply, parking entries pending_review. --dry-run only
   previews (new/changed/conflict/unchanged/removed). --confirm
@@ -1809,7 +1981,7 @@ raxor registry sync [kind] [name] [--dry-run] [--confirm] [--json]
 raxor registry confirm|disable|remove <kind> <name>
 raxor registry resolve <kind> <name> keep|replace|rename [new_name]
 
-kind: skill | handler | mcp | workflow
+kind: skill | handler | mcp | workflow | preset
 Run setup/registry while the server is stopped (one instance per
 lake dir), or use the Distribution card in the UI while it runs.";
 
@@ -1989,6 +2161,7 @@ pub async fn run_cli(args: &[String], cfg: Config) -> anyhow::Result<i32> {
                     "--handlers",
                     "--mcp",
                     "--workflows",
+                    "--presets",
                     "--ref",
                     "--path",
                     "--trust",
@@ -2009,6 +2182,7 @@ pub async fn run_cli(args: &[String], cfg: Config) -> anyhow::Result<i32> {
                 ("--handlers", Kind::Handler),
                 ("--mcp", Kind::Mcp),
                 ("--workflows", Kind::Workflow),
+                ("--presets", Kind::Preset),
             ] {
                 for url in flags.all(flag) {
                     specs.push(SourceSpec {
@@ -2018,6 +2192,7 @@ pub async fn run_cli(args: &[String], cfg: Config) -> anyhow::Result<i32> {
                         path: flags.one("--path"),
                         trust: flags.one("--trust").unwrap_or_else(default_trust),
                         name: None,
+                        optional: false,
                     });
                 }
             }
@@ -2032,7 +2207,7 @@ pub async fn run_cli(args: &[String], cfg: Config) -> anyhow::Result<i32> {
             }
             if specs.is_empty() {
                 anyhow::bail!(
-                    "no sources: pass --config FILE, --skills/--handlers/--mcp/--workflows URL, \
+                    "no sources: pass --config FILE, --skills/--handlers/--mcp/--workflows/--presets URL-or-local-path, \
                      or create ./raxor.yaml\n\n{CLI_HELP}"
                 );
             }
@@ -2098,6 +2273,7 @@ pub async fn run_cli(args: &[String], cfg: Config) -> anyhow::Result<i32> {
                         path: flags.one("--path"),
                         trust: flags.one("--trust").unwrap_or_else(default_trust),
                         name: None,
+                        optional: false,
                     };
                     let specs = vec![spec];
                     let plan = plan_setup(&state, &specs)

@@ -15,6 +15,6 @@ describe("distribution helpers", () => {
     expect(shortHash("abcdef0123456789")).toBe("abcdef012345");
     expect(shortHash(undefined)).toBe("—");
     expect(DISTRIBUTION_KINDS).toEqual(
-      ["skill", "handler", "mcp", "workflow"]);
+      ["skill", "handler", "mcp", "workflow", "preset"]);
   });
 });

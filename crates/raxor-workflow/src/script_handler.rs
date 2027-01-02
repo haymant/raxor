@@ -111,6 +111,42 @@ pub struct HandlerPermissions {
     pub workspace: WorkspacePermission,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env: Vec<String>,
+    /// Secret env refs: `NAME` (same server var) or
+    /// `NAME=env:SERVER_NAME`. Resolved from the server
+    /// environment at execution only; values are never stored
+    /// in the registry, logged, or returned in handler output
+    /// (the executor redacts them). Missing refs fail closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_env: Vec<String>,
+}
+
+/// Parse one `secret_env` entry into (child name, server var).
+pub fn parse_secret_env_ref(entry: &str) -> Result<(String, String), String> {
+    let valid = |n: &str| {
+        !n.is_empty()
+            && n.len() <= 64
+            && n.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+            && n.chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    };
+    match entry.split_once('=') {
+        None if valid(entry) => Ok((entry.to_string(), entry.to_string())),
+        Some((name, rest)) => {
+            let server = rest.strip_prefix("env:").unwrap_or("");
+            if valid(name) && valid(server) {
+                Ok((name.to_string(), server.to_string()))
+            } else {
+                Err(format!(
+                    "secret_env entry {entry:?} must be NAME or NAME=env:SERVER_NAME"
+                ))
+            }
+        }
+        _ => Err(format!(
+            "secret_env entry {entry:?} must be NAME or NAME=env:SERVER_NAME"
+        )),
+    }
 }
 
 /// One validated `handler.toml` plus its derived identity.
@@ -724,7 +760,7 @@ const TOP_KEYS: &[&str] = &[
     "tags",
     "retryable_error_classes",
 ];
-const PERMISSION_KEYS: &[&str] = &["network", "workspace", "env"];
+const PERMISSION_KEYS: &[&str] = &["network", "workspace", "env", "secret_env"];
 
 /// Parse + validate one `handler.toml` at handler directory `dir`
 /// (repo-relative). Collects all errors; an invalid spec must fail
@@ -989,6 +1025,13 @@ pub fn parse_handler_toml(text: &str, dir: &str) -> Result<ScriptHandlerSpec, Ve
         }
     }
 
+    let secret_env = str_array(&mut errors, &perms_doc, "secret_env", 32);
+    for entry in &secret_env {
+        if let Err(e) = parse_secret_env_ref(entry) {
+            errors.push(format!("permissions.{e}"));
+        }
+    }
+
     if !errors.is_empty() {
         return Err(errors);
     }
@@ -1014,6 +1057,7 @@ pub fn parse_handler_toml(text: &str, dir: &str) -> Result<ScriptHandlerSpec, Ve
             network,
             workspace,
             env,
+            secret_env,
         },
     })
 }
@@ -1074,7 +1118,7 @@ pub fn render_handler_toml(
         )
     };
     format!(
-        "version = {}\nschema_version = 1\nlanguage = {}\nentry = {}\ndescription = {}\neffect_class = {}\nmutating = {}\ntags = {}\nretryable_error_classes = []\ninput_schema = {}\noutput_schema = {}\n\n[permissions]\nnetwork = {}\nworkspace = {}\nenv = {}\n",
+        "version = {}\nschema_version = 1\nlanguage = {}\nentry = {}\ndescription = {}\neffect_class = {}\nmutating = {}\ntags = {}\nretryable_error_classes = []\ninput_schema = {}\noutput_schema = {}\n\n[permissions]\nnetwork = {}\nworkspace = {}\nenv = {}\nsecret_env = {}\n",
         toml_basic_string(version),
         toml_basic_string(language.as_str()),
         toml_basic_string(language.entry_file()),
@@ -1087,6 +1131,7 @@ pub fn render_handler_toml(
         permissions.network,
         toml_basic_string(permissions.workspace.as_str()),
         array(&permissions.env),
+        array(&permissions.secret_env),
     )
 }
 
@@ -1350,6 +1395,7 @@ output_schema = """
 network = false
 workspace = "none"
 env = ["MY_FLAG"]
+secret_env = ["RAXOR_KEY=env:RAXOR_PROXY_KEY"]
 "#;
 
     #[test]
@@ -1377,6 +1423,15 @@ env = ["MY_FLAG"]
         assert_eq!(spec.entry, "main.py");
         assert_eq!(spec.timeout_ms, Some(5000));
         assert_eq!(spec.permissions.env, vec!["MY_FLAG"]);
+        assert_eq!(
+            spec.permissions.secret_env,
+            vec!["RAXOR_KEY=env:RAXOR_PROXY_KEY"]
+        );
+        assert_eq!(
+            parse_secret_env_ref("RAXOR_KEY=env:RAXOR_PROXY_KEY").unwrap(),
+            ("RAXOR_KEY".into(), "RAXOR_PROXY_KEY".into())
+        );
+        assert!(parse_secret_env_ref("X=literal").is_err());
         assert!(!spec.requires_approval());
         assert_eq!(spec.effective_timeout_ms(Some(1000)), 1000);
         assert_eq!(spec.effective_timeout_ms(None), 5000);
@@ -1417,6 +1472,7 @@ env = ["MY_FLAG"]
                 network: true,
                 workspace: WorkspacePermission::Read,
                 env: vec!["FOO".into()],
+                secret_env: vec!["RAXOR_KEY=env:RAXOR_PROXY_KEY".into()],
             },
         );
         let spec = parse_handler_toml(&text, "handlers/com.example/text/slugify").unwrap();
@@ -1424,6 +1480,22 @@ env = ["MY_FLAG"]
         assert_eq!(spec.entry, "main.ts");
         assert!(spec.permissions.network);
         assert_eq!(spec.permissions.workspace, WorkspacePermission::Read);
+        assert_eq!(
+            spec.permissions.secret_env,
+            vec!["RAXOR_KEY=env:RAXOR_PROXY_KEY"]
+        );
+    }
+
+    #[test]
+    fn media_timeout_cap_allows_600s() {
+        // Media handlers (TTS/ASR/render) may declare the full
+        // 600s cap; one millisecond over is rejected at parse.
+        let ok = SAMPLE.replace("timeout_ms = 5000", "timeout_ms = 600000");
+        let spec = parse_handler_toml(&ok, "handlers/com.example/text/word-count").unwrap();
+        assert_eq!(spec.effective_timeout_ms(None), 600_000);
+        assert_eq!(spec.effective_timeout_ms(Some(600_000)), 600_000);
+        let over = SAMPLE.replace("timeout_ms = 5000", "timeout_ms = 600001");
+        assert!(parse_handler_toml(&over, "handlers/com.example/text/word-count").is_err());
     }
 
     #[test]

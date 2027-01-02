@@ -123,6 +123,7 @@ fn write_handler(repo: &Path, name: &str, description: &str, source: &str) {
             network: true,
             workspace: WorkspacePermission::None,
             env: vec![],
+            secret_env: vec![],
         },
     );
     std::fs::write(dir.join("handler.toml"), toml).unwrap();

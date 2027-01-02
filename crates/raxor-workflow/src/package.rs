@@ -841,6 +841,7 @@ mod tests {
                 network,
                 workspace,
                 env: vec![],
+                secret_env: vec![],
             },
         );
         let spec = parse_handler_toml(&toml, "handlers/com.example/echo").unwrap();

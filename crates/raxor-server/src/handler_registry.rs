@@ -37,9 +37,9 @@ use axum::{
 };
 use raxor_core::{new_id, now_rfc3339};
 use raxor_workflow::script_handler::{
-    draft_handler_dir, handler_key_for_path, parse_handler_toml, parse_toml_subset,
-    render_handler_toml, source_hash, validate_against_schema, HandlerPermissions,
-    ScriptHandlerSpec, ScriptLanguage, WorkspacePermission, MAX_SOURCE_BYTES,
+    draft_handler_dir, handler_key_for_path, parse_handler_toml, parse_secret_env_ref,
+    parse_toml_subset, render_handler_toml, source_hash, validate_against_schema,
+    HandlerPermissions, ScriptHandlerSpec, ScriptLanguage, WorkspacePermission, MAX_SOURCE_BYTES,
 };
 use raxor_workflow::template::{
     handler_registry, EffectClass, HandlerPin, RegisteredHandler, TemplateDefinition,
@@ -168,6 +168,192 @@ pub fn validate_branch(branch: &str) -> Result<(), String> {
     } else {
         Err(format!("branch {branch:?} is invalid"))
     }
+}
+
+/// Normalize a git source for storage/clone/sync. Local paths
+/// (absolute, `./`, `../`, `~/`) and `file://` URLs become the
+/// canonical absolute path when they exist, so a later `sync`
+/// fetches from the same local repo with no network and no
+/// dependence on the server's cwd. Remote URLs pass through.
+pub fn normalize_git_source(source: &str) -> String {
+    let source = source.trim();
+    let local: Option<String> = if let Some(rest) = source.strip_prefix("file://") {
+        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+        Some(percent_decode(rest))
+    } else if source.starts_with('/')
+        || source.starts_with("./")
+        || source.starts_with("../")
+        || source == "~"
+        || source.starts_with("~/")
+    {
+        Some(source.to_string())
+    } else if !source.contains("://")
+        && !source.contains(':')
+        && std::path::Path::new(source).exists()
+    {
+        // Bare relative path that exists from the server cwd.
+        Some(source.to_string())
+    } else {
+        None
+    };
+    let Some(local) = local else {
+        return source.to_string();
+    };
+    let expanded = if let Some(rest) = local.strip_prefix("~/") {
+        std::env::var("HOME")
+            .map(|h| format!("{h}/{rest}"))
+            .unwrap_or(local.clone())
+    } else {
+        local
+    };
+    match std::fs::canonicalize(&expanded) {
+        Ok(canon) => canon.to_string_lossy().to_string(),
+        Err(_) => expanded,
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] as char).is_ascii_hexdigit()
+            && (bytes[i + 2] as char).is_ascii_hexdigit()
+        {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("0");
+            out.push(u8::from_str_radix(hex, 16).unwrap_or(b'%'));
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// True when `source` names a local path / `file://` repo (no
+/// network involved in clone/fetch).
+pub fn is_local_git_source(source: &str) -> bool {
+    let n = normalize_git_source(source);
+    n.starts_with('/')
+}
+
+/// Non-secret endpoint vars passed to every handler subprocess
+/// when present in the server environment (media/proxy base
+/// URLs). Values are URLs, never credentials; credential vars
+/// must be declared via `permissions.secret_env`.
+pub const HANDLER_ENV_ALLOWLIST: &[&str] = &[
+    "MEDIA_BASE_URL",
+    "RAXOR_MEDIA_BASE_URL",
+    "RAXOR_PROXY_BASE_URL",
+    "UNSLOTH_BASE_URL",
+    "LLM_BASE_URL",
+];
+
+/// Server vars a handler may never receive, even if declared:
+/// the upstream (Unsloth) token and RAXOR's own admin/bootstrap
+/// credentials stay server-side. Handlers that call the proxy
+/// get the RAXOR proxy key via an explicit secret ref instead
+/// (e.g. `RAXOR_KEY=env:RAXOR_PROXY_KEY`, or `UNSLOTH_API_KEY`
+/// set to the RAXOR key) — never `UNSLOTH_TOKEN`.
+pub fn handler_env_denied(name: &str) -> bool {
+    matches!(
+        name,
+        "UNSLOTH_TOKEN"
+            | "RAXOR_LLM_PROXY_KEY"
+            | "RAXOR_ADMIN_API_KEY"
+            | "RAXOR_API_KEYS"
+            | "ACP_TUNNEL_TOKEN"
+    ) || name.starts_with("RAXOR_LLM_PROXY_KEY_")
+}
+
+/// Build the declared handler environment from a lookup (server
+/// env in production). Returns (env, secret values to redact).
+/// Dry runs receive none of it. A declared secret ref whose
+/// server var is missing/empty, or any denied var, fails closed
+/// naming the variable only — values are never in the error.
+pub type HandlerEnv = (Vec<(String, String)>, Vec<String>);
+
+pub fn build_handler_env(
+    spec: &ScriptHandlerSpec,
+    dry_run: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<HandlerEnv, String> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    let mut secrets: Vec<String> = Vec::new();
+    if dry_run {
+        return Ok((env, secrets));
+    }
+    for name in HANDLER_ENV_ALLOWLIST {
+        if let Some(value) = lookup(name).filter(|v| !v.is_empty()) {
+            env.push((name.to_string(), value));
+        }
+    }
+    for name in &spec.permissions.env {
+        if handler_env_denied(name) {
+            return Err(format!(
+                "handler {} declares denied env var {name}; upstream/admin \
+                 credentials never reach handler subprocesses (declare a \
+                 secret_env ref to the RAXOR proxy key instead)",
+                spec.handler_key
+            ));
+        }
+        if let Some(value) = lookup(name) {
+            if !env.iter().any(|(k, _)| k == name) {
+                env.push((name.clone(), value));
+            }
+        }
+    }
+    for entry in &spec.permissions.secret_env {
+        let (child, server) = parse_secret_env_ref(entry)
+            .map_err(|e| format!("handler {}: {e}", spec.handler_key))?;
+        if handler_env_denied(&server) || handler_env_denied(&child) {
+            return Err(format!(
+                "handler {} secret_env ref {entry:?} names a denied var; \
+                 the Unsloth/upstream token stays server-side — pass the \
+                 RAXOR proxy key (e.g. RAXOR_KEY=env:RAXOR_PROXY_KEY)",
+                spec.handler_key
+            ));
+        }
+        let value = lookup(&server).filter(|v| !v.is_empty()).ok_or_else(|| {
+            format!(
+                "handler {} requires secret env var {server} (ref {entry:?}), \
+                 which is not set in the server environment",
+                spec.handler_key
+            )
+        })?;
+        secrets.push(value.clone());
+        env.retain(|(k, _)| k != &child);
+        env.push((child, value));
+    }
+    Ok((env, secrets))
+}
+
+/// Replace every secret value occurrence with `[redacted]`.
+pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if secret.len() >= 4 {
+            out = out.replace(secret.as_str(), "[redacted]");
+        }
+    }
+    out
+}
+
+/// `publish=false` must never park on the approval gate: a
+/// publish handler/transition receiving `publish: false` is a
+/// no-op by contract, so gating it would stall a run that
+/// publishes nothing. `publish=true` (or absent) gates as usual.
+pub fn publish_disabled_no_gate(handler_key: &str, transition_key: &str, input: &Value) -> bool {
+    input.get("publish").and_then(|v| v.as_bool()) == Some(false)
+        && (handler_key
+            .split(['.', '_', '-'])
+            .any(|seg| seg == "publish")
+            || transition_key
+                .split(['.', '_', '-'])
+                .any(|seg| seg == "publish"))
 }
 
 // ---------- discovery ----------
@@ -1175,6 +1361,138 @@ pub async fn ensure_local_registry(st: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Parse `RAXOR_HANDLER_REPOS`: comma/newline/semicolon separated
+/// local paths, `file://` URLs, or remote git URLs.
+pub fn parse_handler_repos_env(raw: &str) -> Vec<String> {
+    raw.split([',', '\n', ';'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_git_source)
+        .collect()
+}
+
+pub fn auto_confirm_handlers_env(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some("1") | Some("true") | Some("TRUE") | Some("yes")
+    )
+}
+
+/// Fresh-lake sole execution: register handler repos named by
+/// `RAXOR_HANDLER_REPOS` (local path / `file://` / URL) as
+/// system-owned repos at startup, syncing local changes on each
+/// restart. Discovery parks `pending_review`; activation
+/// (confirm, pinning commit + per-handler source hash) happens
+/// only with the explicit `RAXOR_AUTO_CONFIRM_HANDLERS=1`.
+/// Failures are recorded on the repo row / logged, never fatal.
+pub async fn ensure_configured_handler_repos(st: &AppState) -> anyhow::Result<()> {
+    let raw = std::env::var("RAXOR_HANDLER_REPOS").unwrap_or_default();
+    let sources = parse_handler_repos_env(&raw);
+    if sources.is_empty() {
+        return Ok(());
+    }
+    let auto =
+        auto_confirm_handlers_env(std::env::var("RAXOR_AUTO_CONFIRM_HANDLERS").ok().as_deref());
+    ensure_handler_repos(st, &sources, auto).await
+}
+
+/// Testable core of [`ensure_configured_handler_repos`].
+pub async fn ensure_handler_repos(
+    st: &AppState,
+    sources: &[String],
+    auto_confirm: bool,
+) -> anyhow::Result<()> {
+    if !st.cfg.workflows_enabled {
+        return Ok(());
+    }
+    for source in sources {
+        let source = normalize_git_source(source);
+        if let Err(e) = register_configured_repo(st, &source, auto_confirm).await {
+            tracing::warn!("configured handler repo {source}: {e}");
+        }
+    }
+    Ok(())
+}
+
+async fn register_configured_repo(
+    st: &AppState,
+    source: &str,
+    auto_confirm: bool,
+) -> Result<(), String> {
+    validate_git_source(source)?;
+    let identity = || {
+        Some(Extension(AuthIdentity {
+            key_id: SYSTEM_OWNER.to_string(),
+            scopes: vec![
+                "read".into(),
+                "run".into(),
+                "approve".into(),
+                "admin".into(),
+            ],
+        }))
+    };
+    let existing = fetch_one(
+        &st.pool,
+        "SELECT * FROM handler_repos WHERE owner_id = 'system' AND source = ? \
+         AND status != 'archived' ORDER BY created_at DESC LIMIT 1",
+        &[json!(source)],
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    let repo_id = match existing {
+        Some(row) => {
+            let id = row["id"].as_str().unwrap_or_default().to_string();
+            // Sync local changes (fetch from the local path /
+            // file:// origin — no network for local repos).
+            let _ = sync_repo(
+                State(st.clone()),
+                identity(),
+                axum::extract::Path(id.clone()),
+            )
+            .await;
+            id
+        }
+        None => {
+            let resp = create_repo(
+                State(st.clone()),
+                identity(),
+                Json(json!({"source": source})),
+            )
+            .await
+            .map_err(|e| e.1)?;
+            let bytes = axum::body::to_bytes(resp.into_body(), 8 << 20)
+                .await
+                .map_err(|e| e.to_string())?;
+            let view: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            if view["status"].as_str() == Some("error") {
+                return Err(view["last_error"]
+                    .as_str()
+                    .unwrap_or("handler repo registration failed")
+                    .to_string());
+            }
+            view["id"].as_str().unwrap_or_default().to_string()
+        }
+    };
+    if auto_confirm {
+        let row = repo_row(st, &repo_id)
+            .await
+            .map_err(|e| e.1)?
+            .ok_or("configured handler repo vanished")?;
+        if let Some(pending) = row["pending_commit"].as_str() {
+            let pending = pending.to_string();
+            confirm_repo(
+                State(st.clone()),
+                identity(),
+                axum::extract::Path(repo_id),
+                Some(Json(json!({"commit_sha": pending}))),
+            )
+            .await
+            .map_err(|e| e.1)?;
+        }
+    }
+    Ok(())
+}
+
 // ---------- API: handlers + repos ----------
 
 /// GET /api/v1/workflow-handlers — builtin specs + the owner's
@@ -1239,7 +1557,7 @@ pub async fn create_repo(
 ) -> ApiResult {
     gate(&st)?;
     let owner_id = owner(&identity)?;
-    let source = body["source"].as_str().unwrap_or("").trim().to_string();
+    let source = normalize_git_source(body["source"].as_str().unwrap_or(""));
     validate_git_source(&source).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
     let branch = body["branch"]
         .as_str()
@@ -2973,7 +3291,11 @@ pub(crate) async fn execute_script_handler(
     // parking on a second approval would never settle the run.
     let dry_run = crate::dry_run::is_dry_run(st, run_id).await;
     let mut approval_id: Option<String> = None;
-    if spec.requires_approval() && !dry_run {
+    // publish=false on a publish handler/transition is a no-op:
+    // never park it on approval (sole-execution runs publish
+    // nothing and must settle without a gate).
+    let no_gate = publish_disabled_no_gate(&spec.handler_key, &transition.key, &input);
+    if spec.requires_approval() && !dry_run && !no_gate {
         let existing = fetch_one(
             &st.pool,
             "SELECT * FROM approvals WHERE transition_execution_id = ? \
@@ -3202,14 +3524,9 @@ async fn run_script_process(
     // enforced allowlist under a sandboxed backend, and an
     // unavailable required sandbox fails closed with
     // `sandbox_unavailable` instead of running unsandboxed.
-    let mut declared_env: Vec<(String, String)> = Vec::new();
-    if !dry_run {
-        for name in &spec.permissions.env {
-            if let Ok(value) = std::env::var(name) {
-                declared_env.push((name.clone(), value));
-            }
-        }
-    }
+    let (mut declared_env, secret_values) =
+        build_handler_env(spec, dry_run, |name| std::env::var(name).ok())
+            .map_err(|e| failure("validation", e, false))?;
     declared_env.push(("HOME".into(), home_dir.to_string_lossy().to_string()));
     declared_env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
     declared_env.push(("RAXOR_WORKFLOW_RUN_ID".into(), run_id.to_string()));
@@ -3400,12 +3717,15 @@ async fn run_script_process(
                     .code()
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "signal".into()),
-                truncate(&String::from_utf8_lossy(&stderr), 2000)
+                truncate(
+                    &redact_secrets(&String::from_utf8_lossy(&stderr), &secret_values),
+                    2000,
+                )
             ),
             false,
         ));
     }
-    let text = String::from_utf8_lossy(&stdout);
+    let text = redact_secrets(&String::from_utf8_lossy(&stdout), &secret_values);
     let text = text.trim();
     if text.is_empty() {
         return Err(failure(
@@ -3413,7 +3733,10 @@ async fn run_script_process(
             format!(
                 "script handler {} produced no stdout JSON (stderr: {})",
                 spec.handler_key,
-                truncate(&String::from_utf8_lossy(&stderr), 500)
+                truncate(
+                    &redact_secrets(&String::from_utf8_lossy(&stderr), &secret_values),
+                    500,
+                )
             ),
             false,
         ));
@@ -3552,4 +3875,130 @@ pub(crate) async fn commit_draft_and_activate(
         "diff": diff,
         "pushed": false,
     }))
+}
+
+#[cfg(test)]
+mod sole_execution_tests {
+    use super::*;
+
+    fn spec(env: Vec<String>, secret_env: Vec<String>) -> ScriptHandlerSpec {
+        serde_json::from_value(json!({
+            "handler_key": "com.example.media.tts",
+            "namespace": "com.example.media",
+            "name": "tts",
+            "path": "handlers/com.example/media/tts",
+            "version": "1.0.0",
+            "schema_version": 1,
+            "language": "python",
+            "entry": "main.py",
+            "description": "",
+            "effect_class": "external_non_idempotent",
+            "mutating": true,
+            "timeout_ms": 600000,
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "object"},
+            "permissions": {
+                "network": true,
+                "workspace": "write",
+                "env": env,
+                "secret_env": secret_env,
+            },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn handler_env_allowlist_secret_refs_and_separation() {
+        let lookup = |name: &str| match name {
+            "MEDIA_BASE_URL" => Some("http://127.0.0.1:8787".into()),
+            "RAXOR_PROXY_KEY" => Some("raxor-key-value".into()),
+            "UNSLOTH_TOKEN" => Some("unsloth-secret-value".into()),
+            "MY_FLAG" => Some("1".into()),
+            _ => None,
+        };
+        let (env, secrets) = build_handler_env(
+            &spec(
+                vec!["MY_FLAG".into()],
+                vec!["RAXOR_KEY=env:RAXOR_PROXY_KEY".into()],
+            ),
+            false,
+            lookup,
+        )
+        .unwrap();
+        assert!(env.contains(&("MEDIA_BASE_URL".into(), "http://127.0.0.1:8787".into())));
+        assert!(env.contains(&("RAXOR_KEY".into(), "raxor-key-value".into())));
+        assert!(!env.iter().any(|(_, v)| v == "unsloth-secret-value"));
+        assert_eq!(
+            redact_secrets("leaked raxor-key-value ok", &secrets),
+            "leaked [redacted] ok"
+        );
+        // Declaring the upstream token is refused, naming only the var.
+        let err = build_handler_env(&spec(vec![], vec!["UNSLOTH_TOKEN".into()]), false, lookup)
+            .unwrap_err();
+        assert!(err.contains("UNSLOTH_TOKEN"), "{err}");
+        assert!(!err.contains("unsloth-secret-value"), "{err}");
+        // Missing secret ref fails closed naming the server var.
+        let err = build_handler_env(
+            &spec(vec![], vec!["RAXOR_KEY=env:NOPE_KEY".into()]),
+            false,
+            lookup,
+        )
+        .unwrap_err();
+        assert!(err.contains("NOPE_KEY"), "{err}");
+        // Dry run: no server env at all.
+        let (env, secrets) = build_handler_env(
+            &spec(
+                vec!["MY_FLAG".into()],
+                vec!["RAXOR_KEY=env:RAXOR_PROXY_KEY".into()],
+            ),
+            true,
+            lookup,
+        )
+        .unwrap();
+        assert!(env.is_empty() && secrets.is_empty());
+    }
+
+    #[test]
+    fn local_source_normalization_and_publish_gate() {
+        assert_eq!(
+            normalize_git_source("https://github.com/org/handlers.git"),
+            "https://github.com/org/handlers.git"
+        );
+        let dir = std::env::temp_dir().join(format!("raxor-norm-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(
+            normalize_git_source(&format!("file://{}", dir.display())),
+            canon.to_string_lossy()
+        );
+        assert_eq!(
+            normalize_git_source(&dir.to_string_lossy()),
+            canon.to_string_lossy()
+        );
+        assert!(is_local_git_source(&format!("file://{}", dir.display())));
+        assert!(!is_local_git_source("https://github.com/org/handlers.git"));
+        assert_eq!(
+            parse_handler_repos_env("/a/b, file:///c/d\nhttps://x/y.git"),
+            vec!["/a/b", "/c/d", "https://x/y.git"]
+        );
+        assert!(auto_confirm_handlers_env(Some("1")));
+        assert!(!auto_confirm_handlers_env(None));
+        assert!(!auto_confirm_handlers_env(Some("0")));
+
+        assert!(publish_disabled_no_gate(
+            "com.example.publish.youtube",
+            "publish_youtube",
+            &json!({"publish": false})
+        ));
+        assert!(!publish_disabled_no_gate(
+            "com.example.publish.youtube",
+            "publish_youtube",
+            &json!({"publish": true})
+        ));
+        assert!(!publish_disabled_no_gate(
+            "com.example.media.tts",
+            "tts",
+            &json!({"publish": false})
+        ));
+    }
 }

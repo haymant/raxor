@@ -60,8 +60,8 @@ pub async fn run() -> anyhow::Result<()> {
     if std::env::args().any(|a| a == "--help" || a == "-h") {
         println!(
             "raxor [--proxy] [--opencode] [--copilot] ... [--port N]\n\
-             raxor setup [--config raxor.yaml] [--skills URL] [--handlers URL]\n\
-             \x20           [--mcp URL] [--workflows URL] [--dry-run] [--confirm]\n\
+             raxor setup [--config raxor.yaml] [--skills URL] [--handlers URL|/local/repo|file:///local/repo]\n\
+             \x20           [--mcp URL] [--workflows URL] [--presets URL] [--dry-run] [--confirm]\n\
              raxor registry list|add|sync|confirm|disable|remove|resolve ...\n\
              raxor handoff create|list|export|import|reject ...  (docs/HITL-HANDOFF.md)\n\
              raxor workflow params resolve [--dsl file] \"/r[nip-video-maker] ...\"\n\

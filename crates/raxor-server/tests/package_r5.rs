@@ -168,6 +168,7 @@ fn network_bundle(version: &str, prompt_body: &str) -> Value {
             network: true,
             workspace: WorkspacePermission::None,
             env: vec![],
+            secret_env: vec![],
         },
     );
     let spec = parse_handler_toml(&toml, "handlers/com.example/net-echo").unwrap();

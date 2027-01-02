@@ -35,7 +35,7 @@ dist into the Rust build so the image binary embeds it too
 ```yaml
 version: 1
 sources:
-  - kind: skill            # skill | handler | mcp | workflow
+  - kind: skill            # skill | handler | mcp | workflow | preset
     url: https://github.com/org/skills.git
     ref: main              # branch, tag or commit sha (optional)
     path: packages/skills  # subdir inside the repo (optional)
@@ -67,7 +67,23 @@ Discovery conventions per kind (inside `path` if given):
 | skill | `**/SKILL.md` (name/description from frontmatter, else dir name) |
 | handler | existing handler-registry discovery (`handlers/<ns>/<name>/handler.toml`, validated) |
 | mcp | existing MCP-apps discovery (`apps/<id>/app.toml`, `app/app.toml`, `mcp-apps.toml`) |
-| workflow | `workflows/*.{json,yaml,yml,petri}`, `**/workflow.{json,yaml,yml,petri}` |
+| workflow | `workflows/*.{json,yaml,yml,petri,dsl}`, `**/workflow.{json,yaml,yml,petri}` |
+| preset | `presets/*.{json,yaml,yml,toml}` (name from JSON `name`/`id`, else stem) |
+
+Sources may be remote git URLs, local paths (`/path/to/repo`,
+`./repo`), or `file:///path/to/repo`. Local sources canonicalise
+to an absolute path at registration, so clone/sync fetch from
+the local repo with **no network** and no cwd dependence; sync
+picks up new local commits as `changed` (pending until confirm,
+unless `--confirm`/`trust: trusted`).
+
+**Handler packs:** registering a handler repo
+(`--handlers <repo>`, config `kind: handler`, or the UI card)
+also discovers the pack's `workflows/`, `presets/`, and MCP
+`app/` alongside `handlers/` in the same setup — each entry
+parks `pending_review` and confirm pins commit + content hash
+(handler entries pin per-handler source hash in the handler
+registry). Absent companion dirs are fine.
 
 ## CLI
 
@@ -78,6 +94,10 @@ raxor setup --config raxor.json --confirm
 raxor --setup --skills https://github.com/org/skills.git \
               --handlers https://github.com/org/handlers.git \
               --mcp https://github.com/org/app.git --confirm
+raxor setup --handlers /path/to/local/handlers-repo   # or file:///path/...
+raxor setup --handlers file:///path/to/handlers-repo --confirm
+raxor registry add handler /path/to/local/handlers-repo --confirm
+raxor registry sync handler --confirm   # pick up local commits
 raxor registry list [--kind skill] [--json]
 raxor registry add mcp https://github.com/org/app.git --confirm
 raxor registry sync [kind] [name] [--dry-run] [--confirm]
@@ -145,10 +165,11 @@ below confirms/disables/removes entries and resolves conflicts
 - **mcp** → existing MCP-apps registry (`mcp-apps.json`):
   parked `pending_review` on apply, `active` on confirm, with
   commit + `app.toml` sha256 pinned; disable/remove propagate.
-- **skill / workflow** → no pre-existing registry on main, so v1
-  keeps them in `distribution.json` and materialises confirmed
-  content to `$RAXOR_LAKE_DIR/skills/<name>/SKILL.md` /
-  `$RAXOR_LAKE_DIR/workflows/<name>.<ext>` (content capped at
+- **skill / workflow / preset** → no pre-existing registry on
+  main, so v1 keeps them in `distribution.json` and materialises
+  confirmed content to `$RAXOR_LAKE_DIR/skills/<name>/SKILL.md` /
+  `$RAXOR_LAKE_DIR/workflows/<name>.<ext>` /
+  `$RAXOR_LAKE_DIR/presets/<name>.<ext>` (content capped at
   256 KiB in the store). They are registered/pinned/conflict-
   managed, but not yet consumed by the agent runtime — that
   wiring is future work, stated plainly.

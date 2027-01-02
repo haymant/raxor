@@ -138,6 +138,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0033_run_signals",
         include_str!("../../../migrations/sqlite/0033_run_signals.sql"),
     ),
+    (
+        "0034_sole_execution",
+        include_str!("../../../migrations/sqlite/0034_sole_execution.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -271,6 +275,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0033_run_signals",
         include_str!("../../../migrations/postgres/0033_run_signals.sql"),
+    ),
+    (
+        "0034_sole_execution",
+        include_str!("../../../migrations/postgres/0034_sole_execution.sql"),
     ),
 ];
 

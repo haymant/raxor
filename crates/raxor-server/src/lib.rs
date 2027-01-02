@@ -189,6 +189,12 @@ pub async fn build_state(mut cfg: Config) -> anyhow::Result<AppState> {
         if let Err(e) = handler_registry::ensure_local_registry(&state).await {
             tracing::warn!("local handler registry init failed: {e}");
         }
+        // Fresh-lake sole execution: RAXOR_HANDLER_REPOS local /
+        // file:// / remote handler repos auto-register (pending
+        // unless RAXOR_AUTO_CONFIRM_HANDLERS=1).
+        if let Err(e) = handler_registry::ensure_configured_handler_repos(&state).await {
+            tracing::warn!("configured handler repos init failed: {e}");
+        }
     }
     Ok(state)
 }

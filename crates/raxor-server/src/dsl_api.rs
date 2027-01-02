@@ -328,9 +328,14 @@ pub async fn decompile_dsl(
 /// validation with auto-pin, R2 analysis (publish only), and the
 /// contract gate (effect under-declaration + tier lint, publish
 /// only). Stores definition + contracts + DSL source on the new
-/// revision. Without `template_id` a new template is created
-/// (name from body or the DSL workflow name); with it, a new
-/// revision of that owner template. `publish` defaults true.
+/// revision. Without `template_id`, an existing non-archived
+/// owner template with the same name (hyphen/underscore alias
+/// included) gains a new revision instead of a duplicate
+/// template — republishing a DSL workflow is a revision, so
+/// `/r[name]` never becomes ambiguous from republishes. Only a
+/// genuinely new name creates a template. With `template_id`,
+/// a new revision of that owner template. `publish` defaults
+/// true. Response carries `reused_template`.
 pub async fn publish_dsl(
     State(st): State<AppState>,
     identity: Option<Extension<AuthIdentity>>,
@@ -377,47 +382,100 @@ pub async fn publish_dsl(
         "contracts_hash": raxor_workflow::contracts::contracts_hash(&compiled.contracts),
         "workflow_name": compiled.name,
     });
-    let (template_id, name) = match body.get("template_id").and_then(|v| v.as_str()) {
-        Some(id) => {
-            let template = crate::workflows::owned_template_mutable(&st, &owner_id, id).await?;
-            (
-                id.to_string(),
-                template["name"].as_str().unwrap_or_default().to_string(),
-            )
-        }
-        None => {
-            let name = body
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-                .unwrap_or(&compiled.name)
-                .to_string();
-            if name.chars().count() > 200 {
-                return Err(err(
-                    StatusCode::BAD_REQUEST,
-                    "name is required (max 200 chars)",
-                ));
+    let (template_id, name, reused_template) =
+        match body.get("template_id").and_then(|v| v.as_str()) {
+            Some(id) => {
+                let template = crate::workflows::owned_template_mutable(&st, &owner_id, id).await?;
+                (
+                    id.to_string(),
+                    template["name"].as_str().unwrap_or_default().to_string(),
+                    true,
+                )
             }
-            let id = raxor_core::new_id();
-            let now = raxor_core::now_rfc3339();
-            crate::db::execute(
-                &st.pool,
-                "INSERT INTO workflow_templates (id, owner_id, name, description, \
-                 created_at, updated_at) VALUES (?,?,?,?,?,?)",
-                &[
-                    json!(id),
-                    json!(owner_id),
-                    json!(name),
-                    body.get("description").cloned().unwrap_or(Value::Null),
-                    json!(now.clone()),
-                    json!(now),
-                ],
-            )
-            .await?;
-            (id, name)
-        }
-    };
+            None => {
+                let name = body
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(&compiled.name)
+                    .to_string();
+                if name.chars().count() > 200 {
+                    return Err(err(
+                        StatusCode::BAD_REQUEST,
+                        "name is required (max 200 chars)",
+                    ));
+                }
+                // Same-name owner template (alias-aware) gains a
+                // revision; legacy duplicates resolve to the one
+                // with the latest published revision.
+                let alias_a = name.replace('-', "_");
+                let alias_b = name.replace('_', "-");
+                let existing = crate::db::fetch_all(
+                    &st.pool,
+                    "SELECT t.id, t.name, \
+                     (SELECT MAX(COALESCE(r.published_at, r.created_at)) \
+                      FROM workflow_template_revisions r \
+                      WHERE r.workflow_template_id = t.id \
+                      AND r.status = 'published') AS latest_published_at \
+                     FROM workflow_templates t \
+                     WHERE t.owner_id = ? AND t.name IN (?, ?, ?) \
+                     AND t.archived_at IS NULL",
+                    &[json!(owner_id), json!(name), json!(alias_a), json!(alias_b)],
+                )
+                .await?;
+                let mut existing = existing;
+                existing.sort_by(|a, b| {
+                    b["latest_published_at"]
+                        .as_str()
+                        .cmp(&a["latest_published_at"].as_str())
+                        .then_with(|| {
+                            // Exact name beats an alias match.
+                            (b["name"].as_str() == Some(name.as_str()))
+                                .cmp(&(a["name"].as_str() == Some(name.as_str())))
+                        })
+                });
+                if let Some(row) = existing.first() {
+                    let id = row["id"].as_str().unwrap_or_default().to_string();
+                    let now = raxor_core::now_rfc3339();
+                    if let Some(desc) = body.get("description").filter(|d| !d.is_null()) {
+                        crate::db::execute(
+                            &st.pool,
+                            "UPDATE workflow_templates SET description = ?, \
+                             updated_at = ? WHERE id = ?",
+                            &[desc.clone(), json!(now), json!(id)],
+                        )
+                        .await?;
+                    } else {
+                        crate::db::execute(
+                            &st.pool,
+                            "UPDATE workflow_templates SET updated_at = ? WHERE id = ?",
+                            &[json!(now), json!(id)],
+                        )
+                        .await?;
+                    }
+                    (id, row["name"].as_str().unwrap_or(&name).to_string(), true)
+                } else {
+                    let id = raxor_core::new_id();
+                    let now = raxor_core::now_rfc3339();
+                    crate::db::execute(
+                        &st.pool,
+                        "INSERT INTO workflow_templates (id, owner_id, name, description, \
+                         created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                        &[
+                            json!(id),
+                            json!(owner_id),
+                            json!(name),
+                            body.get("description").cloned().unwrap_or(Value::Null),
+                            json!(now.clone()),
+                            json!(now),
+                        ],
+                    )
+                    .await?;
+                    (id, name, false)
+                }
+            }
+        };
     let revision = crate::workflows::insert_revision_with_contracts(
         &st,
         &template_id,
@@ -432,6 +490,7 @@ pub async fn publish_dsl(
     let mut out = json!({
         "template_id": template_id,
         "name": name,
+        "reused_template": reused_template,
         "revision": revision,
         "contracts": compiled.contracts,
         "contracts_hash": raxor_workflow::contracts::contracts_hash(&compiled.contracts),

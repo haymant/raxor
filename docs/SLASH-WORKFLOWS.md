@@ -45,12 +45,17 @@ Accepted conveniences:
 
 Rules:
 
-- The name must match a workflow template name **exactly**
-  (owner-owned or system templates; archived templates are
-  excluded). Your own template shadows a system template of the
-  same name. If two same-tier templates share the name (two of
-  yours, or two system ones), the error lists them (owner + id)
-  and nothing runs — rename or archive one
+- The name must match a workflow template name (owner-owned or
+  system templates; archived templates are excluded;
+  hyphen/underscore aliases resolve, e.g. `nip-video-maker` →
+  `nip_video_maker`). Your own template shadows a system
+  template of the same name. Same-tier duplicates (legacy
+  republishes) resolve to the template with the **latest
+  published revision** instead of failing ambiguous; DSL
+  publish (`POST /workflows/dsl/publish` without `template_id`)
+  now adds a revision to the same-name owner template rather
+  than creating a duplicate, so duplicates only shrink.
+  Rename/archive remains available
   (`PATCH /api/v1/workflow-templates/{id}` `{name?, archived?}`,
   owner templates only; system templates return 403).
 - Parameters are comma-separated `name=value` pairs in parentheses
@@ -77,8 +82,12 @@ Rules:
   run's prompt provenance (on the `WorkflowRunCreated` event),
   whether or not it also bound to a `prompt` parameter. It is
   never smuggled into parameters the template did not declare.
-- **Workspace.** The run inherits the conversation's bound
-  workspace/worktree, same as workflow-profile runs.
+- **Workspace.** The conversation is created by the AG-UI entry
+  when absent. The run inherits the conversation's bound
+  workspace/worktree; with none bound, the slash run creates and
+  binds the default lake workspace (`$RAXOR_LAKE_DIR/workspace`,
+  registered once) so sole execution always has a real root,
+  same as workflow-profile runs otherwise.
 - **Profile.** The currently selected profile is recorded as
   launch provenance; `/r` works identically from ACP, LLM, and
   workflow profiles. Resume/tool-result continuations are never

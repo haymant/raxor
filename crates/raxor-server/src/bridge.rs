@@ -4544,6 +4544,50 @@ async fn slash_error_ag_ui(
     Ok(sse_response(rx))
 }
 
+/// Default lake workspace (`$RAXOR_LAKE_DIR/workspace`): created
+/// and registered once, then bound to the conversation. Returns
+/// the workspace id. Idempotent across restarts (lookup by root).
+pub async fn ensure_default_lake_workspace(
+    st: &AppState,
+    conversation_id: &str,
+) -> anyhow::Result<String> {
+    let root = st.cfg.lake_dir.join("workspace");
+    std::fs::create_dir_all(&root)?;
+    let root = crate::config::Config::absolutize(&root);
+    let root_s = root.to_string_lossy().to_string();
+    let existing = fetch_one(
+        &st.pool,
+        "SELECT id FROM workspaces WHERE host_id = 'local' AND root_path = ?",
+        &[json!(root_s)],
+    )
+    .await?;
+    let ws_id = match existing {
+        Some(row) => row["id"].as_str().unwrap_or_default().to_string(),
+        None => {
+            let id = new_id();
+            let now = now_rfc3339();
+            execute(
+                &st.pool,
+                "INSERT INTO workspaces (id, owner_id, host_id, name, root_path, \
+                 vcs_kind, status, created_at, updated_at) \
+                 VALUES (?, 'local', 'local', 'Lake workspace', ?, 'none', \
+                 'active', ?, ?)",
+                &[json!(id), json!(root_s), json!(now.clone()), json!(now)],
+            )
+            .await?;
+            id
+        }
+    };
+    execute(
+        &st.pool,
+        "UPDATE conversations SET primary_workspace_id = ?, updated_at = ? \
+         WHERE id = ? AND (primary_workspace_id IS NULL OR primary_workspace_id = '')",
+        &[json!(ws_id), json!(now_rfc3339()), json!(conversation_id)],
+    )
+    .await?;
+    Ok(ws_id)
+}
+
 /// `/r[workflow](params) free text` (RSI R1): resolve the template
 /// by exact name (owner preferred over system, not archived;
 /// ambiguity only among same-tier duplicates), take its latest
@@ -4560,7 +4604,7 @@ async fn run_slash_workflow_ag_ui(
     thread_id: String,
     run_id: String,
     conversation_id: String,
-    conv: Value,
+    mut conv: Value,
     profile: Value,
     prompt: PromptInput,
     inv: crate::slash_workflow::SlashInvocation,
@@ -4597,25 +4641,60 @@ async fn run_slash_workflow_ag_ui(
     let alias_b = inv.name.replace('_', "-");
     let matches = fetch_all(
         &st.pool,
-        "SELECT * FROM workflow_templates \
-         WHERE name IN (?, ?, ?) \
-         AND (owner_id = ? OR owner_id = 'system') \
-         AND archived_at IS NULL ORDER BY owner_id, id",
-        &[json!(inv.name), json!(alias_a), json!(alias_b), json!(owner_id)],
+        "SELECT t.*, \
+         (SELECT MAX(COALESCE(r.published_at, r.created_at)) \
+          FROM workflow_template_revisions r \
+          WHERE r.workflow_template_id = t.id AND r.status = 'published') \
+          AS latest_published_at, \
+         (SELECT MAX(r.revision) FROM workflow_template_revisions r \
+          WHERE r.workflow_template_id = t.id AND r.status = 'published') \
+          AS latest_published_revision \
+         FROM workflow_templates t \
+         WHERE t.name IN (?, ?, ?) \
+         AND (t.owner_id = ? OR t.owner_id = 'system') \
+         AND t.archived_at IS NULL ORDER BY t.owner_id, t.id",
+        &[
+            json!(inv.name),
+            json!(alias_a),
+            json!(alias_b),
+            json!(owner_id),
+        ],
     )
     .await?;
     // Owner-preferred resolution: publishing your own copy of a
-    // system template (same name) shadows the system one instead
-    // of making the name ambiguous. Ambiguity is only among
-    // same-tier duplicates (two of yours, or two system ones),
-    // resolvable by rename/archive (PATCH workflow-templates).
+    // system template (same name) shadows the system one.
+    // Same-tier duplicates (legacy republishes that created
+    // duplicate templates) resolve to the template with the
+    // latest published revision instead of failing ambiguous —
+    // sole execution must not stall on duplicate names. DSL
+    // publish now revisions in place, so duplicates only shrink.
     let (own, system): (Vec<Value>, Vec<Value>) = matches
         .into_iter()
         .partition(|t| t["owner_id"].as_str() == Some(owner_id.as_str()));
     let shadows_system = !own.is_empty() && !system.is_empty();
-    let tier = if own.is_empty() { system } else { own };
+    let mut tier = if own.is_empty() { system } else { own };
+    tier.sort_by(|a, b| {
+        b["latest_published_at"]
+            .as_str()
+            .cmp(&a["latest_published_at"].as_str())
+            .then_with(|| {
+                b["latest_published_revision"]
+                    .as_i64()
+                    .cmp(&a["latest_published_revision"].as_i64())
+            })
+            .then_with(|| b["updated_at"].as_str().cmp(&a["updated_at"].as_str()))
+            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+    });
+    if tier.len() > 1 {
+        tracing::warn!(
+            workflow = %inv.name,
+            duplicates = tier.len(),
+            chosen = tier[0]["id"].as_str().unwrap_or(""),
+            "slash workflow name has duplicate templates;              resolving to latest published revision"
+        );
+    }
     let template = match tier.len() {
-        1 => tier.into_iter().next().unwrap(),
+        1.. => tier.into_iter().next().unwrap(),
         0 => {
             let archived = fetch_all(
                 &st.pool,
@@ -4670,27 +4749,6 @@ async fn run_slash_workflow_ag_ui(
                     if more { ", …" } else { "" }
                 )
             });
-        }
-        _ => {
-            let listed: Vec<String> = tier
-                .iter()
-                .map(|t| {
-                    format!(
-                        "\"{}\" (owner: {}, id: {})",
-                        t["name"].as_str().unwrap_or(""),
-                        t["owner_id"].as_str().unwrap_or(""),
-                        t["id"].as_str().unwrap_or("")
-                    )
-                })
-                .collect();
-            fail!(format!(
-                "Workflow name \"{}\" is ambiguous: {} templates match \
-                 ({}). Rename or archive one of them so `/r` can pick \
-                 exactly one.",
-                inv.name,
-                tier.len(),
-                listed.join(", ")
-            ));
         }
     };
     let template_id = template["id"].as_str().unwrap_or_default().to_string();
@@ -4747,6 +4805,24 @@ async fn run_slash_workflow_ag_ui(
     // Free text is always recorded as run prompt provenance; when
     // the template declares a string `prompt` param and it was not
     // set explicitly, coerce_params already bound it there too.
+    // Sole execution: a slash run with no bound workspace binds
+    // the default lake workspace (created on first use) so
+    // workspace handlers/artifacts have a real root instead of
+    // failing or scattering into the lake root. The conversation
+    // row itself is created by the AG-UI entry when absent.
+    if conv["primary_workspace_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .is_none()
+    {
+        match ensure_default_lake_workspace(&st, &conversation_id).await {
+            Ok(ws_id) => conv["primary_workspace_id"] = json!(ws_id),
+            Err(e) => fail!(format!(
+                "Could not bind the default lake workspace for workflow \"{}\": {e}",
+                inv.name
+            )),
+        }
+    }
     let mut body = json!({
         "conversation_id": conversation_id,
         "template_id": template_id,

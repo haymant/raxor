@@ -7,9 +7,9 @@ import { type RestFn } from "./elements.js";
  *  unchanged/removed, apply (pending_review) or apply+confirm,
  *  and resolve conflicts keep/replace/rename. Same core service
  *  as `raxor setup` / `raxor registry`. */
-export type DistributionKind = "skill" | "handler" | "mcp" | "workflow";
+export type DistributionKind = "skill" | "handler" | "mcp" | "workflow" | "preset";
 export const DISTRIBUTION_KINDS: DistributionKind[] = [
-  "skill", "handler", "mcp", "workflow",
+  "skill", "handler", "mcp", "workflow", "preset",
 ];
 export function shortHash(v: unknown): string {
   return typeof v === "string" && v ? v.slice(0, 12) : "—";
@@ -110,12 +110,14 @@ export function DistributionPanel({ rest }: { rest: RestFn }) {
     <div className="rx-dialog-content" data-slot="distribution-panel"
       aria-label="Distribution setup">
       <p className="hint">
-        Register skills, handlers, MCP apps and workflows from git
+        Register skills, handlers, MCP apps, workflows and presets from git
         repos. Preview first: identical content dedupes, updates
         from the same source show as Changed, and the same name
         from a different source parks as a Conflict — never a
         silent overwrite. Apply parks <code>pending_review</code>;
         confirm activates (handler/MCP delegates pin commit+hash).
+        A handler pack also discovers its workflows/, presets/ and
+        app/ alongside handlers/.
       </p>
       <div className="rx-mono-label">Import from git repo</div>
       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -125,7 +127,7 @@ export function DistributionPanel({ rest }: { rest: RestFn }) {
             <option key={k} value={k}>{k}</option>))}
         </select>
         <input aria-label="Distribution git URL" style={{ flex: 1, minWidth: 220 }}
-          placeholder="https://github.com/org/repo.git or /path/to/repo"
+          placeholder="https://github.com/org/repo.git, /path/to/repo, or file:///path/to/repo"
           value={url} onChange={(e) => setUrl(e.target.value)} />
         <input aria-label="Distribution ref" placeholder="ref (optional)"
           value={ref} onChange={(e) => setRef(e.target.value)} />

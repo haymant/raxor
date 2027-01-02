@@ -351,8 +351,8 @@ async fn slash_errors_are_human_and_launch_nothing() {
     let (app, token, state, _dir) = setup().await;
     create_template(&app, &token, "Greet", true).await;
     create_template(&app, &token, "Drafty", false).await;
-    create_template(&app, &token, "Dup", true).await;
-    create_template(&app, &token, "Dup", true).await;
+    // Duplicate names resolve to the latest published revision
+    // (sole_execution.rs), they are no longer an error here.
     let conv = conversation(&app, &token, None).await;
     let before = workflow_run_count(&state).await;
 
@@ -371,7 +371,6 @@ async fn slash_errors_are_human_and_launch_nothing() {
         ("/r[Greet]()", "Missing required parameter `count`"),
         ("/r[Greet](count=1)", "Missing required parameter `prompt`"),
         ("/r[Drafty](count=1) hi", "no published revision"),
-        ("/r[Dup](count=1) hi", "is ambiguous"),
         ("/r[Greet](count=1, count=2) hi", "given twice"),
     ];
     for (i, (text, want)) in cases.iter().enumerate() {
