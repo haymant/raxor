@@ -641,6 +641,9 @@ const INFERRED_FIELDS: &[&str] = &[
     "voice",
     "voice_fallback",
     "language",
+    "locale",
+    "script",
+    "style",
     "platform",
     "orientation",
     "pace",
@@ -926,6 +929,15 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
     // Tone.
     let cairn = contains_phrase(&low, "cairn").is_some();
     let prof = contains_phrase(&low, "professional").is_some();
+    if contains_phrase(&low, "cantonese").is_some() || low.contains("粤语") {
+        out.insert("language".into(), json!("zh"));
+        out.insert("locale".into(), json!("zh-HK"));
+        out.insert("script".into(), json!("traditional"));
+    } else if contains_phrase(&low, "taiwan").is_some() || low.contains("繁体") || low.contains("繁體") {
+        out.insert("language".into(), json!("zh"));
+        out.insert("locale".into(), json!("zh-TW"));
+        out.insert("script".into(), json!("traditional"));
+    }
     let tone = if cairn && prof {
         Some("cairn/professional")
     } else if cairn {
@@ -1411,7 +1423,8 @@ fn validate_inferred(field: &str, v: &Value) -> Result<Value, String> {
             let s = v.as_str().unwrap_or("").to_lowercase();
             if matches!(
                 s.as_str(),
-                "cairn/professional"
+                "caixin-hu-shuli"
+                    | "cairn/professional"
                     | "cairn"
                     | "professional"
                     | "measured"
@@ -1589,6 +1602,21 @@ pub fn resolve_params(
     } else {
         None
     };
+    if params.get("language").and_then(|v| v.as_str()) == Some("zh")
+        && src_of(&sources, "locale") == "default" && params.contains_key("locale") {
+        params.insert("locale".into(), json!("zh-CN"));
+        sources.insert("locale".into(), json!("language_default"));
+        params.insert("script".into(), json!("simplified"));
+        sources.insert("script".into(), json!("language_default"));
+        if src_of(&sources, "style") == "default" {
+            params.insert("style".into(), json!("caixin-hu-shuli"));
+            sources.insert("style".into(), json!("language_default"));
+        }
+        if src_of(&sources, "tone") == "default" {
+            params.insert("tone".into(), json!("caixin-hu-shuli"));
+            sources.insert("tone".into(), json!("language_default"));
+        }
+    }
     if let Some((platform, _)) = language_default {
         if params.contains_key("platform") && src_of(&sources, "platform") == "default" {
             params.insert("platform".into(), json!(platform));
@@ -1994,6 +2022,9 @@ mod tests {
             d("voice", ParamType::String, json!("Ryan")),
             d("voice_fallback", ParamType::String, json!("Eric")),
             d("language", ParamType::String, json!("en")),
+            d("locale", ParamType::String, json!("en-US")),
+            d("script", ParamType::String, json!("latin")),
+            d("style", ParamType::String, json!("cairn/professional")),
             d("platform", ParamType::String, json!("youtube")),
             d("orientation", ParamType::String, json!("landscape")),
             d("pace", ParamType::String, json!("financial")),
