@@ -6611,8 +6611,22 @@ async fn execute_agent_task(
             .iter()
             .filter_map(|p| p["agent_id"].as_str().map(str::to_string))
             .collect();
-        let stats = crate::telemetry::routing_stats(&st.pool).await;
-        let mut decision = raxor_workflow::rsi::delegate_decision(&task_kind, &acp_ids, &stats);
+        let declared_dims: Option<raxor_workflow::rsi::TaskDimensions> = args
+            .dimensions
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let mut decision = match &declared_dims {
+            Some(dims) => crate::telemetry::routing_decision_dims(st, dims, &acp_ids).await,
+            None => {
+                crate::telemetry::routing_decision(
+                    st,
+                    &args.instruction,
+                    Some(&task_kind),
+                    &acp_ids,
+                )
+                .await
+            }
+        };
         if args.delegate_target.as_deref() == Some("local") {
             decision.target = "local".into();
             decision.provider_id = None;
@@ -6622,8 +6636,8 @@ async fn execute_agent_task(
             && !raxor_workflow::rsi::LOCAL_ONLY_KINDS.contains(&task_kind.as_str())
             && !acp_ids.is_empty()
         {
-            decision = raxor_workflow::rsi::delegate_decision("extraction", &acp_ids, &stats);
-            decision.task_kind = task_kind.clone();
+            decision.target = "acp".into();
+            decision.provider_id = acp_ids.first().cloned();
             decision.reason = "delegate_target=acp (explicit)".into();
         }
         let chosen: Option<&Value> = if decision.target == "acp" {
@@ -6668,6 +6682,10 @@ async fn execute_agent_task(
             "goal_id": args.goal_id,
             "reason": decision.reason,
             "evidence": decision.evidence,
+            "bucket_key": decision.bucket_key,
+            "dimensions": decision.dimensions,
+            "matched_rule": decision.matched_rule,
+            "decided_by": decision.decided_by,
         });
         // Persist route evidence on the task row for the leaf
         // metric; failure here never blocks execution.

@@ -1392,6 +1392,10 @@ pub struct AgentTaskArgs {
     pub delegate_target: Option<String>,
     /// Goal this leaf rolls up to (metrics hierarchy).
     pub goal_id: Option<String>,
+    /// Declared taxonomy dimensions (input size/language/quality)
+    /// for Auto routing when instruction text alone understates
+    /// the task (transcript in workspace, capped instruction).
+    pub dimensions: Option<Value>,
 }
 
 pub fn parse_agent_args(args: &Value) -> Result<AgentTaskArgs, HandlerFailure> {
@@ -1432,6 +1436,7 @@ pub fn parse_agent_args(args: &Value) -> Result<AgentTaskArgs, HandlerFailure> {
         task_kind: obj["task_kind"].as_str().map(|s| s.to_string()),
         delegate_target: obj["delegate_target"].as_str().map(|s| s.to_string()),
         goal_id: obj["goal_id"].as_str().map(|s| s.to_string()),
+        dimensions: obj.get("dimensions").cloned().filter(|v| !v.is_null()),
     })
 }
 
@@ -1462,6 +1467,7 @@ fn validate_agent_args(
         "task_kind",
         "delegate_target",
         "goal_id",
+        "dimensions",
     ];
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {

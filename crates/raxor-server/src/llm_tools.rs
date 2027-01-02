@@ -5783,6 +5783,12 @@ async fn run_delegate(
             conversation_id: Some(gate.conversation_id.clone()),
             handler_key: Some("delegate".into()),
             task_kind: task_kind.clone(),
+            dimensions: Some(raxor_workflow::rsi::classify_dimensions(
+                task,
+                Some(&task_kind),
+                None,
+                None,
+            )),
             provider_kind: provider_kind.into(),
             provider_id,
             model: Some(cfg.model.clone()),
@@ -5801,8 +5807,8 @@ async fn run_delegate(
     if target_arg != "local" && !raxor_workflow::rsi::LOCAL_ONLY_KINDS.contains(&task_kind.as_str())
     {
         let available = crate::acp_proxy::available_acp_providers(st).await;
-        let stats = crate::telemetry::routing_stats(&st.pool).await;
-        let decision = raxor_workflow::rsi::delegate_decision(&task_kind, &available, &stats);
+        let decision =
+            crate::telemetry::routing_decision(st, task, Some(&task_kind), &available).await;
         let provider = explicit_provider.clone().or_else(|| {
             if target_arg == "acp" || decision.target == "acp" {
                 decision.provider_id.clone()

@@ -316,7 +316,10 @@ async fn workflow_auto_profile_routes_bottleneck_to_acp_and_records_metric() {
         "transitions": [{"key": "agent", "handler_key": "raxor.agent_task",
             "args": {"profile_id": "auto", "task_kind": "extraction",
                      "goal_id": "goal-auto",
-                     "instruction": "extract claims from the transcript"}}],
+                     "instruction": "extract claims from the earnings transcript",
+                     "dimensions": {"operation": "extraction",
+                        "input_bucket": "l", "language": "en",
+                        "domain": "finance", "quality_tier": "high"}}}],
         "arcs": [{"from": "start", "to": "agent"},
                  {"from": "agent", "to": "done"}]
     });
@@ -349,4 +352,179 @@ async fn workflow_auto_profile_routes_bottleneck_to_acp_and_records_metric() {
     assert_eq!(leaf["provider_kind"], json!("acp"), "{data}");
     assert_eq!(leaf["goal_id"], json!("goal-auto"), "{data}");
     assert_eq!(leaf["status"], json!("completed"), "{data}");
+}
+
+#[tokio::test]
+async fn routing_policy_assignment_table_pin_disable_reset_resolve() {
+    let (app, token, _state) = setup(true).await;
+    // Resolve examples: extraction short local, long ACP;
+    // script zh ACP; tts local-only.
+    for (body, target) in [
+        (
+            json!({"text": "extract claims", "task_kind": "extraction",
+                "input_tokens": 500, "available_acp": ["copilot"]}),
+            "local",
+        ),
+        (
+            json!({"text": "extract claims from earnings transcript",
+                "task_kind": "extraction", "input_tokens": 30000,
+                "available_acp": ["copilot"]}),
+            "acp",
+        ),
+        (
+            json!({"text": "写中文评论脚本 股票投资", "task_kind": "script",
+                "input_tokens": 6000, "available_acp": ["copilot"]}),
+            "acp",
+        ),
+        (
+            json!({"text": "narrate this", "task_kind": "tts",
+                "available_acp": ["copilot"]}),
+            "local",
+        ),
+    ] {
+        let (s, d) = call(
+            &app,
+            "POST",
+            "/api/v1/routing-policy/resolve",
+            Some(&token),
+            Some(body),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{d}");
+        assert_eq!(d["target"], json!(target), "{d}");
+        assert!(d["bucket_key"].as_str().unwrap().contains('|'), "{d}");
+    }
+    // Assignment table: seed rows + discovered providers.
+    let (s, data) = call(&app, "GET", "/api/v1/routing-policy", Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK, "{data}");
+    let rows = data["assignments"].as_array().unwrap();
+    assert!(rows.len() >= 18, "{}", rows.len());
+    assert!(
+        rows.iter()
+            .any(|r| r["dimensions"]["operation"] == "extraction"
+                && r["dimensions"]["input_bucket"] == "l"),
+        "{data}"
+    );
+    assert!(
+        rows.iter().any(
+            |r| r["dimensions"]["language"] == "zh" && r["dimensions"]["operation"] == "script"
+        ),
+        "{data}"
+    );
+    assert!(
+        data["discovered"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["provider_id"] == "copilot"),
+        "{data}"
+    );
+    assert!(
+        data["discovered"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["provider_id"] == "media_local"),
+        "{data}"
+    );
+    // Pin long extraction to local; assignment reflects it.
+    let long = rows
+        .iter()
+        .find(|r| {
+            r["dimensions"]["operation"] == "extraction"
+                && r["dimensions"]["input_bucket"] == "l"
+                && r["dimensions"]["language"] == "en"
+        })
+        .unwrap()
+        .clone();
+    let (s, data) = call(
+        &app,
+        "POST",
+        "/api/v1/routing-policy/actions",
+        Some(&token),
+        Some(json!({"action": "pin",
+            "bucket_key": long["bucket_key"], "dimensions": long["dimensions"],
+            "target": "local", "provider_id": "local"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{data}");
+    let pinned = data["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["bucket_key"] == long["bucket_key"])
+        .unwrap();
+    assert_eq!(
+        pinned["target"],
+        json!("local"),
+        "{pinned} rules={}",
+        data["policy"]["rules"]
+    );
+    assert_eq!(pinned["rule_source"], json!("user"), "{pinned}");
+    // Disable provider + reset learned + unpin round-trip.
+    let (s, data) = call(
+        &app,
+        "POST",
+        "/api/v1/routing-policy/actions",
+        Some(&token),
+        Some(json!({"action": "disable_provider",
+            "provider_id": "antigravity"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{data}");
+    assert!(data["discovered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["provider_id"] == "antigravity" && p["enabled"] == false));
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/v1/routing-policy/actions",
+        Some(&token),
+        Some(json!({"action": "reset_learned",
+            "bucket_key": long["bucket_key"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, data) = call(
+        &app,
+        "POST",
+        "/api/v1/routing-policy/actions",
+        Some(&token),
+        Some(json!({"action": "unpin",
+            "bucket_key": long["bucket_key"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{data}");
+    // Metric with dimensions buckets in rollup.
+    let (s, _) = call(
+        &app,
+        "POST",
+        "/api/v1/task-metrics",
+        Some(&token),
+        Some(json!({"id": "tax-1", "task_kind": "extraction",
+            "provider_kind": "acp", "provider_id": "copilot",
+            "status": "completed", "duration_ms": 1200,
+            "quality_score": 0.9,
+            "dimensions": {"modality": "text_to_text",
+                "operation": "extraction", "input_bucket": "l",
+                "context_bucket": "l", "output_bucket": "s",
+                "language": "en", "domain": "finance",
+                "latency_tier": "batch", "quality_tier": "high"}})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, data) = call(&app, "GET", "/api/v1/task-metrics", Some(&token), None).await;
+    assert_eq!(s, StatusCode::OK, "{data}");
+    assert!(
+        data["rollup"]["by_bucket"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["key"].as_str().unwrap().contains("extraction|in:l")),
+        "{data}"
+    );
+    assert!(!data["bucket_provider_stats"].as_array().unwrap().is_empty());
+    assert_eq!(data["taxonomy"]["schema"], json!("raxor.task-taxonomy.v1"));
 }

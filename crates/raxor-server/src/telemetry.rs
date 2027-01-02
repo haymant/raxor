@@ -1335,6 +1335,10 @@ pub async fn record_task_metric(
     owner_id: Option<&str>,
     metric: TaskMetric,
 ) -> anyhow::Result<bool> {
+    let mut metric = metric;
+    if metric.observed_at_unix.is_none() {
+        metric.observed_at_unix = Some(now_unix());
+    }
     let m = metric.normalized();
     let rows = execute(
         pool,
@@ -1346,8 +1350,9 @@ pub async fn record_task_metric(
          cost_amount, cost_currency, quota_used, quota_remaining, \
          quota_limit, quota_unit, quality_score, qa_passed, retries, \
          errors, error_class, cpu_ms, peak_rss_bytes, gpu_ms, \
-         vram_peak_bytes, started_at, completed_at, created_at) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+         vram_peak_bytes, started_at, completed_at, created_at, \
+         dimensions_json, bucket_key, observed_at_unix, task_specific_json) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
          ON CONFLICT(id) DO NOTHING",
         &[
             json!(m.id),
@@ -1391,6 +1396,11 @@ pub async fn record_task_metric(
             opt_str(&m.started_at),
             opt_str(&m.completed_at),
             json!(now_rfc3339()),
+            opt_str(&m.dimensions.as_ref().map(|d| serde_json::to_string(d).unwrap_or_default())),
+            opt_str(&m.bucket_key),
+            m.observed_at_unix.map(|t| json!(t)).unwrap_or(Value::Null),
+            opt_str(&m.task_specific.as_ref()
+                .map(|t| serde_json::to_string(t).unwrap_or_default())),
         ],
     )
     .await?;
@@ -1439,10 +1449,14 @@ pub fn row_to_task_metric(row: &Value) -> TaskMetric {
         vram_peak_bytes: u("vram_peak_bytes"),
         started_at: s("started_at"),
         completed_at: s("completed_at"),
+        dimensions: s("dimensions_json").and_then(|t| serde_json::from_str(&t).ok()),
+        bucket_key: s("bucket_key"),
+        observed_at_unix: row["observed_at_unix"].as_i64(),
+        task_specific: serde_json::from_value(row["task_specific_json"].clone()).ok(),
     }
 }
 
-const METRIC_FILTERS: [&str; 8] = [
+const METRIC_FILTERS: [&str; 9] = [
     "task_id",
     "workflow_run_id",
     "conversation_id",
@@ -1451,6 +1465,7 @@ const METRIC_FILTERS: [&str; 8] = [
     "provider_id",
     "provider_kind",
     "handler_key",
+    "bucket_key",
 ];
 
 pub async fn fetch_task_metrics(
@@ -1527,6 +1542,17 @@ pub async fn list_task_metrics(
         "truncated": truncated,
         "rollup": hierarchical_rollup(&metrics),
         "provider_stats": provider_stats(&metrics),
+        "bucket_provider_stats": bucket_provider_stats(&metrics),
+        "task_type_stats": task_type_stats(&metrics, now_unix(), 30.0),
+        "learned_overrides": learned_overrides(&metrics, now_unix(), 30.0),
+        "taxonomy": {
+            "schema": raxor_workflow::rsi::TAXONOMY_SCHEMA,
+            "modalities": raxor_workflow::rsi::MODALITIES,
+            "operations": raxor_workflow::rsi::OPERATIONS,
+            "size_buckets": raxor_workflow::rsi::SIZE_BUCKETS,
+            "quality_tiers": raxor_workflow::rsi::QUALITY_TIERS,
+            "latency_tiers": raxor_workflow::rsi::LATENCY_TIERS,
+        },
     }))
     .into_response())
 }
@@ -1727,6 +1753,13 @@ pub async fn record_workflow_leaf_metric(
         peak_rss_bytes: d_u64("peak_rss_bytes").or_else(|| u(&resource, "peak_rss_bytes")),
         gpu_ms: d_u64("gpu_ms"),
         vram_peak_bytes: d_u64("vram_peak_bytes").or_else(|| u(&resource, "vram_peak_bytes")),
+        dimensions: serde_json::from_value(declared["dimensions"].clone())
+            .ok()
+            .or_else(|| serde_json::from_value(route["dimensions"].clone()).ok()),
+        bucket_key: d_str("bucket_key")
+            .or_else(|| route["bucket_key"].as_str().map(str::to_string)),
+        observed_at_unix: Some(now_unix()),
+        task_specific: serde_json::from_value(declared["task_specific"].clone()).ok(),
         started_at: exec
             .as_ref()
             .and_then(|r| r["started_at"].as_str().map(str::to_string)),
@@ -1738,6 +1771,517 @@ pub async fn record_workflow_leaf_metric(
         .as_ref()
         .and_then(|r| r["owner_id"].as_str().map(str::to_string));
     let _ = record_task_metric(&st.pool, owner.as_deref(), metric).await;
+}
+
+// ---------- routing policy / assignment table ----------
+
+use raxor_workflow::rsi::{
+    assignment_seed_dimensions, bucket_provider_stats, classify_dimensions, learned_overrides,
+    parse_bucket_key, resolve_route, rollup, task_type_stats, RouteDecision, RoutingPolicy,
+    RoutingRule, TaskDimensions,
+};
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Policy precedence: owner DB row > config file
+/// (RAXOR_ROUTING_POLICY_PATH or <lake>/routing-policy.json) >
+/// built-in defaults. Partial documents fill from defaults.
+pub async fn load_routing_policy(st: &AppState, owner_id: Option<&str>) -> RoutingPolicy {
+    if let Some(owner) = owner_id {
+        if let Ok(Some(row)) = fetch_one(
+            &st.pool,
+            "SELECT policy_json FROM routing_policy WHERE id = ?",
+            &[json!(owner)],
+        )
+        .await
+        {
+            // *_json columns arrive already expanded to Value.
+            if let Ok(p) = serde_json::from_value::<RoutingPolicy>(row["policy_json"].clone()) {
+                {
+                    return p.with_defaults();
+                }
+            }
+        }
+    }
+    let path = std::env::var("RAXOR_ROUTING_POLICY_PATH")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| st.cfg.lake_dir.join("routing-policy.json"));
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(p) = serde_json::from_str::<RoutingPolicy>(&text) {
+            return p.with_defaults();
+        }
+    }
+    RoutingPolicy::default()
+}
+
+pub async fn save_routing_policy(
+    st: &AppState,
+    owner_id: &str,
+    policy: &RoutingPolicy,
+) -> anyhow::Result<()> {
+    execute(
+        &st.pool,
+        "INSERT INTO routing_policy (id, owner_id, policy_json, updated_at) \
+         VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET \
+         policy_json = excluded.policy_json, updated_at = excluded.updated_at",
+        &[
+            json!(owner_id),
+            json!(owner_id),
+            json!(serde_json::to_string(policy)?),
+            json!(now_rfc3339()),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn all_metrics(pool: &Db) -> Vec<TaskMetric> {
+    let rows = fetch_all(
+        pool,
+        "SELECT * FROM task_metrics ORDER BY created_at DESC LIMIT 10000",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    rows.iter().map(row_to_task_metric).collect()
+}
+
+/// Discovered assignable providers: ACP presets/registered
+/// (measured availability), local LLM profiles + their models,
+/// media-local. Capability registry rows annotate limits;
+/// unknown throughput/context stay null.
+pub async fn discovered_providers(st: &AppState, policy: &RoutingPolicy) -> Value {
+    let available = crate::acp_proxy::available_acp_providers(st).await;
+    let cooled = crate::rsi::cooled_profiles();
+    let mut out: Vec<Value> = Vec::new();
+    for cap in &policy.capabilities {
+        out.push(json!({
+            "provider_id": cap.provider_id, "provider_kind": cap.provider_kind,
+            "model": cap.model, "modalities": cap.modalities,
+            "operations": cap.operations, "languages": cap.languages,
+            "max_context_tokens": cap.max_context_tokens,
+            "max_output_tokens": cap.max_output_tokens,
+            "throughput_tok_s": cap.throughput_tok_s,
+            "quality_tier": cap.quality_tier, "latency_tier": cap.latency_tier,
+            "local_only": cap.local_only, "enabled": cap.enabled,
+            "available": if cap.provider_kind == "acp" {
+                available.contains(&cap.provider_id)
+            } else { cap.enabled },
+            "quota_cooled": cooled.contains(&cap.provider_id),
+            "source": "capability_registry",
+        }));
+    }
+    // Available ACP presets not in the capability registry
+    // (measured CLI presence; limits unknown, not invented).
+    for id in &available {
+        if !out.iter().any(|p| p["provider_id"] == id.as_str()) {
+            out.push(json!({
+                "provider_id": id, "provider_kind": "acp",
+                "model": Value::Null, "modalities": ["text_to_text"],
+                "enabled": true, "available": true,
+                "quota_cooled": cooled.contains(id),
+                "source": "discovered_acp",
+            }));
+        }
+    }
+    // Registered ACP agents not in the registry yet.
+    if let Ok(rows) = fetch_all(
+        &st.pool,
+        "SELECT id, name, command, enabled, endpoint_ref FROM agents ORDER BY id",
+        &[],
+    )
+    .await
+    {
+        for row in rows {
+            let id = row["id"].as_str().unwrap_or_default();
+            if id.is_empty() || out.iter().any(|p| p["provider_id"] == id) {
+                continue;
+            }
+            out.push(json!({
+                "provider_id": id, "provider_kind": "acp", "model": Value::Null,
+                "name": row["name"], "command": row["command"],
+                "remote_endpoint": row["endpoint_ref"],
+                "modalities": ["text_to_text"], "enabled": row["enabled"].as_i64() != Some(0),
+                "available": available.iter().any(|a| a == id),
+                "quota_cooled": cooled.iter().any(|c| c == id),
+                "source": "registered_agent",
+            }));
+        }
+    }
+    // Local models from configured LLM profiles (discovery of
+    // record; live upstream /v1/models stays the proxy's job).
+    if let Ok(rows) = fetch_all(
+        &st.pool,
+        "SELECT id, executor_kind, agent_id, llm_model FROM profiles \
+         WHERE revision = (SELECT MAX(revision) FROM profiles p2 WHERE p2.id = profiles.id) \
+         AND status = 'active' ORDER BY id",
+        &[],
+    )
+    .await
+    {
+        for row in rows {
+            out.push(json!({
+                "provider_id": row["agent_id"].as_str().unwrap_or_else(|| row["id"].as_str().unwrap_or("")),
+                "profile_id": row["id"], "provider_kind": row["executor_kind"],
+                "model": row["llm_model"],
+                "available": true, "enabled": true,
+                "source": "profile",
+            }));
+        }
+    }
+    json!(out)
+}
+
+/// Assignment rows: seed taxonomy examples + every observed
+/// bucket, each resolved against policy/capabilities/evidence
+/// with its bucket metrics (latency/quality/cost/coverage).
+pub async fn assignment_payload(st: &AppState, owner_id: &str) -> Value {
+    let policy = load_routing_policy(st, Some(owner_id)).await;
+    let metrics = all_metrics(&st.pool).await;
+    let available = crate::acp_proxy::available_acp_providers(st).await;
+    let now = now_unix();
+    let mut dims_list = assignment_seed_dimensions();
+    let mut seen: Vec<String> = dims_list.iter().map(|d| d.bucket_key()).collect();
+    for m in &metrics {
+        let key = m.effective_bucket_key();
+        if !seen.contains(&key) {
+            if let Some(d) = m.dimensions.clone().or_else(|| parse_bucket_key(&key)) {
+                seen.push(key);
+                dims_list.push(d);
+            }
+        }
+    }
+    let type_stats = task_type_stats(&metrics, now, policy.learned_half_life_days);
+    let assignments: Vec<Value> = dims_list
+        .iter()
+        .map(|dims| {
+            let decision = resolve_route(dims, &policy, &available, &metrics, now);
+            let bucket_metrics: Vec<TaskMetric> = metrics
+                .iter()
+                .filter(|m| m.effective_bucket_key() == decision.bucket_key)
+                .cloned()
+                .collect();
+            let r = rollup("bucket", &decision.bucket_key, &bucket_metrics);
+            let best = decision
+                .learned
+                .iter()
+                .max_by(|a, b| {
+                    a.beta_mean
+                        .partial_cmp(&b.beta_mean)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .cloned();
+            let model = policy
+                .capabilities
+                .iter()
+                .find(|c| Some(&c.provider_id) == decision.provider_id.as_ref())
+                .and_then(|c| c.model.clone());
+            let mut spark: Vec<Value> = bucket_metrics
+                .iter()
+                .rev()
+                .take(24)
+                .map(|m| {
+                    json!({"duration_ms": m.duration_ms,
+                    "quality": m.quality_score, "status": m.status,
+                    "provider_id": m.provider_id,
+                    "observed_at_unix": m.observed_at_unix})
+                })
+                .collect();
+            spark.reverse();
+            let provider_stats: Vec<Value> = type_stats
+                .iter()
+                .filter(|s| s.bucket_key == decision.bucket_key)
+                .map(|s| json!(s))
+                .collect();
+            let priority_fallback: Vec<Value> = type_stats
+                .iter()
+                .filter(|s| s.bucket_key == decision.bucket_key)
+                .map(|s| {
+                    json!({"rank": s.priority_rank,
+                    "provider_id": s.provider_id, "model": s.model,
+                    "utility": s.utility, "pareto_optimal": s.pareto_optimal,
+                    "confidence": s.confidence})
+                })
+                .collect();
+            json!({
+                "bucket_key": decision.bucket_key,
+                "provider_stats": provider_stats,
+                "priority_fallback": priority_fallback,
+                "sparkline": spark,
+                "dimensions": decision.dimensions,
+                "target": decision.target,
+                "provider_id": decision.provider_id,
+                "model": model,
+                "matched_rule": decision.matched_rule,
+                "rule_source": decision.rule_source,
+                "decided_by": decision.decided_by,
+                "reason": decision.reason,
+                "evidence": decision.evidence,
+                "eligible_providers": decision.eligible_providers,
+                "excluded": decision.excluded,
+                "learned": decision.learned,
+                "confidence": best.as_ref().map(|b| b.confidence),
+                "evidence_samples": best.as_ref().map(|b| b.samples),
+                "effective_samples": best.as_ref().map(|b| b.effective_samples),
+                "metrics": {
+                    "leaves": r.leaves, "completed": r.completed, "failed": r.failed,
+                    "mean_duration_ms": if r.duration_reported > 0 {
+                        json!(r.duration_ms.unwrap_or(0) as f64 / r.duration_reported as f64)
+                    } else { Value::Null },
+                    "duration_reported": r.duration_reported,
+                    "quality_mean": r.quality_mean, "quality_reported": r.quality_reported,
+                    "cost_by_currency": r.cost_by_currency,
+                    "quota_used_by_unit": r.quota_used_by_unit,
+                    "input_tokens": r.input_tokens, "output_tokens": r.output_tokens,
+                    "providers": r.providers, "models": r.models,
+                },
+            })
+        })
+        .collect();
+    json!({
+        "schema": raxor_workflow::rsi::ROUTING_POLICY_SCHEMA,
+        "taxonomy_schema": raxor_workflow::rsi::TAXONOMY_SCHEMA,
+        "policy": policy,
+        "assignments": assignments,
+        "discovered": discovered_providers(st, &policy).await,
+        "available_acp": available,
+        "learned_overrides": learned_overrides(&metrics, now, policy.learned_half_life_days),
+    })
+}
+
+/// GET /api/v1/routing-policy — assignment table payload.
+pub async fn get_routing_policy(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+) -> ApiResult {
+    let owner_id = owner_of(&identity)?;
+    Ok(Json(assignment_payload(&st, &owner_id).await).into_response())
+}
+
+/// PUT /api/v1/routing-policy — replace the editable policy
+/// document (rules/capabilities/thresholds). Validated, then
+/// persisted per owner; defaults fill empty sections.
+pub async fn put_routing_policy(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let owner_id = owner_of(&identity)?;
+    let doc = body.get("policy").cloned().unwrap_or(body);
+    let policy: RoutingPolicy = serde_json::from_value(doc).map_err(|e| {
+        err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid routing policy: {e}"),
+        )
+    })?;
+    for rule in &policy.rules {
+        if rule.id.is_empty() || !matches!(rule.target.as_str(), "acp" | "local") {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("rule {:?}: id required, target acp|local", rule.id),
+            ));
+        }
+    }
+    let policy = policy.with_defaults();
+    save_routing_policy(&st, &owner_id, &policy)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(assignment_payload(&st, &owner_id).await).into_response())
+}
+
+/// POST /api/v1/routing-policy/resolve — dry-run one task:
+/// {text?, task_kind?, dimensions?, input_tokens?,
+///  output_tokens?, available_acp?} -> RouteDecision.
+pub async fn resolve_routing(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let owner_id = owner_of(&identity)?;
+    let policy = load_routing_policy(&st, Some(&owner_id)).await;
+    let dims: TaskDimensions = if let Some(d) = body.get("dimensions") {
+        serde_json::from_value(d.clone())
+            .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid dimensions: {e}")))?
+    } else {
+        classify_dimensions(
+            body["text"].as_str().unwrap_or_default(),
+            body["task_kind"].as_str(),
+            body["input_tokens"].as_u64(),
+            body["output_tokens"].as_u64(),
+        )
+    };
+    let available: Vec<String> = match body.get("available_acp") {
+        Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
+        None => crate::acp_proxy::available_acp_providers(&st).await,
+    };
+    let metrics = all_metrics(&st.pool).await;
+    Ok(Json(json!(resolve_route(
+        &dims,
+        &policy,
+        &available,
+        &metrics,
+        now_unix()
+    )))
+    .into_response())
+}
+
+/// POST /api/v1/routing-policy/actions — assignment-table edits:
+/// pin {dimensions|bucket_key, target, provider_id} (user rule,
+/// exact bucket), unpin {rule_id|bucket_key},
+/// disable_rule/enable_rule {rule_id},
+/// disable_provider/enable_provider {provider_id},
+/// reset_learned {bucket_key, provider_id?}.
+pub async fn routing_policy_action(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let owner_id = owner_of(&identity)?;
+    let mut policy = load_routing_policy(&st, Some(&owner_id)).await;
+    let action = body["action"].as_str().unwrap_or_default();
+    match action {
+        "pin" => {
+            let dims: TaskDimensions = if let Some(d) = body.get("dimensions") {
+                serde_json::from_value(d.clone())
+                    .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid dimensions: {e}")))?
+            } else if let Some(key) = body["bucket_key"].as_str() {
+                parse_bucket_key(key)
+                    .ok_or_else(|| err(StatusCode::BAD_REQUEST, "unparseable bucket_key"))?
+            } else {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "pin requires dimensions or bucket_key",
+                ));
+            }
+            .normalized();
+            let target = body["target"].as_str().unwrap_or("local");
+            if !matches!(target, "acp" | "local") {
+                return Err(err(StatusCode::BAD_REQUEST, "target must be acp|local"));
+            }
+            if dims.is_local_only() && target == "acp" {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "local-only modality cannot be pinned to ACP",
+                ));
+            }
+            let provider = body["provider_id"].as_str().unwrap_or("local").to_string();
+            let id = format!("pin:{}", dims.bucket_key());
+            policy.rules.retain(|r| r.id != id);
+            policy.rules.push(RoutingRule {
+                id,
+                source: "user".into(),
+                enabled: true,
+                priority: 100,
+                pinned: true,
+                modality: Some(dims.modality.clone()),
+                operation: Some(dims.operation.clone()),
+                input_bucket: Some(dims.input_bucket.clone()),
+                language: Some(dims.language.clone()),
+                domain: Some(dims.domain.clone()),
+                quality_tier: Some(dims.quality_tier.clone()),
+                latency_tier: Some(dims.latency_tier.clone()),
+                target: target.into(),
+                preferred_providers: vec![provider],
+                note: Some("owner-pinned assignment".into()),
+            });
+        }
+        "unpin" => {
+            let id = body["rule_id"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| body["bucket_key"].as_str().map(|k| format!("pin:{k}")));
+            let Some(id) = id else {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "unpin requires rule_id or bucket_key",
+                ));
+            };
+            policy.rules.retain(|r| !(r.id == id && r.pinned));
+        }
+        "disable_rule" | "enable_rule" => {
+            let id = body["rule_id"].as_str().unwrap_or_default();
+            let mut found = false;
+            for r in &mut policy.rules {
+                if r.id == id {
+                    r.enabled = action == "enable_rule";
+                    found = true;
+                }
+            }
+            if !found {
+                return Err(err(StatusCode::NOT_FOUND, format!("rule {id} not found")));
+            }
+        }
+        "disable_provider" | "enable_provider" => {
+            let id = body["provider_id"].as_str().unwrap_or_default();
+            let mut found = false;
+            for c in &mut policy.capabilities {
+                if c.provider_id == id {
+                    c.enabled = action == "enable_provider";
+                    found = true;
+                }
+            }
+            if !found {
+                return Err(err(
+                    StatusCode::NOT_FOUND,
+                    format!("provider {id} not in capability registry"),
+                ));
+            }
+        }
+        "reset_learned" => {
+            let Some(key) = body["bucket_key"].as_str() else {
+                return Err(err(
+                    StatusCode::BAD_REQUEST,
+                    "reset_learned requires bucket_key",
+                ));
+            };
+            policy
+                .learned_resets
+                .push(raxor_workflow::rsi::LearnedReset {
+                    bucket_key: key.into(),
+                    provider_id: body["provider_id"].as_str().map(str::to_string),
+                    reset_at_unix: now_unix(),
+                });
+        }
+        other => {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!("unknown action {other:?}"),
+            ))
+        }
+    }
+    save_routing_policy(&st, &owner_id, &policy)
+        .await
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(assignment_payload(&st, &owner_id).await).into_response())
+}
+
+/// Routing decision for live paths (chat Auto / workflow auto /
+/// delegate tool): policy + capabilities + decayed evidence.
+pub async fn routing_decision(
+    st: &AppState,
+    text: &str,
+    task_kind: Option<&str>,
+    available_acp: &[String],
+) -> RouteDecision {
+    let policy = load_routing_policy(st, None).await;
+    let dims = classify_dimensions(text, task_kind, None, None);
+    let metrics = all_metrics(&st.pool).await;
+    resolve_route(&dims, &policy, available_acp, &metrics, now_unix())
+}
+
+pub async fn routing_decision_dims(
+    st: &AppState,
+    dims: &TaskDimensions,
+    available_acp: &[String],
+) -> RouteDecision {
+    let policy = load_routing_policy(st, None).await;
+    let metrics = all_metrics(&st.pool).await;
+    resolve_route(dims, &policy, available_acp, &metrics, now_unix())
 }
 
 #[cfg(test)]

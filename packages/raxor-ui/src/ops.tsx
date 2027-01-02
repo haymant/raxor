@@ -588,6 +588,7 @@ export function TaskMetricsPanel({ rest, conversationId }: {
           {section("By goal", rollup.by_goal)}
           {section("By task kind", rollup.by_task_kind)}
           {section("By provider", rollup.by_provider)}
+          {section("By bucket", rollup.by_bucket)}
           <div className="rx-inspector-head"><strong>Provider stats (Beta/UCB)</strong>
             <span className="muted">{data.provider_stats?.length ?? 0}</span></div>
           {data.provider_stats?.length ? data.provider_stats.map((s: any) => (
@@ -610,6 +611,246 @@ export function TaskMetricsPanel({ rest, conversationId }: {
           </p>}
         </>
       ) : !error ? <p className="hint">Loading task metrics…</p> : null}
+    </div>
+  );
+}
+
+export function Sparkline({ points }: { points: any[] }) {
+  const vals = (points ?? []).map((p) => p.duration_ms)
+    .filter((v) => v != null) as number[];
+  if (vals.length < 2) return <span className="muted">sparkline —</span>;
+  const max = Math.max(...vals), min = Math.min(...vals);
+  const pts = vals.map((v, i) =>
+    `${(i / (vals.length - 1)) * 120},${28 - ((v - min) / Math.max(1, max - min)) * 24}`).join(" ");
+  return (
+    <svg data-slot="sparkline" width="120" height="32" aria-label="latency sparkline">
+      <polyline points={pts} fill="none" stroke="currentColor" strokeWidth="1.5" />
+    </svg>
+  );
+}
+
+/** Owner assignment table: taxonomy bucket -> provider/model/ACP
+ *  assignment with metrics evidence (samples/confidence/
+ *  latency/quality/cost). Edit = pin an override for the exact
+ *  bucket, disable a rule/provider, or reset learned evidence.
+ *  Discovered ACP agents + local models listed with availability;
+ *  unknown values render "—", never invented. */
+export function AssignmentTablePanel({ rest }: { rest: RestFn }) {
+  const [data, setData] = useState<any>(null);
+  const [error, setError] = useState("");
+  const [choice, setChoice] = useState<Record<string, string>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const load = async () => {
+    try {
+      const r = await rest(`/routing-policy`);
+      if (r.ok) { setData(await r.json()); setError(""); }
+      else setError(`routing policy fetch failed (${r.status})`);
+    } catch (e: any) { setError(e?.message ?? String(e)); }
+  };
+  useEffect(() => { void load(); }, [rest]);
+  const act = async (body: any) => {
+    const r = await rest(`/routing-policy/actions`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (r.ok) { setData(await r.json()); setError(""); }
+    else setError(`assignment edit failed (${r.status})`);
+  };
+  const providers: any[] = data?.discovered ?? [];
+  const assignable = providers.filter((p) =>
+    p.source === "capability_registry" || p.source === "registered_agent"
+    || p.source === "discovered_acp");
+  const num = (v: any, digits = 2) =>
+    v == null ? "—" : Number(v).toFixed(digits);
+  const cost = (m: any) => {
+    const entries = Object.entries(m?.cost_by_currency ?? {});
+    return entries.length
+      ? entries.map(([c, v]) => `${c} ${Number(v).toFixed(4)}`).join(", ")
+      : "—";
+  };
+  return (
+    <div data-slot="assignment-table-panel" aria-label="Task assignment table"
+      style={{ overflowX: "auto", fontSize: 12 }}>
+      <div className="rx-inspector-head">
+        <strong>Assignment table</strong>
+        <span className="muted">taxonomy bucket → provider / model / ACP</span>
+        <button onClick={() => void load()}>Refresh</button>
+      </div>
+      {error ? <p className="rx-error" role="alert">{error}</p> : null}
+      <div className="rx-inspector-head"><strong>Discovered providers</strong>
+        <span className="muted">{providers.length}</span></div>
+      {providers.length ? providers.map((p: any, i: number) => (
+        <div key={`${p.source}:${p.provider_id}:${p.profile_id ?? i}`}
+          className="rx-queue-row" data-slot="discovered-provider">
+          <div className="rx-queue-head">
+            <code>{p.provider_id}{p.model ? ` · ${p.model}` : ""}</code>
+            <span className="muted">
+              {p.provider_kind} · {p.source} ·{" "}
+              {p.available ? "available" : "unavailable"}
+              {p.quota_cooled ? " · quota-cooled" : ""}
+              {p.enabled === false ? " · disabled" : ""}
+              {p.max_context_tokens ? ` · ctx ${p.max_context_tokens}` : ""}
+              {p.quality_tier ? ` · q ${p.quality_tier}` : ""}
+              {p.throughput_tok_s != null
+                ? ` · ${p.throughput_tok_s} tok/s` : " · throughput —"}
+            </span>
+            {p.source === "capability_registry" ? (
+              <button onClick={() => void act({
+                action: p.enabled === false
+                  ? "enable_provider" : "disable_provider",
+                provider_id: p.provider_id,
+              })}>{p.enabled === false ? "Enable" : "Disable"}</button>
+            ) : null}
+          </div>
+        </div>
+      )) : <p className="hint">No providers discovered yet.</p>}
+      <div className="rx-inspector-head"><strong>Assignments</strong>
+        <span className="muted">{data?.assignments?.length ?? 0}</span></div>
+      {data?.assignments?.length ? (
+        <table data-slot="assignment-table">
+          <thead><tr>
+            <th>Taxonomy</th><th>Assigned</th><th>Evidence</th>
+            <th>Latency</th><th>Quality</th><th>Cost</th><th>Edit</th>
+          </tr></thead>
+          <tbody>
+            {data.assignments.map((a: any) => {
+              const d = a.dimensions ?? {};
+              const pinned = a.rule_source === "user";
+              const selected = choice[a.bucket_key] ?? a.provider_id ?? "local";
+              return (
+                <React.Fragment key={a.bucket_key}>
+                <tr data-slot="assignment-row" data-bucket={a.bucket_key}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    const provider = e.dataTransfer.getData("text/plain");
+                    if (provider) void act({
+                      action: "pin", bucket_key: a.bucket_key,
+                      dimensions: a.dimensions,
+                      target: ["copilot", "opencode", "antigravity"]
+                        .includes(provider) ? "acp" : "local",
+                      provider_id: provider,
+                    });
+                  }}>
+                  <td>
+                    <button aria-label={`expand ${a.bucket_key}`}
+                      onClick={() => setExpanded({
+                        ...expanded, [a.bucket_key]: !expanded[a.bucket_key] })}>
+                      {expanded[a.bucket_key] ? "▾" : "▸"}</button>{" "}
+                    <code>{d.modality}/{d.operation}</code>
+                    <div className="muted">
+                      in {d.input_bucket} · ctx {d.context_bucket} · out{" "}
+                      {d.output_bucket} · {d.language} · {d.domain} ·{" "}
+                      {d.latency_tier} · q {d.quality_tier}
+                    </div>
+                  </td>
+                  <td>
+                    <strong>{a.target} · {a.provider_id ?? "—"}</strong>
+                    {a.model ? <div className="muted">{a.model}</div> : null}
+                    <div className="muted">
+                      {a.matched_rule ?? "—"} ({a.decided_by})
+                      {pinned ? " · pinned" : ""}
+                    </div>
+                  </td>
+                  <td className="muted">
+                    {a.evidence_samples == null
+                      ? "no evidence yet"
+                      : `${a.evidence_samples} samples (eff ${num(a.effective_samples, 1)}) · conf ${num(a.confidence, 3)}`}
+                    <div>{a.metrics?.leaves ?? 0} leaves ·{" "}
+                      {a.metrics?.completed ?? 0} ok / {a.metrics?.failed ?? 0} failed</div>
+                  </td>
+                  <td>{a.metrics?.mean_duration_ms == null
+                    ? "—" : formatElapsed(a.metrics.mean_duration_ms)}</td>
+                  <td>{num(a.metrics?.quality_mean)}</td>
+                  <td>{cost(a.metrics)}</td>
+                  <td>
+                    <select aria-label={`provider for ${a.bucket_key}`}
+                      value={selected}
+                      onChange={(e) => setChoice({
+                        ...choice, [a.bucket_key]: e.target.value })}>
+                      {assignable.map((p: any) => (
+                        <option key={p.provider_id} value={p.provider_id}>
+                          {p.provider_id}
+                        </option>
+                      ))}
+                    </select>
+                    <button onClick={() => void act({
+                      action: "pin", bucket_key: a.bucket_key,
+                      dimensions: a.dimensions,
+                      target: ["copilot", "opencode", "antigravity"]
+                        .includes(selected) ? "acp" : "local",
+                      provider_id: selected,
+                    })}>Pin</button>
+                    {pinned ? (
+                      <button onClick={() => void act({
+                        action: "unpin", bucket_key: a.bucket_key,
+                      })}>Unpin</button>
+                    ) : null}
+                    {a.matched_rule && !pinned ? (
+                      <button onClick={() => void act({
+                        action: "disable_rule", rule_id: a.matched_rule,
+                      })}>Disable rule</button>
+                    ) : null}
+                    <button onClick={() => void act({
+                      action: "reset_learned", bucket_key: a.bucket_key,
+                    })}>Reset learned</button>
+                  </td>
+                </tr>
+                {expanded[a.bucket_key] ? (
+                  <tr data-slot="assignment-detail"><td colSpan={7}>
+                    <div>Latency <Sparkline points={a.sparkline ?? []} />
+                      <span className="muted"> priority fallback:{" "}
+                        {(a.priority_fallback ?? []).map((f: any) =>
+                          `#${f.rank} ${f.provider_id} (utility ${num(f.utility, 3)}${f.pareto_optimal ? ", Pareto" : ""}, conf ${num(f.confidence, 3)})`
+                        ).join(" → ") || "—"}</span></div>
+                    {(a.provider_stats ?? []).length ? (
+                      <table data-slot="provider-model-table">
+                        <thead><tr><th>Provider / model</th><th>Samples</th>
+                          <th>p50</th><th>p95</th><th>Throughput</th>
+                          <th>Success</th><th>Quality</th><th>Task-specific</th>
+                          <th>Cost</th><th>Utility</th><th>Conf</th><th></th>
+                        </tr></thead>
+                        <tbody>{a.provider_stats.map((s: any) => (
+                          <tr key={`${s.provider_id}:${s.model ?? ""}`}
+                            draggable data-slot="provider-model-row"
+                            onDragStart={(e) =>
+                              e.dataTransfer.setData("text/plain", s.provider_id)}>
+                            <td><code>{s.provider_id}</code>
+                              {s.model ? <div className="muted">{s.model}</div> : null}
+                              <div className="muted">#{s.priority_rank}
+                                {s.pareto_optimal ? " · Pareto" : ""}</div></td>
+                            <td>{s.samples} (eff {num(s.effective_samples, 1)})</td>
+                            <td>{s.latency_p50_ms == null ? "—" : formatElapsed(s.latency_p50_ms)}</td>
+                            <td>{s.latency_p95_ms == null ? "—" : formatElapsed(s.latency_p95_ms)}</td>
+                            <td>{s.throughput_tok_s != null ? `${num(s.throughput_tok_s, 1)} tok/s`
+                              : s.throughput_chars_s != null ? `${num(s.throughput_chars_s, 0)} chars/s`
+                              : s.throughput_audio_s != null ? `${num(s.throughput_audio_s)} audio-s/s` : "—"}</td>
+                            <td>{num(s.success_rate)} · retry {num(s.retry_rate)}</td>
+                            <td>{num(s.quality_mean)}</td>
+                            <td>{num(s.task_specific_quality)}
+                              <div className="muted">{Object.entries(s.task_specific ?? {})
+                                .map(([k, v]) => `${k} ${num(v, 3)}`).join(", ") || "—"}</div></td>
+                            <td>{num(s.mean_cost, 4)}</td>
+                            <td>{num(s.utility, 3)}</td>
+                            <td>{num(s.confidence, 3)}</td>
+                            <td><button onClick={() => void act({
+                              action: "pin", bucket_key: a.bucket_key,
+                              dimensions: a.dimensions,
+                              target: ["copilot", "opencode", "antigravity"]
+                                .includes(s.provider_id) ? "acp" : "local",
+                              provider_id: s.provider_id,
+                            })}>Pin</button></td>
+                          </tr>))}
+                        </tbody>
+                      </table>
+                    ) : <p className="hint">No provider evidence for this bucket yet — drag a discovered provider here or pin from the Edit column.</p>}
+                  </td></tr>
+                ) : null}
+                </React.Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      ) : !error ? <p className="hint">Loading assignments…</p> : null}
     </div>
   );
 }

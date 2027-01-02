@@ -7506,8 +7506,9 @@ async fn resolve_auto_profile(
         })
         .filter_map(|p| p["agent_id"].as_str().map(str::to_string))
         .collect();
-    let stats = crate::telemetry::routing_stats(&st.pool).await;
-    let decision = raxor_workflow::rsi::delegate_decision(task_kind, &acp_profile_ids, &stats);
+    let decision =
+        crate::telemetry::routing_decision(st, prompt_text, Some(task_kind), &acp_profile_ids)
+            .await;
     let preferred_id: Option<String> = if decision.target == "acp" {
         pool.iter()
             .find(|p| {
@@ -7526,8 +7527,8 @@ async fn resolve_auto_profile(
     let chosen_id = match preferred_id {
         Some(id) => {
             reason = format!(
-                "{reason}; rsi task_kind={task_kind} -> {} ({})",
-                decision.target, decision.evidence
+                "{reason}; rsi task_kind={task_kind} bucket={} -> {} ({})",
+                decision.bucket_key, decision.target, decision.evidence
             );
             id
         }

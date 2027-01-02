@@ -750,6 +750,18 @@ pub fn router(state: AppState) -> Router {
             get(telemetry::list_task_metrics).post(telemetry::post_task_metric),
         )
         .route(
+            "/api/v1/routing-policy",
+            get(telemetry::get_routing_policy).put(telemetry::put_routing_policy),
+        )
+        .route(
+            "/api/v1/routing-policy/resolve",
+            post(telemetry::resolve_routing),
+        )
+        .route(
+            "/api/v1/routing-policy/actions",
+            post(telemetry::routing_policy_action),
+        )
+        .route(
             "/api/v1/conversations/{id}/usage",
             get(routes::conversation_usage),
         )

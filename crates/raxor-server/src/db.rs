@@ -146,6 +146,14 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0035_task_metrics",
         include_str!("../../../migrations/sqlite/0035_task_metrics.sql"),
     ),
+    (
+        "0036_task_taxonomy_routing",
+        include_str!("../../../migrations/sqlite/0036_task_taxonomy_routing.sql"),
+    ),
+    (
+        "0037_task_specific_metrics",
+        include_str!("../../../migrations/sqlite/0037_task_specific_metrics.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -287,6 +295,14 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0035_task_metrics",
         include_str!("../../../migrations/postgres/0035_task_metrics.sql"),
+    ),
+    (
+        "0036_task_taxonomy_routing",
+        include_str!("../../../migrations/postgres/0036_task_taxonomy_routing.sql"),
+    ),
+    (
+        "0037_task_specific_metrics",
+        include_str!("../../../migrations/postgres/0037_task_specific_metrics.sql"),
     ),
 ];
 

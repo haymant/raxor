@@ -74,7 +74,7 @@ import { DistributionPanel } from "./distribution.js";
 import { HandoffPanel } from "./handoff.js";
 import { TooltipHost } from "./tooltip.js";
 import { AssistantMarkdown } from "./math.js";
-import { EffectsLeasesPanel, RunInspector, TaskMetricsPanel } from "./ops.js";
+import { AssignmentTablePanel, EffectsLeasesPanel, RunInspector, TaskMetricsPanel } from "./ops.js";
 import {
   SavedPromptsPanel, insertPromptText, type SavedPrompt,
 } from "./prompts.js";
@@ -4005,6 +4005,7 @@ export function RaxorChat(props: RaxorChatProps = {}) {
     ) : notConnected,
     ops: status === "connected"
       ? (<div className="rx-dialog-content">
+          <AssignmentTablePanel rest={rest} />
           <TaskMetricsPanel rest={rest} conversationId={conversationId} />
           <EffectsLeasesPanel rest={rest} />
         </div>) : notConnected,

@@ -215,3 +215,82 @@ Parity: identical schema/rollup/stats/routing code serves local
 (SQLite) and serverless (Postgres); discovery and delegate
 availability are measured per deployment (installed CLIs differ),
 which is a fact about the host, not a behaviour fork.
+
+## Finer taxonomy, assignment table, task-type metrics (2027-01-02)
+
+`task_kind` alone conflates a 200-token extraction with a
+60k-token one. Every leaf now also carries dimensions
+(`raxor.task-taxonomy.v1`, migration 0036): modality
+(text→text/image/video/tts, audio→text, text→embedding,
+deterministic), operation (extraction/script/review/thesis/
+code/research/planning/…), input/context/output buckets
+(xs<1k, s<4k, m<16k, l<64k, xl for input/context; output
+xs<256…xl≥16k), language (zh/en/mixed), domain, latency tier
+(interactive/standard/batch), quality tier
+(draft/standard/high/critical), plus token estimates. The
+stable `bucket_key`
+(`text_to_text/extraction|in:l|ctx:l|out:s|lang:en|dom:finance|lat:batch|q:high`)
+groups rollup (`by_bucket`), provider stats, learned
+overrides and assignment rows. Old emitters still bucket:
+dimensions derive from task_kind + tokens in `normalized()`.
+
+Routing is an editable policy table
+(`raxor.routing-policy.v1`): rules match any subset of
+dimensions (wildcard otherwise), filtered by a capability
+registry per provider/model/ACP (modalities, operations,
+languages, max context/output, throughput — null until
+measured, quality/latency tier, local-only, enabled).
+Defaults: short extraction (xs/s) local, medium/long/XL
+extraction ACP; zh/high/critical script ACP, draft script
+local; review/thesis/code/research/planning ACP;
+media/TTS/ASR/image/video/embedding local-only (hard rule,
+cannot be pinned to ACP); general local. Precedence:
+local-only > owner user/pinned rule > RSI learned override >
+default rule > local fallback. Learned overrides are decayed
+evidence per exact bucket (30-day half-life default,
+effective samples + confidence thresholds in the policy);
+they never break capability limits, availability
+(quota-cooled/missing CLI), or a user rule, and thin/stale
+evidence does not override. Policy precedence for storage:
+owner DB row > `RAXOR_ROUTING_POLICY_PATH` /
+`<lake>/routing-policy.json` config file > built-in defaults;
+partial documents fill from defaults.
+
+API: `GET/PUT /api/v1/routing-policy` (assignment payload /
+replace policy), `POST /api/v1/routing-policy/resolve`
+(dry-run one task), `POST /api/v1/routing-policy/actions`
+(`pin` exact bucket, `unpin`, `disable_rule`/`enable_rule`,
+`disable_provider`/`enable_provider`, `reset_learned`).
+The Ops card assignment table renders seed taxonomy rows +
+every observed bucket: assigned target/provider/model,
+matched rule/decided-by, evidence samples/confidence,
+latency/quality/cost, discovered ACP agents + local models
+(availability, quota-cooled, capability limits), and edits
+(pin via select or drag a provider/model row onto the
+assignment row, unpin, disable rule/provider, reset
+learned). Chat Auto, workflow `profile_id:"auto"` (declared
+`dimensions` arg wins over instruction-text estimate, since
+instructions are capped and transcripts live in workspace
+files) and the `delegate` tool all resolve through the same
+policy; decision + bucket + dimensions land in `_raxor_route`
+and the leaf metric.
+
+Task-type metrics (migration 0037) are task-type-centric,
+not one score: universal latency p50/p95, throughput
+(tok/s, chars/s, audio-sec/s), cost/quota, success/retry
+rate, quality, resource load, model switches, context fit,
+user rating — plus named task-specific fields per operation
+(extraction quote precision/recall proxy; script coherence/
+citation coverage; TTS pace syllables/min + deviation, F0
+CV, timbre similarity, CER; ASR WER/CER; image readability;
+video QA; publish success; `extra` map for future fields).
+`task_type_stats` groups by (bucket, provider, model) with
+decayed confidence, a transparent composite utility
+(0.50·quality + 0.20·success + 0.15·rating − 0.10·relative
+p95 − 0.05·relative cost − 0.05·retry), a Pareto-optimal
+flag over (quality, success, p95, cost) — utility alone
+hides trade-offs, so both ship — and a priority fallback
+order (Pareto first, then utility, then confidence).
+Expanded assignment rows show the latency sparkline, the
+priority fallback chain, and the per-provider/model table.
+Unknown stays null/"—" at every layer.
