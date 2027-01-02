@@ -7488,7 +7488,51 @@ async fn resolve_auto_profile(
         }
         &available
     };
-    let chosen_id = route_profile(pool, phase, min_strength)?;
+    // RSI task-kind routing (parity with workflow/delegate):
+    // bottleneck kinds (extraction/script/review/…) prefer an
+    // available ACP profile (copilot/opencode/antigravity,
+    // UCB-ranked); media kinds stay local. Escalation
+    // (min_strength) still applies on top.
+    let task_kind = raxor_workflow::rsi::classify_task_kind(prompt_text);
+    let available_acp = crate::acp_proxy::available_acp_providers(st).await;
+    let acp_profile_ids: Vec<String> = pool
+        .iter()
+        .filter(|p| {
+            p["executor_kind"].as_str() != Some("llm")
+                && p["executor_kind"].as_str() != Some("workflow")
+                && available_acp
+                    .iter()
+                    .any(|a| Some(a.as_str()) == p["agent_id"].as_str())
+        })
+        .filter_map(|p| p["agent_id"].as_str().map(str::to_string))
+        .collect();
+    let stats = crate::telemetry::routing_stats(&st.pool).await;
+    let decision = raxor_workflow::rsi::delegate_decision(task_kind, &acp_profile_ids, &stats);
+    let preferred_id: Option<String> = if decision.target == "acp" {
+        pool.iter()
+            .find(|p| {
+                p["agent_id"].as_str() == decision.provider_id.as_deref()
+                    && profile_strength(p) >= min_strength
+            })
+            .and_then(|p| p["id"].as_str().map(str::to_string))
+    } else if raxor_workflow::rsi::LOCAL_ONLY_KINDS.contains(&task_kind) {
+        pool.iter()
+            .filter(|p| p["executor_kind"].as_str() == Some("llm"))
+            .min_by_key(|p| profile_strength(p))
+            .and_then(|p| p["id"].as_str().map(str::to_string))
+    } else {
+        None
+    };
+    let chosen_id = match preferred_id {
+        Some(id) => {
+            reason = format!(
+                "{reason}; rsi task_kind={task_kind} -> {} ({})",
+                decision.target, decision.evidence
+            );
+            id
+        }
+        None => route_profile(pool, phase, min_strength)?,
+    };
     let profile = profiles
         .into_iter()
         .find(|p| p["id"].as_str() == Some(chosen_id.as_str()))?;

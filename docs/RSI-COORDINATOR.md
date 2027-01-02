@@ -138,3 +138,80 @@ measured, Beta-posterior score, model-scope decay (halve
 evidence), archive when proven unhelpful (never delete).
 Harness knowledge that survives model generations with high
 utility earns promotion to skill/doc; the rest archives.
+
+## Task metrics, provider stats, delegate routing (2027-01-02)
+
+Observability is a leaf contract, not a dashboard afterthought.
+Every settled workflow transition (handler, `raxor.agent_task`,
+`raxor.subagent_dispatch`) and every `delegate` tool call records
+one leaf metric (`raxor.task-metric.v1`, migration 0035
+SQLite+Postgres, idempotent by execution/delegate id):
+
+- Identity/hierarchy: `task_id`, `parent_task_id`,
+  `workflow_run_id`, `conversation_id`, `goal_id` (from handler
+  `_raxor_metrics.goal_id`, agent-task `goal_id`, or workflow
+  params `goal_id`), `handler_key`, `contract_hash`.
+- Classification: `task_kind` (extraction, script, review, code,
+  research, planning, thesis, media, tts, …), `provider_kind`
+  (acp/llm/handler/delegate_acp/delegate_local), `provider_id`,
+  `profile_id`, `model`.
+- Measures: duration/queue/approval wait, input/output/cached
+  tokens, cost+currency, quota used/remaining/limit+unit,
+  quality score (0..1), QA pass/fail, retries, errors+class,
+  CPU/peak-RSS/GPU/VRAM. Unknown stays NULL — never zero — and
+  rollups carry coverage counts (`duration_reported`,
+  `tokens_reported`, `quality_reported`) so a total built from
+  1 of 40 leaves cannot masquerade as complete.
+
+Handler contract: a handler may return `_raxor_metrics` in its
+output to declare task_kind/provider/model/tokens/cost/quota/
+quality/QA/retries/errors/resource fields. Server-measured
+identity and timing always win; handler values only augment.
+External handlers/delegates may also `POST /api/v1/task-metrics`
+(same schema, id = idempotency key).
+`GET /api/v1/task-metrics?workflow_run_id=&conversation_id=&goal_id=&task_kind=&provider_id=`
+returns leaf rows, the hierarchical rollup
+(leaf → workflow → conversation → goal, plus by-task-kind and
+by-provider), and provider stats. The Ops card renders the same
+rollup; unknown renders as "—".
+
+Provider comparison is measured per task_kind: reward-weighted
+Beta posterior (alpha += reward, beta += 1 − reward; reward =
+quality when measured, else completed=1/failed=0, QA failure
+caps at 0.25) plus a UCB exploration bonus. This is how
+ACP-vs-local-LLM preference for the same task kind is decided —
+evidence, with sample counts, not assertion. Pure core:
+`raxor_workflow::rsi::{rollup, hierarchical_rollup,
+provider_stats, delegate_decision}`.
+
+Delegate bottleneck policy (chat Auto, workflow
+`profile_id: "auto"`, and the `delegate` tool share it):
+extraction/script/review/code/research/planning/thesis delegate
+to an available free-quota ACP CLI — copilot, then opencode,
+then antigravity (agy) by preference, UCB-ranked once sampled,
+quota-cooled/disabled/CLI-missing excluded — while media/TTS/
+ASR/image/video/embedding and light/general work stay on the
+local LLM (less intensive, GPU/privacy locality). No ACP
+available → local fallback in auto mode; explicit ACP target
+surfaces the error instead of silently downgrading. Explicit
+profile/provider selection always wins over Auto; media never
+delegates to ACP even when asked. ACP delegation passes the
+approval gate under the mutating rule (`rules.delegate` may set
+allow|approval|deny explicitly) and permission requests inside
+an ACP delegate are denied — it is read/analysis only; mutating
+work goes through the normal gated tools. Workflow steps declare
+`task_kind`, `delegate_target` (auto|acp|local) and `goal_id` in
+agent-task args; the routing decision + evidence is stored on
+the task row (`_raxor_route`) and flows into the leaf metric.
+
+Proxy discovery: `GET /acp/v1/agents` (run scope, proxy mode)
+lists preset + registered agents with selection, CLI health
+(installed/missing/disabled/remote), quota-cooldown state,
+delegate capabilities, and measured provider stats. Quota
+remaining/limit are provider-side: reported as null/unknown
+until a leaf metric actually observes them — never invented.
+
+Parity: identical schema/rollup/stats/routing code serves local
+(SQLite) and serverless (Postgres); discovery and delegate
+availability are measured per deployment (installed CLIs differ),
+which is a fact about the host, not a behaviour fork.

@@ -249,6 +249,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ag-ui", post(bridge::ag_ui))
         // ACP proxy mode: other apps reach registered ACP
         // agents over HTTP JSON-RPC + SSE (docs/ACP-PROXY.md).
+        .route("/acp/v1/agents", get(acp_proxy::acp_discovery))
         .route(
             "/acp/v1/{agent_id}",
             post(acp_proxy::acp_proxy).delete(acp_proxy::acp_proxy_close),
@@ -743,6 +744,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/v1/usage-records",
             get(telemetry::list_usage_records).post(telemetry::post_usage_record),
+        )
+        .route(
+            "/api/v1/task-metrics",
+            get(telemetry::list_task_metrics).post(telemetry::post_task_metric),
         )
         .route(
             "/api/v1/conversations/{id}/usage",

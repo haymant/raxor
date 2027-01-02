@@ -1319,6 +1319,427 @@ pub fn admission_policy_for(
     }
 }
 
+// ---------- task metrics: leaf -> workflow -> conversation -> goal ----------
+
+use raxor_workflow::rsi::{
+    classify_task_kind, hierarchical_rollup, normalize_task_kind, provider_stats, TaskMetric,
+};
+
+fn metric_opt_i64(v: Option<u64>) -> Value {
+    v.map(|n| json!(n as i64)).unwrap_or(Value::Null)
+}
+
+/// Persist one leaf metric idempotently (id = idempotency key).
+pub async fn record_task_metric(
+    pool: &Db,
+    owner_id: Option<&str>,
+    metric: TaskMetric,
+) -> anyhow::Result<bool> {
+    let m = metric.normalized();
+    let rows = execute(
+        pool,
+        "INSERT INTO task_metrics (id, owner_id, parent_task_id, task_id, \
+         workflow_run_id, conversation_id, goal_id, handler_key, \
+         contract_hash, task_kind, provider_kind, provider_id, \
+         profile_id, model, status, duration_ms, queue_wait_ms, \
+         approval_wait_ms, input_tokens, output_tokens, cached_tokens, \
+         cost_amount, cost_currency, quota_used, quota_remaining, \
+         quota_limit, quota_unit, quality_score, qa_passed, retries, \
+         errors, error_class, cpu_ms, peak_rss_bytes, gpu_ms, \
+         vram_peak_bytes, started_at, completed_at, created_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) \
+         ON CONFLICT(id) DO NOTHING",
+        &[
+            json!(m.id),
+            opt_str(&owner_id.map(str::to_string)),
+            opt_str(&m.parent_task_id),
+            opt_str(&m.task_id),
+            opt_str(&m.workflow_run_id),
+            opt_str(&m.conversation_id),
+            opt_str(&m.goal_id),
+            opt_str(&m.handler_key),
+            opt_str(&m.contract_hash),
+            json!(m.task_kind),
+            json!(m.provider_kind),
+            opt_str(&m.provider_id),
+            opt_str(&m.profile_id),
+            opt_str(&m.model),
+            json!(m.status),
+            metric_opt_i64(m.duration_ms),
+            metric_opt_i64(m.queue_wait_ms),
+            metric_opt_i64(m.approval_wait_ms),
+            metric_opt_i64(m.input_tokens),
+            metric_opt_i64(m.output_tokens),
+            metric_opt_i64(m.cached_tokens),
+            m.cost_amount.map(|c| json!(c)).unwrap_or(Value::Null),
+            opt_str(&m.cost_currency),
+            m.quota_used.map(|c| json!(c)).unwrap_or(Value::Null),
+            m.quota_remaining.map(|c| json!(c)).unwrap_or(Value::Null),
+            m.quota_limit.map(|c| json!(c)).unwrap_or(Value::Null),
+            opt_str(&m.quota_unit),
+            m.quality_score.map(|c| json!(c)).unwrap_or(Value::Null),
+            m.qa_passed
+                .map(|b| json!(if b { 1 } else { 0 }))
+                .unwrap_or(Value::Null),
+            json!(m.retries as i64),
+            json!(m.errors as i64),
+            opt_str(&m.error_class),
+            metric_opt_i64(m.cpu_ms),
+            metric_opt_i64(m.peak_rss_bytes),
+            metric_opt_i64(m.gpu_ms),
+            metric_opt_i64(m.vram_peak_bytes),
+            opt_str(&m.started_at),
+            opt_str(&m.completed_at),
+            json!(now_rfc3339()),
+        ],
+    )
+    .await?;
+    Ok(rows > 0)
+}
+
+pub fn row_to_task_metric(row: &Value) -> TaskMetric {
+    let s = |k: &str| row[k].as_str().map(str::to_string);
+    let u = |k: &str| row[k].as_i64().filter(|n| *n >= 0).map(|n| n as u64);
+    TaskMetric {
+        schema: raxor_workflow::rsi::TASK_METRIC_SCHEMA.into(),
+        id: s("id").unwrap_or_default(),
+        parent_task_id: s("parent_task_id"),
+        task_id: s("task_id"),
+        workflow_run_id: s("workflow_run_id"),
+        conversation_id: s("conversation_id"),
+        goal_id: s("goal_id"),
+        handler_key: s("handler_key"),
+        contract_hash: s("contract_hash"),
+        task_kind: s("task_kind").unwrap_or_else(|| "general".into()),
+        provider_kind: s("provider_kind").unwrap_or_else(|| "handler".into()),
+        provider_id: s("provider_id"),
+        profile_id: s("profile_id"),
+        model: s("model"),
+        status: s("status").unwrap_or_else(|| "unknown".into()),
+        duration_ms: u("duration_ms"),
+        queue_wait_ms: u("queue_wait_ms"),
+        approval_wait_ms: u("approval_wait_ms"),
+        input_tokens: u("input_tokens"),
+        output_tokens: u("output_tokens"),
+        cached_tokens: u("cached_tokens"),
+        cost_amount: row["cost_amount"].as_f64(),
+        cost_currency: s("cost_currency"),
+        quota_used: row["quota_used"].as_f64(),
+        quota_remaining: row["quota_remaining"].as_f64(),
+        quota_limit: row["quota_limit"].as_f64(),
+        quota_unit: s("quota_unit"),
+        quality_score: row["quality_score"].as_f64(),
+        qa_passed: row["qa_passed"].as_i64().map(|n| n != 0),
+        retries: u("retries").unwrap_or(0),
+        errors: u("errors").unwrap_or(0),
+        error_class: s("error_class"),
+        cpu_ms: u("cpu_ms"),
+        peak_rss_bytes: u("peak_rss_bytes"),
+        gpu_ms: u("gpu_ms"),
+        vram_peak_bytes: u("vram_peak_bytes"),
+        started_at: s("started_at"),
+        completed_at: s("completed_at"),
+    }
+}
+
+const METRIC_FILTERS: [&str; 8] = [
+    "task_id",
+    "workflow_run_id",
+    "conversation_id",
+    "goal_id",
+    "task_kind",
+    "provider_id",
+    "provider_kind",
+    "handler_key",
+];
+
+pub async fn fetch_task_metrics(
+    pool: &Db,
+    owner_id: &str,
+    filters: &HashMap<String, String>,
+) -> anyhow::Result<(Vec<TaskMetric>, bool)> {
+    let mut sql =
+        "SELECT * FROM task_metrics WHERE (owner_id = ? OR owner_id IS NULL OR owner_id = 'local')"
+            .to_string();
+    let mut binds = vec![json!(owner_id)];
+    for key in METRIC_FILTERS {
+        if let Some(value) = filters.get(key) {
+            sql.push_str(&format!(" AND {key} = ?"));
+            binds.push(json!(value));
+        }
+    }
+    sql.push_str(" ORDER BY created_at, id LIMIT 10001");
+    let rows = fetch_all(pool, &sql, &binds).await?;
+    let truncated = rows.len() > 10_000;
+    Ok((
+        rows.iter().take(10_000).map(row_to_task_metric).collect(),
+        truncated,
+    ))
+}
+
+/// POST /api/v1/task-metrics — handler/delegate contract endpoint.
+/// Body is a TaskMetric (schema raxor.task-metric.v1); id is the
+/// idempotency key. Unknown fields stay null, never zero.
+pub async fn post_task_metric(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Json(body): Json<Value>,
+) -> ApiResult {
+    let owner_id = owner_of(&identity)?;
+    let metric: TaskMetric = serde_json::from_value(body)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid task metric: {e}")))?;
+    if metric.id.is_empty() || metric.id.len() > 256 {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "id is required (max 256 chars)",
+        ));
+    }
+    if !matches!(
+        metric.status.as_str(),
+        "completed" | "failed" | "cancelled" | "unknown"
+    ) {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "status must be completed|failed|cancelled|unknown",
+        ));
+    }
+    let recorded = record_task_metric(&st.pool, Some(&owner_id), metric.clone()).await?;
+    Ok(Json(json!({
+        "outcome": if recorded { "recorded" } else { "duplicate" },
+        "metric": metric.normalized(),
+    }))
+    .into_response())
+}
+
+/// GET /api/v1/task-metrics?workflow_run_id=&conversation_id=&goal_id=
+///   &task_kind=&provider_id=&handler_key=
+/// Leaf rows + hierarchical rollup + Beta/UCB provider stats.
+pub async fn list_task_metrics(
+    State(st): State<AppState>,
+    identity: Option<Extension<AuthIdentity>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
+    let owner_id = owner_of(&identity)?;
+    let (metrics, truncated) = fetch_task_metrics(&st.pool, &owner_id, &q).await?;
+    Ok(Json(json!({
+        "schema": raxor_workflow::rsi::TASK_METRIC_SCHEMA,
+        "items": metrics,
+        "truncated": truncated,
+        "rollup": hierarchical_rollup(&metrics),
+        "provider_stats": provider_stats(&metrics),
+    }))
+    .into_response())
+}
+
+/// Provider stats for routing decisions (all owners' local rows
+/// included, same visibility rule as the API).
+pub async fn routing_stats(pool: &Db) -> Vec<raxor_workflow::rsi::ProviderStats> {
+    let rows = fetch_all(
+        pool,
+        "SELECT * FROM task_metrics ORDER BY created_at DESC LIMIT 10000",
+        &[],
+    )
+    .await
+    .unwrap_or_default();
+    let metrics: Vec<TaskMetric> = rows.iter().map(row_to_task_metric).collect();
+    provider_stats(&metrics)
+}
+
+/// Record the leaf metric for a settled workflow transition.
+/// Server-measured timing/usage/resource fields are the base;
+/// a handler may augment via output `_raxor_metrics` (task_kind,
+/// provider_id/model, tokens, cost, quota, quality_score,
+/// qa_passed, retries, errors, cpu/gpu/resource) — the handler
+/// contract. Handler values never override identity/timing.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_workflow_leaf_metric(
+    st: &AppState,
+    run_id: &str,
+    execution_id: &str,
+    task_id: &str,
+    handler_key: &str,
+    attempt: i64,
+    status: &str,
+    output: Option<&Value>,
+    error_class: Option<&str>,
+) {
+    let run = fetch_one(
+        &st.pool,
+        "SELECT owner_id, conversation_id, params_json FROM workflow_runs WHERE id = ?",
+        &[json!(run_id)],
+    )
+    .await
+    .ok()
+    .flatten();
+    let exec = fetch_one(
+        &st.pool,
+        "SELECT execution_elapsed_ms, total_elapsed_ms, queue_wait_ms, \
+         approval_wait_ms, started_at, completed_at FROM transition_executions \
+         WHERE id = ?",
+        &[json!(execution_id)],
+    )
+    .await
+    .ok()
+    .flatten();
+    let usage = fetch_one(
+        &st.pool,
+        "SELECT provider_id, model, \
+         SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, \
+         SUM(cached_tokens) AS cached_tokens, SUM(cost_amount) AS cost_amount, \
+         MAX(cost_currency) AS cost_currency FROM usage_records \
+         WHERE task_id = ? AND semantics = 'delta'",
+        &[json!(task_id)],
+    )
+    .await
+    .ok()
+    .flatten();
+    let resource = fetch_one(
+        &st.pool,
+        "SELECT MAX(cpu_time_ms) AS cpu_ms, MAX(peak_rss_bytes) AS peak_rss_bytes, \
+         MAX(vram_used_bytes) AS vram_peak_bytes FROM resource_samples \
+         WHERE task_id = ?",
+        &[json!(task_id)],
+    )
+    .await
+    .ok()
+    .flatten();
+    let declared = output
+        .map(|o| o["_raxor_metrics"].clone())
+        .unwrap_or(Value::Null);
+    let d_str = |k: &str| declared[k].as_str().map(str::to_string);
+    let d_u64 = |k: &str| declared[k].as_u64();
+    let d_f64 = |k: &str| declared[k].as_f64();
+    let u = |row: &Option<Value>, k: &str| {
+        row.as_ref()
+            .and_then(|r| r[k].as_i64())
+            .filter(|n| *n >= 0)
+            .map(|n| n as u64)
+    };
+    let mut route = output
+        .map(|o| o["_raxor_route"].clone())
+        .unwrap_or(Value::Null);
+    if route.is_null() {
+        // Auto-routing evidence persisted on the task row.
+        if let Ok(Some(task_row)) = fetch_one(
+            &st.pool,
+            "SELECT input_json FROM tasks WHERE id = ?",
+            &[json!(task_id)],
+        )
+        .await
+        {
+            route = task_row["input_json"]["_raxor_route"].clone();
+        }
+    }
+    let task_kind = d_str("task_kind")
+        .or_else(|| route["task_kind"].as_str().map(str::to_string))
+        .map(|k| normalize_task_kind(&k))
+        .unwrap_or_else(|| {
+            // Infer from handler key + declared instruction kind.
+            let hint = format!(
+                "{} {}",
+                handler_key,
+                output
+                    .and_then(|o| o["task_kind"].as_str())
+                    .unwrap_or_default()
+            );
+            if handler_key.contains("extract") {
+                "extraction".into()
+            } else if handler_key.contains("script") || handler_key.contains("commentary") {
+                "script".into()
+            } else if handler_key.contains("media")
+                || handler_key.contains("tts")
+                || handler_key.contains("video")
+            {
+                classify_task_kind(&hint).into()
+            } else if matches!(handler_key, "raxor.agent_task" | "raxor.subagent_dispatch") {
+                output
+                    .and_then(|o| o["_raxor_route"]["task_kind"].as_str())
+                    .map(normalize_task_kind)
+                    .unwrap_or_else(|| "general".into())
+            } else {
+                "handler".into()
+            }
+        });
+    let provider_kind = d_str("provider_kind")
+        .or_else(|| route["provider_kind"].as_str().map(str::to_string))
+        .unwrap_or_else(|| match handler_key {
+            "raxor.agent_task" | "raxor.subagent_dispatch" => "acp".into(),
+            _ => "handler".into(),
+        });
+    let metric = TaskMetric {
+        schema: raxor_workflow::rsi::TASK_METRIC_SCHEMA.into(),
+        id: format!("transition:{execution_id}"),
+        parent_task_id: None,
+        task_id: Some(task_id.to_string()),
+        workflow_run_id: Some(run_id.to_string()),
+        conversation_id: run
+            .as_ref()
+            .and_then(|r| r["conversation_id"].as_str().map(str::to_string)),
+        goal_id: d_str("goal_id")
+            .or_else(|| route["goal_id"].as_str().map(str::to_string))
+            .or_else(|| {
+                run.as_ref()
+                    .and_then(|r| r["params_json"]["goal_id"].as_str().map(str::to_string))
+            }),
+        handler_key: Some(handler_key.to_string()),
+        contract_hash: d_str("contract_hash"),
+        task_kind,
+        provider_kind,
+        provider_id: d_str("provider_id")
+            .or_else(|| route["provider_id"].as_str().map(str::to_string))
+            .or_else(|| {
+                usage
+                    .as_ref()
+                    .and_then(|r| r["provider_id"].as_str().map(str::to_string))
+            })
+            .or_else(|| Some(handler_key.to_string())),
+        profile_id: d_str("profile_id")
+            .or_else(|| route["profile_id"].as_str().map(str::to_string)),
+        model: d_str("model").or_else(|| {
+            usage
+                .as_ref()
+                .and_then(|r| r["model"].as_str().map(str::to_string))
+        }),
+        status: status.to_string(),
+        duration_ms: u(&exec, "execution_elapsed_ms").or_else(|| u(&exec, "total_elapsed_ms")),
+        queue_wait_ms: u(&exec, "queue_wait_ms"),
+        approval_wait_ms: u(&exec, "approval_wait_ms"),
+        input_tokens: d_u64("input_tokens").or_else(|| u(&usage, "input_tokens")),
+        output_tokens: d_u64("output_tokens").or_else(|| u(&usage, "output_tokens")),
+        cached_tokens: d_u64("cached_tokens").or_else(|| u(&usage, "cached_tokens")),
+        cost_amount: d_f64("cost_amount")
+            .or_else(|| usage.as_ref().and_then(|r| r["cost_amount"].as_f64())),
+        cost_currency: d_str("cost_currency").or_else(|| {
+            usage
+                .as_ref()
+                .and_then(|r| r["cost_currency"].as_str().map(str::to_string))
+        }),
+        quota_used: d_f64("quota_used"),
+        quota_remaining: d_f64("quota_remaining"),
+        quota_limit: d_f64("quota_limit"),
+        quota_unit: d_str("quota_unit"),
+        quality_score: d_f64("quality_score"),
+        qa_passed: declared["qa_passed"].as_bool(),
+        retries: d_u64("retries").unwrap_or_else(|| (attempt - 1).max(0) as u64),
+        errors: d_u64("errors").unwrap_or(if status == "failed" { 1 } else { 0 }),
+        error_class: error_class.map(str::to_string),
+        cpu_ms: d_u64("cpu_ms").or_else(|| u(&resource, "cpu_ms")),
+        peak_rss_bytes: d_u64("peak_rss_bytes").or_else(|| u(&resource, "peak_rss_bytes")),
+        gpu_ms: d_u64("gpu_ms"),
+        vram_peak_bytes: d_u64("vram_peak_bytes").or_else(|| u(&resource, "vram_peak_bytes")),
+        started_at: exec
+            .as_ref()
+            .and_then(|r| r["started_at"].as_str().map(str::to_string)),
+        completed_at: exec
+            .as_ref()
+            .and_then(|r| r["completed_at"].as_str().map(str::to_string)),
+    };
+    let owner = run
+        .as_ref()
+        .and_then(|r| r["owner_id"].as_str().map(str::to_string));
+    let _ = record_task_metric(&st.pool, owner.as_deref(), metric).await;
+}
+
 #[cfg(test)]
 mod monitor_tests {
     use super::*;

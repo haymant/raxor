@@ -809,13 +809,17 @@ fn builtin_def(name: &str) -> ToolDef {
             "artifact.publish",
         ),
         "delegate" => (
-            "Offload a bounded sub-task to a fresh-context subagent (same              profile/tools, no delegate recursion) and get back only its              summary. Use for library study, search, or verification that              would flood this context; the subagent's tool results stay in              its own working set. Mutating/shell calls inside still pass              the approval gate.",
+            "Offload a bounded sub-task and get back only its summary.              Bottleneck kinds (extraction/script/review/code/research)              delegate to an available free-quota ACP CLI (copilot/              opencode/antigravity, RSI UCB-ranked) when target=auto;              media/light kinds stay on the local LLM (less intensive).              ACP delegation passes the approval gate (mutating policy)              and is read-only inside (permission requests denied).              Local delegation is fresh-context, same tools, no recursion;              mutating/shell calls inside still pass the approval gate.",
             json!({"type": "object", "properties": {
                 "task": {"type": "string", "description": "Self-contained sub-task with all needed context and the exact summary to return"},
-                "max_turns": {"type": "integer", "description": "Subagent turn cap (default 12, max 25)"},
+                "task_kind": {"type": "string", "description": "extraction|script|review|code|research|planning|thesis|media|tts|general (default: classified from task)"},
+                "target": {"type": "string", "enum": ["auto", "acp", "local"], "description": "auto (default): RSI policy routes bottleneck kinds to ACP if available, else local; media always local"},
+                "provider": {"type": "string", "description": "Explicit ACP provider id (copilot|opencode|antigravity|registered); implies target=acp"},
+                "max_turns": {"type": "integer", "description": "Local subagent turn cap (default 12, max 25)"},
             }, "required": ["task"]}),
-            // Orchestration only: effects happen via gated
-            // sub-tools, so no double approval for delegating.
+            // Local delegation is orchestration only (effects via
+            // gated sub-tools); ACP delegation is re-classified
+            // mutating in gate_tool (external agent, quota spend).
             EffectClass::ReadOnly,
             "agent.delegate",
         ),
@@ -2958,13 +2962,49 @@ async fn gate_tool(
     cancel: &AtomicBool,
     events: &mpsc::Sender<LoopEvent>,
 ) -> GateOutcome {
-    let default_rule = match def.effect {
-        EffectClass::ReadOnly => "allow",
-        _ => "approval",
+    // Delegate policy: local delegation is read-only orchestration;
+    // ACP delegation spends external quota and runs an external
+    // agent, so it follows the mutating rule (approval by
+    // default) unless rules.delegate explicitly sets
+    // allow|approval|deny. Media kinds never go to ACP.
+    let delegate_acp = def.name == "delegate" && {
+        let kind = args["task_kind"]
+            .as_str()
+            .map(raxor_workflow::rsi::normalize_task_kind)
+            .unwrap_or_else(|| {
+                raxor_workflow::rsi::classify_task_kind(args["task"].as_str().unwrap_or(""))
+                    .to_string()
+            });
+        !raxor_workflow::rsi::LOCAL_ONLY_KINDS.contains(&kind.as_str())
+            && (args["provider"].as_str().is_some()
+                || args["target"].as_str() == Some("acp")
+                || (args["target"].as_str() != Some("local")
+                    && raxor_workflow::rsi::ACP_BOTTLENECK_KINDS.contains(&kind.as_str())))
     };
-    let rule = gate.rules[def.effect.rule_key()]
-        .as_str()
-        .unwrap_or(default_rule);
+    let default_rule = if delegate_acp {
+        "approval"
+    } else {
+        match def.effect {
+            EffectClass::ReadOnly => "allow",
+            _ => "approval",
+        }
+    };
+    let rule = if def.name == "delegate" {
+        gate.rules["delegate"]
+            .as_str()
+            .or_else(|| {
+                if delegate_acp {
+                    gate.rules["mutating"].as_str()
+                } else {
+                    gate.rules[def.effect.rule_key()].as_str()
+                }
+            })
+            .unwrap_or(default_rule)
+    } else {
+        gate.rules[def.effect.rule_key()]
+            .as_str()
+            .unwrap_or(default_rule)
+    };
     match rule {
         "allow" => {
             return GateOutcome::Allowed {
@@ -5721,6 +5761,126 @@ async fn run_delegate(
     else {
         return ToolOutcome::err("delegate requires a non-empty task".into());
     };
+    // RSI delegate routing: bottleneck kinds -> available ACP
+    // (copilot/opencode/antigravity, UCB-ranked), media/light ->
+    // local. Explicit provider/target wins except media, which
+    // always stays local. ACP failure falls back to local only
+    // in auto mode; explicit ACP surfaces the error.
+    let task_kind = args["task_kind"]
+        .as_str()
+        .map(raxor_workflow::rsi::normalize_task_kind)
+        .unwrap_or_else(|| raxor_workflow::rsi::classify_task_kind(task).to_string());
+    let explicit_provider = args["provider"].as_str().map(str::to_string);
+    let target_arg = args["target"].as_str().unwrap_or("auto");
+    let started = Instant::now();
+    let record_delegate_metric = |provider_kind: &str,
+                                  provider_id: Option<String>,
+                                  status: &str,
+                                  error_class: Option<String>| {
+        let metric = raxor_workflow::rsi::TaskMetric {
+            id: format!("delegate:{}-{}", gate.run_id, delegate_index),
+            parent_task_id: Some(gate.run_id.clone()),
+            conversation_id: Some(gate.conversation_id.clone()),
+            handler_key: Some("delegate".into()),
+            task_kind: task_kind.clone(),
+            provider_kind: provider_kind.into(),
+            provider_id,
+            model: Some(cfg.model.clone()),
+            status: status.into(),
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            errors: if status == "failed" { 1 } else { 0 },
+            error_class,
+            ..Default::default()
+        };
+        let pool = st.pool.clone();
+        let owner = gate.owner_id.clone();
+        async move {
+            let _ = crate::telemetry::record_task_metric(&pool, owner.as_deref(), metric).await;
+        }
+    };
+    if target_arg != "local" && !raxor_workflow::rsi::LOCAL_ONLY_KINDS.contains(&task_kind.as_str())
+    {
+        let available = crate::acp_proxy::available_acp_providers(st).await;
+        let stats = crate::telemetry::routing_stats(&st.pool).await;
+        let decision = raxor_workflow::rsi::delegate_decision(&task_kind, &available, &stats);
+        let provider = explicit_provider.clone().or_else(|| {
+            if target_arg == "acp" || decision.target == "acp" {
+                decision.provider_id.clone()
+            } else {
+                None
+            }
+        });
+        if let Some(provider) = provider {
+            let cwd = prepared
+                .root
+                .as_ref()
+                .map(|r| r.to_string_lossy().to_string())
+                .unwrap_or_else(|| {
+                    crate::config::Config::absolutize(&st.cfg.lake_dir)
+                        .to_string_lossy()
+                        .to_string()
+                });
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(900));
+            let acp_result = tokio::time::timeout(
+                timeout,
+                crate::acp_proxy::run_acp_delegate(st, &provider, task, &cwd),
+            )
+            .await;
+            match acp_result {
+                Ok(Ok(text)) => {
+                    record_delegate_metric(
+                        "delegate_acp",
+                        Some(provider.clone()),
+                        "completed",
+                        None,
+                    )
+                    .await;
+                    return ToolOutcome::ok(format!(
+                        "[raxor delegate via ACP {provider}: kind={task_kind}; {} | {}]\n{}",
+                        decision.reason,
+                        decision.evidence,
+                        truncate_result(text, 8_000),
+                    ));
+                }
+                Ok(Err(e)) => {
+                    if crate::rsi::is_quota_error(&e.to_string()) {
+                        crate::rsi::record_quota_cooldown(&provider, &e.to_string());
+                    }
+                    record_delegate_metric(
+                        "delegate_acp",
+                        Some(provider.clone()),
+                        "failed",
+                        Some("acp_delegate_failed".into()),
+                    )
+                    .await;
+                    if explicit_provider.is_some() || target_arg == "acp" {
+                        return ToolOutcome::err(format!("ACP delegate {provider} failed: {e}"));
+                    }
+                    // auto: fall through to local with the reason
+                    // visible in the local summary prefix below.
+                }
+                Err(_) => {
+                    record_delegate_metric(
+                        "delegate_acp",
+                        Some(provider.clone()),
+                        "failed",
+                        Some("timeout".into()),
+                    )
+                    .await;
+                    if explicit_provider.is_some() || target_arg == "acp" {
+                        return ToolOutcome::err(format!("ACP delegate {provider} timed out"));
+                    }
+                }
+            }
+        } else if target_arg == "acp" || explicit_provider.is_some() {
+            return ToolOutcome::err(
+                "no ACP provider available for delegate (CLI missing, disabled, or quota-cooled); use target=auto for local fallback"
+                    .into(),
+            );
+        }
+    }
     let max_turns = args["max_turns"].as_u64().unwrap_or(12).clamp(1, 25) as usize;
     let mut sub_cfg = tools_cfg.clone();
     sub_cfg.max_turns = max_turns;
@@ -5766,19 +5926,31 @@ async fn run_delegate(
     let result = Box::pin(run_loop(sub_ctx, messages, event_tx)).await;
     let _ = drain.await;
     match result {
-        Ok(outcome) => ToolOutcome::ok(format!(
-            "[raxor delegate summary: {} turn(s), {} tool call(s), \
-             {} compaction(s)]\n{}",
-            outcome.turns,
-            outcome.tool_call_row_ids.len(),
-            outcome.compactions,
-            truncate_result(outcome.text, 8_000),
-        )),
-        Err(error) => ToolOutcome::err(format!(
-            "[raxor delegate stopped: {}] {}",
-            error.error_class(),
-            error.message()
-        )),
+        Ok(outcome) => {
+            record_delegate_metric("delegate_local", Some("local".into()), "completed", None).await;
+            ToolOutcome::ok(format!(
+                "[raxor delegate summary (local, kind={task_kind}): {} turn(s), {} tool call(s), \
+                 {} compaction(s)]\n{}",
+                outcome.turns,
+                outcome.tool_call_row_ids.len(),
+                outcome.compactions,
+                truncate_result(outcome.text, 8_000),
+            ))
+        }
+        Err(error) => {
+            record_delegate_metric(
+                "delegate_local",
+                Some("local".into()),
+                "failed",
+                Some(error.error_class().to_string()),
+            )
+            .await;
+            ToolOutcome::err(format!(
+                "[raxor delegate stopped: {}] {}",
+                error.error_class(),
+                error.message()
+            ))
+        }
     }
 }
 

@@ -142,6 +142,10 @@ const SQLITE_MIGRATIONS: &[(&str, &str)] = &[
         "0034_sole_execution",
         include_str!("../../../migrations/sqlite/0034_sole_execution.sql"),
     ),
+    (
+        "0035_task_metrics",
+        include_str!("../../../migrations/sqlite/0035_task_metrics.sql"),
+    ),
 ];
 const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
@@ -279,6 +283,10 @@ const POSTGRES_MIGRATIONS: &[(&str, &str)] = &[
     (
         "0034_sole_execution",
         include_str!("../../../migrations/postgres/0034_sole_execution.sql"),
+    ),
+    (
+        "0035_task_metrics",
+        include_str!("../../../migrations/postgres/0035_task_metrics.sql"),
     ),
 ];
 

@@ -497,3 +497,119 @@ export function EffectsLeasesPanel({ rest }: { rest: RestFn }) {
     </div>
   );
 }
+
+/** Task-metrics rollup (leaf -> workflow -> conversation ->
+ *  goal) + Beta/UCB provider stats. Unknown stays "—", never 0;
+ *  coverage counts say how many leaves reported each field. */
+export function formatRollupLine(r: any): string {
+  const num = (v: any) => (v == null ? "—" : String(v));
+  const cost = Object.entries(r?.cost_by_currency ?? {})
+    .map(([c, v]) => `${c} ${Number(v).toFixed(4)}`).join(", ") || "—";
+  const quota = Object.entries(r?.quota_used_by_unit ?? {})
+    .map(([u, v]) => `${v} ${u}`).join(", ") || "—";
+  return [
+    `${r?.leaves ?? 0} leaves (${r?.completed ?? 0} ok / ${r?.failed ?? 0} failed)`,
+    `duration ${r?.duration_ms == null ? "—" : formatElapsed(r.duration_ms)} (${r?.duration_reported ?? 0} reported)`,
+    `tokens in ${num(r?.input_tokens)} / out ${num(r?.output_tokens)} (${r?.tokens_reported ?? 0} reported)`,
+    `cost ${cost}`, `quota ${quota}`,
+    `quality ${r?.quality_mean == null ? "—" : Number(r.quality_mean).toFixed(2)} (${r?.quality_reported ?? 0} reported)`,
+    `QA ${r?.qa_passed ?? 0}✓/${r?.qa_failed ?? 0}✗`,
+    `retries ${r?.retries ?? 0} · errors ${r?.errors ?? 0}`,
+    `cpu ${r?.cpu_ms == null ? "—" : formatElapsed(r.cpu_ms)} · peak RSS ${num(r?.peak_rss_bytes)}`,
+  ].join(" · ");
+}
+
+export function TaskMetricsPanel({ rest, conversationId }: {
+  rest: RestFn; conversationId?: string;
+}) {
+  const [data, setData] = useState<any>(null);
+  const [scope, setScope] = useState<"conversation" | "all">(
+    conversationId ? "conversation" : "all");
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let live = true;
+    const load = async () => {
+      try {
+        const q = scope === "conversation" && conversationId
+          ? `?conversation_id=${encodeURIComponent(conversationId)}` : "";
+        const r = await rest(`/task-metrics${q}`);
+        if (!live) return;
+        if (r.ok) { setData(await r.json()); setError(""); }
+        else setError(`task metrics fetch failed (${r.status})`);
+      } catch (e: any) { if (live) setError(e?.message ?? String(e)); }
+    };
+    void load();
+    const t = setInterval(() => void load(), 5000);
+    return () => { live = false; clearInterval(t); };
+  }, [rest, scope, conversationId]);
+  const rollup = data?.rollup;
+  const section = (title: string, rows: any[] | undefined) => (
+    <>
+      <div className="rx-inspector-head"><strong>{title}</strong>
+        <span className="muted">{rows?.length ?? 0}</span></div>
+      {rows?.length ? rows.map((r: any) => (
+        <div key={`${r.level}:${r.key}`} className="rx-queue-row"
+          data-slot="metric-rollup" data-level={r.level}>
+          <div className="rx-queue-head"><code>{String(r.key).slice(0, 40)}</code></div>
+          <div className="muted">{formatRollupLine(r)}</div>
+          <div className="muted">
+            providers {Object.entries(r.providers ?? {})
+              .map(([p, n]) => `${p}×${n}`).join(", ") || "—"}
+            {" · "}kinds {Object.entries(r.task_kinds ?? {})
+              .map(([p, n]) => `${p}×${n}`).join(", ") || "—"}
+            {" · "}models {Object.entries(r.models ?? {})
+              .map(([p, n]) => `${p}×${n}`).join(", ") || "—"}
+          </div>
+        </div>
+      )) : <p className="hint">None recorded yet.</p>}
+    </>
+  );
+  return (
+    <div data-slot="task-metrics-panel" aria-label="Task metrics rollup">
+      <div className="rx-inspector-head">
+        <strong>Task metrics</strong>
+        <span className="muted">leaf → workflow → conversation → goal</span>
+        {conversationId ? (
+          <button onClick={() =>
+            setScope(scope === "conversation" ? "all" : "conversation")}>
+            {scope === "conversation" ? "Show all" : "This conversation"}
+          </button>
+        ) : null}
+      </div>
+      {error ? <p className="rx-error" role="alert">{error}</p> : null}
+      {rollup ? (
+        <>
+          <p className="muted" data-slot="metric-total">
+            Total: {formatRollupLine(rollup.total)}
+            {data.truncated ? " (truncated at 10000 leaves)" : ""}
+          </p>
+          {section("By workflow", rollup.by_workflow)}
+          {section("By conversation", rollup.by_conversation)}
+          {section("By goal", rollup.by_goal)}
+          {section("By task kind", rollup.by_task_kind)}
+          {section("By provider", rollup.by_provider)}
+          <div className="rx-inspector-head"><strong>Provider stats (Beta/UCB)</strong>
+            <span className="muted">{data.provider_stats?.length ?? 0}</span></div>
+          {data.provider_stats?.length ? data.provider_stats.map((s: any) => (
+            <div key={`${s.task_kind}:${s.provider_id}`} className="rx-queue-row"
+              data-slot="provider-stats">
+              <div className="rx-queue-head">
+                <code>{s.task_kind} · {s.provider_id}</code>
+                <span className="muted">UCB {Number(s.ucb).toFixed(3)}</span>
+              </div>
+              <div className="muted">
+                β mean {Number(s.beta_mean).toFixed(3)} · samples {s.samples}
+                {" "}({s.successes} ok / {s.failures} failed) · mean duration{" "}
+                {s.mean_duration_ms == null ? "—" : formatElapsed(s.mean_duration_ms)}
+                {" "}· quality {s.mean_quality == null ? "—" : Number(s.mean_quality).toFixed(2)}
+                {" "}· quota used {s.quota_used} · retries {s.retries} · errors {s.errors}
+              </div>
+            </div>
+          )) : <p className="hint">
+            No provider evidence yet — stats appear after leaf tasks complete.
+          </p>}
+        </>
+      ) : !error ? <p className="hint">Loading task metrics…</p> : null}
+    </div>
+  );
+}

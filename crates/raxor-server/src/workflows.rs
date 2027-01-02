@@ -5518,6 +5518,9 @@ async fn execute_subagent_dispatch(
                 .cloned()
                 .unwrap_or_else(|| args["context_policy"].clone()),
             "subagent_profile": profile_name,
+            "task_kind": child["task_kind"].clone(),
+            "delegate_target": child["delegate_target"].clone(),
+            "goal_id": child["goal_id"].clone(),
             "read_only": child["read_only"].clone(),
             "tool_allowlist": child["tool_allowlist"].clone(),
             "_depth": parent_depth + 1,
@@ -5528,6 +5531,13 @@ async fn execute_subagent_dispatch(
                 .as_object_mut()
                 .unwrap()
                 .remove("profile_revision");
+        }
+        if child_transition.args["task_kind"].is_null() {
+            child_transition
+                .args
+                .as_object_mut()
+                .unwrap()
+                .remove("task_kind");
         }
         if child_transition.args["read_only"].is_null() {
             child_transition
@@ -5542,6 +5552,11 @@ async fn execute_subagent_dispatch(
                 .as_object_mut()
                 .unwrap()
                 .remove("tool_allowlist");
+        }
+        for key in ["delegate_target", "goal_id"] {
+            if child_transition.args[key].is_null() {
+                child_transition.args.as_object_mut().unwrap().remove(key);
+            }
         }
         if child_transition.args["context_policy"].is_null() {
             child_transition
@@ -6553,7 +6568,130 @@ async fn execute_agent_task(
     driver: Option<&crate::acp_executor::DriverContext>,
 ) -> Result<Value, HandlerFailure> {
     let transition = &claim.transition;
-    let args = parse_agent_args(&transition.args)?;
+    let mut args = parse_agent_args(&transition.args)?;
+    // RSI Auto routing (profile_id="auto" only; an explicit
+    // profile is manual selection and always wins): bottleneck
+    // kinds (extraction/script/review/…) go to an available ACP
+    // profile (copilot/opencode/antigravity, UCB-ranked, quota-
+    // cooled excluded), media/light kinds to a local LLM
+    // profile. Decision evidence is stored on the task row and
+    // flows into the leaf metric (_raxor_route).
+    if args.profile_id == "auto" {
+        let task_kind = args
+            .task_kind
+            .as_deref()
+            .map(raxor_workflow::rsi::normalize_task_kind)
+            .unwrap_or_else(|| {
+                raxor_workflow::rsi::classify_task_kind(&args.instruction).to_string()
+            });
+        let profiles = fetch_all(
+            &st.pool,
+            "SELECT * FROM profiles WHERE revision = \
+             (SELECT MAX(revision) FROM profiles p2 WHERE p2.id = profiles.id) \
+             AND status = 'active'",
+            &[],
+        )
+        .await
+        .unwrap_or_default();
+        let cooled = crate::rsi::cooled_profiles();
+        let available_acp = crate::acp_proxy::available_acp_providers(st).await;
+        // ACP profiles whose agent is actually available.
+        let acp_profiles: Vec<&Value> = profiles
+            .iter()
+            .filter(|p| {
+                p["executor_kind"].as_str() != Some("llm")
+                    && p["executor_kind"].as_str() != Some("workflow")
+                    && available_acp
+                        .iter()
+                        .any(|a| Some(a.as_str()) == p["agent_id"].as_str())
+                    && !cooled.iter().any(|c| Some(c.as_str()) == p["id"].as_str())
+            })
+            .collect();
+        let acp_ids: Vec<String> = acp_profiles
+            .iter()
+            .filter_map(|p| p["agent_id"].as_str().map(str::to_string))
+            .collect();
+        let stats = crate::telemetry::routing_stats(&st.pool).await;
+        let mut decision = raxor_workflow::rsi::delegate_decision(&task_kind, &acp_ids, &stats);
+        if args.delegate_target.as_deref() == Some("local") {
+            decision.target = "local".into();
+            decision.provider_id = None;
+            decision.reason = "delegate_target=local (explicit)".into();
+        } else if args.delegate_target.as_deref() == Some("acp")
+            && decision.target != "acp"
+            && !raxor_workflow::rsi::LOCAL_ONLY_KINDS.contains(&task_kind.as_str())
+            && !acp_ids.is_empty()
+        {
+            decision = raxor_workflow::rsi::delegate_decision("extraction", &acp_ids, &stats);
+            decision.task_kind = task_kind.clone();
+            decision.reason = "delegate_target=acp (explicit)".into();
+        }
+        let chosen: Option<&Value> = if decision.target == "acp" {
+            acp_profiles
+                .iter()
+                .find(|p| p["agent_id"].as_str() == decision.provider_id.as_deref())
+                .copied()
+        } else {
+            // Local LLM first (weakest adequate), else any LLM,
+            // else any non-workflow profile as last resort.
+            profiles
+                .iter()
+                .filter(|p| p["executor_kind"].as_str() == Some("llm"))
+                .min_by_key(|p| crate::bridge::profile_strength(p))
+                .or_else(|| {
+                    profiles
+                        .iter()
+                        .find(|p| p["executor_kind"].as_str() != Some("workflow"))
+                })
+        };
+        let Some(chosen) = chosen else {
+            return Err(agent_failure(
+                "profile_not_found",
+                "profile_id=auto but no usable ACP or LLM profile is configured",
+                false,
+            ));
+        };
+        let chosen_id = chosen["id"].as_str().unwrap_or_default().to_string();
+        let provider_kind = if chosen["executor_kind"].as_str() == Some("llm") {
+            "llm"
+        } else {
+            "acp"
+        };
+        let route = json!({
+            "task_kind": task_kind,
+            "target": decision.target,
+            "provider_kind": provider_kind,
+            "provider_id": decision.provider_id.clone().unwrap_or_else(|| {
+                chosen["agent_id"].as_str().unwrap_or("local").to_string()
+            }),
+            "profile_id": chosen_id,
+            "goal_id": args.goal_id,
+            "reason": decision.reason,
+            "evidence": decision.evidence,
+        });
+        // Persist route evidence on the task row for the leaf
+        // metric; failure here never blocks execution.
+        if let Ok(Some(task_row)) = fetch_one(
+            &st.pool,
+            "SELECT input_json FROM tasks WHERE id = ?",
+            &[json!(claim.task_id)],
+        )
+        .await
+        {
+            let mut input = task_row["input_json"].clone();
+            if let Some(obj) = input.as_object_mut() {
+                obj.insert("_raxor_route".into(), route);
+                let _ = crate::db::execute(
+                    &st.pool,
+                    "UPDATE tasks SET input_json = ? WHERE id = ?",
+                    &[json!(input.to_string()), json!(claim.task_id)],
+                )
+                .await;
+            }
+        }
+        args.profile_id = chosen_id;
+        args.profile_revision = None;
+    }
     let tool_policy = effective_tool_policy(&args)?;
     let run = fetch_one(
         &st.pool,
@@ -9651,7 +9789,24 @@ async fn complete_claim(
     }
     .await;
     match result {
-        Ok(()) => commit(&mut conn).await,
+        Ok(()) => {
+            commit(&mut conn).await?;
+            // Leaf metric (idempotent by execution id); a metric
+            // failure never fails the settled transition.
+            crate::telemetry::record_workflow_leaf_metric(
+                st,
+                run_id,
+                &claim.execution_id,
+                &claim.task_id,
+                &claim.transition.handler_key,
+                claim.attempt,
+                "completed",
+                Some(&output),
+                None,
+            )
+            .await;
+            Ok(())
+        }
         Err(e) => {
             rollback(&mut conn).await;
             Err(e)
@@ -9839,6 +9994,18 @@ async fn fail_claim(
     match result {
         Ok(backoff) => {
             commit(&mut conn).await?;
+            crate::telemetry::record_workflow_leaf_metric(
+                st,
+                run_id,
+                &claim.execution_id,
+                &claim.task_id,
+                &claim.transition.handler_key,
+                claim.attempt,
+                "failed",
+                None,
+                Some(&failure.error_class),
+            )
+            .await;
             Ok(backoff)
         }
         Err(e) => {

@@ -74,7 +74,7 @@ import { DistributionPanel } from "./distribution.js";
 import { HandoffPanel } from "./handoff.js";
 import { TooltipHost } from "./tooltip.js";
 import { AssistantMarkdown } from "./math.js";
-import { EffectsLeasesPanel, RunInspector } from "./ops.js";
+import { EffectsLeasesPanel, RunInspector, TaskMetricsPanel } from "./ops.js";
 import {
   SavedPromptsPanel, insertPromptText, type SavedPrompt,
 } from "./prompts.js";
@@ -4004,7 +4004,10 @@ export function RaxorChat(props: RaxorChatProps = {}) {
         }} />
     ) : notConnected,
     ops: status === "connected"
-      ? <EffectsLeasesPanel rest={rest} /> : notConnected,
+      ? (<div className="rx-dialog-content">
+          <TaskMetricsPanel rest={rest} conversationId={conversationId} />
+          <EffectsLeasesPanel rest={rest} />
+        </div>) : notConnected,
     mcpapp: status === "connected"
       ? <McpAppPanel rest={rest} /> : notConnected,
     distribution: status === "connected"

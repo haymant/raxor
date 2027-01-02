@@ -318,3 +318,269 @@ pub async fn acp_proxy_close(Path(_agent_id): Path<String>, headers: HeaderMap) 
     }
     StatusCode::NO_CONTENT.into_response()
 }
+
+/// Is `command` resolvable on PATH (health probe without
+/// spawning the agent; spawning is initialize's job)?
+pub fn command_on_path(command: &str) -> bool {
+    if command.contains('/') {
+        return std::path::Path::new(command).exists();
+    }
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                let candidate = dir.join(command);
+                candidate.is_file()
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// ACP providers currently usable for delegation: selected
+/// presets whose CLI is installed + enabled registered agents,
+/// minus quota-cooled ids. Measured availability, not config
+/// intent — a preset with no CLI installed is not available.
+pub async fn available_acp_providers(st: &AppState) -> Vec<String> {
+    let cooled = crate::rsi::cooled_profiles();
+    let mut out: Vec<String> = Vec::new();
+    for (id, command, _) in PRESETS {
+        if agent_allowed(id) && command_on_path(command) && !cooled.iter().any(|c| c == id) {
+            out.push(id.to_string());
+        }
+    }
+    if let Ok(rows) = crate::db::fetch_all(
+        &st.pool,
+        "SELECT id, command FROM agents WHERE enabled != 0",
+        &[],
+    )
+    .await
+    {
+        for row in rows {
+            if let (Some(id), Some(command)) = (row["id"].as_str(), row["command"].as_str()) {
+                if !out.iter().any(|p| p == id)
+                    && agent_allowed(id)
+                    && command_on_path(command)
+                    && !cooled.iter().any(|c| c == id)
+                {
+                    out.push(id.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// GET /acp/v1/agents — proxy discovery: presets + registered
+/// agents with selection, CLI health, quota-cooldown state,
+/// delegate capabilities, and measured Beta/UCB stats per
+/// task_kind. Quota remaining/limit are provider-side and
+/// unknown unless a leaf metric reported them (never invented).
+pub async fn acp_discovery(State(st): State<AppState>) -> Response {
+    if !proxy_enabled() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "ACP proxy mode disabled; start raxor-server with --proxy"})),
+        )
+            .into_response();
+    }
+    let cooled = crate::rsi::cooled_profiles();
+    let stats = crate::telemetry::routing_stats(&st.pool).await;
+    let stats_for = |provider: &str| -> Value {
+        json!(stats
+            .iter()
+            .filter(|s| s.provider_id == provider)
+            .collect::<Vec<_>>())
+    };
+    let mut agents: Vec<Value> = Vec::new();
+    for (id, command, args) in PRESETS {
+        let installed = command_on_path(command);
+        let selected = agent_allowed(id);
+        let quota_cooled = cooled.iter().any(|c| c == id);
+        agents.push(json!({
+            "id": id,
+            "kind": "preset",
+            "command": command,
+            "args": args,
+            "endpoint": format!("/acp/v1/{id}"),
+            "selected": selected,
+            "enabled": selected,
+            "health": if !selected { "not_selected" }
+                      else if installed { "cli_installed" }
+                      else { "cli_missing" },
+            "available_for_delegate": selected && installed && !quota_cooled,
+            "quota": {
+                "cooled": quota_cooled,
+                "remaining": Value::Null,
+                "limit": Value::Null,
+                "note": "provider-side; unknown until a task metric reports it",
+            },
+            "capabilities": {
+                "acp": ["initialize", "session/new", "session/prompt",
+                        "session/cancel", "session/load", "session/resume"],
+                "delegate_task_kinds": raxor_workflow::rsi::ACP_BOTTLENECK_KINDS,
+                "preferred_delegate": raxor_workflow::rsi::ACP_DELEGATE_PREFERENCE.contains(id),
+            },
+            "provider_stats": stats_for(id),
+        }));
+    }
+    if let Ok(rows) = crate::db::fetch_all(
+        &st.pool,
+        "SELECT id, name, transport, command, enabled, endpoint_ref FROM agents ORDER BY id",
+        &[],
+    )
+    .await
+    {
+        for row in rows {
+            let id = row["id"].as_str().unwrap_or_default().to_string();
+            if PRESETS.iter().any(|(p, _, _)| *p == id) {
+                continue;
+            }
+            let enabled = row["enabled"].as_i64() != Some(0);
+            let command = row["command"].as_str().unwrap_or_default();
+            let installed = !command.is_empty() && command_on_path(command);
+            let remote = row["endpoint_ref"].as_str().filter(|s| !s.is_empty());
+            let selected = agent_allowed(&id);
+            let quota_cooled = cooled.iter().any(|c| c == &id);
+            agents.push(json!({
+                "id": id,
+                "name": row["name"],
+                "kind": "registered",
+                "transport": row["transport"],
+                "command": row["command"],
+                "endpoint": format!("/acp/v1/{id}"),
+                "remote_endpoint": remote,
+                "selected": selected,
+                "enabled": enabled,
+                "health": if !enabled { "disabled" }
+                          else if remote.is_some() { "remote_configured" }
+                          else if installed { "cli_installed" }
+                          else { "cli_missing" },
+                "available_for_delegate": selected && enabled
+                    && (installed || remote.is_some()) && !quota_cooled,
+                "quota": {
+                    "cooled": quota_cooled,
+                    "remaining": Value::Null,
+                    "limit": Value::Null,
+                    "note": "provider-side; unknown until a task metric reports it",
+                },
+                "capabilities": {
+                    "acp": ["initialize", "session/new", "session/prompt", "session/cancel"],
+                    "delegate_task_kinds": raxor_workflow::rsi::ACP_BOTTLENECK_KINDS,
+                    "preferred_delegate": false,
+                },
+                "provider_stats": stats_for(&id),
+            }));
+        }
+    }
+    Json(json!({
+        "schema": "raxor.acp-discovery.v1",
+        "proxy_enabled": true,
+        "agents": agents,
+    }))
+    .into_response()
+}
+
+/// Run one bounded delegate prompt on an ACP provider (preset or
+/// registered stdio agent): initialize -> session/new ->
+/// session/prompt, collecting agent text. Permission requests
+/// are denied (delegate is read/analysis by policy; mutating
+/// work goes through the normal approval-gated tools), so an
+/// ACP delegate can never silently write.
+pub async fn run_acp_delegate(
+    st: &AppState,
+    provider_id: &str,
+    task: &str,
+    cwd: &str,
+) -> anyhow::Result<String> {
+    let handle = spawn_for_agent(st, provider_id).await?;
+    handle
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "raxor-delegate", "version": "1"},
+            }),
+        )
+        .await?;
+    let session = handle
+        .request("session/new", json!({"cwd": cwd, "mcpServers": []}))
+        .await?;
+    let session_id = session["sessionId"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("ACP {provider_id} session/new returned no sessionId"))?
+        .to_string();
+    let mut rx = handle.events.subscribe();
+    let h = handle.clone();
+    let prompt = format!(
+        "You are a bounded RAXOR delegate. Complete only this task and \
+         return a compact summary with concrete findings. Do not modify \
+         files.\n\n{task}"
+    );
+    let prompt_fut = tokio::spawn(async move {
+        h.request(
+            "session/prompt",
+            json!({
+                "sessionId": session_id,
+                "prompt": [{"type": "text", "text": prompt}],
+            }),
+        )
+        .await
+    });
+    let mut text = String::new();
+    let mut prompt_fut = prompt_fut;
+    loop {
+        tokio::select! {
+            msg = rx.recv() => {
+                match msg {
+                    Ok(v) => {
+                        if v["method"] == "session/request_permission" {
+                            if let Some(id) = v.get("id") {
+                                handle.respond(id, json!({
+                                    "outcome": {"outcome": "cancelled"}
+                                })).await;
+                            }
+                        } else if v["method"] == "session/update" {
+                            let update = &v["params"]["update"];
+                            if update["sessionUpdate"] == "agent_message_chunk" {
+                                if let Some(chunk) = update["content"]["text"].as_str() {
+                                    text.push_str(chunk);
+                                }
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            result = &mut prompt_fut => {
+                // Drain trailing updates briefly.
+                while let Ok(v) = rx.try_recv() {
+                    let update = &v["params"]["update"];
+                    if update["sessionUpdate"] == "agent_message_chunk" {
+                        if let Some(chunk) = update["content"]["text"].as_str() {
+                            text.push_str(chunk);
+                        }
+                    }
+                }
+                result??;
+                break;
+            }
+        }
+    }
+    if text.trim().is_empty() {
+        anyhow::bail!("ACP {provider_id} delegate returned no text");
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn command_on_path_checks() {
+        assert!(command_on_path("sh"));
+        assert!(!command_on_path("raxor-definitely-not-a-cli-xyz"));
+        assert!(command_on_path("/bin/sh") || command_on_path("/usr/bin/sh"));
+    }
+}

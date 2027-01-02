@@ -1384,6 +1384,14 @@ pub struct AgentTaskArgs {
     pub read_only: Option<bool>,
     /// Caller tool allowlist, intersected with the profile's.
     pub tool_allowlist: Option<Vec<String>>,
+    /// RSI task kind for metrics + Auto routing
+    /// (extraction|script|review|code|research|media|…).
+    pub task_kind: Option<String>,
+    /// auto|acp|local — only consulted when profile_id="auto";
+    /// an explicit profile always wins (manual selection).
+    pub delegate_target: Option<String>,
+    /// Goal this leaf rolls up to (metrics hierarchy).
+    pub goal_id: Option<String>,
 }
 
 pub fn parse_agent_args(args: &Value) -> Result<AgentTaskArgs, HandlerFailure> {
@@ -1421,6 +1429,9 @@ pub fn parse_agent_args(args: &Value) -> Result<AgentTaskArgs, HandlerFailure> {
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .collect()
         }),
+        task_kind: obj["task_kind"].as_str().map(|s| s.to_string()),
+        delegate_target: obj["delegate_target"].as_str().map(|s| s.to_string()),
+        goal_id: obj["goal_id"].as_str().map(|s| s.to_string()),
     })
 }
 
@@ -1448,6 +1459,9 @@ fn validate_agent_args(
         "subagent_profile",
         "read_only",
         "tool_allowlist",
+        "task_kind",
+        "delegate_target",
+        "goal_id",
     ];
     for key in obj.keys() {
         if !allowed.contains(&key.as_str()) {
@@ -1467,6 +1481,15 @@ fn validate_agent_args(
                 "invalid_agent_arg",
                 &format!("{path}/args/profile_id"),
                 "profile_id must be a non-empty string",
+            ));
+        }
+    }
+    if let Some(v) = obj.get("delegate_target") {
+        if !matches!(v.as_str(), Some("auto" | "acp" | "local")) {
+            errors.push(TemplateError::new(
+                "invalid_agent_arg",
+                &format!("{path}/args/delegate_target"),
+                "delegate_target must be auto|acp|local",
             ));
         }
     }

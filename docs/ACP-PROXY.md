@@ -104,6 +104,15 @@ curl -N -X POST .../acp/v1/copilot -H "x-raxor-acp-session: $SID" \
                  "prompt":[{"type":"text","text":"hello"}]}}'
 ```
 
+### Discovery
+
+`GET /acp/v1/agents` (run scope) lists preset + registered
+agents: selection, CLI health (installed/missing/disabled/
+remote), quota-cooldown state, delegate capabilities, and
+measured Beta/UCB provider stats per task kind. Quota
+remaining/limit are provider-side and reported null/unknown
+until a task metric observes them (docs/RSI-COORDINATOR.md).
+
 ### Answer agent→client requests
 
 When the stream carries a request with an `id`

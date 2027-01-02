@@ -57,3 +57,21 @@ describe("D2 replay", () => {
     expect(parts[1].result).toBeUndefined();
   });
 });
+
+import { formatRollupLine } from "./ops";
+describe("task metrics rollup line", () => {
+  it("unknown stays dash, coverage shown", () => {
+    const line = formatRollupLine({
+      leaves: 2, completed: 1, failed: 1, duration_ms: 1500,
+      duration_reported: 1, input_tokens: 100, output_tokens: null,
+      tokens_reported: 1, cost_by_currency: { USD: 0.5 },
+      quota_used_by_unit: { requests: 1 }, quality_mean: 0.9,
+      quality_reported: 1, qa_passed: 1, qa_failed: 0,
+      retries: 1, errors: 2, cpu_ms: null, peak_rss_bytes: null,
+    });
+    expect(line).toContain("2 leaves (1 ok / 1 failed)");
+    expect(line).toContain("out —");
+    expect(line).toContain("USD 0.5000");
+    expect(line).toContain("quality 0.90 (1 reported)");
+  });
+});
