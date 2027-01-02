@@ -144,7 +144,9 @@ export const SLASH_WORKFLOW_ENTRY = {
 const INFERRED_FIELDS = new Set([
   "topics", "sectors", "period", "period_days", "source_types",
   "length_minutes", "length_min_minutes", "length_max_minutes",
-  "audience", "tone", "publish",
+  "audience", "voice", "voice_fallback", "language", "platform",
+  "orientation", "pace", "pace_syllables_per_min", "pause_seconds",
+  "width", "height", "tone", "publish",
 ]);
 
 function periodLabel(days: number): string {
@@ -161,6 +163,23 @@ export function inferPromptParams(
   const has = (p: string) =>
     new RegExp(`(?<![a-z0-9])${p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`)
       .test(low);
+  const pos = (p: string) => {
+    const m = new RegExp(
+      `(?<![a-z0-9])${p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`)
+      .exec(low);
+    return m ? m.index : -1;
+  };
+  // Earliest-mentioned option wins (mirrors Rust earliest_phrase).
+  const earliest = (options: [string[], string][]): string | null => {
+    let best: [number, string] | null = null;
+    for (const [phrases, value] of options) {
+      const idx = phrases.map(pos).filter((i) => i >= 0);
+      if (idx.length && (!best || Math.min(...idx) < best[0])) {
+        best = [Math.min(...idx), value];
+      }
+    }
+    return best ? best[1] : null;
+  };
   const out: Record<string, unknown> = {};
   const pm = low.match(
     /\b(?:past|last|previous|recent)\s+(\d+)\s*(days?|weeks?|months?)\b/);
@@ -221,6 +240,43 @@ export function inferPromptParams(
     "do not upload", "draft only", "no publish"].some(has)) {
     out.publish = false;
   } else if (has("publish") || has("upload")) out.publish = true;
+  // Voice (+ other as fallback), language, orientation, platform
+  // (bare YouTube is a source, not the platform), pace in
+  // syllables/min (financial 260, fast 285, slow 230, measured 245).
+  const voice = earliest([[["ryan"], "Ryan"], [["eric"], "Eric"]]);
+  if (voice) {
+    out.voice = voice;
+    out.voice_fallback = voice === "Ryan" ? "Eric" : "Ryan";
+  }
+  const language = earliest([
+    [["mandarin", "chinese", "zh"], "zh"], [["english"], "en"]]);
+  if (language) out.language = language;
+  const orientation = earliest([
+    [["portrait", "vertical"], "portrait"],
+    [["landscape", "horizontal"], "landscape"]]);
+  if (orientation) out.orientation = orientation;
+  const platform = earliest([
+    [["wechat", "weixin"], "wechat"],
+    [["for youtube", "on youtube", "youtube only", "youtube audience",
+      "youtube video", "youtube landscape", "youtube portrait",
+      "youtube platform"], "youtube"]]);
+  if (platform) out.platform = platform;
+  const pace = earliest([
+    [["faster", "fast pace"], "fast"],
+    [["slower", "slow pace"], "slow"],
+    [["financial pace"], "financial"],
+    [["measured pace"], "measured"]]);
+  if (pace) {
+    out.pace = pace;
+    out.pace_syllables_per_min =
+      pace === "fast" ? 285 : pace === "slow" ? 230
+      : pace === "measured" ? 245 : 260;
+  }
+  const syll = low.match(
+    /\b(\d+(?:\.\d+)?)\s*(?:syllables?\s+per\s+minute|syllables?\/min|syll\/min)\b/);
+  if (syll && Number(syll[1]) >= 180 && Number(syll[1]) <= 340) {
+    out.pace_syllables_per_min = Number(syll[1]);
+  }
   const TOPICS: [string[], string, string | null][] = [
     [["ai advance", "ai advances", "ai advancement"], "AI advance", "technology"],
     [["artificial intelligence"], "artificial intelligence", "technology"],
@@ -259,8 +315,13 @@ export function inferPromptParams(
       "professional measured columnist warm casual formal tone audience " +
       "for on and the a an video commentary make create about please " +
       "past last previous recent today yesterday this draft only " +
-      "minutes minute mins min days day weeks week months month")
+      "minutes minute mins min days day weeks week months month " +
+      "ryan eric voice voices mandarin chinese zh english portrait " +
+      "vertical landscape horizontal platform pace faster slower " +
+      "syllables syllable syll per")
       .split(" "));
+    // Pace adjectives only strip when a pace was inferred.
+    if (out.pace) for (const w of ["fast", "slow", "financial"]) strip.add(w);
     const words = low.split(/[^a-z0-9]+/)
       .filter((w) => w.length > 1 && !strip.has(w) && Number.isNaN(Number(w)));
     if (words.length >= 1 && words.length <= 5) topics.push(words.join(" "));
@@ -275,6 +336,35 @@ export interface SlashParamsPreview {
   params: Record<string, unknown>;
   sources: Record<string, string>;
   preview: string;
+}
+
+/** Canonicalise explicit well-known values like the server's
+ *  validate_inferred (aliases -> canonical); invalid values pass
+ *  through unchanged -- the server reports the error on send. */
+function canonicalWellKnown(name: string, v: unknown): unknown {
+  if (typeof v !== "string") return v;
+  const s = v.trim().toLowerCase();
+  switch (name) {
+    case "voice": case "voice_fallback":
+      return s === "ryan" ? "Ryan" : s === "eric" ? "Eric" : v;
+    case "language":
+      return s === "en" || s === "english" ? "en"
+        : ["zh", "zh-cn", "zh_cn", "mandarin", "chinese"].includes(s)
+          ? "zh" : v;
+    case "platform":
+      return s === "youtube" ? "youtube"
+        : s === "wechat" || s === "weixin" ? "wechat" : v;
+    case "orientation":
+      return s === "landscape" || s === "horizontal" ? "landscape"
+        : s === "portrait" || s === "vertical" ? "portrait" : v;
+    case "pace":
+      return s === "financial" ? "financial"
+        : s === "fast" || s === "faster" ? "fast"
+        : s === "slow" || s === "slower" ? "slow"
+        : s === "measured" ? "measured" : v;
+    default:
+      return v;
+  }
 }
 
 /** Parse `/r[name](explicit=params) prompt` against the known
@@ -317,7 +407,7 @@ export function slashParamsPreview(
       continue;
     }
     if (spec.name in explicit) {
-      params[spec.name] = explicit[spec.name];
+      params[spec.name] = canonicalWellKnown(spec.name, explicit[spec.name]);
       sources[spec.name] = "explicit";
     } else if (spec.name === "prompt" && prompt) {
       params[spec.name] = prompt;
@@ -344,6 +434,52 @@ export function slashParamsPreview(
   if (typeof tgt === "number" && typeof hi === "number" && tgt > hi) {
     params.length_max_minutes = tgt;
     sources.length_max_minutes = "derived";
+  }
+  // Voice fallback must differ; the non-explicit side flips.
+  if (params.voice && params.voice === params.voice_fallback) {
+    const other = params.voice === "Ryan" ? "Eric" : "Ryan";
+    if (sources.voice_fallback !== "explicit") {
+      params.voice_fallback = other;
+      sources.voice_fallback = "derived";
+    } else if (sources.voice !== "explicit") {
+      params.voice = other;
+      sources.voice = "derived";
+    }
+  }
+  // Pace label chosen, rate still default: derive the rate.
+  if (["explicit", "inferred"].includes(sources.pace)
+      && sources.pace_syllables_per_min === "default") {
+    params.pace_syllables_per_min =
+      params.pace === "fast" ? 285 : params.pace === "slow" ? 230
+      : params.pace === "measured" ? 245 : 260;
+    sources.pace_syllables_per_min = "derived";
+  }
+  // Platform drives orientation unless chosen; orientation drives
+  // width/height unless explicit. All-default stays default.
+  const chosen = (k: string) =>
+    ["explicit", "inferred"].includes(sources[k]);
+  let orientationEffective = chosen("orientation");
+  if (chosen("platform") && !orientationEffective
+      && "orientation" in params) {
+    params.orientation =
+      params.platform === "wechat" ? "portrait" : "landscape";
+    sources.orientation = "derived";
+    orientationEffective = true;
+  }
+  if (orientationEffective) {
+    const [w, h] = params.orientation === "portrait"
+      ? [1080, 1920] : [1280, 720];
+    for (const [field, value] of [["width", w], ["height", h]] as const) {
+      if (field in params && sources[field] !== "explicit") {
+        params[field] = value;
+        sources[field] = "derived";
+      }
+    }
+  }
+  if (chosen("platform") && params.platform === "wechat"
+      && sources.audience === "default") {
+    params.audience = "wechat";
+    sources.audience = "derived";
   }
   if ("topic_filter" in params && sources.topic_filter === "default"
       && ["explicit", "inferred"].includes(sources.topics)) {

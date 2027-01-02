@@ -587,7 +587,9 @@ pub fn coerce_params(
 //
 // For workflows that declare the well-known media parameters
 // (topics/sectors/period/period_days/source_types/length_*/audience/
-// tone/publish/topic_filter -- e.g. nip-video-maker), the free-text
+// voice/voice_fallback/language/platform/orientation/pace/
+// pace_syllables_per_min/pause_seconds/width/height/tone/publish/
+// topic_filter -- e.g. nip-video-maker), the free-text
 // prompt can override the declared defaults:
 //
 //     explicit (parenthesised params) > inferred (prompt) > default
@@ -623,6 +625,16 @@ const INFERRED_FIELDS: &[&str] = &[
     "length_min_minutes",
     "length_max_minutes",
     "audience",
+    "voice",
+    "voice_fallback",
+    "language",
+    "platform",
+    "orientation",
+    "pace",
+    "pace_syllables_per_min",
+    "pause_seconds",
+    "width",
+    "height",
     "tone",
     "publish",
 ];
@@ -681,6 +693,22 @@ fn contains_phrase(low: &str, phrase: &str) -> Option<usize> {
         start = i + 1;
     }
     None
+}
+
+/// Earliest-mentioned option wins (deterministic when a prompt
+/// names both, e.g. "Ryan ... Eric voice" or portrait + landscape).
+fn earliest_phrase<'a>(low: &str, options: &[(&[&str], &'a str)]) -> Option<&'a str> {
+    options
+        .iter()
+        .filter_map(|(phrases, value)| {
+            phrases
+                .iter()
+                .filter_map(|p| contains_phrase(low, p))
+                .min()
+                .map(|pos| (pos, *value))
+        })
+        .min_by_key(|(pos, _)| *pos)
+        .map(|(_, value)| value)
 }
 
 /// Find "<number> <unit>" (unit in `units`) in lowercased text,
@@ -916,6 +944,90 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
     {
         out.insert("publish".into(), json!(true));
     }
+    // Voice (+ the other as fallback), language, orientation.
+    if let Some(voice) = earliest_phrase(&low, &[(&["ryan"], "Ryan"), (&["eric"], "Eric")]) {
+        out.insert("voice".into(), json!(voice));
+        out.insert(
+            "voice_fallback".into(),
+            json!(if voice == "Ryan" { "Eric" } else { "Ryan" }),
+        );
+    }
+    if let Some(language) = earliest_phrase(
+        &low,
+        &[(&["mandarin", "chinese", "zh"], "zh"), (&["english"], "en")],
+    ) {
+        out.insert("language".into(), json!(language));
+    }
+    if let Some(orientation) = earliest_phrase(
+        &low,
+        &[
+            (&["portrait", "vertical"], "portrait"),
+            (&["landscape", "horizontal"], "landscape"),
+        ],
+    ) {
+        out.insert("orientation".into(), json!(orientation));
+    }
+    // Platform: WeChat mention is a platform; YouTube only when
+    // phrased as the destination/audience -- a bare "YouTube" is a
+    // source (source_types above), not the platform.
+    if let Some(platform) = earliest_phrase(
+        &low,
+        &[
+            (&["wechat", "weixin"], "wechat"),
+            (
+                &[
+                    "for youtube",
+                    "on youtube",
+                    "youtube only",
+                    "youtube audience",
+                    "youtube video",
+                    "youtube landscape",
+                    "youtube portrait",
+                    "youtube platform",
+                ],
+                "youtube",
+            ),
+        ],
+    ) {
+        out.insert("platform".into(), json!(platform));
+    }
+    // Pace: label + syllables/minute (financial 260, fast 285,
+    // slow 230, measured 245); an explicit numeric rate
+    // ("260 syllables per minute", "260 syll/min") wins for the
+    // rate. Pace is syllables/min, not wpm.
+    if let Some(pace) = earliest_phrase(
+        &low,
+        &[
+            (&["faster", "fast pace"], "fast"),
+            (&["slower", "slow pace"], "slow"),
+            (&["financial pace"], "financial"),
+            (&["measured pace"], "measured"),
+        ],
+    ) {
+        let rate = match pace {
+            "fast" => 285,
+            "slow" => 230,
+            "measured" => 245,
+            _ => 260,
+        };
+        out.insert("pace".into(), json!(pace));
+        out.insert("pace_syllables_per_min".into(), json!(rate));
+    }
+    if let Some((n, _)) = find_number_unit(
+        &low,
+        &[
+            "syllables per minute",
+            "syllable per minute",
+            "syllables/min",
+            "syllable/min",
+            "syll/min",
+        ],
+        &[],
+    ) {
+        if (180.0..=340.0).contains(&n) {
+            out.insert("pace_syllables_per_min".into(), num_value(n));
+        }
+    }
     // Topics/sectors from known phrases (ordered, specific first).
     const TOPICS: &[(&[&str], &str, Option<&str>)] = &[
         (
@@ -1060,10 +1172,42 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
             "week",
             "months",
             "month",
+            "ryan",
+            "eric",
+            "voice",
+            "voices",
+            "mandarin",
+            "chinese",
+            "zh",
+            "english",
+            "portrait",
+            "vertical",
+            "landscape",
+            "horizontal",
+            "platform",
+            "pace",
+            "faster",
+            "slower",
+            "syllables",
+            "syllable",
+            "syll",
+            "per",
         ];
+        // Pace adjectives only strip when a pace was actually
+        // inferred ("fast pace" yes, "fast food" no).
+        let pace_strip: &[&str] = if out.contains_key("pace") {
+            &["fast", "slow", "financial"]
+        } else {
+            &[]
+        };
         let words: Vec<&str> = low
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|w| w.len() > 1 && !STRIP.contains(w) && w.parse::<f64>().is_err())
+            .filter(|w| {
+                w.len() > 1
+                    && !STRIP.contains(w)
+                    && !pace_strip.contains(w)
+                    && w.parse::<f64>().is_err()
+            })
             .collect();
         if (1..=5).contains(&words.len()) {
             topics.push(json!(words.join(" ")));
@@ -1158,6 +1302,89 @@ fn validate_inferred(field: &str, v: &Value) -> Result<Value, String> {
                     "Parameter `audience` value `{s}` unknown \
                      (youtube-wechat|youtube|wechat|general|investors|beginners)."
                 ))
+            }
+        }
+        "voice" | "voice_fallback" => {
+            let s = v.as_str().unwrap_or("").trim().to_lowercase();
+            match s.as_str() {
+                "ryan" => Ok(json!("Ryan")),
+                "eric" => Ok(json!("Eric")),
+                _ => Err(format!(
+                    "Parameter `{field}` value `{s}` unknown (Ryan|Eric)."
+                )),
+            }
+        }
+        "language" => {
+            let s = v
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase()
+                .replace('_', "-");
+            match s.as_str() {
+                "en" | "english" => Ok(json!("en")),
+                "zh" | "zh-cn" | "mandarin" | "chinese" => Ok(json!("zh")),
+                _ => Err(format!("Parameter `language` value `{s}` unknown (en|zh).")),
+            }
+        }
+        "platform" => {
+            let s = v.as_str().unwrap_or("").trim().to_lowercase();
+            match s.as_str() {
+                "youtube" => Ok(json!("youtube")),
+                "wechat" | "weixin" => Ok(json!("wechat")),
+                _ => Err(format!(
+                    "Parameter `platform` value `{s}` unknown (youtube|wechat)."
+                )),
+            }
+        }
+        "orientation" => {
+            let s = v.as_str().unwrap_or("").trim().to_lowercase();
+            match s.as_str() {
+                "landscape" | "horizontal" => Ok(json!("landscape")),
+                "portrait" | "vertical" => Ok(json!("portrait")),
+                _ => Err(format!(
+                    "Parameter `orientation` value `{s}` unknown \
+                     (landscape|portrait)."
+                )),
+            }
+        }
+        "pace" => {
+            let s = v.as_str().unwrap_or("").trim().to_lowercase();
+            match s.as_str() {
+                "financial" => Ok(json!("financial")),
+                "fast" | "faster" => Ok(json!("fast")),
+                "slow" | "slower" => Ok(json!("slow")),
+                "measured" => Ok(json!("measured")),
+                _ => Err(format!(
+                    "Parameter `pace` value `{s}` unknown \
+                     (financial|fast|slow|measured)."
+                )),
+            }
+        }
+        "pace_syllables_per_min" => {
+            let n = v.as_f64().unwrap_or(0.0);
+            if (180.0..=340.0).contains(&n) {
+                Ok(num_value(n))
+            } else {
+                Err("Parameter `pace_syllables_per_min` must be 180..340 \
+                     syllables per minute."
+                    .into())
+            }
+        }
+        "pause_seconds" => {
+            let n = v.as_f64().unwrap_or(-1.0);
+            if (0.0..=1.0).contains(&n) {
+                Ok(num_value(n))
+            } else {
+                Err("Parameter `pause_seconds` must be 0..1.".into())
+            }
+        }
+        "width" | "height" => {
+            let n = v.as_i64().unwrap_or(0);
+            if n > 0 {
+                Ok(json!(n))
+            } else {
+                Err(format!("Parameter `{field}` must be positive."))
             }
         }
         "tone" => {
@@ -1277,6 +1504,88 @@ pub fn resolve_params(
             params.insert("length_max_minutes".into(), num_value(tgt));
             sources.insert("length_max_minutes".into(), json!("derived"));
         }
+    }
+    // Voice fallback must differ from voice; explicit values win,
+    // the non-explicit side flips to the other voice.
+    if let (Some(voice), Some(fallback)) = (
+        params
+            .get("voice")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        params
+            .get("voice_fallback")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+    ) {
+        if voice == fallback {
+            let other = if voice == "Ryan" { "Eric" } else { "Ryan" };
+            if src_of(&sources, "voice") == "explicit"
+                && src_of(&sources, "voice_fallback") == "explicit"
+            {
+                return Err(vec![format!(
+                    "Parameters `voice` and `voice_fallback` must differ \
+                     (both are `{voice}`)."
+                )]);
+            } else if src_of(&sources, "voice_fallback") != "explicit" {
+                params.insert("voice_fallback".into(), json!(other));
+                sources.insert("voice_fallback".into(), json!("derived"));
+            } else {
+                params.insert("voice".into(), json!(other));
+                sources.insert("voice".into(), json!("derived"));
+            }
+        }
+    }
+    // Pace label chosen but rate still default: derive the rate
+    // (an explicit numeric rate always wins for the rate).
+    if matches!(src_of(&sources, "pace").as_str(), "explicit" | "inferred")
+        && src_of(&sources, "pace_syllables_per_min") == "default"
+    {
+        let rate = match params.get("pace").and_then(|v| v.as_str()) {
+            Some("fast") => 285,
+            Some("slow") => 230,
+            Some("measured") => 245,
+            _ => 260,
+        };
+        params.insert("pace_syllables_per_min".into(), json!(rate));
+        sources.insert("pace_syllables_per_min".into(), json!("derived"));
+    }
+    // Platform drives orientation (wechat portrait, youtube
+    // landscape) unless orientation was chosen; orientation drives
+    // width/height unless explicit. All-default stays default.
+    let chosen =
+        |m: &Map<String, Value>, k: &str| matches!(src_of(m, k).as_str(), "explicit" | "inferred");
+    let mut orientation_effective = chosen(&sources, "orientation");
+    if chosen(&sources, "platform") && !orientation_effective && params.contains_key("orientation")
+    {
+        let orientation = if params.get("platform").and_then(|v| v.as_str()) == Some("wechat") {
+            "portrait"
+        } else {
+            "landscape"
+        };
+        params.insert("orientation".into(), json!(orientation));
+        sources.insert("orientation".into(), json!("derived"));
+        orientation_effective = true;
+    }
+    if orientation_effective {
+        let (w, h) = if params.get("orientation").and_then(|v| v.as_str()) == Some("portrait") {
+            (1080, 1920)
+        } else {
+            (1280, 720)
+        };
+        for (field, value) in [("width", w), ("height", h)] {
+            if params.contains_key(field) && src_of(&sources, field) != "explicit" {
+                params.insert(field.into(), json!(value));
+                sources.insert(field.into(), json!("derived"));
+            }
+        }
+    }
+    // Audience sync: chosen wechat platform + default audience.
+    if chosen(&sources, "platform")
+        && params.get("platform").and_then(|v| v.as_str()) == Some("wechat")
+        && src_of(&sources, "audience") == "default"
+    {
+        params.insert("audience".into(), json!("wechat"));
+        sources.insert("audience".into(), json!("derived"));
     }
     // Derived: topic_filter on when topics were chosen (not default);
     // legacy singular topic mirrors topics.
@@ -1632,6 +1941,16 @@ mod tests {
             d("length_min_minutes", ParamType::Number, json!(5)),
             d("length_max_minutes", ParamType::Number, json!(10)),
             d("audience", ParamType::String, json!("youtube-wechat")),
+            d("voice", ParamType::String, json!("Ryan")),
+            d("voice_fallback", ParamType::String, json!("Eric")),
+            d("language", ParamType::String, json!("en")),
+            d("platform", ParamType::String, json!("youtube")),
+            d("orientation", ParamType::String, json!("landscape")),
+            d("pace", ParamType::String, json!("financial")),
+            d("pace_syllables_per_min", ParamType::Integer, json!(260)),
+            d("pause_seconds", ParamType::Number, json!(0.15)),
+            d("width", ParamType::Integer, json!(1280)),
+            d("height", ParamType::Integer, json!(720)),
             d("tone", ParamType::String, json!("cairn/professional")),
             d("publish", ParamType::Boolean, json!(false)),
             d("topic_filter", ParamType::Boolean, json!(false)),
@@ -1707,6 +2026,161 @@ mod tests {
         ] {
             let r = resolve_params(&specs, &inv(&format!("/r[nip-video-maker] {text}"))).unwrap();
             assert_eq!(r.params["period_days"], json!(days), "{text}");
+        }
+    }
+
+    #[test]
+    fn voice_pace_language_orientation_platform() {
+        let specs = nip_specs();
+        // Defaults.
+        let r = resolve_params(&specs, &inv("/r[nip-video-maker]")).unwrap();
+        for (k, v) in [
+            ("voice", json!("Ryan")),
+            ("voice_fallback", json!("Eric")),
+            ("language", json!("en")),
+            ("platform", json!("youtube")),
+            ("orientation", json!("landscape")),
+            ("pace", json!("financial")),
+            ("pace_syllables_per_min", json!(260)),
+            ("pause_seconds", json!(0.15)),
+            ("width", json!(1280)),
+            ("height", json!(720)),
+        ] {
+            assert_eq!(r.params[k], v, "{k}");
+            assert_eq!(r.sources[k], json!("default"), "{k} source");
+        }
+
+        // Mandarin portrait WeChat Eric voice faster pace.
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker] Mandarin portrait WeChat Eric voice faster pace"),
+        )
+        .unwrap();
+        assert_eq!(r.params["voice"], json!("Eric"));
+        assert_eq!(r.params["voice_fallback"], json!("Ryan"));
+        assert_eq!(r.params["language"], json!("zh"));
+        assert_eq!(r.params["platform"], json!("wechat"));
+        assert_eq!(r.params["orientation"], json!("portrait"));
+        assert_eq!(r.params["width"], json!(1080));
+        assert_eq!(r.params["height"], json!(1920));
+        assert_eq!(r.sources["width"], json!("derived"));
+        assert_eq!(r.params["pace"], json!("fast"));
+        assert_eq!(r.params["pace_syllables_per_min"], json!(285));
+        assert_eq!(r.params["audience"], json!("wechat"));
+        // Residual topic: every keyword consumed, topic stays default.
+        assert_eq!(r.params["topics"], json!(["investment"]));
+        assert_eq!(r.sources["topics"], json!("default"));
+
+        // English landscape YouTube Ryan voice: bare YouTube is a
+        // source, not the platform (platform stays default).
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker] English landscape YouTube Ryan voice"),
+        )
+        .unwrap();
+        assert_eq!(r.params["voice"], json!("Ryan"));
+        assert_eq!(r.params["voice_fallback"], json!("Eric"));
+        assert_eq!(r.params["language"], json!("en"));
+        assert_eq!(r.sources["language"], json!("inferred"));
+        assert_eq!(r.params["orientation"], json!("landscape"));
+        assert_eq!(r.params["source_types"], json!(["youtube"]));
+        assert_eq!(r.params["platform"], json!("youtube"));
+        assert_eq!(r.sources["platform"], json!("default"));
+        assert_eq!(r.params["width"], json!(1280));
+        assert_eq!(r.sources["width"], json!("derived"));
+        assert_eq!(r.sources["topics"], json!("default"));
+
+        // Destination phrasing does infer the YouTube platform;
+        // WeChat alone derives portrait + dims + audience.
+        let r = resolve_params(&specs, &inv("/r[nip-video-maker] investment for YouTube")).unwrap();
+        assert_eq!(r.params["platform"], json!("youtube"));
+        assert_eq!(r.sources["platform"], json!("inferred"));
+        assert_eq!(r.params["orientation"], json!("landscape"));
+        assert_eq!(r.sources["orientation"], json!("derived"));
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker](platform=wechat) investment"),
+        )
+        .unwrap();
+        assert_eq!(r.params["orientation"], json!("portrait"));
+        assert_eq!(r.sources["orientation"], json!("derived"));
+        assert_eq!(r.params["width"], json!(1080));
+        assert_eq!(r.params["height"], json!(1920));
+        assert_eq!(r.params["audience"], json!("wechat"));
+        assert_eq!(r.sources["audience"], json!("derived"));
+
+        // Pace variants + numeric syllables/min.
+        for (text, pace, rate) in [
+            ("investment slower pace", "slow", 230),
+            ("investment financial pace", "financial", 260),
+            ("investment measured pace", "measured", 245),
+            ("investment fast pace", "fast", 285),
+        ] {
+            let r = resolve_params(&specs, &inv(&format!("/r[nip-video-maker] {text}"))).unwrap();
+            assert_eq!(r.params["pace"], json!(pace), "{text}");
+            assert_eq!(r.params["pace_syllables_per_min"], json!(rate), "{text}");
+        }
+        for text in [
+            "investment 300 syllables per minute",
+            "investment 300 syll/min",
+        ] {
+            let r = resolve_params(&specs, &inv(&format!("/r[nip-video-maker] {text}"))).unwrap();
+            assert_eq!(r.params["pace_syllables_per_min"], json!(300), "{text}");
+            assert_eq!(r.sources["pace_syllables_per_min"], json!("inferred"));
+        }
+
+        // Explicit overrides inference; aliases canonicalise;
+        // explicit dims beat derived; explicit pace derives rate.
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker](voice=ryan, language=mandarin, \
+                  orientation=vertical, platform=weixin, pace=slower, \
+                  width=720, pause_seconds=0.5) Eric voice English landscape"),
+        )
+        .unwrap();
+        assert_eq!(r.params["voice"], json!("Ryan"));
+        assert_eq!(r.params["voice_fallback"], json!("Eric"));
+        assert_eq!(r.params["language"], json!("zh"));
+        assert_eq!(r.params["orientation"], json!("portrait"));
+        assert_eq!(r.params["platform"], json!("wechat"));
+        assert_eq!(r.params["pace"], json!("slow"));
+        assert_eq!(r.params["pace_syllables_per_min"], json!(230));
+        assert_eq!(r.sources["pace_syllables_per_min"], json!("derived"));
+        assert_eq!(r.params["width"], json!(720));
+        assert_eq!(r.sources["width"], json!("explicit"));
+        assert_eq!(r.params["height"], json!(1920));
+        assert_eq!(r.params["pause_seconds"], json!(0.5));
+
+        // Validation errors.
+        for (text, needle) in [
+            ("/r[nip-video-maker](voice=Alex) hi", "`voice`"),
+            (
+                "/r[nip-video-maker](voice=Ryan, voice_fallback=Ryan) hi",
+                "must differ",
+            ),
+            ("/r[nip-video-maker](language=fr) hi", "`language`"),
+            ("/r[nip-video-maker](platform=tiktok) hi", "`platform`"),
+            (
+                "/r[nip-video-maker](orientation=square) hi",
+                "`orientation`",
+            ),
+            ("/r[nip-video-maker](pace=rapid) hi", "`pace`"),
+            (
+                "/r[nip-video-maker](pace_syllables_per_min=100) hi",
+                "180..340",
+            ),
+            ("/r[nip-video-maker](pause_seconds=2) hi", "`pause_seconds`"),
+            (
+                "/r[nip-video-maker](width=0) hi",
+                "`width` must be positive",
+            ),
+            (
+                "/r[nip-video-maker](height=-1) hi",
+                "`height` must be positive",
+            ),
+        ] {
+            let err = resolve_params(&specs, &inv(text)).unwrap_err();
+            assert!(err.join("\n").contains(needle), "{text}: {err:?}");
         }
     }
 }

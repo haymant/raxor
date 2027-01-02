@@ -1,9 +1,14 @@
 // /r[nip-video-maker] AI advance past 2 days YouTube and news, 7 minutes
 // /r[nip-video-maker] equity trading past 1 week podcast
+// /r[nip-video-maker] Mandarin portrait WeChat Eric voice faster pace
 // Defaults (explicit params > prompt inference > defaults):
 //   topics=["investment"] sectors=[] period="1 week" (7d; 1 day|2 days|1 week|1 month)
 //   source_types=["podcast"] (youtube|news|podcast) length 7min (range 5-10)
 //   audience="youtube-wechat" tone="cairn/professional" publish=false
+//   voice="Ryan" voice_fallback="Eric" language="en" (en|zh)
+//   platform="youtube" (youtube|wechat) orientation="landscape" (landscape|portrait)
+//   pace="financial" pace_syllables_per_min=260 pause_seconds=0.15
+//   width=1280 height=720 (derived from orientation/platform unless explicit)
 workflow nip_video_maker {
   param prompt: string = "" "natural-language request; inferred params come from here";
   param preset: string = "youtube-wechat";
@@ -17,6 +22,16 @@ workflow nip_video_maker {
   param length_min_minutes: number = 5;
   param length_max_minutes: number = 10;
   param audience: string = "youtube-wechat";
+  param voice: string = "Ryan" "Ryan | Eric";
+  param voice_fallback: string = "Eric" "Ryan | Eric";
+  param language: string = "en" "en | zh";
+  param platform: string = "youtube" "youtube | wechat";
+  param orientation: string = "landscape" "landscape | portrait";
+  param pace: string = "financial" "financial | fast | slow | measured";
+  param pace_syllables_per_min: integer = 260 "180-340 syllables per minute";
+  param pause_seconds: number = 0.15 "0-1";
+  param width: integer = 1280;
+  param height: integer = 720;
   param tone: string = "cairn/professional";
   param style: string = "professional";
   param publish: boolean = false;

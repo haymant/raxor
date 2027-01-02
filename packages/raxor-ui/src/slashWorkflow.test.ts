@@ -118,6 +118,16 @@ const nip: SlashWorkflowTemplate = {
       { name: "length_min_minutes", type: "number", default: 5 },
       { name: "length_max_minutes", type: "number", default: 10 },
       { name: "audience", type: "string", default: "youtube-wechat" },
+      { name: "voice", type: "string", default: "Ryan" },
+      { name: "voice_fallback", type: "string", default: "Eric" },
+      { name: "language", type: "string", default: "en" },
+      { name: "platform", type: "string", default: "youtube" },
+      { name: "orientation", type: "string", default: "landscape" },
+      { name: "pace", type: "string", default: "financial" },
+      { name: "pace_syllables_per_min", type: "integer", default: 260 },
+      { name: "pause_seconds", type: "number", default: 0.15 },
+      { name: "width", type: "integer", default: 1280 },
+      { name: "height", type: "integer", default: 720 },
       { name: "tone", type: "string", default: "cairn/professional" },
       { name: "publish", type: "boolean", default: false },
       { name: "topic_filter", type: "boolean", default: false },
@@ -156,5 +166,81 @@ describe("resolved params preview (explicit > inferred > default)", () => {
     expect(r.params.source_types).toEqual(["podcast"]);
     expect(slashParamsPreview("/r[Nope] hi", [nip])).toBeNull();
     expect(inferPromptParams("investment past 1 month").period_days).toBe(30);
+  });
+  it("voice/pace/language/orientation/platform defaults + examples", () => {
+    const d = slashParamsPreview("/r[nip-video-maker] ", [nip])!;
+    expect(d.params.voice).toBe("Ryan");
+    expect(d.params.voice_fallback).toBe("Eric");
+    expect(d.params.language).toBe("en");
+    expect(d.params.platform).toBe("youtube");
+    expect(d.params.orientation).toBe("landscape");
+    expect(d.params.pace).toBe("financial");
+    expect(d.params.pace_syllables_per_min).toBe(260);
+    expect(d.params.pause_seconds).toBe(0.15);
+    expect(d.params.width).toBe(1280);
+    expect(d.params.height).toBe(720);
+    expect(d.sources.width).toBe("default");
+
+    const r = slashParamsPreview(
+      "/r[nip-video-maker] Mandarin portrait WeChat Eric voice faster pace",
+      [nip])!;
+    expect(r.params.voice).toBe("Eric");
+    expect(r.params.voice_fallback).toBe("Ryan");
+    expect(r.params.language).toBe("zh");
+    expect(r.params.platform).toBe("wechat");
+    expect(r.params.orientation).toBe("portrait");
+    expect(r.params.width).toBe(1080);
+    expect(r.params.height).toBe(1920);
+    expect(r.sources.width).toBe("derived");
+    expect(r.params.pace).toBe("fast");
+    expect(r.params.pace_syllables_per_min).toBe(285);
+    expect(r.params.audience).toBe("wechat");
+    expect(r.sources.topics).toBe("default");
+    expect(r.preview).toContain('voice="Eric" (inferred)');
+    expect(r.preview).toContain('language="zh" (inferred)');
+
+    // Bare YouTube is a source, not the platform.
+    const r2 = slashParamsPreview(
+      "/r[nip-video-maker] English landscape YouTube Ryan voice", [nip])!;
+    expect(r2.params.voice).toBe("Ryan");
+    expect(r2.params.language).toBe("en");
+    expect(r2.sources.language).toBe("inferred");
+    expect(r2.params.orientation).toBe("landscape");
+    expect(r2.params.source_types).toEqual(["youtube"]);
+    expect(r2.params.platform).toBe("youtube");
+    expect(r2.sources.platform).toBe("default");
+    expect(r2.sources.topics).toBe("default");
+
+    expect(inferPromptParams("investment slower pace")
+      .pace_syllables_per_min).toBe(230);
+    expect(inferPromptParams("investment measured pace")
+      .pace_syllables_per_min).toBe(245);
+    expect(inferPromptParams("investment 300 syllables per minute")
+      .pace_syllables_per_min).toBe(300);
+    expect(inferPromptParams("investment 300 syll/min")
+      .pace_syllables_per_min).toBe(300);
+  });
+  it("explicit voice/pace/platform overrides inference", () => {
+    const r = slashParamsPreview(
+      "/r[nip-video-maker](voice=ryan, language=mandarin, " +
+      "orientation=vertical, platform=weixin, pace=slower, width=720) " +
+      "Eric voice English landscape", [nip])!;
+    expect(r.params.voice).toBe("Ryan");
+    expect(r.params.voice_fallback).toBe("Eric");
+    expect(r.params.language).toBe("zh");
+    expect(r.params.orientation).toBe("portrait");
+    expect(r.params.platform).toBe("wechat");
+    expect(r.params.pace).toBe("slow");
+    expect(r.params.pace_syllables_per_min).toBe(230);
+    expect(r.sources.pace_syllables_per_min).toBe("derived");
+    expect(r.params.width).toBe(720);
+    expect(r.sources.width).toBe("explicit");
+    expect(r.params.height).toBe(1920);
+    const wc = slashParamsPreview(
+      "/r[nip-video-maker](platform=wechat) investment", [nip])!;
+    expect(wc.params.orientation).toBe("portrait");
+    expect(wc.sources.orientation).toBe("derived");
+    expect(wc.params.audience).toBe("wechat");
+    expect(wc.sources.audience).toBe("derived");
   });
 });

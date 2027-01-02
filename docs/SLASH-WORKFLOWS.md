@@ -175,7 +175,9 @@ omitted. The composer placeholder also advertises
 Workflows declaring the well-known media parameters (`topics`,
 `sectors`, `period`, `period_days`, `source_types`,
 `length_minutes`, `length_min_minutes`, `length_max_minutes`,
-`audience`, `tone`, `publish`, `topic_filter`) get natural-language
+`audience`, `voice`, `voice_fallback`, `language`, `platform`,
+`orientation`, `pace`, `pace_syllables_per_min`, `pause_seconds`,
+`width`, `height`, `tone`, `publish`, `topic_filter`) get natural-language
 inference from the free-text prompt, with strict precedence
 **explicit (parenthesised) > inferred (prompt) > declared default**.
 Inference is deterministic in the server (`resolve_params` in
@@ -197,6 +199,13 @@ workflow `nip_video_maker`) defaults:
 | `source_types` | `["podcast"]` | `youtube`, `news`, `podcast` |
 | `length_minutes` | 7 | target; range `length_min_minutes` 5 – `length_max_minutes` 10 |
 | `audience` | `youtube-wechat` | `youtube`, `wechat`, `general`, `investors`, `beginners` |
+| `voice` / `voice_fallback` | `Ryan` / `Eric` | `Ryan`, `Eric`; naming one infers the other as fallback |
+| `language` | `en` | `en`, `zh`; `Mandarin`/`Chinese`/`zh` → `zh`, `English` → `en` |
+| `platform` | `youtube` | `youtube`, `wechat`; WeChat mention infers it, YouTube only as destination (`for YouTube`, `YouTube video`) — bare YouTube is a source |
+| `orientation` | `landscape` | `landscape`, `portrait` (`vertical`/`horizontal` aliases); derived from a chosen platform unless chosen |
+| `pace` / `pace_syllables_per_min` | `financial` / 260 | syllables/min (not wpm): financial 260, fast/faster 285, slow/slower 230, measured 245; `300 syllables per minute` / `300 syll/min` inferred; range 180–340 |
+| `pause_seconds` | 0.15 | 0–1 |
+| `width` / `height` | 1280 / 720 | derived from orientation (portrait 1080×1920) unless explicit |
 | `tone` | `cairn/professional` | `cairn`, `professional`, `measured`, `columnist`, `warm`, `casual`, `formal` |
 | `publish` | `false` | `publish it` / `draft only` inferred |
 | `preset` | `youtube-wechat` | |
@@ -208,6 +217,7 @@ under the name `nip-video-maker`):
 ```
 /r[nip-video-maker] AI advance past 2 days YouTube and news, 7 minutes
 /r[nip-video-maker] equity trading past 1 week podcast
+/r[nip-video-maker] Mandarin portrait WeChat Eric voice faster pace
 /r[nip-video-maker](period_days=30, source_types=["podcast"]) AI advance
 ```
 

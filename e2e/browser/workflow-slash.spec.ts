@@ -165,6 +165,16 @@ test("slash resolved-params preview: inference shown before send",
         { name: "length_min_minutes", type: "number", default: 5 },
         { name: "length_max_minutes", type: "number", default: 10 },
         { name: "audience", type: "string", default: "youtube-wechat" },
+        { name: "voice", type: "string", default: "Ryan" },
+        { name: "voice_fallback", type: "string", default: "Eric" },
+        { name: "language", type: "string", default: "en" },
+        { name: "platform", type: "string", default: "youtube" },
+        { name: "orientation", type: "string", default: "landscape" },
+        { name: "pace", type: "string", default: "financial" },
+        { name: "pace_syllables_per_min", type: "integer", default: 260 },
+        { name: "pause_seconds", type: "number", default: 0.15 },
+        { name: "width", type: "integer", default: 1280 },
+        { name: "height", type: "integer", default: 720 },
         { name: "tone", type: "string", default: "cairn/professional" },
         { name: "publish", type: "boolean", default: false },
         { name: "topic_filter", type: "boolean", default: false },
@@ -206,6 +216,20 @@ test("slash resolved-params preview: inference shown before send",
     await expect(preview).toContainText(
       'audience="youtube-wechat" (default)');
     await expect(preview).toContainText("publish=false (default)");
+    await expect(preview).toContainText('voice="Ryan" (default)');
+    await expect(preview).toContainText("pace_syllables_per_min=260 (default)");
+    // Voice/language/orientation/platform/pace inference.
+    await input.fill(
+      "/r[nip-video-maker] Mandarin portrait WeChat Eric voice faster pace");
+    await expect(preview).toContainText('voice="Eric" (inferred)');
+    await expect(preview).toContainText('voice_fallback="Ryan" (inferred)');
+    await expect(preview).toContainText('language="zh" (inferred)');
+    await expect(preview).toContainText('platform="wechat" (inferred)');
+    await expect(preview).toContainText('orientation="portrait" (inferred)');
+    await expect(preview).toContainText('pace="fast" (inferred)');
+    await expect(preview).toContainText("pace_syllables_per_min=285 (inferred)");
+    await expect(preview).toContainText("width=1080 (derived)");
+    await expect(preview).toContainText("height=1920 (derived)");
     // Preview only: nothing sent/run yet.
-    await expect(input).toHaveValue(/AI advance past 2 days/);
+    await expect(input).toHaveValue(/Mandarin portrait WeChat/);
   });
