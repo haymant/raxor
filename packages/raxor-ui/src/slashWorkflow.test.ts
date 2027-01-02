@@ -134,13 +134,13 @@ const nip: SlashWorkflowTemplate = {
     ] } },
 };
 
-describe("resolved params preview (explicit > inferred > default)", () => {
+describe("resolved params preview (explicit > inferred > language_default > default)", () => {
   it("defaults with no prompt", () => {
     const r = slashParamsPreview("/r[nip-video-maker] ", [nip])!;
     expect(r.params.topics).toEqual(["investment"]);
     expect(r.params.period_days).toBe(7);
     expect(r.sources.topics).toBe("default");
-    expect(r.preview).toContain("explicit > inferred > default");
+    expect(r.preview).toContain("explicit > inferred > language_default > default");
   });
   it("infers the documented examples", () => {
     const r = slashParamsPreview(
@@ -199,7 +199,8 @@ describe("resolved params preview (explicit > inferred > default)", () => {
     expect(r.preview).toContain('voice="Eric" (inferred)');
     expect(r.preview).toContain('language="zh" (inferred)');
 
-    // Bare YouTube is a source, not the platform.
+    // "landscape YouTube" is destination phrasing: platform
+    // inferred (bare YouTube alone stays a source).
     const r2 = slashParamsPreview(
       "/r[nip-video-maker] English landscape YouTube Ryan voice", [nip])!;
     expect(r2.params.voice).toBe("Ryan");
@@ -208,7 +209,7 @@ describe("resolved params preview (explicit > inferred > default)", () => {
     expect(r2.params.orientation).toBe("landscape");
     expect(r2.params.source_types).toEqual(["youtube"]);
     expect(r2.params.platform).toBe("youtube");
-    expect(r2.sources.platform).toBe("default");
+    expect(r2.sources.platform).toBe("inferred");
     expect(r2.sources.topics).toBe("default");
 
     expect(inferPromptParams("investment slower pace")
@@ -242,5 +243,57 @@ describe("resolved params preview (explicit > inferred > default)", () => {
     expect(wc.sources.orientation).toBe("derived");
     expect(wc.params.audience).toBe("wechat");
     expect(wc.sources.audience).toBe("derived");
+  });
+
+  it("language-default coupling per field", () => {
+    const cases = [
+      ["/r[nip-video-maker] ", "en", "youtube", "default",
+       "landscape", "default", 1280, 720],
+      ["/r[nip-video-maker] AI advance past 3 days podcast " +
+       "Mandarin Ryan 9 minutes", "zh", "wechat",
+       "language_default", "portrait", "language_default",
+       1080, 1920],
+      ["/r[nip-video-maker](language=zh) investment", "zh",
+       "wechat", "language_default", "portrait",
+       "language_default", 1080, 1920],
+      ["/r[nip-video-maker] investment English", "en", "youtube",
+       "language_default", "landscape", "language_default",
+       1280, 720],
+      ["/r[nip-video-maker] Mandarin YouTube landscape", "zh",
+       "youtube", "inferred", "landscape", "inferred", 1280, 720],
+      ["/r[nip-video-maker] English WeChat portrait", "en",
+       "wechat", "inferred", "portrait", "inferred", 1080, 1920],
+      ["/r[nip-video-maker] Mandarin 横屏", "zh", "wechat",
+       "language_default", "landscape", "inferred", 1280, 720],
+      ["/r[nip-video-maker](platform=youtube) Mandarin", "zh",
+       "youtube", "explicit", "landscape", "derived", 1280, 720],
+      ["/r[nip-video-maker](orientation=landscape) Mandarin",
+       "zh", "wechat", "language_default", "landscape",
+       "explicit", 1280, 720],
+      ["/r[nip-video-maker] 普通话", "zh", "wechat",
+       "language_default", "portrait", "language_default",
+       1080, 1920],
+      ["/r[nip-video-maker] English 微信竖屏", "en", "wechat",
+       "inferred", "portrait", "inferred", 1080, 1920],
+    ] as const;
+    for (const [text, lang, platform, psrc, orient, osrc, w, h]
+        of cases) {
+      const r = slashParamsPreview(text, [nip])!;
+      expect(r.params.language, text).toBe(lang);
+      expect(r.params.platform, text).toBe(platform);
+      expect(r.sources.platform, text).toBe(psrc);
+      expect(r.params.orientation, text).toBe(orient);
+      expect(r.sources.orientation, text).toBe(osrc);
+      expect(r.params.width, text).toBe(w);
+      expect(r.params.height, text).toBe(h);
+    }
+    const r = slashParamsPreview(
+      "/r[nip-video-maker] AI advance past 3 days podcast " +
+      "Mandarin Ryan 9 minutes", [nip])!;
+    expect(r.params.voice).toBe("Ryan");
+    expect(r.params.pace_syllables_per_min).toBe(260);
+    expect(r.params.length_minutes).toBe(9);
+    expect(r.preview).toContain(
+      'platform="wechat" (language_default)');
   });
 });

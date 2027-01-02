@@ -592,7 +592,19 @@ pub fn coerce_params(
 // topic_filter -- e.g. nip-video-maker), the free-text
 // prompt can override the declared defaults:
 //
-//     explicit (parenthesised params) > inferred (prompt) > default
+//     explicit (parenthesised params) > inferred (prompt)
+//       > language-derived default > declared default
+//
+// Language coupling: a chosen language (explicit or inferred)
+// defaults platform/orientation per field -- zh/Mandarin =>
+// wechat + portrait 1080x1920, en => youtube + landscape
+// 1280x720 -- labelled `language_default`. An explicit/inferred
+// platform or orientation overrides its own field only (e.g.
+// Mandarin + landscape => wechat landscape; Mandarin + YouTube
+// landscape => youtube landscape); a chosen platform still
+// derives an unchosen orientation ahead of the language default.
+// The base-default language (en, unmentioned) couples nothing:
+// bare invocations keep platform/orientation source `default`.
 //
 // Inference is deterministic (no LLM in the server path; handlers may
 // add a validated LLM fallback downstream -- see
@@ -608,7 +620,8 @@ pub fn coerce_params(
 pub struct ResolvedParams {
     /// Full parameter object to launch with (defaults applied).
     pub params: Map<String, Value>,
-    /// Per-parameter source: explicit|inferred|default|derived|prompt.
+    /// Per-parameter source:
+    /// explicit|inferred|language_default|default|derived|prompt.
     pub sources: Map<String, Value>,
     /// Human-readable resolved-params preview line.
     pub preview: String,
@@ -876,7 +889,9 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
     // Audience.
     let yt =
         contains_phrase(&low, "youtube").is_some() || contains_phrase(&low, "you tube").is_some();
-    let wc = contains_phrase(&low, "wechat").is_some() || contains_phrase(&low, "weixin").is_some();
+    let wc = contains_phrase(&low, "wechat").is_some()
+        || contains_phrase(&low, "weixin").is_some()
+        || contains_phrase(&low, "微信").is_some();
     let audience = if yt && wc {
         Some("youtube-wechat")
     } else if contains_phrase(&low, "for beginners").is_some()
@@ -954,15 +969,18 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
     }
     if let Some(language) = earliest_phrase(
         &low,
-        &[(&["mandarin", "chinese", "zh"], "zh"), (&["english"], "en")],
+        &[
+            (&["mandarin", "chinese", "zh", "中文", "普通话"], "zh"),
+            (&["english"], "en"),
+        ],
     ) {
         out.insert("language".into(), json!(language));
     }
     if let Some(orientation) = earliest_phrase(
         &low,
         &[
-            (&["portrait", "vertical"], "portrait"),
-            (&["landscape", "horizontal"], "landscape"),
+            (&["portrait", "vertical", "竖屏"], "portrait"),
+            (&["landscape", "horizontal", "横屏"], "landscape"),
         ],
     ) {
         out.insert("orientation".into(), json!(orientation));
@@ -973,7 +991,7 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
     if let Some(platform) = earliest_phrase(
         &low,
         &[
-            (&["wechat", "weixin"], "wechat"),
+            (&["wechat", "weixin", "微信"], "wechat"),
             (
                 &[
                     "for youtube",
@@ -983,6 +1001,8 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
                     "youtube video",
                     "youtube landscape",
                     "youtube portrait",
+                    "landscape youtube",
+                    "portrait youtube",
                     "youtube platform",
                 ],
                 "youtube",
@@ -1323,7 +1343,7 @@ fn validate_inferred(field: &str, v: &Value) -> Result<Value, String> {
                 .replace('_', "-");
             match s.as_str() {
                 "en" | "english" => Ok(json!("en")),
-                "zh" | "zh-cn" | "mandarin" | "chinese" => Ok(json!("zh")),
+                "zh" | "zh-cn" | "mandarin" | "chinese" | "中文" | "普通话" => Ok(json!("zh")),
                 _ => Err(format!("Parameter `language` value `{s}` unknown (en|zh).")),
             }
         }
@@ -1331,7 +1351,7 @@ fn validate_inferred(field: &str, v: &Value) -> Result<Value, String> {
             let s = v.as_str().unwrap_or("").trim().to_lowercase();
             match s.as_str() {
                 "youtube" => Ok(json!("youtube")),
-                "wechat" | "weixin" => Ok(json!("wechat")),
+                "wechat" | "weixin" | "微信" => Ok(json!("wechat")),
                 _ => Err(format!(
                     "Parameter `platform` value `{s}` unknown (youtube|wechat)."
                 )),
@@ -1340,8 +1360,8 @@ fn validate_inferred(field: &str, v: &Value) -> Result<Value, String> {
         "orientation" => {
             let s = v.as_str().unwrap_or("").trim().to_lowercase();
             match s.as_str() {
-                "landscape" | "horizontal" => Ok(json!("landscape")),
-                "portrait" | "vertical" => Ok(json!("portrait")),
+                "landscape" | "horizontal" | "横屏" => Ok(json!("landscape")),
+                "portrait" | "vertical" | "竖屏" => Ok(json!("portrait")),
                 _ => Err(format!(
                     "Parameter `orientation` value `{s}` unknown \
                      (landscape|portrait)."
@@ -1420,7 +1440,8 @@ fn validate_inferred(field: &str, v: &Value) -> Result<Value, String> {
     }
 }
 
-/// Resolve explicit > inferred > default for every declared
+/// Resolve explicit > inferred > language_default > default
+/// for every declared
 /// parameter, with per-parameter provenance and a preview line.
 /// Explicit values come from `coerce_params` (free text binds to a
 /// declared `prompt`); inference reads the free text and only fills
@@ -1549,11 +1570,31 @@ pub fn resolve_params(
         params.insert("pace_syllables_per_min".into(), json!(rate));
         sources.insert("pace_syllables_per_min".into(), json!("derived"));
     }
-    // Platform drives orientation (wechat portrait, youtube
-    // landscape) unless orientation was chosen; orientation drives
+    // Language coupling, per field: a chosen language defaults an
+    // unchosen platform (zh => wechat, en => youtube) and an
+    // unchosen orientation (zh => portrait, en => landscape),
+    // labelled language_default. Explicit/inferred platform or
+    // orientation overrides its own field; a chosen platform
+    // drives orientation (wechat portrait, youtube landscape)
+    // ahead of the language default. Orientation then drives
     // width/height unless explicit. All-default stays default.
     let chosen =
         |m: &Map<String, Value>, k: &str| matches!(src_of(m, k).as_str(), "explicit" | "inferred");
+    let language_default = if chosen(&sources, "language") {
+        match params.get("language").and_then(|v| v.as_str()) {
+            Some("zh") => Some(("wechat", "portrait")),
+            Some("en") => Some(("youtube", "landscape")),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some((platform, _)) = language_default {
+        if params.contains_key("platform") && src_of(&sources, "platform") == "default" {
+            params.insert("platform".into(), json!(platform));
+            sources.insert("platform".into(), json!("language_default"));
+        }
+    }
     let mut orientation_effective = chosen(&sources, "orientation");
     if chosen(&sources, "platform") && !orientation_effective && params.contains_key("orientation")
     {
@@ -1565,6 +1606,15 @@ pub fn resolve_params(
         params.insert("orientation".into(), json!(orientation));
         sources.insert("orientation".into(), json!("derived"));
         orientation_effective = true;
+    } else if let Some((_, orientation)) = language_default {
+        if !orientation_effective
+            && params.contains_key("orientation")
+            && src_of(&sources, "orientation") == "default"
+        {
+            params.insert("orientation".into(), json!(orientation));
+            sources.insert("orientation".into(), json!("language_default"));
+            orientation_effective = true;
+        }
     }
     if orientation_effective {
         let (w, h) = if params.get("orientation").and_then(|v| v.as_str()) == Some("portrait") {
@@ -1648,7 +1698,7 @@ fn preview_line(
         }
     }
     format!(
-        "Resolved params (explicit > inferred > default): {} · \
+        "Resolved params (explicit > inferred > language_default > default): {} · \
          inference: deterministic_only",
         parts.join(", ")
     )
@@ -1967,7 +2017,9 @@ mod tests {
         assert_eq!(r.params["period_days"], json!(7));
         assert_eq!(r.params["source_types"], json!(["podcast"]));
         assert_eq!(r.sources["topics"], json!("default"));
-        assert!(r.preview.contains("explicit > inferred > default"));
+        assert!(r
+            .preview
+            .contains("explicit > inferred > language_default > default"));
 
         let r = resolve_params(
             &specs,
@@ -2071,8 +2123,9 @@ mod tests {
         assert_eq!(r.params["topics"], json!(["investment"]));
         assert_eq!(r.sources["topics"], json!("default"));
 
-        // English landscape YouTube Ryan voice: bare YouTube is a
-        // source, not the platform (platform stays default).
+        // English landscape YouTube Ryan voice: "landscape
+        // YouTube" is destination phrasing, so the platform is
+        // inferred (a bare YouTube alone stays a source).
         let r = resolve_params(
             &specs,
             &inv("/r[nip-video-maker] English landscape YouTube Ryan voice"),
@@ -2085,7 +2138,7 @@ mod tests {
         assert_eq!(r.params["orientation"], json!("landscape"));
         assert_eq!(r.params["source_types"], json!(["youtube"]));
         assert_eq!(r.params["platform"], json!("youtube"));
-        assert_eq!(r.sources["platform"], json!("default"));
+        assert_eq!(r.sources["platform"], json!("inferred"));
         assert_eq!(r.params["width"], json!(1280));
         assert_eq!(r.sources["width"], json!("derived"));
         assert_eq!(r.sources["topics"], json!("default"));
@@ -2182,5 +2235,164 @@ mod tests {
             let err = resolve_params(&specs, &inv(text)).unwrap_err();
             assert!(err.join("\n").contains(needle), "{text}: {err:?}");
         }
+    }
+
+    #[test]
+    fn language_default_coupling() {
+        let specs = nip_specs();
+        // (invocation, language, platform, platform_src,
+        //  orientation, orientation_src, width, height)
+        for (text, lang, platform, psrc, orient, osrc, w, h) in [
+            // Bare: base defaults, no coupling provenance.
+            (
+                "/r[nip-video-maker]",
+                "en",
+                "youtube",
+                "default",
+                "landscape",
+                "default",
+                1280,
+                720,
+            ),
+            // Mandarin alone couples wechat + portrait.
+            (
+                "/r[nip-video-maker] AI advance past 3 days podcast \
+              Mandarin Ryan 9 minutes",
+                "zh",
+                "wechat",
+                "language_default",
+                "portrait",
+                "language_default",
+                1080,
+                1920,
+            ),
+            // Explicit language couples the same way.
+            (
+                "/r[nip-video-maker](language=zh) investment",
+                "zh",
+                "wechat",
+                "language_default",
+                "portrait",
+                "language_default",
+                1080,
+                1920,
+            ),
+            // Chosen English couples youtube + landscape.
+            (
+                "/r[nip-video-maker] investment English",
+                "en",
+                "youtube",
+                "language_default",
+                "landscape",
+                "language_default",
+                1280,
+                720,
+            ),
+            // Inferred platform+orientation override zh coupling.
+            (
+                "/r[nip-video-maker] Mandarin YouTube landscape",
+                "zh",
+                "youtube",
+                "inferred",
+                "landscape",
+                "inferred",
+                1280,
+                720,
+            ),
+            // Inferred platform+orientation override en coupling.
+            (
+                "/r[nip-video-maker] English WeChat portrait",
+                "en",
+                "wechat",
+                "inferred",
+                "portrait",
+                "inferred",
+                1080,
+                1920,
+            ),
+            // Per-field: inferred orientation only; platform
+            // still language-defaults. 横屏 is inferred landscape.
+            (
+                "/r[nip-video-maker] Mandarin 横屏",
+                "zh",
+                "wechat",
+                "language_default",
+                "landscape",
+                "inferred",
+                1280,
+                720,
+            ),
+            // Per-field: explicit platform only; orientation
+            // derives from the chosen platform, not language.
+            (
+                "/r[nip-video-maker](platform=youtube) Mandarin",
+                "zh",
+                "youtube",
+                "explicit",
+                "landscape",
+                "derived",
+                1280,
+                720,
+            ),
+            // Explicit orientation only; platform language-defaults.
+            (
+                "/r[nip-video-maker](orientation=landscape) Mandarin",
+                "zh",
+                "wechat",
+                "language_default",
+                "landscape",
+                "explicit",
+                1280,
+                720,
+            ),
+            // Chinese cues: 普通话 couples; 微信/竖屏 inferred.
+            (
+                "/r[nip-video-maker] 普通话",
+                "zh",
+                "wechat",
+                "language_default",
+                "portrait",
+                "language_default",
+                1080,
+                1920,
+            ),
+            (
+                "/r[nip-video-maker] English 微信竖屏",
+                "en",
+                "wechat",
+                "inferred",
+                "portrait",
+                "inferred",
+                1080,
+                1920,
+            ),
+        ] {
+            let r = resolve_params(&specs, &inv(text)).unwrap();
+            assert_eq!(r.params["language"], json!(lang), "{text}");
+            assert_eq!(r.params["platform"], json!(platform), "{text}");
+            assert_eq!(r.sources["platform"], json!(psrc), "{text}");
+            assert_eq!(r.params["orientation"], json!(orient), "{text}");
+            assert_eq!(r.sources["orientation"], json!(osrc), "{text}");
+            assert_eq!(r.params["width"], json!(w), "{text}");
+            assert_eq!(r.params["height"], json!(h), "{text}");
+            // Provenance handed downstream matches.
+            assert_eq!(r.params["param_sources"]["platform"], json!(psrc), "{text}");
+        }
+        // Headline example keeps voice/pace/length defaults.
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker] AI advance past 3 days podcast \
+             Mandarin Ryan 9 minutes"),
+        )
+        .unwrap();
+        assert_eq!(r.params["voice"], json!("Ryan"));
+        assert_eq!(r.params["pace_syllables_per_min"], json!(260));
+        assert_eq!(r.params["length_minutes"], json!(9));
+        assert_eq!(r.params["period_days"], json!(3));
+        assert!(
+            r.preview.contains("platform=\"wechat\" (language_default)"),
+            "{}",
+            r.preview
+        );
     }
 }

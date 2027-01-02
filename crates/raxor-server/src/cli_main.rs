@@ -40,7 +40,8 @@ pub async fn run() -> anyhow::Result<()> {
         }
     }
     // `raxor workflow params resolve [--dsl path] "/r[name] prompt"`:
-    // resolved-params preview (explicit > inferred > default), no
+    // resolved-params preview (explicit > inferred >
+    // language_default > default), no
     // server/DB needed. Before tracing so JSON stays clean.
     {
         let args: Vec<String> = std::env::args().skip(1).collect();

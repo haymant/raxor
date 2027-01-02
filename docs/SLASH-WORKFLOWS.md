@@ -179,7 +179,8 @@ Workflows declaring the well-known media parameters (`topics`,
 `orientation`, `pace`, `pace_syllables_per_min`, `pause_seconds`,
 `width`, `height`, `tone`, `publish`, `topic_filter`) get natural-language
 inference from the free-text prompt, with strict precedence
-**explicit (parenthesised) > inferred (prompt) > declared default**.
+**explicit (parenthesised) > inferred (prompt) > language-derived
+default > declared default**.
 Inference is deterministic in the server (`resolve_params` in
 `slash_workflow.rs`); the composer shows the same resolved-params
 preview before send (`slashParamsPreview` in `slashWorkflow.ts`),
@@ -200,9 +201,9 @@ workflow `nip_video_maker`) defaults:
 | `length_minutes` | 7 | target; range `length_min_minutes` 5 – `length_max_minutes` 10 |
 | `audience` | `youtube-wechat` | `youtube`, `wechat`, `general`, `investors`, `beginners` |
 | `voice` / `voice_fallback` | `Ryan` / `Eric` | `Ryan`, `Eric`; naming one infers the other as fallback |
-| `language` | `en` | `en`, `zh`; `Mandarin`/`Chinese`/`zh` → `zh`, `English` → `en` |
-| `platform` | `youtube` | `youtube`, `wechat`; WeChat mention infers it, YouTube only as destination (`for YouTube`, `YouTube video`) — bare YouTube is a source |
-| `orientation` | `landscape` | `landscape`, `portrait` (`vertical`/`horizontal` aliases); derived from a chosen platform unless chosen |
+| `language` | `en` | `en`, `zh`; `Mandarin`/`Chinese`/`zh`/`中文`/`普通话` → `zh`, `English` → `en`; a chosen language couples platform/orientation (below) |
+| `platform` | `youtube` | `youtube`, `wechat`; WeChat/`微信` mention infers it, YouTube only as destination (`for YouTube`, `YouTube landscape`) — bare YouTube is a source; otherwise language-default: `zh` → `wechat`, chosen `en` → `youtube` (source `language_default`) |
+| `orientation` | `landscape` | `landscape`, `portrait` (`vertical`/`horizontal`/`竖屏`/`横屏` aliases); derived from a chosen platform, else language-default: `zh` → `portrait` 1080×1920, chosen `en` → `landscape` 1280×720 |
 | `pace` / `pace_syllables_per_min` | `financial` / 260 | syllables/min (not wpm): financial 260, fast/faster 285, slow/slower 230, measured 240; `300 syllables per minute` / `300 syll/min` inferred; range 180–340 |
 | `pause_seconds` | 0.15 | 0–1 |
 | `width` / `height` | 1280 / 720 | derived from orientation (portrait 1080×1920) unless explicit |
@@ -218,6 +219,9 @@ under the name `nip-video-maker`):
 /r[nip-video-maker] AI advance past 2 days YouTube and news, 7 minutes
 /r[nip-video-maker] equity trading past 1 week podcast
 /r[nip-video-maker] Mandarin portrait WeChat Eric voice faster pace
+/r[nip-video-maker] AI advance past 3 days podcast Mandarin Ryan 9 minutes
+  (→ zh, platform wechat + portrait 1080×1920, both `language_default`;
+   `Mandarin YouTube landscape` / `English WeChat portrait` override)
 /r[nip-video-maker](period_days=30, source_types=["podcast"]) AI advance
 ```
 

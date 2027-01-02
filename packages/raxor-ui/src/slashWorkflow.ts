@@ -134,7 +134,14 @@ export const SLASH_WORKFLOW_ENTRY = {
 };
 
 /**
- * Resolved-params preview (explicit > prompt-inferred > default).
+ * Resolved-params preview (explicit > prompt-inferred >
+ * language_default > default). A chosen language defaults an
+ * unchosen platform/orientation per field (zh => wechat +
+ * portrait 1080x1920, en => youtube + landscape 1280x720,
+ * source `language_default`); explicit/inferred platform or
+ * orientation overrides its own field, and a chosen platform
+ * derives orientation ahead of the language default. The
+ * base-default language couples nothing.
  * Mirror of the authoritative Rust inference in
  * crates/raxor-server/src/slash_workflow.rs (resolve_params) and
  * raxor-nip-handlers resolve_params: deterministic only, fills only
@@ -219,7 +226,7 @@ export function inferPromptParams(
     }
   }
   const yt = has("youtube") || has("you tube");
-  const wc = has("wechat") || has("weixin");
+  const wc = has("wechat") || has("weixin") || has("微信");
   if (yt && wc) out.audience = "youtube-wechat";
   else if (has("for beginners") || has("beginner")) out.audience = "beginners";
   else if (has("for investors")) out.audience = "investors";
@@ -249,16 +256,18 @@ export function inferPromptParams(
     out.voice_fallback = voice === "Ryan" ? "Eric" : "Ryan";
   }
   const language = earliest([
-    [["mandarin", "chinese", "zh"], "zh"], [["english"], "en"]]);
+    [["mandarin", "chinese", "zh", "中文", "普通话"], "zh"],
+    [["english"], "en"]]);
   if (language) out.language = language;
   const orientation = earliest([
-    [["portrait", "vertical"], "portrait"],
-    [["landscape", "horizontal"], "landscape"]]);
+    [["portrait", "vertical", "竖屏"], "portrait"],
+    [["landscape", "horizontal", "横屏"], "landscape"]]);
   if (orientation) out.orientation = orientation;
   const platform = earliest([
-    [["wechat", "weixin"], "wechat"],
+    [["wechat", "weixin", "微信"], "wechat"],
     [["for youtube", "on youtube", "youtube only", "youtube audience",
       "youtube video", "youtube landscape", "youtube portrait",
+      "landscape youtube", "portrait youtube",
       "youtube platform"], "youtube"]]);
   if (platform) out.platform = platform;
   const pace = earliest([
@@ -349,14 +358,17 @@ function canonicalWellKnown(name: string, v: unknown): unknown {
       return s === "ryan" ? "Ryan" : s === "eric" ? "Eric" : v;
     case "language":
       return s === "en" || s === "english" ? "en"
-        : ["zh", "zh-cn", "zh_cn", "mandarin", "chinese"].includes(s)
-          ? "zh" : v;
+        : ["zh", "zh-cn", "zh_cn", "mandarin", "chinese",
+           "中文", "普通话"].includes(s) ? "zh" : v;
     case "platform":
       return s === "youtube" ? "youtube"
-        : s === "wechat" || s === "weixin" ? "wechat" : v;
+        : s === "wechat" || s === "weixin" || s === "微信"
+          ? "wechat" : v;
     case "orientation":
-      return s === "landscape" || s === "horizontal" ? "landscape"
-        : s === "portrait" || s === "vertical" ? "portrait" : v;
+      return s === "landscape" || s === "horizontal" || s === "横屏"
+          ? "landscape"
+        : s === "portrait" || s === "vertical" || s === "竖屏"
+          ? "portrait" : v;
     case "pace":
       return s === "financial" ? "financial"
         : s === "fast" || s === "faster" ? "fast"
@@ -368,7 +380,8 @@ function canonicalWellKnown(name: string, v: unknown): unknown {
 }
 
 /** Parse `/r[name](explicit=params) prompt` against the known
- *  templates and resolve explicit > inferred > default. Null when
+ *  templates and resolve explicit > inferred > language_default
+ *  > default. Null when
  *  the text is not a complete invocation of a known template. */
 export function slashParamsPreview(
   text: string,
@@ -454,16 +467,33 @@ export function slashParamsPreview(
       : params.pace === "measured" ? 240 : 260;
     sources.pace_syllables_per_min = "derived";
   }
-  // Platform drives orientation unless chosen; orientation drives
-  // width/height unless explicit. All-default stays default.
+  // Language coupling per field, then chosen platform drives
+  // orientation, then orientation drives width/height unless
+  // explicit. All-default stays default.
   const chosen = (k: string) =>
     ["explicit", "inferred"].includes(sources[k]);
+  const languageDefault = chosen("language")
+    ? params.language === "zh" ? ["wechat", "portrait"] as const
+      : params.language === "en" ? ["youtube", "landscape"] as const
+      : null
+    : null;
+  if (languageDefault && "platform" in params
+      && sources.platform === "default") {
+    params.platform = languageDefault[0];
+    sources.platform = "language_default";
+  }
   let orientationEffective = chosen("orientation");
   if (chosen("platform") && !orientationEffective
       && "orientation" in params) {
     params.orientation =
       params.platform === "wechat" ? "portrait" : "landscape";
     sources.orientation = "derived";
+    orientationEffective = true;
+  } else if (languageDefault && !orientationEffective
+      && "orientation" in params
+      && sources.orientation === "default") {
+    params.orientation = languageDefault[1];
+    sources.orientation = "language_default";
     orientationEffective = true;
   }
   if (orientationEffective) {
@@ -498,7 +528,7 @@ export function slashParamsPreview(
     .map((s) => `${s.name}=${JSON.stringify(params[s.name])} (${sources[s.name]})`);
   return {
     name, params, sources,
-    preview: `Resolved params (explicit > inferred > default): ${
+    preview: `Resolved params (explicit > inferred > language_default > default): ${
       parts.join(", ")} · inference: deterministic_only`,
   };
 }
