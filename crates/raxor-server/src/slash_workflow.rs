@@ -992,7 +992,7 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
         out.insert("platform".into(), json!(platform));
     }
     // Pace: label + syllables/minute (financial 260, fast 285,
-    // slow 230, measured 245); an explicit numeric rate
+    // slow 230, measured 240); an explicit numeric rate
     // ("260 syllables per minute", "260 syll/min") wins for the
     // rate. Pace is syllables/min, not wpm.
     if let Some(pace) = earliest_phrase(
@@ -1007,7 +1007,7 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
         let rate = match pace {
             "fast" => 285,
             "slow" => 230,
-            "measured" => 245,
+            "measured" => 240,
             _ => 260,
         };
         out.insert("pace".into(), json!(pace));
@@ -1543,7 +1543,7 @@ pub fn resolve_params(
         let rate = match params.get("pace").and_then(|v| v.as_str()) {
             Some("fast") => 285,
             Some("slow") => 230,
-            Some("measured") => 245,
+            Some("measured") => 240,
             _ => 260,
         };
         params.insert("pace_syllables_per_min".into(), json!(rate));
@@ -2113,7 +2113,7 @@ mod tests {
         for (text, pace, rate) in [
             ("investment slower pace", "slow", 230),
             ("investment financial pace", "financial", 260),
-            ("investment measured pace", "measured", 245),
+            ("investment measured pace", "measured", 240),
             ("investment fast pace", "fast", 285),
         ] {
             let r = resolve_params(&specs, &inv(&format!("/r[nip-video-maker] {text}"))).unwrap();

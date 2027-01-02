@@ -203,7 +203,7 @@ workflow `nip_video_maker`) defaults:
 | `language` | `en` | `en`, `zh`; `Mandarin`/`Chinese`/`zh` → `zh`, `English` → `en` |
 | `platform` | `youtube` | `youtube`, `wechat`; WeChat mention infers it, YouTube only as destination (`for YouTube`, `YouTube video`) — bare YouTube is a source |
 | `orientation` | `landscape` | `landscape`, `portrait` (`vertical`/`horizontal` aliases); derived from a chosen platform unless chosen |
-| `pace` / `pace_syllables_per_min` | `financial` / 260 | syllables/min (not wpm): financial 260, fast/faster 285, slow/slower 230, measured 245; `300 syllables per minute` / `300 syll/min` inferred; range 180–340 |
+| `pace` / `pace_syllables_per_min` | `financial` / 260 | syllables/min (not wpm): financial 260, fast/faster 285, slow/slower 230, measured 240; `300 syllables per minute` / `300 syll/min` inferred; range 180–340 |
 | `pause_seconds` | 0.15 | 0–1 |
 | `width` / `height` | 1280 / 720 | derived from orientation (portrait 1080×1920) unless explicit |
 | `tone` | `cairn/professional` | `cairn`, `professional`, `measured`, `columnist`, `warm`, `casual`, `formal` |

@@ -214,7 +214,7 @@ describe("resolved params preview (explicit > inferred > default)", () => {
     expect(inferPromptParams("investment slower pace")
       .pace_syllables_per_min).toBe(230);
     expect(inferPromptParams("investment measured pace")
-      .pace_syllables_per_min).toBe(245);
+      .pace_syllables_per_min).toBe(240);
     expect(inferPromptParams("investment 300 syllables per minute")
       .pace_syllables_per_min).toBe(300);
     expect(inferPromptParams("investment 300 syll/min")

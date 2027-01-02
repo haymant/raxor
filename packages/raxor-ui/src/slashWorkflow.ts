@@ -242,7 +242,7 @@ export function inferPromptParams(
   } else if (has("publish") || has("upload")) out.publish = true;
   // Voice (+ other as fallback), language, orientation, platform
   // (bare YouTube is a source, not the platform), pace in
-  // syllables/min (financial 260, fast 285, slow 230, measured 245).
+  // syllables/min (financial 260, fast 285, slow 230, measured 240).
   const voice = earliest([[["ryan"], "Ryan"], [["eric"], "Eric"]]);
   if (voice) {
     out.voice = voice;
@@ -270,7 +270,7 @@ export function inferPromptParams(
     out.pace = pace;
     out.pace_syllables_per_min =
       pace === "fast" ? 285 : pace === "slow" ? 230
-      : pace === "measured" ? 245 : 260;
+      : pace === "measured" ? 240 : 260;
   }
   const syll = low.match(
     /\b(\d+(?:\.\d+)?)\s*(?:syllables?\s+per\s+minute|syllables?\/min|syll\/min)\b/);
@@ -451,7 +451,7 @@ export function slashParamsPreview(
       && sources.pace_syllables_per_min === "default") {
     params.pace_syllables_per_min =
       params.pace === "fast" ? 285 : params.pace === "slow" ? 230
-      : params.pace === "measured" ? 245 : 260;
+      : params.pace === "measured" ? 240 : 260;
     sources.pace_syllables_per_min = "derived";
   }
   // Platform drives orientation unless chosen; orientation drives
