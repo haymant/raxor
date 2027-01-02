@@ -4590,12 +4590,18 @@ async fn run_slash_workflow_ag_ui(
                identity; connect with an API key first."
             .to_string());
     };
+    // Hyphen/underscore alias: advertised names like
+    // `nip-video-maker` resolve to DSL templates named
+    // `nip_video_maker` (and vice versa).
+    let alias_a = inv.name.replace('-', "_");
+    let alias_b = inv.name.replace('_', "-");
     let matches = fetch_all(
         &st.pool,
         "SELECT * FROM workflow_templates \
-         WHERE name = ? AND (owner_id = ? OR owner_id = 'system') \
+         WHERE name IN (?, ?, ?) \
+         AND (owner_id = ? OR owner_id = 'system') \
          AND archived_at IS NULL ORDER BY owner_id, id",
-        &[json!(inv.name), json!(owner_id)],
+        &[json!(inv.name), json!(alias_a), json!(alias_b), json!(owner_id)],
     )
     .await?;
     // Owner-preferred resolution: publishing your own copy of a
