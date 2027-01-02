@@ -153,14 +153,165 @@ const INFERRED_FIELDS = new Set([
   "length_minutes", "length_min_minutes", "length_max_minutes",
   "audience", "voice", "voice_fallback", "language", "platform",
   "orientation", "pace", "pace_syllables_per_min", "pause_seconds",
-  "width", "height", "tone", "publish",
+  "width", "height", "tone", "publish", "background",
+  "background_prompt", "pitch_consistency",
 ]);
+
+/** Declared defaults (bundled nip-video-maker DSL), mirrored from
+ *  slash_workflow.rs. */
+export const DEFAULT_BACKGROUND = "singapore-cbd-watercolor";
+export const DEFAULT_BACKGROUND_PROMPT =
+  "Light watercolor Impressionism of Singapore CBD and Marina Bay, " +
+  "pale, low-contrast, text-safe background";
+export const DEFAULT_PITCH_CONSISTENCY = "strict";
 
 function periodLabel(days: number): string {
   return days === 1 ? "1 day" : days === 2 ? "2 days"
     : days === 7 ? "1 week" : days === 30 ? "1 month"
     : days % 30 === 0 ? `${days / 30} months`
     : days % 7 === 0 ? `${days / 7} weeks` : `${days} days`;
+}
+
+/** Strip trailing parameter clauses from a captured custom
+ *  background description ("Tokyo skyline watercolor, 7 minutes,
+ *  Ryan voice, Mandarin, consistent pitch" -> description only).
+ *  Mirror of strip_trailing_background_params in slash_workflow.rs. */
+function stripTrailingBackgroundParams(captured: string): string {
+  const suffixes = [
+    "dramatic pitch allowed", "consistent pitch", "steady pitch",
+    "pitch consistency", "syllables per minute",
+    "syllable per minute", "syllables/min", "syll/min",
+    "faster pace", "slower pace", "fast pace", "slow pace",
+    "financial pace", "measured pace", "ryan voice", "eric voice",
+    "voice ryan", "voice eric", "for youtube", "on youtube",
+    "in mandarin", "in chinese", "in english", "draft only",
+    "publish it", "mandarin", "chinese", "english", "portrait",
+    "landscape", "vertical", "horizontal", "wechat", "weixin",
+    "youtube", "publish", "ryan", "eric",
+    "不要忽高忽低", "别忽高忽低", "音高一致", "音高稳定",
+    "不要发布", "普通话", "竖屏", "横屏", "微信", "中文",
+    "英文", "英语", "发布", "please", "请",
+  ];
+  let s = captured.trim();
+  for (;;) {
+    const trimmed = s.replace(/[\s,，;；、。!！?？|]+$/, "");
+    if (trimmed !== s) { s = trimmed; continue; }
+    const low = s.toLowerCase();
+    // Numeric length / rate / period, English and Chinese.
+    const num = low.match(
+      /(?:\b(?:past|last|previous|recent)\s+)?\d+(?:\.\d+)?(?:-\d+(?:\.\d+)?)?\s*(?:minutes?|mins?|days?|weeks?|months?)$/);
+    if (num && num.index !== undefined && num.index > 0) {
+      s = s.slice(0, num.index);
+      continue;
+    }
+    const zhNum = s.match(/\d+(?:\.\d+)?\s*分钟$/);
+    if (zhNum && zhNum.index !== undefined && zhNum.index > 0) {
+      s = s.slice(0, zhNum.index);
+      continue;
+    }
+    let matched = false;
+    for (const suffix of suffixes) {
+      if (!low.endsWith(suffix)) continue;
+      const cut = s.length - suffix.length;
+      const ascii = /^[\x00-\x7f]*$/.test(suffix);
+      const boundaryOk = !ascii || cut === 0
+        || !/[a-z0-9]/.test(low[cut - 1]);
+      if (boundaryOk && cut > 0) {
+        s = s.slice(0, cut);
+        matched = true;
+        break;
+      }
+    }
+    if (matched) continue;
+    const conn = low.match(/ (?:and|with|for|in)$/);
+    if (conn && conn.index !== undefined && conn.index > 0) {
+      s = s.slice(0, conn.index);
+      continue;
+    }
+    break;
+  }
+  return s.replace(/[,，;；、。]+$/, "").trim();
+}
+
+/** Background inference: earliest cue wins. `no background`/
+ *  `不要背景` -> none; `illustrate each page`/`content
+ *  illustration`/`每页插图` -> content-illustration;
+ *  `background <description>` / `背景<description>` -> custom with
+ *  the description captured as background_prompt (original case,
+ *  trailing parameter clauses stripped). `background music` is
+ *  not a visual background. Mirror of infer_background in Rust. */
+function inferBackground(
+  prompt: string,
+  has: (p: string) => boolean,
+  pos: (p: string) => number,
+): { background: string; background_prompt?: string } | null {
+  // [position, tie priority, value, prompt]
+  const candidates: [number, number, string, string?][] = [];
+  for (const phrase of [
+    "no background", "without background", "no backdrop",
+    "without backdrop", "background none", "background: none",
+    "background off", "不要背景", "不用背景", "没有背景",
+    "无背景", "背景不要", "背景无",
+  ]) {
+    if (has(phrase)) candidates.push([pos(phrase), 0, "none"]);
+  }
+  for (const phrase of [
+    "illustrate each page", "illustrate every page",
+    "illustrations for each page", "illustration for each page",
+    "content illustration", "content illustrations",
+    "per-page illustration", "per page illustration",
+    "每页插图", "每页配图", "每页一张插图", "内容插图",
+  ]) {
+    if (has(phrase)) {
+      candidates.push([pos(phrase), 0, "content-illustration"]);
+    }
+  }
+  const norm = prompt.replace(/\s+/g, " ").trim();
+  const normLow = norm.toLowerCase();
+  const bgRe = /(?<![a-z0-9])background(?![a-z0-9])/g;
+  let m: RegExpExecArray | null;
+  while ((m = bgRe.exec(normLow))) {
+    const rest = norm.slice(m.index + "background".length)
+      .replace(/^[\s:：=\-—]+/, "").replace(/^is /i, "");
+    const captured = stripTrailingBackgroundParams(rest);
+    const capLow = captured.toLowerCase();
+    if (!captured || ["music", "sound", "audio", "noise"].some(
+      (w) => capLow === w || capLow.startsWith(`${w} `))) continue;
+    if (["none", "off", "no"].includes(capLow)) {
+      candidates.push([m.index + 1, 0, "none"]);
+    } else if (capLow.startsWith("illustrate each page")
+        || capLow.startsWith("illustrate every page")
+        || capLow.startsWith("content illustration")) {
+      candidates.push([m.index + 1, 0, "content-illustration"]);
+    } else {
+      candidates.push([m.index + 1, 1, "custom", captured]);
+    }
+    break; // first usable "background ..." clause only
+  }
+  let from = 0;
+  for (;;) {
+    const at = norm.indexOf("背景", from);
+    if (at < 0) break;
+    from = at + "背景".length;
+    const rest = norm.slice(from).replace(/^[\s:：=是为]+/, "");
+    const captured = stripTrailingBackgroundParams(rest);
+    if (!captured) continue;
+    if (captured.startsWith("不要") || captured.startsWith("没有")
+        || captured.startsWith("无")) {
+      candidates.push([at + 1, 0, "none"]);
+    } else if (captured.startsWith("每页插图")
+        || captured.startsWith("每页配图")) {
+      candidates.push([at + 1, 0, "content-illustration"]);
+    } else {
+      candidates.push([at + 1, 1, "custom", captured]);
+    }
+    break;
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const [, , background, background_prompt] = candidates[0];
+  return background_prompt
+    ? { background, background_prompt } : { background };
 }
 
 export function inferPromptParams(
@@ -286,6 +437,31 @@ export function inferPromptParams(
   if (syll && Number(syll[1]) >= 180 && Number(syll[1]) <= 340) {
     out.pace_syllables_per_min = Number(syll[1]);
   }
+  // Background (+ captured prompt for custom) and pitch
+  // consistency; earliest cue wins for both.
+  const background = inferBackground(prompt, has, pos);
+  if (background) {
+    out.background = background.background;
+    if (background.background_prompt) {
+      out.background_prompt = background.background_prompt;
+    }
+  }
+  const pitch = earliest([
+    [["consistent pitch", "steady pitch", "keep pitch consistent",
+      "keep pitch steady", "pitch consistency", "音高一致",
+      "音高稳定", "不要忽高忽低", "别忽高忽低"], "strict"],
+    [["dramatic pitch allowed", "dramatic pitch is allowed",
+      "dramatic pitch ok", "dramatic pitch okay",
+      "allow dramatic pitch"], "off"]]);
+  if (pitch) out.pitch_consistency = pitch;
+  // A captured custom-background description is masked out of the
+  // topic scan so its words do not leak into topics/sectors.
+  const topicLow = background?.background_prompt
+    ? low.split(background.background_prompt.toLowerCase()).join(" ")
+    : low;
+  const hasTopic = (p: string) =>
+    new RegExp(`(?<![a-z0-9])${p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`)
+      .test(topicLow);
   const TOPICS: [string[], string, string | null][] = [
     [["ai advance", "ai advances", "ai advancement"], "AI advance", "technology"],
     [["artificial intelligence"], "artificial intelligence", "technology"],
@@ -302,7 +478,7 @@ export function inferPromptParams(
   ];
   const topics: string[] = [], sectors: string[] = [];
   for (const [phrases, topic, sector] of TOPICS) {
-    if (!phrases.some(has) || topics.includes(topic)) continue;
+    if (!phrases.some(hasTopic) || topics.includes(topic)) continue;
     if (topic === "AI" && topics.some((t) =>
       t.startsWith("AI") || t === "artificial intelligence")) continue;
     topics.push(topic);
@@ -316,7 +492,7 @@ export function inferPromptParams(
     [["healthcare sector"], "healthcare"],
     [["energy sector"], "energy"],
   ] as [string[], string][]) {
-    if (phrases.some(has) && !sectors.includes(sector)) sectors.push(sector);
+    if (phrases.some(hasTopic) && !sectors.includes(sector)) sectors.push(sector);
   }
   if (!topics.length) {
     const strip = new Set(("youtube you tube wechat weixin news articles " +
@@ -331,7 +507,17 @@ export function inferPromptParams(
       .split(" "));
     // Pace adjectives only strip when a pace was inferred.
     if (out.pace) for (const w of ["fast", "slow", "financial"]) strip.add(w);
-    const words = low.split(/[^a-z0-9]+/)
+    // Background/pitch cue words only strip when inferred.
+    if (out.background) {
+      for (const w of ["background", "backdrop", "illustrate",
+        "illustration", "illustrations", "each", "every", "page",
+        "content", "without", "no", "none"]) strip.add(w);
+    }
+    if (out.pitch_consistency) {
+      for (const w of ["pitch", "consistent", "steady", "dramatic",
+        "allowed", "keep"]) strip.add(w);
+    }
+    const words = topicLow.split(/[^a-z0-9]+/)
       .filter((w) => w.length > 1 && !strip.has(w) && Number.isNaN(Number(w)));
     if (words.length >= 1 && words.length <= 5) topics.push(words.join(" "));
   }
@@ -374,6 +560,23 @@ function canonicalWellKnown(name: string, v: unknown): unknown {
         : s === "fast" || s === "faster" ? "fast"
         : s === "slow" || s === "slower" ? "slow"
         : s === "measured" ? "measured" : v;
+    case "background": {
+      const b = s.replace(/[_\s]/g, "-");
+      return ["singapore-cbd-watercolor", "singapore-cbd",
+        "singapore", "default"].includes(b) ? DEFAULT_BACKGROUND
+        : ["none", "no-background", "off"].includes(b) ? "none"
+        : ["content-illustration", "illustration", "per-page",
+           "per-page-illustration"].includes(b)
+          ? "content-illustration"
+        : b === "custom" ? "custom" : v;
+    }
+    case "background_prompt":
+      return v.trim();
+    case "pitch_consistency":
+      return ["strict", "consistent", "steady", "on"].includes(s)
+          ? "strict"
+        : ["off", "dramatic", "loose", "none"].includes(s)
+          ? "off" : v;
     default:
       return v;
   }
@@ -431,6 +634,22 @@ export function slashParamsPreview(
     } else if (spec.default !== undefined) {
       params[spec.name] = spec.default;
       sources[spec.name] = "default";
+    }
+  }
+  // Explicit background wins over an inferred custom prompt: a
+  // non-custom explicit background reverts background_prompt to
+  // its declared default (explicit background_prompt and explicit
+  // background=custom keep the inferred capture).
+  if (sources.background === "explicit"
+      && params.background !== "custom"
+      && sources.background_prompt === "inferred") {
+    const spec = specs.find((s) => s.name === "background_prompt");
+    if (spec && spec.default !== undefined) {
+      params.background_prompt = spec.default;
+      sources.background_prompt = "default";
+    } else {
+      delete params.background_prompt;
+      delete sources.background_prompt;
     }
   }
   if (sources.period_days === "explicit"

@@ -8,7 +8,15 @@
 //   voice="Ryan" voice_fallback="Eric" language="en" (en|zh)
 //   platform="youtube" (youtube|wechat) orientation="landscape" (landscape|portrait)
 //   pace="financial" pace_syllables_per_min=260 pause_seconds=0.15
+//   pitch_consistency="strict" (strict|off; consistent/steady pitch, 音高一致,
+//     不要忽高忽低 -> strict; dramatic pitch allowed -> off)
 //   width=1280 height=720 (derived from orientation/platform unless explicit)
+//   background="singapore-cbd-watercolor" (singapore-cbd-watercolor|none|
+//     content-illustration|custom; no background/不要背景 -> none, illustrate
+//     each page/每页插图 -> content-illustration, "background <desc>" /
+//     "背景<desc>" -> custom with background_prompt captured)
+//   background_prompt="Light watercolor Impressionism of Singapore CBD and
+//     Marina Bay, pale, low-contrast, text-safe background"
 workflow nip_video_maker {
   param prompt: string = "" "natural-language request; inferred params come from here";
   param preset: string = "youtube-wechat";
@@ -30,8 +38,11 @@ workflow nip_video_maker {
   param pace: string = "financial" "financial | fast | slow | measured";
   param pace_syllables_per_min: integer = 260 "180-340 syllables per minute";
   param pause_seconds: number = 0.15 "0-1";
+  param pitch_consistency: string = "strict" "strict | off";
   param width: integer = 1280;
   param height: integer = 720;
+  param background: string = "singapore-cbd-watercolor" "singapore-cbd-watercolor | none | content-illustration | custom";
+  param background_prompt: string = "Light watercolor Impressionism of Singapore CBD and Marina Bay, pale, low-contrast, text-safe background";
   param tone: string = "cairn/professional";
   param style: string = "professional";
   param publish: boolean = false;

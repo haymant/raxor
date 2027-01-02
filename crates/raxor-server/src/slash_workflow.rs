@@ -589,6 +589,7 @@ pub fn coerce_params(
 // (topics/sectors/period/period_days/source_types/length_*/audience/
 // voice/voice_fallback/language/platform/orientation/pace/
 // pace_syllables_per_min/pause_seconds/width/height/tone/publish/
+// background/background_prompt/pitch_consistency/
 // topic_filter -- e.g. nip-video-maker), the free-text
 // prompt can override the declared defaults:
 //
@@ -653,7 +654,19 @@ const INFERRED_FIELDS: &[&str] = &[
     "height",
     "tone",
     "publish",
+    "background",
+    "background_prompt",
+    "pitch_consistency",
 ];
+
+/// Declared default for `background` (bundled nip-video-maker DSL).
+pub const DEFAULT_BACKGROUND: &str = "singapore-cbd-watercolor";
+/// Declared default for `background_prompt`: light, pale,
+/// low-contrast and text-safe so captions stay readable over it.
+pub const DEFAULT_BACKGROUND_PROMPT: &str = "Light watercolor Impressionism of \
+    Singapore CBD and Marina Bay, pale, low-contrast, text-safe background";
+/// Declared default for `pitch_consistency`.
+pub const DEFAULT_PITCH_CONSISTENCY: &str = "strict";
 
 fn period_label(days: i64) -> String {
     match days {
@@ -776,6 +789,287 @@ fn num_value(n: f64) -> Value {
     } else {
         json!(n)
     }
+}
+
+/// Strip trailing parameter clauses from a captured custom
+/// background description, e.g. "Tokyo skyline watercolor,
+/// 7 minutes, Ryan voice, Mandarin, consistent pitch" keeps only
+/// the description. Iteratively removes known trailing phrases
+/// (length/voice/language/orientation/platform/pace/pitch/publish,
+/// English and Chinese) plus the separators/connectors they leave.
+fn strip_trailing_background_params(captured: &str) -> String {
+    const SUFFIXES: &[&str] = &[
+        "dramatic pitch allowed",
+        "consistent pitch",
+        "steady pitch",
+        "pitch consistency",
+        "syllables per minute",
+        "syllable per minute",
+        "syllables/min",
+        "syll/min",
+        "faster pace",
+        "slower pace",
+        "fast pace",
+        "slow pace",
+        "financial pace",
+        "measured pace",
+        "ryan voice",
+        "eric voice",
+        "voice ryan",
+        "voice eric",
+        "for youtube",
+        "on youtube",
+        "in mandarin",
+        "in chinese",
+        "in english",
+        "draft only",
+        "publish it",
+        "mandarin",
+        "chinese",
+        "english",
+        "portrait",
+        "landscape",
+        "vertical",
+        "horizontal",
+        "wechat",
+        "weixin",
+        "youtube",
+        "publish",
+        "ryan",
+        "eric",
+        "不要忽高忽低",
+        "别忽高忽低",
+        "音高一致",
+        "音高稳定",
+        "不要发布",
+        "普通话",
+        "竖屏",
+        "横屏",
+        "微信",
+        "中文",
+        "英文",
+        "英语",
+        "发布",
+        "please",
+        "请",
+    ];
+    let mut s = captured.trim().to_string();
+    loop {
+        let trimmed = s
+            .trim_end_matches([
+                ' ', ',', '，', ';', '；', '、', '.', '。', '!', '！', '?', '？', '|',
+            ])
+            .to_string();
+        if trimmed != s {
+            s = trimmed;
+            continue;
+        }
+        let low = s.to_lowercase();
+        // Numeric length / rate / period: "7 minutes", "5-10 mins",
+        // "300 syll/min", "past 2 days", "7分钟", "过去3天".
+        let mut stripped = false;
+        for unit in [
+            "minutes", "minute", "mins", "min", "days", "day", "weeks", "week", "months", "month",
+        ] {
+            if let Some(head) = low.strip_suffix(unit) {
+                let head = head.trim_end();
+                let num_start = head
+                    .rfind(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+                    .map(|i| i + head[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1))
+                    .unwrap_or(0);
+                let num = &head[num_start..];
+                if !num.is_empty()
+                    && num
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)
+                {
+                    let mut cut = num_start;
+                    // Drop a leading "past/last/previous/recent" too.
+                    let before = head[..num_start].trim_end();
+                    for p in ["past", "last", "previous", "recent"] {
+                        if before.to_lowercase().ends_with(p) {
+                            cut = before.len() - p.len();
+                            break;
+                        }
+                    }
+                    s = s[..cut].to_string();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if stripped {
+            continue;
+        }
+        if let Some(head) = s.strip_suffix("分钟") {
+            let head = head.trim_end();
+            let num_start = head
+                .rfind(|c: char| !c.is_ascii_digit() && c != '.')
+                .map(|i| i + head[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1))
+                .unwrap_or(0);
+            if num_start < head.len() {
+                s = head[..num_start].to_string();
+                continue;
+            }
+        }
+        let mut matched = false;
+        for suffix in SUFFIXES {
+            if low.ends_with(suffix) {
+                let cut = s.len() - suffix.len();
+                // ASCII suffix needs a word boundary before it so a
+                // description ending in e.g. "...ryan" as part of a
+                // longer word is kept; Chinese suffixes strip
+                // directly (no spaces in Chinese clauses).
+                let boundary_ok = !suffix.is_ascii()
+                    || cut == 0
+                    || !s.as_bytes()[cut - 1].is_ascii_alphanumeric();
+                if boundary_ok && cut > 0 {
+                    s = s[..cut].to_string();
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        // Connector left behind by a stripped clause ("... for
+        // YouTube" -> "... for"); only after a separator or space.
+        let mut connector = false;
+        for conn in [" and", " with", " for", " in"] {
+            if low.ends_with(conn) && s.len() > conn.len() {
+                s = s[..s.len() - conn.len()].to_string();
+                connector = true;
+                break;
+            }
+        }
+        if !connector {
+            break;
+        }
+    }
+    s.trim()
+        .trim_end_matches([',', '，', ';', '；', '、', '.', '。'])
+        .trim()
+        .to_string()
+}
+
+/// Background inference: earliest cue wins.
+/// `no background`/`不要背景` -> none; `illustrate each page`/
+/// `content illustration`/`每页插图` -> content-illustration;
+/// `background <description>` / `背景<description>` -> custom with
+/// the description captured as background_prompt (original case,
+/// trailing parameter clauses stripped). `background music` is not
+/// a visual background. Returns (background, prompt, position).
+fn infer_background(prompt: &str, low: &str) -> Option<(String, Option<String>)> {
+    // (position in padded `low`, tie priority, value, prompt)
+    let mut candidates: Vec<(usize, u8, String, Option<String>)> = Vec::new();
+    for phrase in [
+        "no background",
+        "without background",
+        "no backdrop",
+        "without backdrop",
+        "background none",
+        "background: none",
+        "background off",
+        "不要背景",
+        "不用背景",
+        "没有背景",
+        "无背景",
+        "背景不要",
+        "背景无",
+    ] {
+        if let Some(pos) = contains_phrase(low, phrase) {
+            candidates.push((pos, 0, "none".into(), None));
+        }
+    }
+    for phrase in [
+        "illustrate each page",
+        "illustrate every page",
+        "illustrations for each page",
+        "illustration for each page",
+        "content illustration",
+        "content illustrations",
+        "per-page illustration",
+        "per page illustration",
+        "每页插图",
+        "每页配图",
+        "每页一张插图",
+        "内容插图",
+    ] {
+        if let Some(pos) = contains_phrase(low, phrase) {
+            candidates.push((pos, 0, "content-illustration".into(), None));
+        }
+    }
+    // Custom capture from the whitespace-normalised original so the
+    // description keeps its case; positions align with `low`
+    // (+1 for its leading space) for ASCII/Chinese prompts.
+    let norm = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let norm_low = norm.to_lowercase();
+    let mut search_from = 0;
+    while let Some(rel) = norm_low[search_from..].find("background") {
+        let at = search_from + rel;
+        search_from = at + "background".len();
+        let before_ok = at == 0 || !norm_low.as_bytes()[at - 1].is_ascii_alphanumeric();
+        let after = at + "background".len();
+        let after_ok =
+            after >= norm_low.len() || !norm_low.as_bytes()[after].is_ascii_alphanumeric();
+        if !before_ok || !after_ok {
+            continue;
+        }
+        let rest = norm[after..].trim_start_matches([' ', ':', '：', '=', '-', '—']);
+        let rest = rest
+            .strip_prefix("is ")
+            .or_else(|| rest.strip_prefix("Is "))
+            .unwrap_or(rest);
+        let captured = strip_trailing_background_params(rest);
+        let cap_low = captured.to_lowercase();
+        if captured.is_empty()
+            || ["music", "sound", "audio", "noise"]
+                .iter()
+                .any(|w| cap_low == *w || cap_low.starts_with(&format!("{w} ")))
+        {
+            continue;
+        }
+        if matches!(cap_low.as_str(), "none" | "off" | "no") {
+            candidates.push((at + 1, 0, "none".into(), None));
+        } else if cap_low.starts_with("illustrate each page")
+            || cap_low.starts_with("illustrate every page")
+            || cap_low.starts_with("content illustration")
+        {
+            candidates.push((at + 1, 0, "content-illustration".into(), None));
+        } else {
+            candidates.push((at + 1, 1, "custom".into(), Some(captured)));
+        }
+        break; // first usable "background ..." clause only
+    }
+    let mut search_from = 0;
+    while let Some(rel) = norm[search_from..].find("背景") {
+        let at = search_from + rel;
+        search_from = at + "背景".len();
+        let rest = norm[search_from..].trim_start_matches([' ', ':', '：', '=', '是', '为']);
+        let captured = strip_trailing_background_params(rest);
+        if captured.is_empty() {
+            continue;
+        }
+        if captured.starts_with("不要")
+            || captured.starts_with("没有")
+            || captured.starts_with('无')
+        {
+            candidates.push((at + 1, 0, "none".into(), None));
+        } else if captured.starts_with("每页插图") || captured.starts_with("每页配图") {
+            candidates.push((at + 1, 0, "content-illustration".into(), None));
+        } else {
+            candidates.push((at + 1, 1, "custom".into(), Some(captured)));
+        }
+        break;
+    }
+    candidates.sort_by_key(|(pos, prio, _, _)| (*pos, *prio));
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, _, value, prompt)| (value, prompt))
 }
 
 /// Deterministic prompt inference: field -> value for fields the
@@ -933,7 +1227,10 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
         out.insert("language".into(), json!("zh"));
         out.insert("locale".into(), json!("zh-HK"));
         out.insert("script".into(), json!("traditional"));
-    } else if contains_phrase(&low, "taiwan").is_some() || low.contains("繁体") || low.contains("繁體") {
+    } else if contains_phrase(&low, "taiwan").is_some()
+        || low.contains("繁体")
+        || low.contains("繁體")
+    {
         out.insert("language".into(), json!("zh"));
         out.insert("locale".into(), json!("zh-TW"));
         out.insert("script".into(), json!("traditional"));
@@ -1060,7 +1357,53 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
             out.insert("pace_syllables_per_min".into(), num_value(n));
         }
     }
+    // Background (+ captured prompt for custom) and pitch
+    // consistency. Earliest cue wins for both.
+    let background = infer_background(prompt, &low);
+    if let Some((value, bg_prompt)) = &background {
+        out.insert("background".into(), json!(value));
+        if let Some(p) = bg_prompt {
+            out.insert("background_prompt".into(), json!(p));
+        }
+    }
+    if let Some(pitch) = earliest_phrase(
+        &low,
+        &[
+            (
+                &[
+                    "consistent pitch",
+                    "steady pitch",
+                    "keep pitch consistent",
+                    "keep pitch steady",
+                    "pitch consistency",
+                    "音高一致",
+                    "音高稳定",
+                    "不要忽高忽低",
+                    "别忽高忽低",
+                ],
+                "strict",
+            ),
+            (
+                &[
+                    "dramatic pitch allowed",
+                    "dramatic pitch is allowed",
+                    "dramatic pitch ok",
+                    "dramatic pitch okay",
+                    "allow dramatic pitch",
+                ],
+                "off",
+            ),
+        ],
+    ) {
+        out.insert("pitch_consistency".into(), json!(pitch));
+    }
     // Topics/sectors from known phrases (ordered, specific first).
+    // A captured custom-background description is masked out so its
+    // words do not leak into topics/sectors.
+    let topic_low = match background.as_ref().and_then(|(_, p)| p.as_ref()) {
+        Some(p) => low.replace(&p.to_lowercase(), " "),
+        None => low.clone(),
+    };
     const TOPICS: &[(&[&str], &str, Option<&str>)] = &[
         (
             &["ai advance", "ai advances", "ai advancement"],
@@ -1112,7 +1455,9 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
     let mut topics: Vec<Value> = Vec::new();
     let mut sectors: Vec<Value> = Vec::new();
     for (phrases, topic, sector) in TOPICS {
-        if phrases.iter().any(|p| contains_phrase(&low, p).is_some())
+        if phrases
+            .iter()
+            .any(|p| contains_phrase(&topic_low, p).is_some())
             && !topics.iter().any(|t| t == &json!(topic))
         {
             if *topic == "AI"
@@ -1140,7 +1485,9 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
         (vec!["healthcare sector"], "healthcare"),
         (vec!["energy sector"], "energy"),
     ] {
-        if phrases.iter().any(|p| contains_phrase(&low, p).is_some())
+        if phrases
+            .iter()
+            .any(|p| contains_phrase(&topic_low, p).is_some())
             && !sectors.iter().any(|x| x == &json!(sector))
         {
             sectors.push(json!(sector));
@@ -1232,12 +1579,42 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
         } else {
             &[]
         };
-        let words: Vec<&str> = low
+        // Background/pitch cue words only strip when those fields
+        // were actually inferred.
+        let mut cue_strip: Vec<&str> = Vec::new();
+        if out.contains_key("background") {
+            cue_strip.extend([
+                "background",
+                "backdrop",
+                "illustrate",
+                "illustration",
+                "illustrations",
+                "each",
+                "every",
+                "page",
+                "content",
+                "without",
+                "no",
+                "none",
+            ]);
+        }
+        if out.contains_key("pitch_consistency") {
+            cue_strip.extend([
+                "pitch",
+                "consistent",
+                "steady",
+                "dramatic",
+                "allowed",
+                "keep",
+            ]);
+        }
+        let words: Vec<&str> = topic_low
             .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|w| {
                 w.len() > 1
                     && !STRIP.contains(w)
                     && !pace_strip.contains(w)
+                    && !cue_strip.contains(w)
                     && w.parse::<f64>().is_err()
             })
             .collect();
@@ -1442,6 +1819,46 @@ fn validate_inferred(field: &str, v: &Value) -> Result<Value, String> {
                 ))
             }
         }
+        "background" => {
+            let s = v
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase()
+                .replace(['_', ' '], "-");
+            match s.as_str() {
+                "singapore-cbd-watercolor" | "singapore-cbd" | "singapore" | "default" => {
+                    Ok(json!(DEFAULT_BACKGROUND))
+                }
+                "none" | "no-background" | "off" => Ok(json!("none")),
+                "content-illustration" | "illustration" | "per-page" | "per-page-illustration" => {
+                    Ok(json!("content-illustration"))
+                }
+                "custom" => Ok(json!("custom")),
+                _ => Err(format!(
+                    "Parameter `background` value `{s}` unknown \
+                     (singapore-cbd-watercolor|none|content-illustration|custom)."
+                )),
+            }
+        }
+        "background_prompt" => {
+            let s = v.as_str().unwrap_or("").trim();
+            if s.is_empty() {
+                Err("Parameter `background_prompt` must not be empty.".into())
+            } else {
+                Ok(json!(s))
+            }
+        }
+        "pitch_consistency" => {
+            let s = v.as_str().unwrap_or("").trim().to_lowercase();
+            match s.as_str() {
+                "strict" | "consistent" | "steady" | "on" => Ok(json!("strict")),
+                "off" | "dramatic" | "loose" | "none" => Ok(json!("off")),
+                _ => Err(format!(
+                    "Parameter `pitch_consistency` value `{s}` unknown (strict|off)."
+                )),
+            }
+        }
         "topics" => {
             let arr = v.as_array().ok_or("topics must be an array")?;
             if arr.is_empty() || arr.iter().any(|t| !t.is_string()) {
@@ -1507,6 +1924,30 @@ pub fn resolve_params(
     }
     if !errors.is_empty() {
         return Err(errors);
+    }
+    // Explicit background wins over an inferred custom prompt:
+    // background=none/content-illustration/singapore-cbd-watercolor
+    // with a "background <description>" prompt clause reverts
+    // background_prompt to its declared default (explicit
+    // background_prompt and explicit background=custom keep it).
+    if sources.get("background").and_then(|v| v.as_str()) == Some("explicit")
+        && params.get("background").and_then(|v| v.as_str()) != Some("custom")
+        && sources.get("background_prompt").and_then(|v| v.as_str()) == Some("inferred")
+    {
+        match specs
+            .iter()
+            .find(|s| s.name == "background_prompt")
+            .and_then(|s| s.default.clone())
+        {
+            Some(d) => {
+                params.insert("background_prompt".into(), d);
+                sources.insert("background_prompt".into(), json!("default"));
+            }
+            None => {
+                params.remove("background_prompt");
+                sources.remove("background_prompt");
+            }
+        }
     }
     // Period label/days sync; explicit days beats label.
     let src_of = |m: &Map<String, Value>, k: &str| {
@@ -1603,7 +2044,9 @@ pub fn resolve_params(
         None
     };
     if params.get("language").and_then(|v| v.as_str()) == Some("zh")
-        && src_of(&sources, "locale") == "default" && params.contains_key("locale") {
+        && src_of(&sources, "locale") == "default"
+        && params.contains_key("locale")
+    {
         params.insert("locale".into(), json!("zh-CN"));
         sources.insert("locale".into(), json!("language_default"));
         params.insert("script".into(), json!("simplified"));
@@ -2034,6 +2477,17 @@ mod tests {
             d("height", ParamType::Integer, json!(720)),
             d("tone", ParamType::String, json!("cairn/professional")),
             d("publish", ParamType::Boolean, json!(false)),
+            d("background", ParamType::String, json!(DEFAULT_BACKGROUND)),
+            d(
+                "background_prompt",
+                ParamType::String,
+                json!(DEFAULT_BACKGROUND_PROMPT),
+            ),
+            d(
+                "pitch_consistency",
+                ParamType::String,
+                json!(DEFAULT_PITCH_CONSISTENCY),
+            ),
             d("topic_filter", ParamType::Boolean, json!(false)),
             d("resolved_params", ParamType::Object, json!({})),
             d("param_sources", ParamType::Object, json!({})),
@@ -2425,5 +2879,181 @@ mod tests {
             "{}",
             r.preview
         );
+    }
+
+    #[test]
+    fn background_and_pitch_consistency() {
+        let specs = nip_specs();
+        // Defaults + preview labels.
+        let r = resolve_params(&specs, &inv("/r[nip-video-maker]")).unwrap();
+        assert_eq!(r.params["background"], json!("singapore-cbd-watercolor"));
+        assert_eq!(
+            r.params["background_prompt"],
+            json!(DEFAULT_BACKGROUND_PROMPT)
+        );
+        for needle in [
+            "watercolor",
+            "Impressionism",
+            "Singapore CBD",
+            "Marina Bay",
+            "pale",
+            "low-contrast",
+            "text-safe",
+        ] {
+            assert!(
+                DEFAULT_BACKGROUND_PROMPT.contains(needle),
+                "{needle} in default background_prompt"
+            );
+        }
+        assert_eq!(r.params["pitch_consistency"], json!("strict"));
+        for k in ["background", "background_prompt", "pitch_consistency"] {
+            assert_eq!(r.sources[k], json!("default"), "{k} source");
+        }
+        assert!(
+            r.preview
+                .contains("background=\"singapore-cbd-watercolor\" (default)"),
+            "{}",
+            r.preview
+        );
+        assert!(
+            r.preview.contains("pitch_consistency=\"strict\" (default)"),
+            "{}",
+            r.preview
+        );
+
+        // none / content-illustration, English and Chinese.
+        for (text, want) in [
+            ("investment no background", "none"),
+            ("investment without background", "none"),
+            ("投资 不要背景", "none"),
+            ("investment illustrate each page", "content-illustration"),
+            ("investment content illustration", "content-illustration"),
+            ("投资 每页插图", "content-illustration"),
+        ] {
+            let r = resolve_params(&specs, &inv(&format!("/r[nip-video-maker] {text}"))).unwrap();
+            assert_eq!(r.params["background"], json!(want), "{text}");
+            assert_eq!(r.sources["background"], json!("inferred"), "{text}");
+        }
+        // Background music is not a visual background.
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker] investment background music"),
+        )
+        .unwrap();
+        assert_eq!(r.params["background"], json!("singapore-cbd-watercolor"));
+        assert_eq!(r.sources["background"], json!("default"));
+
+        // Custom capture, case preserved, trailing params stripped
+        // (and still inferred for their own fields); description
+        // words do not leak into topics.
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker] background Tokyo skyline watercolor"),
+        )
+        .unwrap();
+        assert_eq!(r.params["background"], json!("custom"));
+        assert_eq!(
+            r.params["background_prompt"],
+            json!("Tokyo skyline watercolor")
+        );
+        assert_eq!(r.sources["background_prompt"], json!("inferred"));
+        assert_eq!(r.sources["topics"], json!("default"));
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker] background Tokyo skyline watercolor, \
+                  7 minutes, Ryan voice, Mandarin, consistent pitch"),
+        )
+        .unwrap();
+        assert_eq!(
+            r.params["background_prompt"],
+            json!("Tokyo skyline watercolor")
+        );
+        assert_eq!(r.params["length_minutes"], json!(7));
+        assert_eq!(r.params["voice"], json!("Ryan"));
+        assert_eq!(r.params["language"], json!("zh"));
+        assert_eq!(r.params["pitch_consistency"], json!("strict"));
+        assert_eq!(r.sources["pitch_consistency"], json!("inferred"));
+        // Chinese custom capture + trailing clauses.
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker] 背景东京天际线水彩，普通话，竖屏，不要忽高忽低"),
+        )
+        .unwrap();
+        assert_eq!(r.params["background"], json!("custom"));
+        assert_eq!(r.params["background_prompt"], json!("东京天际线水彩"));
+        assert_eq!(r.params["language"], json!("zh"));
+        assert_eq!(r.params["orientation"], json!("portrait"));
+        assert_eq!(r.params["pitch_consistency"], json!("strict"));
+        assert_eq!(r.sources["pitch_consistency"], json!("inferred"));
+
+        // Pitch consistency cues.
+        for (text, want) in [
+            ("investment consistent pitch", "strict"),
+            ("investment steady pitch", "strict"),
+            ("投资 音高一致", "strict"),
+            ("投资 不要忽高忽低", "strict"),
+            ("investment dramatic pitch allowed", "off"),
+        ] {
+            let r = resolve_params(&specs, &inv(&format!("/r[nip-video-maker] {text}"))).unwrap();
+            assert_eq!(r.params["pitch_consistency"], json!(want), "{text}");
+            assert_eq!(r.sources["pitch_consistency"], json!("inferred"), "{text}");
+        }
+
+        // Explicit wins: background/pitch over inference, and an
+        // explicit non-custom background suppresses the inferred
+        // custom prompt back to the declared default.
+        let r = resolve_params(
+            &specs,
+            &inv(
+                "/r[nip-video-maker](background=none, pitch_consistency=off) \
+                  background Tokyo skyline watercolor, consistent pitch",
+            ),
+        )
+        .unwrap();
+        assert_eq!(r.params["background"], json!("none"));
+        assert_eq!(r.sources["background"], json!("explicit"));
+        assert_eq!(r.params["pitch_consistency"], json!("off"));
+        assert_eq!(r.sources["pitch_consistency"], json!("explicit"));
+        assert_eq!(
+            r.params["background_prompt"],
+            json!(DEFAULT_BACKGROUND_PROMPT)
+        );
+        assert_eq!(r.sources["background_prompt"], json!("default"));
+        // Explicit background_prompt wins over the inferred capture;
+        // background still infers custom. Aliases canonicalise.
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker](background_prompt=\"Paris rooftops\") \
+                  background Tokyo skyline watercolor"),
+        )
+        .unwrap();
+        assert_eq!(r.params["background"], json!("custom"));
+        assert_eq!(r.sources["background"], json!("inferred"));
+        assert_eq!(r.params["background_prompt"], json!("Paris rooftops"));
+        assert_eq!(r.sources["background_prompt"], json!("explicit"));
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker](background=content_illustration, \
+                  pitch_consistency=consistent) investment"),
+        )
+        .unwrap();
+        assert_eq!(r.params["background"], json!("content-illustration"));
+        assert_eq!(r.params["pitch_consistency"], json!("strict"));
+
+        // Validation errors.
+        for (text, needle) in [
+            ("/r[nip-video-maker](background=banana) hi", "`background`"),
+            (
+                "/r[nip-video-maker](pitch_consistency=wild) hi",
+                "`pitch_consistency`",
+            ),
+            (
+                "/r[nip-video-maker](background_prompt=\"  \") hi",
+                "`background_prompt`",
+            ),
+        ] {
+            let err = resolve_params(&specs, &inv(text)).unwrap_err();
+            assert!(err.join("\n").contains(needle), "{text}: {err:?}");
+        }
     }
 }

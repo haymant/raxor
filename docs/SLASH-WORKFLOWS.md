@@ -177,7 +177,8 @@ Workflows declaring the well-known media parameters (`topics`,
 `length_minutes`, `length_min_minutes`, `length_max_minutes`,
 `audience`, `voice`, `voice_fallback`, `language`, `platform`,
 `orientation`, `pace`, `pace_syllables_per_min`, `pause_seconds`,
-`width`, `height`, `tone`, `publish`, `topic_filter`) get natural-language
+`width`, `height`, `tone`, `publish`, `background`,
+`background_prompt`, `pitch_consistency`, `topic_filter`) get natural-language
 inference from the free-text prompt, with strict precedence
 **explicit (parenthesised) > inferred (prompt) > language-derived
 default > declared default**.
@@ -206,6 +207,8 @@ workflow `nip_video_maker`) defaults:
 | `orientation` | `landscape` | `landscape`, `portrait` (`vertical`/`horizontal`/`竖屏`/`横屏` aliases); derived from a chosen platform, else language-default: `zh` → `portrait` 1080×1920, chosen `en` → `landscape` 1280×720 |
 | `pace` / `pace_syllables_per_min` | `financial` / 260 | syllables/min (not wpm): financial 260, fast/faster 285, slow/slower 230, measured 240; `300 syllables per minute` / `300 syll/min` inferred; range 180–340 |
 | `pause_seconds` | 0.15 | 0–1 |
+| `pitch_consistency` | `strict` | `strict`, `off`; `consistent pitch`/`steady pitch`/`音高一致`/`不要忽高忽低` → `strict`, `dramatic pitch allowed` → `off` |
+| `background` / `background_prompt` | `singapore-cbd-watercolor` / `Light watercolor Impressionism of Singapore CBD and Marina Bay, pale, low-contrast, text-safe background` | `singapore-cbd-watercolor`, `none`, `content-illustration`, `custom`; `no background`/`不要背景` → `none`, `illustrate each page`/`content illustration`/`每页插图` → `content-illustration`, `background Tokyo skyline watercolor` / `背景东京天际线水彩` → `custom` with the description captured as `background_prompt` (trailing clauses like `7 minutes, Ryan voice` stripped, still inferred for their own fields); explicit `background`/`background_prompt` wins |
 | `width` / `height` | 1280 / 720 | derived from orientation (portrait 1080×1920) unless explicit |
 | `tone` | `cairn/professional` | `cairn`, `professional`, `measured`, `columnist`, `warm`, `casual`, `formal` |
 | `publish` | `false` | `publish it` / `draft only` inferred |

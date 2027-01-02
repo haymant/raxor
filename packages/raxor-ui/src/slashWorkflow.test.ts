@@ -130,6 +130,12 @@ const nip: SlashWorkflowTemplate = {
       { name: "height", type: "integer", default: 720 },
       { name: "tone", type: "string", default: "cairn/professional" },
       { name: "publish", type: "boolean", default: false },
+      { name: "background", type: "string",
+        default: "singapore-cbd-watercolor" },
+      { name: "background_prompt", type: "string",
+        default: "Light watercolor Impressionism of Singapore CBD " +
+          "and Marina Bay, pale, low-contrast, text-safe background" },
+      { name: "pitch_consistency", type: "string", default: "strict" },
       { name: "topic_filter", type: "boolean", default: false },
     ] } },
 };
@@ -295,5 +301,106 @@ describe("resolved params preview (explicit > inferred > language_default > defa
     expect(r.params.length_minutes).toBe(9);
     expect(r.preview).toContain(
       'platform="wechat" (language_default)');
+  });
+
+  it("background + pitch_consistency defaults/inference/explicit", () => {
+    const d = slashParamsPreview("/r[nip-video-maker] ", [nip])!;
+    expect(d.params.background).toBe("singapore-cbd-watercolor");
+    expect(d.params.background_prompt).toContain("watercolor");
+    expect(d.params.background_prompt).toContain("Impressionism");
+    expect(d.params.background_prompt).toContain("Singapore CBD");
+    expect(d.params.background_prompt).toContain("Marina Bay");
+    expect(d.params.background_prompt).toContain("pale");
+    expect(d.params.background_prompt).toContain("low-contrast");
+    expect(d.params.background_prompt).toContain("text-safe");
+    expect(d.params.pitch_consistency).toBe("strict");
+    for (const k of ["background", "background_prompt",
+      "pitch_consistency"]) {
+      expect(d.sources[k], k).toBe("default");
+    }
+    expect(d.preview).toContain(
+      'background="singapore-cbd-watercolor" (default)');
+    expect(d.preview).toContain('pitch_consistency="strict" (default)');
+
+    for (const [text, want] of [
+      ["investment no background", "none"],
+      ["投资 不要背景", "none"],
+      ["investment illustrate each page", "content-illustration"],
+      ["investment content illustration", "content-illustration"],
+      ["投资 每页插图", "content-illustration"],
+    ] as const) {
+      const r = slashParamsPreview(`/r[nip-video-maker] ${text}`, [nip])!;
+      expect(r.params.background, text).toBe(want);
+      expect(r.sources.background, text).toBe("inferred");
+    }
+    // Background music is not a visual background.
+    const music = slashParamsPreview(
+      "/r[nip-video-maker] investment background music", [nip])!;
+    expect(music.params.background).toBe("singapore-cbd-watercolor");
+    expect(music.sources.background).toBe("default");
+
+    // Custom capture, trailing params stripped but still inferred;
+    // description words do not leak into topics.
+    const custom = slashParamsPreview(
+      "/r[nip-video-maker] background Tokyo skyline watercolor, " +
+      "7 minutes, Ryan voice, Mandarin, consistent pitch", [nip])!;
+    expect(custom.params.background).toBe("custom");
+    expect(custom.params.background_prompt)
+      .toBe("Tokyo skyline watercolor");
+    expect(custom.sources.background_prompt).toBe("inferred");
+    expect(custom.params.length_minutes).toBe(7);
+    expect(custom.params.voice).toBe("Ryan");
+    expect(custom.params.language).toBe("zh");
+    expect(custom.params.pitch_consistency).toBe("strict");
+    expect(custom.sources.pitch_consistency).toBe("inferred");
+    expect(custom.sources.topics).toBe("default");
+    expect(custom.preview).toContain('background="custom" (inferred)');
+    const zh = slashParamsPreview(
+      "/r[nip-video-maker] 背景东京天际线水彩，普通话，竖屏，不要忽高忽低",
+      [nip])!;
+    expect(zh.params.background).toBe("custom");
+    expect(zh.params.background_prompt).toBe("东京天际线水彩");
+    expect(zh.params.language).toBe("zh");
+    expect(zh.params.orientation).toBe("portrait");
+    expect(zh.params.pitch_consistency).toBe("strict");
+
+    for (const [text, want] of [
+      ["investment consistent pitch", "strict"],
+      ["investment steady pitch", "strict"],
+      ["投资 音高一致", "strict"],
+      ["投资 不要忽高忽低", "strict"],
+      ["investment dramatic pitch allowed", "off"],
+    ] as const) {
+      const r = slashParamsPreview(`/r[nip-video-maker] ${text}`, [nip])!;
+      expect(r.params.pitch_consistency, text).toBe(want);
+      expect(r.sources.pitch_consistency, text).toBe("inferred");
+    }
+
+    // Explicit wins; explicit non-custom background suppresses the
+    // inferred custom prompt back to the declared default.
+    const explicit = slashParamsPreview(
+      "/r[nip-video-maker](background=none, pitch_consistency=off) " +
+      "background Tokyo skyline watercolor, consistent pitch", [nip])!;
+    expect(explicit.params.background).toBe("none");
+    expect(explicit.sources.background).toBe("explicit");
+    expect(explicit.params.pitch_consistency).toBe("off");
+    expect(explicit.sources.pitch_consistency).toBe("explicit");
+    expect(explicit.params.background_prompt)
+      .toBe(d.params.background_prompt);
+    expect(explicit.sources.background_prompt).toBe("default");
+    // Explicit background_prompt wins over the inferred capture.
+    const explicitPrompt = slashParamsPreview(
+      '/r[nip-video-maker](background_prompt="Paris rooftops") ' +
+      "background Tokyo skyline watercolor", [nip])!;
+    expect(explicitPrompt.params.background).toBe("custom");
+    expect(explicitPrompt.params.background_prompt)
+      .toBe("Paris rooftops");
+    expect(explicitPrompt.sources.background_prompt).toBe("explicit");
+    // Aliases canonicalise in preview.
+    const alias = slashParamsPreview(
+      "/r[nip-video-maker](background=content_illustration, " +
+      "pitch_consistency=consistent) investment", [nip])!;
+    expect(alias.params.background).toBe("content-illustration");
+    expect(alias.params.pitch_consistency).toBe("strict");
   });
 });
