@@ -10,6 +10,11 @@
 //   pace="financial" pace_syllables_per_min=260 pause_seconds=0.15
 //   pitch_consistency="strict" (strict|off; consistent/steady pitch, 音高一致,
 //     不要忽高忽低 -> strict; dramatic pitch allowed -> off)
+//   captions=true (on; no captions/不要字幕/关闭字幕 -> false,
+//     captions/字幕 -> true, explicit param wins)
+//   slide_density="concise" (concise|standard|detailed; concise
+//     slides/简洁幻灯片 -> concise, detailed slides/详细幻灯片 ->
+//     detailed, explicit param wins)
 //   width=1280 height=720 (derived from orientation/platform unless explicit)
 //   background="singapore-cbd-watercolor" (singapore-cbd-watercolor|none|
 //     content-illustration|custom; no background/不要背景 -> none, illustrate
@@ -39,6 +44,8 @@ workflow nip_video_maker {
   param pace_syllables_per_min: integer = 260 "180-340 syllables per minute";
   param pause_seconds: number = 0.15 "0-1";
   param pitch_consistency: string = "strict" "strict | off";
+  param captions: boolean = true "true (on) | false (no captions / 不要字幕 / 关闭字幕 infer false)";
+  param slide_density: string = "concise" "concise | standard | detailed (concise slides / 简洁幻灯片, detailed slides / 详细幻灯片)";
   param width: integer = 1280;
   param height: integer = 720;
   param background: string = "singapore-cbd-watercolor" "singapore-cbd-watercolor | none | content-illustration | custom";

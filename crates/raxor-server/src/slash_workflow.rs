@@ -589,8 +589,8 @@ pub fn coerce_params(
 // (topics/sectors/period/period_days/source_types/length_*/audience/
 // voice/voice_fallback/language/platform/orientation/pace/
 // pace_syllables_per_min/pause_seconds/width/height/tone/publish/
-// background/background_prompt/pitch_consistency/
-// topic_filter -- e.g. nip-video-maker), the free-text
+// background/background_prompt/pitch_consistency/captions/
+// slide_density/topic_filter -- e.g. nip-video-maker), the free-text
 // prompt can override the declared defaults:
 //
 //     explicit (parenthesised params) > inferred (prompt)
@@ -657,6 +657,8 @@ const INFERRED_FIELDS: &[&str] = &[
     "background",
     "background_prompt",
     "pitch_consistency",
+    "captions",
+    "slide_density",
 ];
 
 /// Declared default for `background` (bundled nip-video-maker DSL).
@@ -667,6 +669,10 @@ pub const DEFAULT_BACKGROUND_PROMPT: &str = "Light watercolor Impressionism of \
     Singapore CBD and Marina Bay, pale, low-contrast, text-safe background";
 /// Declared default for `pitch_consistency`.
 pub const DEFAULT_PITCH_CONSISTENCY: &str = "strict";
+/// Declared default for `captions` (on).
+pub const DEFAULT_CAPTIONS: bool = true;
+/// Declared default for `slide_density`.
+pub const DEFAULT_SLIDE_DENSITY: &str = "concise";
 
 fn period_label(days: i64) -> String {
     match days {
@@ -799,6 +805,21 @@ fn num_value(n: f64) -> Value {
 /// English and Chinese) plus the separators/connectors they leave.
 fn strip_trailing_background_params(captured: &str) -> String {
     const SUFFIXES: &[&str] = &[
+        "concise slides",
+        "standard slides",
+        "detailed slides",
+        "concise slide",
+        "standard slide",
+        "detailed slide",
+        "slides concise",
+        "slides standard",
+        "slides detailed",
+        "no captions",
+        "without captions",
+        "captions off",
+        "captions on",
+        "captions",
+        "caption",
         "dramatic pitch allowed",
         "consistent pitch",
         "steady pitch",
@@ -839,6 +860,20 @@ fn strip_trailing_background_params(captured: &str) -> String {
         "eric",
         "不要忽高忽低",
         "别忽高忽低",
+        "简洁的幻灯片",
+        "标准的幻灯片",
+        "详细的幻灯片",
+        "简洁幻灯片",
+        "标准幻灯片",
+        "详细幻灯片",
+        "不要字幕",
+        "不用字幕",
+        "关闭字幕",
+        "去掉字幕",
+        "没有字幕",
+        "字幕关闭",
+        "无字幕",
+        "字幕",
         "音高一致",
         "音高稳定",
         "不要发布",
@@ -1397,6 +1432,82 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
     ) {
         out.insert("pitch_consistency".into(), json!(pitch));
     }
+    // Captions + slide density; earliest cue wins. Negative
+    // phrases start before the "captions"/"字幕" they contain, so
+    // "no captions"/"不要字幕" resolve false, not true.
+    if let Some(captions) = earliest_phrase(
+        &low,
+        &[
+            (
+                &[
+                    "no captions",
+                    "no caption",
+                    "without captions",
+                    "without caption",
+                    "disable captions",
+                    "remove captions",
+                    "drop captions",
+                    "turn off captions",
+                    "captions off",
+                    "caption off",
+                    "不要字幕",
+                    "不用字幕",
+                    "关闭字幕",
+                    "去掉字幕",
+                    "没有字幕",
+                    "字幕关闭",
+                    "无字幕",
+                ],
+                "false",
+            ),
+            (&["captions", "caption", "字幕"], "true"),
+        ],
+    ) {
+        out.insert("captions".into(), json!(captions == "true"));
+    }
+    if let Some(density) = earliest_phrase(
+        &low,
+        &[
+            (
+                &[
+                    "concise slides",
+                    "concise slide",
+                    "concise slide deck",
+                    "slides concise",
+                    "slide concise",
+                    "简洁幻灯片",
+                    "简洁的幻灯片",
+                ],
+                "concise",
+            ),
+            (
+                &[
+                    "standard slides",
+                    "standard slide",
+                    "standard slide deck",
+                    "slides standard",
+                    "slide standard",
+                    "标准幻灯片",
+                    "标准的幻灯片",
+                ],
+                "standard",
+            ),
+            (
+                &[
+                    "detailed slides",
+                    "detailed slide",
+                    "detailed slide deck",
+                    "slides detailed",
+                    "slide detailed",
+                    "详细幻灯片",
+                    "详细的幻灯片",
+                ],
+                "detailed",
+            ),
+        ],
+    ) {
+        out.insert("slide_density".into(), json!(density));
+    }
     // Topics/sectors from known phrases (ordered, specific first).
     // A captured custom-background description is masked out so its
     // words do not leak into topics/sectors.
@@ -1607,6 +1718,15 @@ pub fn infer_prompt_params(prompt: &str) -> Map<String, Value> {
                 "allowed",
                 "keep",
             ]);
+        }
+        if out.contains_key("captions") {
+            cue_strip.extend([
+                "captions", "caption", "without", "no", "off", "on", "disable", "remove", "drop",
+                "turn",
+            ]);
+        }
+        if out.contains_key("slide_density") {
+            cue_strip.extend(["concise", "standard", "detailed", "slides", "slide", "deck"]);
         }
         let words: Vec<&str> = topic_low
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -1856,6 +1976,34 @@ fn validate_inferred(field: &str, v: &Value) -> Result<Value, String> {
                 "off" | "dramatic" | "loose" | "none" => Ok(json!("off")),
                 _ => Err(format!(
                     "Parameter `pitch_consistency` value `{s}` unknown (strict|off)."
+                )),
+            }
+        }
+        "captions" => match v {
+            Value::Bool(b) => Ok(json!(b)),
+            Value::String(s) => match s.trim().to_lowercase().as_str() {
+                "true" | "on" | "yes" => Ok(json!(true)),
+                "false" | "off" | "no" => Ok(json!(false)),
+                _ => Err(format!(
+                    "Parameter `captions` value `{s}` unknown (true|false)."
+                )),
+            },
+            _ => Err("Parameter `captions` must be true or false.".into()),
+        },
+        "slide_density" => {
+            let s = v
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase()
+                .replace(['_', ' '], "-");
+            match s.as_str() {
+                "concise" | "brief" => Ok(json!("concise")),
+                "standard" | "normal" => Ok(json!("standard")),
+                "detailed" | "dense" | "full" => Ok(json!("detailed")),
+                _ => Err(format!(
+                    "Parameter `slide_density` value `{s}` unknown \
+                     (concise|standard|detailed)."
                 )),
             }
         }
@@ -2488,6 +2636,12 @@ mod tests {
                 ParamType::String,
                 json!(DEFAULT_PITCH_CONSISTENCY),
             ),
+            d("captions", ParamType::Boolean, json!(DEFAULT_CAPTIONS)),
+            d(
+                "slide_density",
+                ParamType::String,
+                json!(DEFAULT_SLIDE_DENSITY),
+            ),
             d("topic_filter", ParamType::Boolean, json!(false)),
             d("resolved_params", ParamType::Object, json!({})),
             d("param_sources", ParamType::Object, json!({})),
@@ -3051,6 +3205,102 @@ mod tests {
                 "/r[nip-video-maker](background_prompt=\"  \") hi",
                 "`background_prompt`",
             ),
+        ] {
+            let err = resolve_params(&specs, &inv(text)).unwrap_err();
+            assert!(err.join("\n").contains(needle), "{text}: {err:?}");
+        }
+    }
+
+    #[test]
+    fn captions_and_slide_density() {
+        let specs = nip_specs();
+        // Defaults (captions on, concise slides) + preview labels;
+        // context defaults unchanged.
+        let r = resolve_params(&specs, &inv("/r[nip-video-maker]")).unwrap();
+        assert_eq!(r.params["captions"], json!(true));
+        assert_eq!(r.params["slide_density"], json!("concise"));
+        assert_eq!(r.params["background"], json!("singapore-cbd-watercolor"));
+        assert_eq!(r.params["pitch_consistency"], json!("strict"));
+        assert_eq!(r.params["voice"], json!("Ryan"));
+        for k in ["captions", "slide_density"] {
+            assert_eq!(r.sources[k], json!("default"), "{k} source");
+        }
+        assert!(
+            r.preview.contains("captions=true (default)"),
+            "{}",
+            r.preview
+        );
+        assert!(
+            r.preview.contains("slide_density=\"concise\" (default)"),
+            "{}",
+            r.preview
+        );
+        // Inference, English and Chinese.
+        for (text, want) in [
+            ("investment no captions", false),
+            ("investment without captions", false),
+            ("investment captions off", false),
+            ("投资 不要字幕", false),
+            ("投资 关闭字幕", false),
+            ("investment captions", true),
+            ("investment with captions", true),
+            ("投资 字幕", true),
+            ("投资 加字幕", true),
+        ] {
+            let r = resolve_params(&specs, &inv(&format!("/r[nip-video-maker] {text}"))).unwrap();
+            assert_eq!(r.params["captions"], json!(want), "{text}");
+            assert_eq!(r.sources["captions"], json!("inferred"), "{text}");
+        }
+        for (text, want) in [
+            ("investment concise slides", "concise"),
+            ("投资 简洁幻灯片", "concise"),
+            ("investment standard slides", "standard"),
+            ("投资 标准幻灯片", "standard"),
+            ("investment detailed slides", "detailed"),
+            ("投资 详细幻灯片", "detailed"),
+        ] {
+            let r = resolve_params(&specs, &inv(&format!("/r[nip-video-maker] {text}"))).unwrap();
+            assert_eq!(r.params["slide_density"], json!(want), "{text}");
+            assert_eq!(r.sources["slide_density"], json!("inferred"), "{text}");
+        }
+        // zh WeChat portrait context with both cues.
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker] 普通话 微信 竖屏 不要字幕 详细幻灯片"),
+        )
+        .unwrap();
+        assert_eq!(r.params["language"], json!("zh"));
+        assert_eq!(r.params["platform"], json!("wechat"));
+        assert_eq!(r.params["orientation"], json!("portrait"));
+        assert_eq!(r.params["captions"], json!(false));
+        assert_eq!(r.params["slide_density"], json!("detailed"));
+        // Cue words do not leak into residual topics.
+        let r = resolve_params(
+            &specs,
+            &inv("/r[nip-video-maker] Nvidia earnings no captions detailed slides"),
+        )
+        .unwrap();
+        assert_eq!(r.params["topics"], json!(["nvidia earnings"]));
+        // Explicit wins over inference.
+        let r = resolve_params(
+            &specs,
+            &inv(
+                "/r[nip-video-maker](captions=true, slide_density=standard) \
+                  investment no captions detailed slides",
+            ),
+        )
+        .unwrap();
+        assert_eq!(r.params["captions"], json!(true));
+        assert_eq!(r.sources["captions"], json!("explicit"));
+        assert_eq!(r.params["slide_density"], json!("standard"));
+        assert_eq!(r.sources["slide_density"], json!("explicit"));
+        // Validation errors.
+        for (text, needle) in [
+            (
+                "/r[nip-video-maker](slide_density=wild) hi",
+                "`slide_density`",
+            ),
+            ("/r[nip-video-maker](captions=maybe) hi", "`captions`"),
         ] {
             let err = resolve_params(&specs, &inv(text)).unwrap_err();
             assert!(err.join("\n").contains(needle), "{text}: {err:?}");

@@ -136,6 +136,8 @@ const nip: SlashWorkflowTemplate = {
         default: "Light watercolor Impressionism of Singapore CBD " +
           "and Marina Bay, pale, low-contrast, text-safe background" },
       { name: "pitch_consistency", type: "string", default: "strict" },
+      { name: "captions", type: "boolean", default: true },
+      { name: "slide_density", type: "string", default: "concise" },
       { name: "topic_filter", type: "boolean", default: false },
     ] } },
 };
@@ -402,5 +404,68 @@ describe("resolved params preview (explicit > inferred > language_default > defa
       "pitch_consistency=consistent) investment", [nip])!;
     expect(alias.params.background).toBe("content-illustration");
     expect(alias.params.pitch_consistency).toBe("strict");
+  });
+
+  it("captions + slide_density defaults/inference/explicit", () => {
+    const d = slashParamsPreview("/r[nip-video-maker] ", [nip])!;
+    expect(d.params.captions).toBe(true);
+    expect(d.params.slide_density).toBe("concise");
+    expect(d.params.background).toBe("singapore-cbd-watercolor");
+    expect(d.params.pitch_consistency).toBe("strict");
+    expect(d.params.voice).toBe("Ryan");
+    for (const k of ["captions", "slide_density"]) {
+      expect(d.sources[k], k).toBe("default");
+    }
+    expect(d.preview).toContain("captions=true (default)");
+    expect(d.preview).toContain('slide_density="concise" (default)');
+
+    for (const [text, want] of [
+      ["investment no captions", false],
+      ["investment without captions", false],
+      ["investment captions off", false],
+      ["投资 不要字幕", false],
+      ["投资 关闭字幕", false],
+      ["investment captions", true],
+      ["investment with captions", true],
+      ["投资 字幕", true],
+      ["投资 加字幕", true],
+    ] as const) {
+      const r = slashParamsPreview(`/r[nip-video-maker] ${text}`, [nip])!;
+      expect(r.params.captions, text).toBe(want);
+      expect(r.sources.captions, text).toBe("inferred");
+    }
+    for (const [text, want] of [
+      ["investment concise slides", "concise"],
+      ["投资 简洁幻灯片", "concise"],
+      ["investment standard slides", "standard"],
+      ["投资 标准幻灯片", "standard"],
+      ["investment detailed slides", "detailed"],
+      ["投资 详细幻灯片", "detailed"],
+    ] as const) {
+      const r = slashParamsPreview(`/r[nip-video-maker] ${text}`, [nip])!;
+      expect(r.params.slide_density, text).toBe(want);
+      expect(r.sources.slide_density, text).toBe("inferred");
+    }
+    // zh WeChat portrait context with both cues.
+    const zh = slashParamsPreview(
+      "/r[nip-video-maker] 普通话 微信 竖屏 不要字幕 详细幻灯片", [nip])!;
+    expect(zh.params.language).toBe("zh");
+    expect(zh.params.platform).toBe("wechat");
+    expect(zh.params.orientation).toBe("portrait");
+    expect(zh.params.captions).toBe(false);
+    expect(zh.params.slide_density).toBe("detailed");
+    // Cue words do not leak into residual topics.
+    const residual = slashParamsPreview(
+      "/r[nip-video-maker] Nvidia earnings no captions detailed slides",
+      [nip])!;
+    expect(residual.params.topics).toEqual(["nvidia earnings"]);
+    // Explicit wins over inference.
+    const explicit = slashParamsPreview(
+      "/r[nip-video-maker](captions=true, slide_density=standard) " +
+      "investment no captions detailed slides", [nip])!;
+    expect(explicit.params.captions).toBe(true);
+    expect(explicit.sources.captions).toBe("explicit");
+    expect(explicit.params.slide_density).toBe("standard");
+    expect(explicit.sources.slide_density).toBe("explicit");
   });
 });

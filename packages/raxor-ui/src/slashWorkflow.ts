@@ -154,7 +154,8 @@ const INFERRED_FIELDS = new Set([
   "audience", "voice", "voice_fallback", "language", "platform",
   "orientation", "pace", "pace_syllables_per_min", "pause_seconds",
   "width", "height", "tone", "publish", "background",
-  "background_prompt", "pitch_consistency",
+  "background_prompt", "pitch_consistency", "captions",
+  "slide_density",
 ]);
 
 /** Declared defaults (bundled nip-video-maker DSL), mirrored from
@@ -164,6 +165,8 @@ export const DEFAULT_BACKGROUND_PROMPT =
   "Light watercolor Impressionism of Singapore CBD and Marina Bay, " +
   "pale, low-contrast, text-safe background";
 export const DEFAULT_PITCH_CONSISTENCY = "strict";
+export const DEFAULT_CAPTIONS = true;
+export const DEFAULT_SLIDE_DENSITY = "concise";
 
 function periodLabel(days: number): string {
   return days === 1 ? "1 day" : days === 2 ? "2 days"
@@ -178,6 +181,11 @@ function periodLabel(days: number): string {
  *  Mirror of strip_trailing_background_params in slash_workflow.rs. */
 function stripTrailingBackgroundParams(captured: string): string {
   const suffixes = [
+    "concise slides", "standard slides", "detailed slides",
+    "concise slide", "standard slide", "detailed slide",
+    "slides concise", "slides standard", "slides detailed",
+    "no captions", "without captions", "captions off",
+    "captions on", "captions", "caption",
     "dramatic pitch allowed", "consistent pitch", "steady pitch",
     "pitch consistency", "syllables per minute",
     "syllable per minute", "syllables/min", "syll/min",
@@ -188,7 +196,10 @@ function stripTrailingBackgroundParams(captured: string): string {
     "publish it", "mandarin", "chinese", "english", "portrait",
     "landscape", "vertical", "horizontal", "wechat", "weixin",
     "youtube", "publish", "ryan", "eric",
-    "不要忽高忽低", "别忽高忽低", "音高一致", "音高稳定",
+    "不要忽高忽低", "别忽高忽低", "简洁的幻灯片", "标准的幻灯片",
+    "详细的幻灯片", "简洁幻灯片", "标准幻灯片", "详细幻灯片",
+    "不要字幕", "不用字幕", "关闭字幕", "去掉字幕", "没有字幕",
+    "字幕关闭", "无字幕", "字幕", "音高一致", "音高稳定",
     "不要发布", "普通话", "竖屏", "横屏", "微信", "中文",
     "英文", "英语", "发布", "please", "请",
   ];
@@ -454,6 +465,28 @@ export function inferPromptParams(
       "dramatic pitch ok", "dramatic pitch okay",
       "allow dramatic pitch"], "off"]]);
   if (pitch) out.pitch_consistency = pitch;
+  // Captions + slide density; earliest cue wins. Negative
+  // phrases start before the "captions"/"字幕" they contain, so
+  // "no captions"/"不要字幕" resolve false, not true.
+  const captions = earliest([
+    [["no captions", "no caption", "without captions",
+      "without caption", "disable captions", "remove captions",
+      "drop captions", "turn off captions", "captions off",
+      "caption off", "不要字幕", "不用字幕", "关闭字幕",
+      "去掉字幕", "没有字幕", "字幕关闭", "无字幕"], "false"],
+    [["captions", "caption", "字幕"], "true"]]);
+  if (captions) out.captions = captions === "true";
+  const density = earliest([
+    [["concise slides", "concise slide", "concise slide deck",
+      "slides concise", "slide concise", "简洁幻灯片",
+      "简洁的幻灯片"], "concise"],
+    [["standard slides", "standard slide", "standard slide deck",
+      "slides standard", "slide standard", "标准幻灯片",
+      "标准的幻灯片"], "standard"],
+    [["detailed slides", "detailed slide", "detailed slide deck",
+      "slides detailed", "slide detailed", "详细幻灯片",
+      "详细的幻灯片"], "detailed"]]);
+  if (density) out.slide_density = density;
   // A captured custom-background description is masked out of the
   // topic scan so its words do not leak into topics/sectors.
   const topicLow = background?.background_prompt
@@ -517,6 +550,16 @@ export function inferPromptParams(
       for (const w of ["pitch", "consistent", "steady", "dramatic",
         "allowed", "keep"]) strip.add(w);
     }
+    if ("captions" in out) {
+      for (const w of ["captions", "caption", "without", "no",
+        "off", "on", "disable", "remove", "drop", "turn"]) {
+        strip.add(w);
+      }
+    }
+    if (out.slide_density) {
+      for (const w of ["concise", "standard", "detailed", "slides",
+        "slide", "deck"]) strip.add(w);
+    }
     const words = topicLow.split(/[^a-z0-9]+/)
       .filter((w) => w.length > 1 && !strip.has(w) && Number.isNaN(Number(w)));
     if (words.length >= 1 && words.length <= 5) topics.push(words.join(" "));
@@ -577,6 +620,14 @@ function canonicalWellKnown(name: string, v: unknown): unknown {
           ? "strict"
         : ["off", "dramatic", "loose", "none"].includes(s)
           ? "off" : v;
+    case "captions":
+      return ["true", "on", "yes"].includes(s) ? true
+        : ["false", "off", "no"].includes(s) ? false : v;
+    case "slide_density":
+      return s === "concise" || s === "brief" ? "concise"
+        : s === "standard" || s === "normal" ? "standard"
+        : s === "detailed" || s === "dense" || s === "full"
+          ? "detailed" : v;
     default:
       return v;
   }
